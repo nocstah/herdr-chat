@@ -41,6 +41,9 @@ https://github.com/user-attachments/assets/cefe4c53-19f6-4c3b-8188-f8480f4c2816
 - **Questions in chat** - answer Claude and Codex questions with a choice or
   your own text. Codex's queued questions appear while it keeps working and
   remain available after it finishes, without opening them in the terminal.
+- **Idle Codex history** - when an idle conversation has no active transcript
+  writer, the chat can identify its saved history from the terminal's visible
+  messages. A late discovery loads the complete history without sending a message.
 - **`/fork`** - a new session up to any earlier message, with that message
   back in the composer.
 - **Continue as chat** - right-click a running Pi, Claude Code or Codex

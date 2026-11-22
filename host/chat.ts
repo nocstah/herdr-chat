@@ -726,7 +726,7 @@ export class Chat {
         this.set(patch);
         if (ev.file !== undefined) this.setLock(ev.file);
         // The agent moved to another session by itself (the terminal view: /clear or /resume typed in its TUI).
-        if (ev.reload) void this.afterSessionChange();
+        if (ev.reload) void this.afterSessionChange(true);
         return;
       }
       case "model":
@@ -1365,7 +1365,7 @@ export class Chat {
     });
   }
 
-  private async afterSessionChange(): Promise<void> {
+  private async afterSessionChange(preserveRun = false): Promise<void> {
     let events: NormalizedEvent[] = [];
     try {
       events = await this.requireAgent().history();
@@ -1374,7 +1374,7 @@ export class Chat {
     t.load(this.historyWithSkills(events));
     // Extension statuses and widgets are UI state; they survive a session change like in the TUI.
     this.replaceTimeline(t);
-    this.set({ usage: null, editorText: null, phase: "idle" });
+    this.set({ usage: null, editorText: null, phase: preserveRun && this.runActive ? "working" : "idle" });
     this.refreshCommands();
     this.refreshStats();
   }

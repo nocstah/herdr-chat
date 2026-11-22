@@ -16,13 +16,15 @@
 //    or /resume there loads another, which is newer);
 // 3. with others in the folder, what its screen shows: the thread whose last
 //    messages are on it. Nothing certain: no binding (the view says so and
-//    waits), never a guess.
+//    waits), never a guess. Idle or reattached threads may have no current
+//    writer: saved history is also eligible, but only with a unique screen match.
 //
 // Linux reads (/proc); elsewhere only the first and the command line.
 import { closeSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { homedir } from "node:os";
 import { processTree } from "../tui.ts";
+import { codexAtPrompt } from "./screen.ts";
 
 type Rec = Record<string, any>;
 
@@ -60,6 +62,10 @@ export interface BindIO {
   tuis(home: string): CodexTui[];
   /** The user messages of a rollout, oldest first. */
   prompts(path: string): string[];
+  /** Recent saved conversation paths, including idle threads without a writer. */
+  recorded?(home: string): string[];
+  /** User and assistant text for identifying an idle screen (its last answer may fill it). */
+  messages?(path: string): string[];
 }
 
 export type Binding =
@@ -96,6 +102,8 @@ export function isCodexTui(argv: string[]): boolean {
   return sub === null || !NOT_TUI.has(sub);
 }
 
+const isNativeTui = (argv: string[]): boolean => /^codex(?:-[\w.-]+)?$/.test(basename(argv[0] ?? "")) && isCodexTui(argv);
+
 /** The thread a command line resumes (`codex resume <id>`, `fork <id>` starts another). */
 export function resumedId(argvs: string[][]): string | null {
   for (const argv of argvs) {
@@ -120,13 +128,31 @@ export function screenScore(screen: string, prompts: string[]): number {
   return score;
 }
 
+/** Saved history needs a substantial matching line; a folder or a short "yes" isn't an identity. */
+export function historyScreenScore(screen: string, messages: string[]): number {
+  if (!codexAtPrompt(screen)) return 0;
+  const clean = (s: string) => norm(s.replace(/^\s*[›•>*#-]\s*/, "").replace(/[`*_]/g, ""));
+  const lines = screen.split("\n");
+  // The last composer line is an unsent draft/placeholder, not transcript evidence.
+  const composer = lines.findLastIndex(l => /^\s*›(?:\s|$)/.test(l));
+  if (composer >= Math.max(0, lines.length - 14)) lines.splice(composer);
+  const shown = lines.map(clean).filter(l => l.length >= 32);
+  const anchors = new Set(messages.slice(-6).flatMap(m => m.split("\n")).map(clean).filter(l => l.length >= 32));
+  let score = 0;
+  for (const anchor of anchors) {
+    const head = anchor.slice(0, 96);
+    if (shown.some(l => l.startsWith(head) || head.startsWith(l))) score++;
+  }
+  return score;
+}
+
 /**
  * The conversation the Codex TUI under `pid` (the terminal's foreground) shows.
  * `screen`: its screen now, read when the threads alone don't tell.
  */
 export function bindRollout(pid: number, io: BindIO, screen?: () => string | null): Binding {
   const tree = io.tree(pid);
-  const tui = tree.find((p) => isCodexTui(io.argv(p))) ?? pid;
+  const tui = tree.find((p) => isNativeTui(io.argv(p))) ?? tree.find((p) => isCodexTui(io.argv(p))) ?? pid;
   const home = io.env(tui, "CODEX_HOME") ?? join(io.env(tui, "HOME") ?? homedir(), ".codex");
   const none = (why: "none" | "ambiguous", candidates: string[] = []): Binding => ({ path: null, why, candidates });
 
@@ -141,8 +167,7 @@ export function bindRollout(pid: number, io: BindIO, screen?: () => string | nul
   const start = io.start(tui);
   const resumed = resumedId(tree.map((p) => io.argv(p)));
   const loaded = io.loaded(home);
-  if (loaded === null) {
-    if (!resumed) return none("none");
+  if (loaded === null && resumed) {
     const path = io.rolloutOf(home, resumed);
     return path ? { path, id: resumed, how: "resumed" } : none("none");
   }
@@ -151,27 +176,37 @@ export function bindRollout(pid: number, io: BindIO, screen?: () => string | nul
   const tuiPids = new Set(io.tuis(home).map((t) => t.pid));
   type Cand = { id: string; path: string; loadedAt: number };
   const cands: Cand[] = [];
-  for (const t of loaded) {
-    if (tuiPids.has(t.holder) && !tree.includes(t.holder)) continue; // another TUI's own (--no-daemon)
+  const saved = new Map<string, { id: string; path: string }>();
+  const other = new Set<string>();
+  for (const t of loaded ?? []) {
+    if (tuiPids.has(t.holder) && !tree.includes(t.holder)) { other.add(t.id); continue; } // another TUI's own (--no-daemon)
     const path = io.rolloutOf(home, t.id);
     if (!path) continue;
     const m = io.meta(path);
     if (!m || !m.interactive) continue;
+    if (cwd !== null && real(m.cwd) === cwd) saved.set(path, { id: t.id, path });
     const mine = t.id === resumed || (cwd !== null && real(m.cwd) === cwd && (start === null || t.loadedAt >= start - SLACK_MS));
     if (mine) cands.push({ id: t.id, path, loadedAt: t.loadedAt });
   }
-  if (!cands.length) return none("none");
   cands.sort((a, b) => b.loadedAt - a.loadedAt);
   const peers = io.tuis(home).filter((t) => !tree.includes(t.pid) && cwd !== null && real(t.cwd) === cwd);
-  if (!peers.length) return { path: cands[0]!.path, id: cands[0]!.id, how: cands[0]!.id === resumed && cands.length === 1 ? "resumed" : "loaded" };
+  if (cands.length && !peers.length) return { path: cands[0]!.path, id: cands[0]!.id, how: cands[0]!.id === resumed && cands.length === 1 ? "resumed" : "loaded" };
 
   // 3. Others in its folder: what its screen shows.
   const text = screen?.() ?? null;
   if (text) {
     const scored = cands.map((c) => ({ c, s: screenScore(text, io.prompts(c.path)) })).filter((x) => x.s > 0).sort((a, b) => b.s - a.s);
     if (scored.length && (scored.length === 1 || scored[0]!.s > scored[1]!.s)) return { path: scored[0]!.c.path, id: scored[0]!.c.id, how: "screen" };
+    // A resumed idle thread can predate this TUI or have no writer lock at all.
+    // Read the recent indexes only when the usual binding couldn't identify it.
+    for (const path of io.recorded?.(home) ?? []) {
+      const m = io.meta(path);
+      if (m?.interactive && !other.has(m.id) && cwd !== null && real(m.cwd) === cwd) saved.set(path, { id: m.id, path });
+    }
+    const matches = [...saved.values()].filter(c => historyScreenScore(text, io.messages?.(c.path) ?? io.prompts(c.path)) > 0);
+    if (matches.length === 1) return { ...matches[0]!, how: "screen" };
   }
-  return none("ambiguous", cands.map((c) => c.path));
+  return none(cands.length || saved.size ? "ambiguous" : "none", [...new Set([...cands.map(c => c.path), ...saved.keys()])]);
 }
 
 // ---------------------------------------------------------------- this computer
@@ -364,7 +399,7 @@ function codexTuis(home: string): CodexTui[] {
     const pid = Number(p);
     const argv = argvOf(pid);
     // The native binary, not its npm launcher (node codex.js), so each TUI counts once.
-    if (!argv.length || !/^codex(?:-[\w.-]+)?$/.test(basename(argv[0]!)) || !isCodexTui(argv)) continue;
+    if (!isNativeTui(argv)) continue;
     const h = envOf(pid, "CODEX_HOME") ?? join(envOf(pid, "HOME") ?? homedir(), ".codex");
     if (real(h) !== real(home)) continue;
     let cwd: string | null = null;
@@ -376,8 +411,8 @@ function codexTuis(home: string): CodexTui[] {
   return out;
 }
 
-/** A rollout's user messages (UserMessage items), oldest first; the last 64 kB of it is enough for a screen's worth. */
-export function rolloutPrompts(path: string): string[] {
+/** Bounded reads of growing JSONL files; callers skip a partial first or last line. */
+function readTail(path: string): string {
   let text: string;
   try {
     const size = statSync(path).size;
@@ -391,20 +426,50 @@ export function rolloutPrompts(path: string): string[] {
       closeSync(fd);
     }
   } catch {
-    return [];
+    return "";
   }
+  return text;
+}
+
+/** Recent indexes identify files to inspect, never which conversation a pane owns. */
+export function recordedRollouts(home: string): string[] {
+  const ids = new Set<string>();
+  for (const name of ["history.jsonl", "session_index.jsonl"]) {
+    for (const line of readTail(join(home, name)).split("\n").reverse()) {
+      try {
+        const r = JSON.parse(line);
+        const id = r.session_id ?? r.id;
+        if (typeof id === "string" && UUID.exec(id)?.[0] === id) ids.add(id.toLowerCase());
+      } catch {}
+      if (ids.size >= 128) break;
+    }
+    if (ids.size >= 128) break;
+  }
+  return [...ids].flatMap(id => { const path = findRollout(home, id); return path ? [path] : []; });
+}
+
+export function rolloutMessages(path: string, includeAssistant = false): string[] {
   const out: string[] = [];
-  for (const line of text.split("\n")) {
-    if (!line.includes('"UserMessage"')) continue;
+  for (const line of readTail(path).split("\n")) {
     try {
-      const it = JSON.parse(line)?.payload?.item;
-      if (it?.type !== "UserMessage" || !Array.isArray(it.content)) continue;
-      const t = it.content.filter((c: Rec) => c?.type === "text").map((c: Rec) => String(c.text ?? "")).join("\n").trim();
+      const r = JSON.parse(line);
+      const it = r?.payload?.item;
+      // Older saved turns use these events instead of completed ThreadItems.
+      if (r.type === "event_msg" && (r.payload?.type === "user_message" || (includeAssistant && r.payload?.type === "agent_message"))) {
+        const text = r.payload.message;
+        if (typeof text === "string" && text.trim()) out.push(text.trim());
+        continue;
+      }
+      if (it?.type !== "UserMessage" && !(includeAssistant && it?.type === "AgentMessage")) continue;
+      if (!Array.isArray(it.content)) continue;
+      const t = it.content.filter((c: Rec) => c?.type === "text" || c?.type === "Text").map((c: Rec) => String(c.text ?? "")).join("\n").trim();
       if (t) out.push(t);
     } catch {}
   }
   return out;
 }
+
+export const rolloutPrompts = (path: string): string[] => rolloutMessages(path);
 
 export const LINUX_IO: BindIO = {
   tree: processTree,
@@ -424,4 +489,6 @@ export const LINUX_IO: BindIO = {
   meta: rolloutMeta,
   tuis: codexTuis,
   prompts: rolloutPrompts,
+  recorded: recordedRollouts,
+  messages: path => rolloutMessages(path, true),
 };

@@ -4,7 +4,10 @@
 // another Codex TUI shares the folder. The converter of rollout items (items.ts).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bindRollout, isCodexTui, resumedId, screenScore } from "../../host/providers/codex/bind.ts";
+import { bindRollout, isCodexTui, resumedId, screenScore, historyScreenScore, recordedRollouts } from "../../host/providers/codex/bind.ts";
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { BindIO, LoadedThread, RolloutMeta } from "../../host/providers/codex/bind.ts";
 import { commandLine, limitsText, RolloutFollower, threadItem } from "../../host/providers/codex/items.ts";
 
@@ -16,6 +19,7 @@ const path = (id: string) => `/h/.codex/sessions/2026/11/21/rollout-2026-11-21T1
 type World = {
   argv: Record<number, string[]>; cwd: Record<number, string>; start: Record<number, number>; tree: Record<number, number[]>;
   open?: string[]; loaded: LoadedThread[] | null; meta: Record<string, RolloutMeta>; prompts?: Record<string, string[]>; others?: { pid: number; cwd: string }[];
+  recorded?: string[]; messages?: Record<string, string[]>;
 };
 
 function io(w: World): BindIO {
@@ -31,6 +35,8 @@ function io(w: World): BindIO {
     meta: (p) => w.meta[p] ?? null,
     tuis: () => [{ pid: 11, cwd: w.cwd[11] ?? null, start: w.start[11] ?? null }, ...(w.others ?? []).map((o) => ({ pid: o.pid, cwd: o.cwd, start: 0 }))],
     prompts: (p) => w.prompts?.[p] ?? [],
+    recorded: () => w.recorded ?? [],
+    messages: (p) => w.messages?.[p] ?? w.prompts?.[p] ?? [],
   };
 }
 
@@ -111,6 +117,53 @@ test("another Codex TUI in the folder: the screen tells, else no guess", () => {
   assert.equal(bindRollout(10, io(w), () => "› something else entirely\n").path, null);
   assert.equal(screenScore(screen, ["now add tests for it"]), 1);
   assert.equal(screenScore(screen, ["no"]), 0); // too short to tell
+});
+
+test("an idle saved conversation is found without a loaded writer or a new user message", () => {
+  const w = base();
+  w.meta = { [path(A)]: meta(A), [path(B)]: meta(B) };
+  w.recorded = [path(B), path(A)];
+  w.messages = { [path(A)]: ["The parser now handles nested quoted values correctly."], [path(B)]: ["The upload retries stop after three attempts."] };
+  const screen = "• The parser now handles nested quoted values correctly.\n\n› Ask Codex to do anything\n? for shortcuts";
+  assert.deepEqual(bindRollout(10, io(w), () => screen), { path: path(A), id: A, how: "screen" });
+  assert.equal(bindRollout(10, io(w), () => "› Ask Codex to do anything").path, null, "no newest-file guess");
+  w.messages[path(B)] = w.messages[path(A)]!;
+  assert.equal(bindRollout(10, io(w), () => screen).path, null, "shared output is ambiguous");
+});
+
+test("a thread loaded before a reattached TUI can be identified from its idle answer", () => {
+  const w = base();
+  w.meta[path(A)] = meta(A);
+  w.loaded = [{ id: A, loadedAt: 900_000, holder: 99 }];
+  w.messages = { [path(A)]: ["The parser now handles nested quoted values correctly."] };
+  const screen = "• The parser now handles nested quoted values correctly.\n\n› Ask Codex to do anything";
+  assert.deepEqual(bindRollout(10, io(w), () => screen), { path: path(A), id: A, how: "screen" });
+  w.others = [{ pid: 99, cwd: "/proj" }];
+  w.recorded = [path(A)];
+  assert.equal(bindRollout(10, io(w), () => screen).path, null, "another TUI's writer remains excluded");
+});
+
+test("saved-history matching ignores short text, unsent drafts, and open pickers", () => {
+  const answer = "The parser now handles nested quoted values correctly.";
+  assert.equal(historyScreenScore("• Done\n› Ask Codex to do anything", ["Done"]), 0);
+  assert.equal(historyScreenScore(`› ${answer}\n? for shortcuts`, [answer]), 0);
+  assert.equal(historyScreenScore(`• ${answer}\n› 1. Continue\nPress enter to confirm or esc to cancel`, [answer]), 0);
+  assert.equal(historyScreenScore(`• ${answer}\n› Ask Codex to do anything`, [answer]), 1);
+});
+
+test("saved conversation discovery reads recent indexes and tolerates incomplete appends", () => {
+  const home = mkdtempSync(join(tmpdir(), "herdr-recorded-"));
+  try {
+    const date = new Date();
+    const id = `${date.getTime().toString(16).padStart(12, "0").slice(0, 8)}-${date.getTime().toString(16).padStart(12, "0").slice(8)}-7000-8000-00000000000a`;
+    const dir = join(home, "sessions", String(date.getFullYear()), String(date.getMonth() + 1).padStart(2, "0"), String(date.getDate()).padStart(2, "0"));
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, `rollout-test-${id}.jsonl`);
+    writeFileSync(file, "");
+    writeFileSync(join(home, "history.jsonl"), JSON.stringify({ session_id: id, ts: 1, text: "test" }) + "\n{partial");
+    writeFileSync(join(home, "session_index.jsonl"), JSON.stringify({ id, thread_name: "test" }) + "\n");
+    assert.deepEqual(recordedRollouts(home), [file]);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
 // ---- the rollout's items as a chat's -----------------------------------------------------

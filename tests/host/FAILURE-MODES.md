@@ -97,6 +97,12 @@ the test that has to catch it; "not covered" rows are known gaps
 
 ## Reconnect
 
+Codex terminal history (`codex-bind.test.ts`, `codex-terminal.test.ts`): an idle
+saved conversation is found without a writer lock or a new message; a delayed
+first binding restores history without replaying it as new activity. A working
+turn stays working. Ambiguous matches, unsent drafts, and another TUI's writer
+do not select a saved conversation.
+
 | Failure | Test |
 |---|---|
 | A client reconnecting mid-stream misses items or gets duplicates | `terminal.test.ts` "reconnect mid-stream": second client's final copy equals the first's |

@@ -194,6 +194,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
   private effortNow: string | null = null;
   private snapshot: Promise<void>;
   private gotSnapshot: () => void = () => {};
+  private started = false;
 
   constructor(opts: CodexTerminalOptions) {
     this.opts = opts;
@@ -354,7 +355,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
       }
       this.quitSaid = false;
       let b: Binding = bindRollout(this.fg!.pid, this.io);
-      if (b.path === null && b.why === "ambiguous") {
+      if (b.path === null) {
         const screen = await this.screenText();
         if (this.disposed || !this.fg) return;
         b = bindRollout(this.fg.pid, this.io, () => screen);
@@ -377,8 +378,11 @@ export class CodexTerminalAdapter implements ProviderAdapter {
       this.thread = b.id;
       this.follower = null;
       this.offset = 0;
-      if (!first) this.awaitingHistory = true;
-      this.emit({ type: "session", id: b.id, file: b.path, ...(first ? {} : { reload: true }) });
+      // A late first binding is existing history too. Load it as a snapshot,
+      // rather than replaying old user messages as fresh turns/activity.
+      const reload = !first || this.started;
+      if (reload) this.awaitingHistory = true;
+      this.emit({ type: "session", id: b.id, file: b.path, ...(reload ? { reload: true } : {}) });
     } catch (e) {
       this.log(`binding: ${(e as Error).message}`);
     } finally {
@@ -657,6 +661,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     if (this.status === "blocked") this.watchAsk();
     const hasHistory = Boolean(this.file && existsSync(this.file));
     this.awaitingHistory = Boolean(session) || hasHistory;
+    this.started = true;
     return { streaming, hasHistory };
   }
 

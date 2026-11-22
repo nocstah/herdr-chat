@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CodexTerminalAdapter } from "../../host/providers/codex/terminal.ts";
 import type { BindIO } from "../../host/providers/codex/bind.ts";
+import { rolloutMessages } from "../../host/providers/codex/bind.ts";
 import type { NormalizedEvent } from "../../host/providers/types.ts";
 import { Chat } from "../../host/chat.ts";
 import { Attachments } from "../../host/attachments.ts";
@@ -42,7 +43,7 @@ if (cmd === "events") {
 const A = "019a0000-0000-7000-8000-0000000000a1";
 const B = "019a0000-0000-7000-8000-0000000000b2";
 
-function rig(o: { sent?: boolean } = {}) {
+function rig(o: { sent?: boolean; idleRecorded?: boolean } = {}) {
   const d = mkdtempSync(join(tmpdir(), "herdr-chat-cv-"));
   const cwd = join(d, "proj");
   const home = join(d, "codex");
@@ -62,12 +63,14 @@ function rig(o: { sent?: boolean } = {}) {
     cwd: () => cwd,
     start: () => Date.now() - 60_000,
     env: (_p, n) => (n === "CODEX_HOME" ? home : null),
-    openRollouts: () => (shown && running ? [shown] : []),
+    openRollouts: () => (shown && running && !o.idleRecorded ? [shown] : []),
     loaded: () => [],
     rolloutOf: () => null,
     meta: (p) => ({ id: p.includes(A) ? A : B, cwd, interactive: true }),
     tuis: () => [],
     prompts: () => [],
+    recorded: () => o.idleRecorded ? [file(A), file(B)].filter(existsSync) : [],
+    messages: p => rolloutMessages(p, true),
   };
   let n = 0;
   const write = (id: string, recs: [string, Rec][]) => appendFileSync(file(id), recs.map(([type, payload]) => JSON.stringify({ timestamp: new Date(1_800_000_000_000 + ++n * 1000).toISOString(), type, payload }) + "\n").join(""));
@@ -121,6 +124,34 @@ const QUESTION = `
     3. None of the above  Optionally, add details in notes (tab)
 
   tab to add notes | enter to submit answer | esc to interrupt`;
+
+for (const [late, working] of [[false, false], [true, false], [true, true]]) test(`history loads without sending a message (late discovery=${late}, working=${working})`, async () => {
+  const r = rig({ idleRecorded: !late });
+  const chat = new Chat({ chat: "idle-test", cwd: join(r.d, "proj"), session: null,
+    adapter: r.adapter, terminal: null, view: "t5", attachments: new Attachments(join(r.d, "attachments")), log: m => r.logs.push(m) });
+  const answer = "The parser now handles nested quoted values correctly.";
+  try {
+    r.write(A, [
+      ["session_meta", { id: A, cwd: join(r.d, "proj"), source: "cli" }],
+      ["event_msg", { type: "task_started", turn_id: "old-turn" }],
+      r.user("old-user", "Please fix nested quoted values in the parser."),
+      r.said("old-answer", answer),
+      ["event_msg", { type: "task_complete", turn_id: "old-turn" }],
+    ]);
+    if (late) r.show(null);
+    r.screen(`• ${answer}\n\n› Ask Codex to do anything`);
+    r.event({ terminals: [{ address: "t5", state: "live", foreground: { pid: 4242, name: "codex", argv: ["codex"] }, status: { app: "codex", state: working ? "working" : "idle" } }] });
+    chat.start();
+    await until("chat ready", () => chat.state.phase === (working ? "working" : "idle"));
+    if (late) r.show(A); // A writer becomes discoverable while the TUI remains idle.
+    await until("existing answer loaded", () => chat.timeline.items.some(it => it.kind === "assistant" && it.text === answer));
+    assert.equal(chat.state.phase, working ? "working" : "idle");
+    assert.equal(chat.timeline.items.filter(it => it.kind === "user").length, 1);
+    assert.equal(chat.timeline.items.filter(it => it.kind === "assistant").length, 1);
+    assert.ok(!chat.timeline.items.some(it => it.kind === "notice" && it.text.includes("started a run on its own")), "history is not replayed as new work");
+    assert.ok(!r.calls().some(c => c[0] === "send" || c[0] === "keys"), "opening chat sends nothing to Codex");
+  } finally { await chat.shutdown(); r.done(); }
+});
 
 test("the view: the TUI's conversation as history, a send typed in, the run with the terminal's status, its cards answered by key, a /new followed", async () => {
   const r = rig();
