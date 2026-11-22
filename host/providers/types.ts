@@ -142,7 +142,7 @@ export type Ask =
       choices: PermissionChoice[];
       timeoutAt?: number;
     }
-  | { id: string; kind: "questions"; title: string; questions: Question[]; timeoutAt?: number };
+  | { id: string; kind: "questions"; title: string; questions: Question[]; timeoutAt?: number; nonBlocking?: boolean };
 
 /** The core validates an answer against its ask before passing it on. */
 export type AskAnswer =

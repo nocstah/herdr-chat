@@ -38,6 +38,9 @@ https://github.com/user-attachments/assets/cefe4c53-19f6-4c3b-8188-f8480f4c2816
 - **The agent's own screens** - `/login`, `/settings` and the commands that
   only exist in the agent's terminal UI open in a dialog over the chat.
   `/tui` continues the session there.
+- **Questions in chat** - answer Claude and Codex questions with a choice or
+  your own text. Codex's queued questions appear while it keeps working and
+  remain available after it finishes, without opening them in the terminal.
 - **`/fork`** - a new session up to any earlier message, with that message
   back in the composer.
 - **Continue as chat** - right-click a running Pi, Claude Code or Codex
@@ -57,6 +60,8 @@ https://github.com/user-attachments/assets/cefe4c53-19f6-4c3b-8188-f8480f4c2816
 - macOS or Linux. On Linux, pasting an image needs `wl-paste`
   (wl-clipboard, Wayland) or `xclip` (X11), and large images are shrunk with
   ImageMagick when it's installed (else sent as they are).
+  On Wayland, `wl-paste` also recovers text from external clipboard owners
+  such as dictation apps when the native clipboard read returns no text.
 
 ## Install
 

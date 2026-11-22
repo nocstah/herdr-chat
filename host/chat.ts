@@ -53,7 +53,7 @@ export type PermissionDialog = {
   tool?: { name: string; title: string; detail?: ToolDetail; args?: string };
   choices: PermissionChoice[]; timeoutAt?: number;
 };
-export type QuestionsDialog = { id: string; method: "questions"; title: string; questions: Question[]; timeoutAt?: number };
+export type QuestionsDialog = { id: string; method: "questions"; title: string; questions: Question[]; timeoutAt?: number; nonBlocking?: boolean };
 export type Dialog = ExtensionDialog | PermissionDialog | QuestionsDialog;
 
 const diffLinesOf = (diff: string, path: string) => {
@@ -965,7 +965,7 @@ export class Chat {
         break;
       }
       case "questions":
-        d = { id, method: "questions", title, questions: ask.questions };
+        d = { id, method: "questions", title, questions: ask.questions, ...(ask.nonBlocking ? { nonBlocking: true } : {}) };
         break;
       default: {
         const x: ExtensionDialog = { id, method: ask.kind, title };
@@ -981,15 +981,18 @@ export class Chat {
       // The agent resolves it itself at the timeout; drop it then.
       this.dialogTimers.set(id, setTimeout(() => this.removeDialog(id), Math.max(0, ask.timeoutAt - Date.now())));
     }
-    this.dialogs.push(d);
-    if (this.runActive) this.dialogRun.set(id, this.runSeq);
+    const nonBlocking = d.method === "questions" && d.nonBlocking;
+    const background = this.dialogs.findIndex(x => x.method === "questions" && x.nonBlocking);
+    if (!nonBlocking && background >= 0) this.dialogs.splice(background, 0, d);
+    else this.dialogs.push(d);
+    if (this.runActive && !nonBlocking) this.dialogRun.set(id, this.runSeq);
     this.clearCommandHint();
     this.syncDialogs();
   }
 
   private syncDialogs(): void {
     this.set({ dialog: this.dialogs[0] ?? null, dialogsPending: this.dialogs.length });
-    const d = this.dialogs[0];
+    const d = this.dialogs.find(x => !(x.method === "questions" && x.nonBlocking));
     if (d) this.terminalState("blocked", d.title);
     else this.terminalState(this.runActive || this.state.phase === "working" || this.state.phase === "compacting" ? "working" : "idle");
   }

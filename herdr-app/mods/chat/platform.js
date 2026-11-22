@@ -5,3 +5,5 @@
 import os from "os";
 
 export const MAC = /^(darwin|macos)$/.test(os.platform());
+
+export const LINUX = os.platform() === "linux";
