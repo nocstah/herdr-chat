@@ -22,7 +22,7 @@
 // uninstall puts the block back as it was (its keys' order in the record).
 // Tabs already in a row (OmaRelay's, with its recap line beside them) get the
 // switch at that row's end, and uninstall takes only the switch out.
-// The switch's block is as wide as the switch at its widest (with "needs you"); one an
+// The switch's block fits its compact status mark and single face toggle; one an
 // earlier release made wider (OLD_SWITCH_PX) is narrowed, a width set by hand kept.
 //
 //   node install/layout.ts install <app home> [--app <herdr-app>] [--no-agents] [--no-menu] [--no-commands] [--no-switch]
@@ -39,9 +39,9 @@ export const COMMANDS = { id: "new-chat-commands", edge: "bottom", align: "start
 const isCommands = (f: Json) => f?.id === COMMANDS.id && f?.content?.mod === "new-chat" && f?.content?.props?.role === "commands";
 export const SWITCH_MOD = "chat-switch";
 export const SWITCH_ROW = "chat-switch-row";
-export const SWITCH_PX = 176;
+export const SWITCH_PX = 64;
 /** The switch block's widths in earlier releases: an install narrows them to SWITCH_PX. */
-const OLD_SWITCH_PX = [236, 224];
+const OLD_SWITCH_PX = [236, 224, 176];
 const SWITCH = { id: "chat-switch", type: "block", size: { px: SWITCH_PX }, window_drag: true, content: { mod: SWITCH_MOD } };
 const isSwitch = (n: Json) => n?.content?.mod === SWITCH_MOD;
 /** A block's own size, which the row takes while the block is in it. */

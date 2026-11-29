@@ -1,11 +1,11 @@
-// The top bar's Chat | Terminal switch, as in Ovis's header (its icons: lucide's
-// message-circle and square-terminal, Ovis's LensToggle): for the agent
-// whose pane has the keyboard, a Claude Code or Codex terminal or its chat view (the
-// terminal view, mods/chat/faces.js), the face that shows and the other one to
-// flip to. The installer puts it at the right end of the layout's top bar, in
-// a row with the tabs block (install/layout.ts); the chat view then leaves out
-// its own pill. Herdr draws a terminal pane itself, so a mod can't put the
-// switch on the pane: this is the nearest place that shows in both faces.
+// The top bar's Chat / Terminal toggle, as in Ovis's LensToggle (its icons: lucide's
+// message-circle and square-terminal): for the agent whose pane has the keyboard, a
+// Claude Code, Codex or Antigravity terminal or its chat view (the terminal view,
+// mods/chat/faces.js), its compact status mark and a single button showing the other
+// face to flip to. The installer puts it in the layout's top bar row with the tabs
+// block (install/layout.ts); the chat view then leaves out its own pill. Herdr draws a
+// terminal pane itself, so a mod can't put the toggle on the pane: this is the nearest
+// place that shows in both faces.
 //
 // Which agent a chat view shows: the chat's pane says (shared
 // "herdr-chat.views", pane → terminal, written by mods/chat/main.js). A flip
@@ -22,6 +22,27 @@ const GLASS = "herdr.glass";
 const AGENTS = { claude: "Claude Code", "claude-code": "Claude Code", codex: "Codex", antigravity: "Antigravity", agy: "Antigravity" };
 const agentName = (t) => [t?.program?.key, t?.app, t?.status?.app, t?.report?.app, t?.agent].map((a) => AGENTS[a]).find(Boolean) ?? null;
 const stop = (_e, cx) => cx.stop_propagation();
+
+function tint(color, aa = "26") {
+  if (typeof color !== "string") return color;
+  if (/^#[0-9a-f]{6}$/i.test(color)) return `${color}${aa}`;
+  if (/^#[0-9a-f]{8}$/i.test(color)) return `${color.slice(0, 7)}${aa}`;
+  return color;
+}
+
+// Compact status mark matching Herdr's Agents list and Paddock: spinning wheel while
+// working, red ! badge when needing you, filled dot when done, hollow ring when idle.
+function statusMark(st, t, color) {
+  if (st === "blocked") {
+    return div().size(14).flex_none().rounded(4).bg(tint(t.blocked, "26"))
+      .text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
+  }
+  const box = h_flex().size(14).flex_none().items_center().justify_center();
+  if (st === "working") return box.child(svg("mods/chat/icons/spinner.svg").size(12).flex_none().text_color(color).spin(900));
+  if (st === "done") return box.child(div().size(7).flex_none().rounded(4).bg(color));
+  if (st === "ended") return box.child(div().text_color(color).child("·"));
+  return box.child(div().size(7).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim));
+}
 
 function barGlassBg(t) {
   const bg = String(t.background ?? "");
@@ -75,35 +96,29 @@ export default class ChatSwitch extends View {
 
   render() {
     const t = theme();
-    const bar = h_flex().id("chat-switch").size_full().pl(2).pr(10).items_center().justify_start().bg(barGlassBg(t)).border_b(1).border_color(t.border);
+    const bar = h_flex().id("chat-switch").size_full().pl(2).pr(6).items_center().justify_start().bg(barGlassBg(t)).border_b(1).border_color(t.border);
     const it = this.target();
     if (!it) return bar;
     const live = it.term.state === "live";
     const st = live ? it.term.status ?? null : "ended";
-    const word = st === "blocked" ? "needs you" : st === "ended" ? "ended" : "";
     const color = st === "blocked" ? t.blocked : st === "ended" ? t.dim : t[st] ?? t.dim;
     const said = { working: "working", blocked: "needs you", done: "finished", idle: "idle", ended: "terminal ended" }[st] ?? "";
     const flip = () => run(`new-chat.flip:${it.address}`);
     const key = flipKey();
-    // A face: a button drawn as the tabs bar's Files and Changes (Herdr's
-    // mods/tabs panelButton, OmaRelay's copy too: 26 high, 8 px sides, the
-    // selected colour while it shows), its icon only, its name in the tooltip;
-    // the other one flips to it, with the key.
-    const seg = (id, icon, name, on) => {
-      const tip = on ? `${name} · showing` : `Switch to ${name.toLowerCase()}${key ? ` · ${key}` : ""}`;
-      return h_flex().id(id).flex_none().h(26).px(8).items_center().justify_center().rounded(6).tooltip(tip).accessibility_label(tip)
-        .bg(on ? t.selected : "#00000000").text_color(on ? t.foreground : t.muted)
-        .when(!on, (e) => e.cursor_pointer().hover((x) => x.bg(t.hover).text_color(t.foreground)).on_click(flip))
-        .child(svg(`mods/chat/icons/${icon}.svg`).size(14));
-    };
-    // The agent's state: the dot alone (and "needs you" or "ended" beside it), no box.
-    return bar.child(h_flex().id("switch-pill").flex_none().h(26).gap(3).items_center().text_size(12).on_mouse_down("left", stop)
-      .child(h_flex().id("switch-status").flex_none().h(26).px(8).gap(6).items_center().tooltip(`${it.name}${said ? ` · ${said}` : ""}`)
-        .child(st === "working"
-          ? svg("mods/chat/icons/spinner.svg").size(11).flex_none().text_color(color).spin(900)
-          : div().w(10).flex_none().text_color(color).child(st === "idle" || !st ? "○" : st === "ended" ? "·" : "●"))
-        .when(Boolean(word), (e) => e.child(div().text_color(color).child(word))))
-      .child(seg("switch-chat", "message-circle", "Chat", it.face === "chat"))
-      .child(seg("switch-terminal", "square-terminal", "Terminal", it.face === "terminal")));
+    // Single face toggle (matching Ovis's LensToggle): shows the face a click switches to.
+    const toTerminal = it.face === "chat";
+    const nextIcon = toTerminal ? "square-terminal" : "message-circle";
+    const nextName = toTerminal ? "terminal" : "chat";
+    const tip = `Switch to ${nextName}${key ? ` · ${key}` : ""}`;
+    const toggle = h_flex().id("switch-toggle").flex_none().size(26).items_center().justify_center().rounded(6)
+      .tooltip(tip).accessibility_label(tip)
+      .bg("#00000000").text_color(t.muted)
+      .cursor_pointer().hover((x) => x.bg(t.hover).text_color(t.foreground)).on_click(flip)
+      .child(svg(`mods/chat/icons/${nextIcon}.svg`).size(14));
+    return bar.child(h_flex().id("switch-pill").flex_none().h(26).gap(2).items_center().text_size(12).on_mouse_down("left", stop)
+      .child(h_flex().id("switch-status").flex_none().size(26).items_center().justify_center()
+        .tooltip(`${it.name}${said ? ` · ${said}` : ""}`)
+        .child(statusMark(st, t, color)))
+      .child(toggle));
   }
 }
