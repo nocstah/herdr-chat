@@ -5,13 +5,15 @@
 // Extension-agnostic: statuses and widgets are shown by key, as sent.
 
 import { div, svg } from "gpui-kit";
-import { v_flex, h_flex, Popover, Scrollbar } from "gpui-base";
+import { v_flex, h_flex, Popover, Scrollbar, TextView } from "gpui-base";
 import { MOD, alpha, count, icon, money, monoFont, plural, providerIcon, spans, spansText, spinner, unwrapHc } from "./util.js";
 import { keyHint, withKey } from "./shortcuts.js";
 import { planProgress, planSteps } from "./cards.js";
 import { MAC } from "./platform.js";
 import { bgDetailEmpty, bgDetailLines, bgRows, bgSummary } from "./background.js";
 import { flavorPalette, toolVerb } from "./flavor.js";
+import { verbatimPlainMarkdown } from "./paste.js";
+import { activityRowIds, visibleActivityEntries } from "./selcopy.js";
 
 const ACTIVITY_ICON = { bash: "terminal", read: "file-text", edit: "pencil", write: "file-plus", search: "search", web: "globe", agent: "bot", script: "code", wait: "clock", generic: "wrench" };
 
@@ -388,12 +390,26 @@ function clockTime(ts) {
 // every status/thinking update and tool call of the current or most recent run.
 export function activityDrawer(v, s, t) {
   if (!v.supportsActivity?.() || !v.activityOpen) return null;
-  const entries = Array.isArray(s.activityLog) ? s.activityLog : [];
   const working = v.store.working();
+  const entries = visibleActivityEntries(s.activityLog, working);
   if (!working && !entries.length) return null;
   const mono = monoFont();
   const hint = keyHint("expandInfo");
   const f = flavorPalette(t);
+  const rowIds = activityRowIds(entries);
+  const selectableText = (vid, text, isMono, live) => {
+    const md = verbatimPlainMarkdown(text) || " ";
+    let view = TextView.markdown(vid, md).selectable(true);
+    if (typeof view.raw_html === "function") view = view.raw_html(false);
+    if (typeof view.on_selection_change === "function") {
+      view = view.on_selection_change((sel, cx) => v.onTextSelection?.(vid, sel, { itemId: "activity" }, cx));
+    }
+    return div().flex_1().min_w(0).cursor_text()
+      .when(isMono, (el) => el.font_family(mono).text_size(11.5))
+      .text_color(live ? t.foreground : t.muted)
+      .when(!live, (el) => el.opacity(0.78))
+      .child(view);
+  };
   const rows = entries.length
     ? entries.map((e, i) => {
       const newest = i === entries.length - 1;
@@ -402,32 +418,59 @@ export function activityDrawer(v, s, t) {
       const sp = isTool ? toolVerb(e.text) : null;
       const kind = sp?.kind ?? "generic";
       const verbCol = f.tool(kind);
+      const vid = rowIds[i];
       const mark = live
         ? div().flex_none().pt(3).child(spinner(10, t.working))
         : isTool
           ? div().flex_none().pt(3).child(icon(ACTIVITY_ICON[kind] ?? "wrench", 10).text_color(verbCol))
-          : div().flex_none().pt(6).child(div().size(4).rounded(2).bg(newest ? f.thinking : f.thinkingRail));
-      const body = sp
+          : div().flex_none().pt(6).child(div().size(4).rounded(2).bg(live ? f.thinking : f.thinkingRail));
+      const body = sp && sp.rest
         ? h_flex().flex_1().min_w(0).gap(5).items_start().font_family(mono).text_size(11.5)
             .child(div().flex_none().font_medium().text_color(verbCol).child(sp.verb))
-            .when(Boolean(sp.rest), (el) => el.child(div().flex_1().min_w(0).whitespace_normal().text_color(live ? t.foreground : t.muted).child(sp.rest)))
-        : div().flex_1().min_w(0).whitespace_normal()
-            .when(isTool, (el) => el.font_family(mono).text_size(11.5))
-            .text_color(live ? t.foreground : t.muted)
-            .child(e.text);
-      return h_flex().id(`act-entry-${i}`).flex_none().gap(8).items_start().text_size(12).line_height("17px")
+            .child(selectableText(vid, sp.rest, true, live))
+        : selectableText(vid, e.text, isTool, live);
+      return h_flex().id(`act-entry-${i}`).flex_none().w_full().min_w(0).gap(8).items_start().text_size(12).line_height("17px")
+        .on_mouse_down("right", (_ev, cx) => v.openActivityMenu?.(e.text, cx))
         .child(div().flex_none().font_family(mono).text_size(10.5).pt(1).text_color(t.dim).child(clockTime(e.ts)))
         .child(mark)
         .child(body);
     })
     : [div().text_size(12).text_color(t.dim).child(working ? "Waiting for activity updates…" : "No activity info recorded for this turn.")];
+  const copiedAll = Boolean(v.copiedAt?.has?.("activity:all"));
+  let lastAssistant = null;
+  const items = v.store?.items;
+  if (!working && Array.isArray(items)) {
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (items[i]?.kind === "assistant") { lastAssistant = items[i]; break; }
+    }
+  }
+  const endedKind = working ? null
+    : (s.phase === "error" || lastAssistant?.stopReason === "error") ? "error"
+      : lastAssistant?.stopReason === "aborted" ? "stopped"
+        : entries.length > 0 ? "done" : null;
+  const headIcon = working ? spinner(11, t.working)
+    : endedKind === "error" ? icon("alert", 12).text_color(t.ansi1)
+      : endedKind === "done" ? icon("check", 12).text_color(t.ansi2)
+        : icon("info", 12).text_color(f.bullet);
+  const headStatus = endedKind === "error" ? { text: "· Error", color: t.ansi1 }
+    : endedKind === "stopped" ? { text: "· Stopped", color: t.dim }
+      : endedKind === "done" ? { text: "· Done", color: t.ansi2 }
+        : null;
   const head = h_flex().id("activity-strip").h(28).px(10).gap(8).items_center().text_size(12).cursor_pointer()
     .hover((st) => st.bg(t.hover)).tooltip(withKey("Collapse activity log", "expandInfo"))
     .on_click((_e, cx) => v.control("activity:toggle", cx))
-    .child(working ? spinner(11, t.working) : icon("info", 12).text_color(f.bullet))
+    .child(headIcon)
     .child(div().flex_none().font_medium().text_color(working ? f.thinking : t.muted).child("Activity"))
     .when(entries.length > 0, (el) => el.child(div().flex_none().text_size(11.5).text_color(t.dim).child(`· ${plural(entries.length, "update")}`)))
+    .when(Boolean(headStatus), (el) => el.child(div().flex_none().text_size(11.5).text_color(headStatus.color).child(headStatus.text)))
     .child(div().flex_1())
+    .when(entries.length > 0, (el) => el.child(h_flex().id("activity-copy-all").flex_none().h(20).px(5).gap(4).items_center().rounded(5).cursor_pointer()
+      .text_size(11).text_color(copiedAll ? t.ansi2 : t.dim)
+      .hover((st) => st.bg(t.hover).text_color(copiedAll ? t.ansi2 : t.foreground))
+      .tooltip(copiedAll ? "Copied activity log" : "Copy all activity")
+      .on_click((_e, cx) => { cx.stop_propagation(); v.control("activity:copy", cx); })
+      .child(icon(copiedAll ? "check" : "copy", 11))
+      .when(copiedAll, (x) => x.child("Copied"))))
     .when(!v.activityFollow && entries.length > 1, (el) => el.child(div().id("activity-latest").px(6).py(1).rounded(5).text_size(11).text_color(t.accent)
       .hover((st) => st.bg(t.hover)).on_click((_e, cx) => { cx.stop_propagation(); v.control("activity:latest", cx); }).child("↓ Latest")))
     .when(Boolean(hint), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(hint)))
@@ -437,7 +480,9 @@ export function activityDrawer(v, s, t) {
   // content height to max_h and prevents scrolling when entries overflow.
   return v_flex().id("activity-drawer").w_full().rounded(10).border_1().border_color(t.border).bg(t.surface).overflow_hidden()
     .child(div().relative().w_full().border_b_1().border_color(alpha(t.border, 0.6))
-      .child(v_flex().id("activity-log").w_full().max_h(240).overflow_y_scroll().track_scroll(v.activityScroll).pl(10).pr(14).py(8).gap(4)
+      .child(v_flex().id("activity-log").w_full().min_w(0).max_h(240).overflow_y_scroll().track_scroll(v.activityScroll).pl(10).pr(14).py(8).gap(4)
+        .on_mouse_down("left", () => { v.activityPointerDown = true; })
+        .on_window_mouse_up("left", () => { v.activityPointerDown = false; })
         .on_scroll_wheel((e, cx) => {
           if (e.delta.y > 0 && v.activityFollow) {
             v.activityFollow = false;

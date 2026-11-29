@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { Chat, activityElapsed, activityStem, mergeActivityLog } from "../../host/chat.ts";
+import { Chat, activityElapsed, activityStem, mergeActivityLog, settleActivityLog } from "../../host/chat.ts";
 import type { ActivityEntry } from "../../host/chat.ts";
 import { Attachments } from "../../host/attachments.ts";
 import { AntigravityTerminalAdapter } from "../../host/providers/antigravity/terminal.ts";
@@ -119,6 +119,30 @@ test("mergeActivityLog collapses ticking elapsed timers, preserves timer resets,
   assert.equal(reverseOrder.length, 1);
   assert.equal(reverseOrder[0]!.kind, "tool");
   assert.equal(reverseOrder[0]!.text, "$ pnpm test · 2s");
+
+  // Generic "Working..." placeholder: allowed initially (collapsing ticks), replaced when real work arrives,
+  // and suppressed once substantive entries exist so finished sessions don't end with "Working...".
+  let workLog: ActivityEntry[] = [];
+  workLog = mergeActivityLog(workLog, "Working...", "status", 1000) ?? workLog;
+  workLog = mergeActivityLog(workLog, "Working... 3s", "status", 4000) ?? workLog;
+  assert.equal(workLog.length, 1);
+  assert.equal(workLog[0]!.text, "Working... 3s");
+  workLog = mergeActivityLog(workLog, "Workspace check reveals cleanup...", "status", 5000) ?? workLog;
+  assert.equal(workLog.length, 1);
+  assert.equal(workLog[0]!.text, "Workspace check reveals cleanup...");
+  assert.equal(mergeActivityLog(workLog, "Working...", "status", 8000), null);
+  assert.equal(mergeActivityLog(workLog, "Working… 2s", "status", 10000), null);
+
+  // settleActivityLog strips trailing generic in-progress placeholders while preserving real work.
+  const settled = settleActivityLog([
+    { text: "$ git status", ts: 1000, kind: "tool" },
+    { text: "Workspace check reveals cleanup...", ts: 2000, kind: "status" },
+    { text: "Running command... 1s", ts: 3000, kind: "status" },
+    { text: "Working...", ts: 4000, kind: "status" },
+  ]);
+  assert.deepEqual(settled.map((e) => e.text), ["$ git status", "Workspace check reveals cleanup..."]);
+  assert.deepEqual(settleActivityLog([{ text: "Working...", ts: 1000, kind: "status" }]), []);
+  assert.deepEqual(settleActivityLog([{ text: "Thinking... 2s", ts: 1000, kind: "status" }]), []);
 });
 
 test("readAgyRunningCommand extracts active command above spinner and ignores completed Ran lines", () => {

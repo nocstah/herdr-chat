@@ -20,6 +20,7 @@ import {
   rebalancePasteModes,
   shouldCollapsePaste,
   tokenizeUserMessage,
+  verbatimPlainMarkdown,
   verbatimUserMarkdown,
   // @ts-expect-error plain JS module of the mod
 } from "../../herdr-app/mods/chat/paste.js";
@@ -200,6 +201,15 @@ test("verbatim user-bubble tokenizer preserves every char and linkifies URLs, lo
   assert.ok(mdLines[5]!.includes("[https\\:\\/\\/en\\.wikipedia\\.org\\/wiki\\/Foo\\_\\(bar\\)](https://en.wikipedia.org/wiki/Foo_%28bar%29)") ||
     mdLines[5]!.includes("(https://en.wikipedia.org/wiki/Foo_%28bar%29)"));
   assert.ok(mdLines[7]!.includes(`(${quotedLink.href})`));
+
+  // Verify verbatimPlainMarkdown escapes commands/paths literally without linkification or NBSP inside arguments.
+  const cmd = 'grep -rn -iE "pinterest|personal-use|notice\\.txt" /home/noc/code/kaze/NOTICE.txt --color=never...';
+  const plainMd = verbatimPlainMarkdown(cmd);
+  assert.ok(!plainMd.includes("herdr-chat-file:"), "does not linkify file paths in plain log lines");
+  assert.ok(!plainMd.includes("\u00a0"), "keeps normal ASCII spaces inside command arguments");
+  assert.ok(plainMd.includes("notice\\\\\\.txt"), "preserves literal backslash-dot escape");
+  assert.ok(plainMd.includes("\\-\\-color\\=never\\.\\.\\."), "escapes flags and ellipses against smart punctuation");
+  assert.ok(verbatimPlainMarkdown("    indented <tag>\n\nnext").startsWith("\u00a0\u00a0\u00a0\u00a0indented \\<tag\\>  \n\u00a0  \nnext"));
 });
 
 test("host attach_text saves verbatim UTF-8 text with 0600 permissions and obeys detach/queue lifecycle", async () => {

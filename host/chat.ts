@@ -180,6 +180,8 @@ const MAX_ACTIVITY_LOG = 200;
 const TRAILING_ELAPSED_RE = /(?:\s*[·•—–-]\s*|\s+)\(?((?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)\)?\s*$/i;
 const TRAILING_DOTS_RE = /(?:\.{3}|…)\s*$/;
 const GENERIC_RUNNING_CMD_RE = /^Running command$/i;
+const GENERIC_WORKING_RE = /^Working$/i;
+const GENERIC_IN_PROGRESS_RE = /^(?:Working|Thinking|Running command)$/i;
 
 /** Parse trailing elapsed seconds (e.g. `"Running command... 12s"` -> 12, `"1m 5s"` -> 65), or null. */
 export function activityElapsed(text: string): { label: string; seconds: number } | null {
@@ -230,6 +232,18 @@ export function mergeActivityLog(
     const nextElapsed = activityElapsed(text);
     const timerReset = Boolean(prevElapsed && nextElapsed && prevElapsed.seconds - nextElapsed.seconds >= 2);
 
+    // Suppress generic "Working..." spinner fallback once substantive activity exists;
+    // when an initial "Working..." placeholder is followed by real work, replace it in place.
+    if (kind === "status" && GENERIC_WORKING_RE.test(nextStem)) {
+      if (lastKind === "status" && GENERIC_WORKING_RE.test(lastStem) && !timerReset) {
+        return replaceLast(text, "status");
+      }
+      return null;
+    }
+    if (lastKind === "status" && GENERIC_WORKING_RE.test(lastStem)) {
+      return [...log.slice(0, -1), { text, ts: now, kind }];
+    }
+
     if (kind === "status" && lastKind === "status") {
       if (lastStem && nextStem === lastStem && !timerReset) {
         return replaceLast(text, "status");
@@ -257,6 +271,19 @@ export function mergeActivityLog(
   return log.length >= max
     ? [...log.slice(-(max - 1)), { text, ts: now, kind }]
     : [...log, { text, ts: now, kind }];
+}
+
+/** Removes trailing generic in-progress placeholders (`Working...`, `Thinking...`, `Running command...`) once a run settles. */
+export function settleActivityLog(log: ActivityEntry[]): ActivityEntry[] {
+  if (!log.length) return log;
+  let end = log.length;
+  while (end > 0) {
+    const e = log[end - 1]!;
+    if ((e.kind ?? "status") !== "status") break;
+    if (!GENERIC_IN_PROGRESS_RE.test(activityStem(e.text))) break;
+    end--;
+  }
+  return end === log.length ? log : log.slice(0, end);
 }
 
 const URGENT = new Set<keyof ChatState>(["phase", "dialog", "dialogsPending", "queue", "error", "editorText", "handoff", "conflict", "quotaWarning"]);
@@ -803,7 +830,13 @@ export class Chat {
     const tail = stripAnsi(ev.stderrTail).trim().split("\n").filter(Boolean).slice(-3).join("\n");
     const msg = tail ? `${why}: ${tail}` : why;
     this.opts.log(msg);
-    this.set({ phase: wasStarting || ev.spawnError ? "error" : "exited", error: msg, activityText: null });
+    const settledLog = settleActivityLog(this.state.activityLog);
+    this.set({
+      phase: wasStarting || ev.spawnError ? "error" : "exited",
+      error: msg,
+      activityText: null,
+      ...(settledLog !== this.state.activityLog ? { activityLog: settledLog } : {}),
+    });
     this.dropQueue();
     this.onTerminalState("error", why);
     this.notice("error", `${msg}\nSend a message or use /reload to restart ${this.agent} on this session.`);
@@ -1188,8 +1221,13 @@ export class Chat {
     this.autonomousNotice = null;
     const stopped = aborted || this.runAborted;
     this.timeline.closeOpen(stopped ? "aborted" : "settled", this.agent);
-    if (this.state.phase === "working" || this.state.phase === "starting") this.set({ phase: "idle", activityText: null });
-    else if (this.state.activityText !== null) this.set({ activityText: null });
+    const settledLog = settleActivityLog(this.state.activityLog);
+    const logChanged = settledLog !== this.state.activityLog;
+    if (this.state.phase === "working" || this.state.phase === "starting") {
+      this.set({ phase: "idle", activityText: null, ...(logChanged ? { activityLog: settledLog } : {}) });
+    } else if (this.state.activityText !== null || logChanged) {
+      this.set({ activityText: null, ...(logChanged ? { activityLog: settledLog } : {}) });
+    }
     this.clearCommandHint();
     this.refreshStats();
     this.git.refresh(); // a repo the run made, or a switch the watcher missed

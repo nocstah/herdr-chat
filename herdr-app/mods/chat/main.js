@@ -31,7 +31,7 @@ import { v_flex, h_flex, Popup, ScrollHandle } from "gpui-base";
 import * as herdr from "herdr";
 import { agents, appHome, closeOverlay, focused, hc, home, layout, nextCommand, notify, openOverlay, panes, props, run, settings, setShared, shared, spaces, terminals, theme, updates, window as appWindow } from "herdr";
 import { faceOf, facesOf, flip, sharedFace } from "./faces.js";
-import { messageMenuItems, selectionForQuote, updateSelection } from "./selcopy.js";
+import { activityMenuItems, formatActivityLog, messageMenuItems, selectionForQuote, updateSelection, visibleActivityEntries } from "./selcopy.js";
 import { MessageMenu } from "./msgmenu.js";
 import { HOVER_CLAIM_MS, mayClaim, typedChar } from "./claim.js";
 
@@ -140,6 +140,7 @@ export default class HerdrChat extends View {
     this.activityFollow = true;
     this.activityScroll = ScrollHandle.new();
     this.activityScrollCount = 0;
+    this.activityPointerDown = false;
     this.swarm = new SwarmPanel(this);
     this.artifacts = new ArtifactReviewPanel(this, cx);
     this.picker = null;
@@ -1906,6 +1907,7 @@ export default class HerdrChat extends View {
       case "mode": return toggle("permission", () => this.openModePicker(cx));
       case "cycleMode": return this.cycleMode(cx);
       case "stop":
+        if (!MAC && this.textSelection?.text) return this.copySelectedText(cx);
         if (!this.store.working()) return this.flash("Nothing to stop", cx);
         return this.abort(cx);
       case "tui":
@@ -1940,9 +1942,14 @@ export default class HerdrChat extends View {
     return p !== "claude" && p !== "codex";
   }
 
+  activityLogEntries() {
+    if (!this.supportsActivity()) return [];
+    return visibleActivityEntries(this.store.state.activityLog, this.store.working());
+  }
+
   toggleActivity(cx) {
     if (!this.supportsActivity()) return;
-    const entries = this.store.state.activityLog ?? [];
+    const entries = this.activityLogEntries();
     if (!this.store.working() && !entries.length) {
       return this.flash("No activity info recorded for this turn", cx);
     }
@@ -1951,6 +1958,9 @@ export default class HerdrChat extends View {
       this.activityFollow = true;
       this.activityScrollCount = entries.length;
       if (entries.length > 0) this.activityScroll.scroll_to_item(entries.length - 1);
+    } else {
+      this.activityPointerDown = false;
+      if (this.textSelection?.itemId === "activity") this.textSelection = null;
     }
     this.debug.mark();
     cx.notify();
@@ -2242,7 +2252,11 @@ export default class HerdrChat extends View {
       else if (this.store.state.dialog) this.answer("cancel", null, cx);
       else if (this.runAsk) this.runAsk = null;
       else if (this.store.working()) this.abort(cx);
-      else if (this.supportsActivity() && this.activityOpen && (this.store.state.activityLog?.length ?? 0) > 0) this.activityOpen = false;
+      else if (this.activityOpen && this.activityLogEntries().length > 0) {
+        this.activityOpen = false;
+        this.activityPointerDown = false;
+        if (this.textSelection?.itemId === "activity") this.textSelection = null;
+      }
       else if (this.peekMode) return this.closePeek();
     }
     this.debug.mark();
@@ -2451,6 +2465,16 @@ export default class HerdrChat extends View {
   /** @param {{ it: any, text: string }} look @param {string | null} [selection] */
   openMessageMenu(look, selection = this.textSelection?.text ?? null) {
     const items = messageMenuItems(selection, look.text);
+    if (items.length) openOverlay({ mod: MOD, kind: "popup", props: { messageMenu: { items } }, width: 250, height: 10 + items.length * 26 });
+  }
+
+  /** Right-click menu on an Activity log entry: Copy active selection, Copy entry, and Copy all activity.
+   *  @param {string} entryText */
+  openActivityMenu(entryText) {
+    const sel = this.textSelection?.itemId === "activity" ? this.textSelection.text : null;
+    const entries = this.activityLogEntries();
+    const all = entries.length > 1 ? formatActivityLog(entries) : null;
+    const items = activityMenuItems(sel, entryText, all);
     if (items.length) openOverlay({ mod: MOD, kind: "popup", props: { messageMenu: { items } }, width: 250, height: 10 + items.length * 26 });
   }
 
@@ -3197,9 +3221,17 @@ export default class HerdrChat extends View {
       case "plan": this.planOpen = !this.planOpen; break;
       case "background": this.bgClosed = !this.bgClosed; break;
       case "activity:toggle": return this.toggleActivity(cx);
+      case "activity:copy": {
+        const entries = this.activityLogEntries();
+        const text = formatActivityLog(entries);
+        if (!text) return this.flash("Nothing to copy", cx);
+        this.copy("activity:all", text, cx);
+        return this.flash(`Copied ${plural(entries.length, "activity entry", "activity entries")}`, cx);
+      }
       case "activity:latest": {
         this.activityFollow = true;
-        const n = (this.store.state.activityLog ?? []).length;
+        this.activityPointerDown = false;
+        const n = this.activityLogEntries().length;
         this.activityScrollCount = n;
         if (n > 0) this.activityScroll.scroll_to_item(n - 1);
         break;
@@ -3684,7 +3716,7 @@ export default class HerdrChat extends View {
       width: this.width, colW: this.colW(), empty: this.isEmpty(),
       rows: space(rows).map((r) => ({ id: r.id, kind: r.kind, gap: r.gap, slot: r.slot, ...(r.kind === "group" ? group(r) : {}),
         ...(r.footer ? { footer: r.footer } : {}), ...(r.kind === "item" ? { item: r.item.kind } : {}) })),
-      activity: this.activity(), activityOpen: this.supportsActivity() && this.activityOpen, activityLogCount: this.supportsActivity() ? (s.activityLog ?? []).length : 0, failedSends: this.failedSends?.length ?? 0, lastCopy: this.lastCopy ?? null,
+      activity: this.activity(), activityOpen: this.supportsActivity() && this.activityOpen, activityLogCount: this.activityLogEntries().length, failedSends: this.failedSends?.length ?? 0, lastCopy: this.lastCopy ?? null,
       codeBlocks: [...this.codeSel].map(([key, v]) => ({ key, linesW: Math.round(v.linesW), viewW: Math.round(v.viewW), sel: v.sel, focused: Boolean(v.focus?.is_focused?.()) })), lastOpen: this.lastOpen ?? null, editorTerm: this.editorTerm ?? null, lastQuote: this.lastQuote ?? null,
       find: this.find ? { query: this.find.query, matches: this.find.matches.length, total: this.find.total, cur: this.find.cur, current: this.find.current?.id ?? null, rowId: this.find.rowId, busy: this.find.busy, label: this.find.label() } : null,
       statusesShown: this.visibleStatuses().map((x) => x.key), statusesHidden: this.prefs.hiddenStatuses, footerChips: this.footerChips ?? null, composerCompact: this.composerCompact ?? null, branch: this.branchShown ?? null, plusOpen: Boolean(this.plusOpen), dictation: this.dictation ?? null,
@@ -3846,7 +3878,7 @@ export default class HerdrChat extends View {
     return {
       t, mono: monoFont(), expanded: this.expanded, full: this.full, cwd: this.cwd, colW: this.colW(), now: Date.now(),
       codeBg: t.background, line: alpha(t.border, 0.7), hover: this.hover, activity: this.activity(),
-      activityOpen: hasActivity && this.activityOpen, activityLogCount: hasActivity ? (this.store.state.activityLog ?? []).length : 0,
+      activityOpen: hasActivity && this.activityOpen, activityLogCount: this.activityLogEntries().length,
       activityKey: hasActivity ? keyHint("expandInfo") : null, toggleActivity: hasActivity ? (cx) => this.toggleActivity(cx) : null,
       codeView: (key) => this.codeViews.get(key)?.entity ?? null,
       toggle: (id, cx) => this.toggle(id, cx), more: (id, cx) => this.more(id, cx),
@@ -3945,12 +3977,14 @@ export default class HerdrChat extends View {
     // A mod's pane where there's no room beside the timeline: above the composer.
     const modInline = !this.modDocked() ? this.modUi.pane(t, c, { docked: false, maxH: this.modInlineH() }) : null;
     // Its height is in the dump: an open menu must not change it (an overlay, not the flow).
-    const actEntries = this.supportsActivity() && Array.isArray(s.activityLog) ? s.activityLog : [];
+    const actEntries = this.activityLogEntries();
+    if (actEntries.length === 0 && this.textSelection?.itemId === "activity") this.textSelection = null;
+    const actSelecting = this.activityPointerDown || this.textSelection?.itemId === "activity";
     if (actEntries.length < this.activityScrollCount) this.activityScrollCount = actEntries.length;
-    else if (this.activityOpen && this.activityFollow && actEntries.length > this.activityScrollCount) {
+    else if (this.activityOpen && this.activityFollow && !actSelecting && actEntries.length > this.activityScrollCount) {
       this.activityScrollCount = actEntries.length;
       this.activityScroll.scroll_to_item(actEntries.length - 1);
-    } else if (this.activityOpen && !this.activityFollow && typeof this.activityScroll?.offset === "function") {
+    } else if (this.activityOpen && !this.activityFollow && !actSelecting && typeof this.activityScroll?.offset === "function") {
       const off = this.activityScroll.offset();
       const vp = this.activityScroll.viewport_size();
       const ct = this.activityScroll.content_size();

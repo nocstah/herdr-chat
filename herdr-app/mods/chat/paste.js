@@ -497,3 +497,27 @@ export function verbatimUserMarkdown(text) {
     })
     .join("\n");
 }
+
+/**
+ * Converts plain text into CommonMark-safe verbatim Markdown without linkification
+ * (for selectable log/activity rows inside `TextView.markdown` with `.raw_html(false)`).
+ * Escapes all Markdown/GFM/HTML/smart-punctuation triggers while keeping interior spaces
+ * as plain ASCII spaces so copied commands and paths paste cleanly into shells.
+ * @param {string} text
+ * @returns {string}
+ */
+export function verbatimPlainMarkdown(text) {
+  const normalized = normalizeLineEndings(text);
+  if (!normalized) return "";
+  const lines = normalized.split("\n");
+  return lines
+    .map((line, lineIdx) => {
+      const isLast = lineIdx === lines.length - 1;
+      if (!line) return isLast ? "\u00a0" : "\u00a0  ";
+      const escaped = escapeMarkdownText(line).replace(/^[ \t]+/, (m) =>
+        m.replace(/\t/g, "\u00a0\u00a0\u00a0\u00a0").replace(/ /g, "\u00a0"),
+      );
+      return isLast ? escaped : `${escaped}  `;
+    })
+    .join("\n");
+}

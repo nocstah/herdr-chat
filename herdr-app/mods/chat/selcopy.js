@@ -71,3 +71,78 @@ export function messageMenuItems(selection, message) {
   if (message) items.push({ id: "copy-message", label: "Copy message", text: message });
   return items;
 }
+
+/** An activity row's right-click menu: Copy for the active selection, Copy entry, and Copy all activity.
+ *  @param {string | null | undefined} selection
+ *  @param {string | null | undefined} entry
+ *  @param {string | null | undefined} all */
+export function activityMenuItems(selection, entry, all) {
+  /** @type {{ id: string, label: string, text: string }[]} */
+  const items = [];
+  if (selection) {
+    const flat = selection.replace(/\s+/g, " ").trim();
+    items.push({ id: "copy", label: `Copy “${flat.length > 28 ? flat.slice(0, 27) + "…" : flat}”`, text: selection });
+  }
+  if (entry) items.push({ id: "copy-entry", label: "Copy entry", text: entry });
+  if (all && all !== entry) items.push({ id: "copy-all", label: "Copy all activity", text: all });
+  return items;
+}
+
+/** Formats activity log entries for clipboard copy (`HH:MM:SS  text`, one per line).
+ *  @param {Array<{ ts?: number, text?: string }>} entries
+ *  @returns {string} */
+export function formatActivityLog(entries) {
+  if (!Array.isArray(entries) || !entries.length) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return entries
+    .filter((e) => e && typeof e.text === "string" && e.text.trim())
+    .map((e) => {
+      if (typeof e.ts === "number" && Number.isFinite(e.ts)) {
+        const d = new Date(e.ts);
+        return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}  ${e.text}`;
+      }
+      return e.text;
+    })
+    .join("\n");
+}
+
+/** Stable per-entry TextView IDs for the Activity log so selections survive ticks and log rotation.
+ *  @param {Array<{ ts?: number }>} entries
+ *  @returns {string[]} */
+export function activityRowIds(entries) {
+  if (!Array.isArray(entries)) return [];
+  const seen = new Map();
+  return entries.map((e, i) => {
+    const key = typeof e?.ts === "number" && Number.isFinite(e.ts) ? String(e.ts) : `i${i}`;
+    const n = seen.get(key) ?? 0;
+    seen.set(key, n + 1);
+    return `act-md-${key}-${n}`;
+  });
+}
+
+const TRAILING_ELAPSED_RE = /(?:\s*[·•—–-]\s*|\s+)\(?((?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)\)?\s*$/i;
+const TRAILING_DOTS_RE = /(?:\.{3}|…)\s*$/;
+const GENERIC_IN_PROGRESS_RE = /^(?:Working|Thinking|Running command)$/i;
+
+/** Returns the Activity log entries to display/copy, stripping trailing generic in-progress
+ *  placeholders (`Working...`, `Thinking...`, `Running command...`) once the turn has finished.
+ *  @param {Array<{ ts?: number, text?: string, kind?: string }> | null | undefined} entries
+ *  @param {boolean} working */
+export function visibleActivityEntries(entries, working) {
+  if (!Array.isArray(entries) || !entries.length) return [];
+  if (working) return entries;
+  let end = entries.length;
+  while (end > 0) {
+    const e = entries[end - 1];
+    if (!e || (e.kind ?? "status") !== "status") break;
+    let stem = String(e.text ?? "").trim();
+    for (let i = 0; i < 3; i++) {
+      const next = stem.replace(TRAILING_ELAPSED_RE, "").replace(TRAILING_DOTS_RE, "").trim();
+      if (next === stem) break;
+      stem = next;
+    }
+    if (!GENERIC_IN_PROGRESS_RE.test(stem)) break;
+    end--;
+  }
+  return end === entries.length ? entries : entries.slice(0, end);
+}
