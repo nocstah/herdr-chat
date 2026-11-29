@@ -288,6 +288,7 @@ export function queueLabels(s) {
 export function queueChips(v, s, t) {
   const q = s.queue ?? {};
   const mono = monoFont();
+  const upTargetId = v.upQueuedId?.() ?? null;
   const lane = (kind, texts, ids, removable, from, color, iconName, title, { sendNow = false, kinds = null } = {}) => {
     if (!texts?.length) return null;
     const rows = texts.map((x, i) => {
@@ -297,6 +298,7 @@ export function queueChips(v, s, t) {
       const isTab = rowKind === "tab";
       const isBang = rowKind === "bang";
       const canEdit = can && !isTab;
+      const isUpTarget = canEdit && id === upTargetId;
       const canMove = can && !isTab && !isBang;
       const env = unwrapHc(x);
       const who = from?.[i] ?? env.from;
@@ -308,7 +310,7 @@ export function queueChips(v, s, t) {
       const editBtn = canEdit ? h_flex().id(`queued-edit-${kind}-${i}`).flex_none().h(20).px(6).gap(4).items_center().rounded(5).cursor_pointer()
         .bg(alpha(color, 0.14)).text_size(11).font_medium().text_color(color)
         .hover((st) => st.bg(alpha(color, 0.24)).text_color(t.foreground))
-        .tooltip("Put back in the composer to edit")
+        .tooltip(isUpTarget ? "Put back in the composer to edit (↑)" : "Put back in the composer to edit")
         .on_click((_e, cx) => { cx.stop_propagation(); v.control(`queue:edit:${id}`, cx); })
         .child(icon("pencil", 10))
         .child("Edit") : null;
@@ -321,7 +323,7 @@ export function queueChips(v, s, t) {
         .child("Run now") : null;
       return h_flex().id(`queued-${kind}-${i}`).min_h(26).pl(10).pr(4).gap(6).items_center().text_size(12)
         .when(i > 0, (e) => e.border_t_1().border_color(alpha(color, 0.18)))
-        .when(canEdit, (e) => e.cursor_pointer().hover((st) => st.bg(alpha(color, 0.1))).tooltip("Click to edit it in the composer")
+        .when(canEdit, (e) => e.cursor_pointer().hover((st) => st.bg(alpha(color, 0.1))).tooltip(isUpTarget ? "Click or press ↑ to edit it in the composer" : "Click to edit it in the composer")
           .on_click((_e, cx) => v.control(`queue:edit:${id}`, cx)))
         .when(isTab, (e) => e.child(h_flex().flex_none().gap(4).items_center().text_size(11).text_color(t.dim).child(icon("terminal", 11)).child("New tab")))
         .when(isBang, (e) => e.child(icon("terminal", 11).text_color(t.dim)))

@@ -6,7 +6,7 @@
 // but bindings in a context of ours *around* it ("HerdrChatMenu > Input") win,
 // so the wrapper's key_context says which keys we want right now:
 //   HerdrChatMenu     a menu is open: ↑ ↓ Enter Tab Esc drive it
-//   HerdrChatEmpty    nothing typed (or a recalled prompt): ↑ ↓ walk history
+//   HerdrChatEmpty    nothing typed (or a recalled prompt): ↑ edits queued, else ↑ ↓ walk history
 //   HerdrChatComposer text typed: Enter sends (steers while working), Alt+Enter
 //                  queues a follow-up, Shift+Enter is a newline
 //   HerdrChatAsk      a permission card is open and nothing is typed: 1–9

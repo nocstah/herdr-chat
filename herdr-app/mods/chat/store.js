@@ -2,6 +2,7 @@
 // from the host's snapshot and patch records (protocol.md "Records").
 
 import { typedText } from "./util.js";
+import { pickEditableQueuedForUp, trackQueueOrder } from "./queue-logic.js";
 
 export const EMPTY_STATE = {
   phase: "starting", error: null, cwd: "", sessionFile: null, sessionName: null, agentVersion: null,
@@ -20,6 +21,8 @@ export class Store {
     this.version = 0; // bumps on every change
     this.snapshots = 0;
     this.loaded = false;
+    /** Chronological arrival order of editable queued ids (for Arrow Up). @type {string[]} */
+    this.queueOrder = [];
   }
 
   reindex() {
@@ -31,6 +34,7 @@ export class Store {
     this.items = rec.items ?? [];
     this.hasOlder = Boolean(rec.hasOlder);
     this.seq = rec.seq ?? null;
+    this.queueOrder = trackQueueOrder([], this.state.queue, { reset: true });
     this.reindex();
     this.snapshots++;
     this.loaded = true;
@@ -45,6 +49,7 @@ export class Store {
       const next = { ...this.state };
       for (const [k, v] of Object.entries(rec.state)) next[k] = v;
       this.state = next;
+      if ("queue" in rec.state) this.queueOrder = trackQueueOrder(this.queueOrder, this.state.queue);
     }
     for (const it of rec.upsert ?? []) {
       const i = this.index.get(it.id);
@@ -78,6 +83,11 @@ export class Store {
 
   working() {
     return this.state.phase === "working" || this.state.phase === "compacting";
+  }
+
+  // The most recent editable queued message (for Up on an empty composer), or null.
+  editableQueuedForUp() {
+    return pickEditableQueuedForUp(this.state.queue, this.queueOrder);
   }
 
   // The prompts the user sent from the composer, newest first (for Up).

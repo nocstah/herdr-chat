@@ -80,6 +80,7 @@ import { MAC } from "./platform.js";
 import { pickFiles } from "./file-picker.js";
 import { assembleMessageWithPastes, canUnpackInline, createPastedChip, formatCount, pasteChipTitle, rebalancePasteModes } from "./paste.js";
 import { failedSendSummary, mergeDraftIntoComposer, removeFailedSend, retainFailedSend } from "./unsent.js";
+import { resolveComposerUp } from "./queue-logic.js";
 import { GLASS_SHARED, glassTint, resolveChatGlass } from "./glass.js";
 
 const COL_MAX = 800;
@@ -1992,8 +1993,13 @@ export default class HerdrChat extends View {
     this.fire("set_thinking", { level: next }, cx);
   }
 
+  /** The queued item id Arrow Up on an empty composer will pull back to edit, or null. */
+  upQueuedId() {
+    return this.store.editableQueuedForUp()?.id ?? null;
+  }
+
   // A queued row (chrome.js queueChips): × removes it, ⇄ moves it to the other
-  // lane, a click takes it back into the composer (sending re-queues it), and
+  // lane, a click (or ↑ on an empty composer) takes it back into the composer (sending re-queues it), and
   // Send immediately flushes queued steers when the agent supports it.
   queueRow(op, id, cx) {
     if (op === "send-now") {
@@ -2037,17 +2043,31 @@ export default class HerdrChat extends View {
       return this.fire("queue_move", { message: id, to }, cx);
     }
     if (op === "edit") {
-      return this.fire("queue_edit", { message: id }, cx, (d, cx) => {
-        const now = this.composer.value.replace(/\s+$/, "");
-        this.composer.set(now.trim() ? `${now}\n\n${d?.text ?? ""}` : d?.text ?? "");
-        for (const p of d?.images ?? []) this.composer.addChip(p);
-        this.editingQueued = { lane };
-        this.composer.focus();
-        const hint = keyHint("steer");
-        const k = !hint || hint === "↩" ? "Enter" : hint;
-        this.flash(lane === "followUp" ? `Editing a follow-up: ${k} queues it again` : `Editing a steer: ${k} steers with it`, cx);
-        this.debug.mark();
+      if (this.queueEditing) return;
+      this.queueEditing = true;
+      this.debug.mark();
+      cx.notify();
+      cx.spawn(async (cx) => {
+        try {
+          const d = await this.req("queue_edit", { message: id }, cx);
+          const now = this.composer.value.replace(/\s+$/, "");
+          this.composer.history = null;
+          this.composer.set(now.trim() ? `${now}\n\n${d?.text ?? ""}` : d?.text ?? "");
+          for (const p of d?.images ?? []) this.composer.addChip(p);
+          this.editingQueued = { lane };
+          this.composer.focus();
+          const hint = keyHint("steer");
+          const k = !hint || hint === "↩" ? "Enter" : hint;
+          this.flash(lane === "followUp" ? `Editing a follow-up: ${k} queues it again` : `Editing a steer: ${k} steers with it`, cx);
+        } catch (e) {
+          this.flash(`queue_edit: ${message(e)}`, cx);
+        } finally {
+          this.queueEditing = false;
+          this.debug.mark();
+          cx.notify();
+        }
       });
+      return;
     }
     this.log(`unknown queue control ${op}`);
   }
@@ -2240,8 +2260,20 @@ export default class HerdrChat extends View {
     else if (a === "herdrchat_down" && m) this.composer.moveSel(1);
     else if (a === "herdrchat_enter" && m) return this.pickMenu(null, cx);
     else if (a === "herdrchat_tab" && m) return this.pickMenu(null, cx, { complete: true });
-    else if (a === "herdrchat_up") this.composer.recall(this.store.sentPrompts(), -1);
-    else if (a === "herdrchat_down") this.composer.recall(this.store.sentPrompts(), 1);
+    else if (a === "herdrchat_up") {
+      const up = resolveComposerUp({
+        value: this.composer.value,
+        chips: this.composer.chips,
+        history: this.composer.history,
+        queueEditing: Boolean(this.queueEditing),
+        queue: this.store.state.queue,
+        order: this.store.queueOrder,
+      });
+      if (up.kind === "edit_queued") return this.queueRow("edit", up.item.id, cx);
+      if (up.kind === "recall" && this.composer.recall(this.store.sentPrompts(), -1)) this.editingQueued = null;
+    } else if (a === "herdrchat_down") {
+      if (this.composer.recall(this.store.sentPrompts(), 1)) this.editingQueued = null;
+    }
     else if (a === "herdrchat_enter") this.send(cx);
     else if (a === "herdrchat_stop") this.abort(cx);
     else if (a === "herdrchat_escape") {
@@ -3391,7 +3423,7 @@ export default class HerdrChat extends View {
     else if (c.startsWith("drop:")) this.drop(c.slice(5).split(","), cx);
     else if (c.startsWith("hover:")) this.setHover(c.slice(6) || this.hover, Boolean(c.slice(6)), cx);
     else if (c.startsWith("svghover:")) this.setSvgHover(c.slice(9) || this.svgHover, Boolean(c.slice(9)), cx);
-    else if (c === "clear") { this.pastePreviewId = null; this.composer.clear(); }
+    else if (c === "clear") { this.pastePreviewId = null; this.editingQueued = null; this.composer.clear(); }
     else if (c.startsWith("paste:")) this.collapsePaste(c.slice(6), cx);
     else if (c.startsWith("wheel:")) this.wheel(Number(c.slice(6)), cx);
     else if (c === "outside") this.outside(cx);
@@ -3958,10 +3990,14 @@ export default class HerdrChat extends View {
     const keyName = (a, plain) => { const k = keyHint(a); return k === "↩" ? plain : k; };
     const sendKey = keyName("steer", "Enter");
     const followKey = keyName("followUp", null);
+    const upQueued = !s.dialog && !this.composer.value.trim() && !this.composer.chips.length && !this.composer.history
+      ? this.store.editableQueuedForUp()
+      : null;
     const hintText = this.flashText?.text ?? (s.dialog
       ? (s.dialog.method === "permission" ? "Answer above · Esc denies" : s.dialog.method === "artifact" ? "Review above · Enter approves · Esc dismisses" : "Answer above · Esc cancels")
       : working
-      ? [sendKey && `${sendKey} ${s.capabilities?.steer === false ? "queues" : "steers"}`, followKey && `${followKey} after this run`, "Esc stops"].filter(Boolean).join(" · ")
+      ? [upQueued && "↑ edits queued", sendKey && `${sendKey} ${s.capabilities?.steer === false ? "queues" : "steers"}`, followKey && `${followKey} after this run`, "Esc stops"].filter(Boolean).join(" · ")
+      : upQueued ? "↑ edits queued"
       : this.peekMode && this.composer.focused && !this.composer.value ? "Esc closes" : null);
     // A new chat's card is the full one (+, hint and mic in it); once there's a conversation it's a reply's, one
     // row as in the Claude app, and those go under it.
