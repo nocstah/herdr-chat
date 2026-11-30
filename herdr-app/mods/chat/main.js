@@ -29,6 +29,7 @@ import { View, div } from "gpui-kit";
 import { fps_monitor } from "gpui-fps";
 import { v_flex, h_flex, Popup, ScrollHandle } from "gpui-base";
 import * as herdr from "herdr";
+import { RetainedViews } from "./retained.js";
 import { agents, appHome, closeOverlay, focused, hc, home, layout, nextCommand, notify, openOverlay, panes, props, run, settings, setShared, shared, spaces, terminals, theme, updates, window as appWindow } from "herdr";
 import { faceOf, facesOf, flip, sharedFace } from "./faces.js";
 import { activityMenuItems, formatActivityLog, messageMenuItems, selectionForQuote, updateSelection, visibleActivityEntries } from "./selcopy.js";
@@ -99,6 +100,9 @@ const VIEW_IN_PLACE = new Set(["compact", "clear", "context", "init", "review", 
 // account is a tab); the mod names none of them.
 const modelTab = (p) => p.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 
+// Whether a block's view needs new props (main.js setCodeProps).
+const sameCodeProps = (p, props) => p.markdown === props.markdown && p.code === props.code && p.lang === props.lang && p.full === props.full && p.copied === props.copied && p.themeKey === props.themeKey && p.findQuery === props.findQuery && (p.lines?.length ?? 0) === (props.lines?.length ?? 0);
+
 export default class HerdrChat extends View {
   init(_props, cx) {
     const p = props() ?? {};
@@ -160,7 +164,10 @@ export default class HerdrChat extends View {
     this.find = null;
     this.groupAnims = new Map(); // work group id → {target, step, h} while it slides
     this.groupH = new Map(); // work group id → its cards' natural height
-    this.codeViews = new Map();
+    // Finished blocks' retained views, made only in the chat's own call (retained.js says why).
+    this.code = new RetainedViews((props, cx) => cx.new(CodeView, props), (key) => this.codeSel.delete(key));
+    this.codeViews = this.code.views;
+    this.codeHop = null; // the timer that makes the views asked for (makeCodeSoon)
     this.codeSel = new Map(); // code block key → its CodeView (codeview.js registers itself): the E2E's chat.codesel // "<item>:<block>" → {entity, props}: finished code blocks (codeview.js)
     this.uid = `v${++VIEWS}`;
     owners.set(this.uid, this);
@@ -998,8 +1005,8 @@ export default class HerdrChat extends View {
 
   // ---- records ------------------------------------------------------------------
 
-  // Finished code blocks become retained views (codeview.js): made here, in
-  // the record handler (never in render), updated when their props change.
+  // Finished code blocks become retained views (codeview.js): asked for here, made by makeCodeSoon in the
+  // chat's own call (retained.js), updated when their props change.
   syncCode(cx) {
     const seen = new Set();
     const items = this.store.items;
@@ -1019,29 +1026,32 @@ export default class HerdrChat extends View {
         this.setCodeProps(key, b, cx, it.id);
       });
     }
-    for (const [k, v] of this.codeViews) if (!seen.has(k)) { v.entity.release(); this.codeViews.delete(k); this.codeSel.delete(k); }
+    this.code.keep(seen);
   }
 
   setCodeProps(key, b, cx, itemId = null) {
-    const cur = this.codeViews.get(key);
-    const block = b ?? cur?.block;
+    const block = b ?? this.code.block(key);
     if (!block) return;
+    const cur = this.codeViews.get(key);
     const themeKey = themeSig(theme());
     const findQuery = this.find?.query?.trim() || "";
-    const resolvedItemId = itemId ?? cur?.props?.itemId ?? String(key).replace(/^(?:plain|pruned):/, "").split(":")[0];
+    const resolvedItemId = itemId ?? cur?.props?.itemId ?? this.code.wanted.get(key)?.props?.itemId ?? String(key).replace(/^(?:plain|pruned):/, "").split(":")[0];
     const props = block.type === "markdown" ? { owner: this.uid, key, itemId: resolvedItemId, markdown: block.text ?? "", id: `md-${key.replace(/[^a-z0-9_-]/gi, "-")}`, themeKey, findQuery }
       : { owner: this.uid, key, lang: block.lang ?? null, code: block.code ?? "", lines: block.lines ?? null,
         full: this.expanded.has(`code:${key}`), copied: this.copiedAt.has(`code:${key}`), themeKey };
-    if (!cur) {
-      if (!cx?.new) return;
-      this.codeViews.set(key, { entity: cx.new(CodeView, props), props, block });
-      return;
-    }
-    const p = cur.props;
-    if (p.markdown === props.markdown && p.code === props.code && p.lang === props.lang && p.full === props.full && p.copied === props.copied && p.themeKey === props.themeKey && p.findQuery === props.findQuery && (p.lines?.length ?? 0) === (props.lines?.length ?? 0)) return;
-    cur.props = props;
-    cur.block = block;
-    cur.entity.set_props(props);
+    this.code.set(key, props, block, sameCodeProps);
+  }
+
+  // Makes the code views asked for (retained.js) in a timer started here, in the chat's render: the timer is
+  // the chat's, so the views are too, whichever view's call asked for them. Called by render() only.
+  makeCodeSoon(cx) {
+    if (!this.code?.wanted.size || this.codeHop) return;
+    this.codeHop = cx.timer.after(0, (cx) => {
+      this.codeHop = null;
+      if (!this.code.make(cx)) return;
+      this.debug.mark();
+      cx.notify();
+    });
   }
 
   // set_theme (protocol v2): the colors the host draws mermaid SVGs with.
@@ -3523,7 +3533,7 @@ export default class HerdrChat extends View {
       const [r0, c0, r1, c1] = c.split(":").slice(-4).map(Number);
       const key = c.slice(8).split(":").slice(0, -4).join(":");
       const v = this.codeSel.get(key);
-      if (v) { v.sel = { a: { r: r0, c: c0 }, b: { r: r1, c: c1 } }; v.focus?.focus(); cx.notify(this.codeViews.get(key)?.entity); }
+      if (v) { v.sel = { a: { r: r0, c: c0 }, b: { r: r1, c: c1 } }; v.focus?.focus(); try { cx.notify(this.codeViews.get(key)?.entity); } catch { this.code.died(key); cx.notify(); } }
       else this.log(`codesel: no code block ${key}`);
       return;
     }
@@ -3862,6 +3872,7 @@ export default class HerdrChat extends View {
       rows: space(rows).map((r) => ({ id: r.id, kind: r.kind, gap: r.gap, slot: r.slot, ...(r.kind === "group" ? group(r) : {}),
         ...(r.footer ? { footer: r.footer } : {}), ...(r.kind === "item" ? { item: r.item.kind } : {}) })),
       activity: this.activity(), activityOpen: this.supportsActivity() && this.activityOpen, activityLogCount: this.activityLogEntries().length, failedSends: this.failedSends?.length ?? 0, lastCopy: this.lastCopy ?? null,
+      codeViews: { made: this.code.views.size, wanted: this.code.wanted.size, dead: this.code.dead },
       codeBlocks: [...this.codeSel].map(([key, v]) => ({ key, linesW: Math.round(v.linesW), viewW: Math.round(v.viewW), sel: v.sel, focused: Boolean(v.focus?.is_focused?.()) })), lastOpen: this.lastOpen ?? null, editorTerm: this.editorTerm ?? null, lastQuote: this.lastQuote ?? null,
       find: this.find ? { query: this.find.query, matches: this.find.matches.length, total: this.find.total, cur: this.find.cur, current: this.find.current?.id ?? null, rowId: this.find.rowId, busy: this.find.busy, label: this.find.label() } : null,
       statusesShown: this.visibleStatuses().map((x) => x.key), statusesHidden: this.prefs.hiddenStatuses, footerChips: this.footerChips ?? null, composerCompact: this.composerCompact ?? null, branch: this.branchShown ?? null, plusOpen: Boolean(this.plusOpen), dictation: this.dictation ?? null,
@@ -4026,7 +4037,8 @@ export default class HerdrChat extends View {
       codeBg: t.background, line: alpha(t.border, 0.7), hover: this.hover, activity: this.activity(),
       activityOpen: hasActivity && this.activityOpen, activityLogCount: this.activityLogEntries().length,
       activityKey: hasActivity ? keyHint("expandInfo") : null, toggleActivity: hasActivity ? (cx) => this.toggleActivity(cx) : null,
-      codeView: (key) => this.codeViews.get(key)?.entity ?? null,
+      // A finished block's retained view, mounted by `mount`; null: none yet, or it was released (rich.js draws it inline).
+      mountView: (key, mount) => this.code.mount(key, mount),
       toggle: (id, cx) => this.toggle(id, cx), more: (id, cx) => this.more(id, cx),
       copy: (id, text, cx) => this.copy(id, text, cx), copied: (id) => this.copiedAt.has(id),
       enlarge: (p, size, cx) => this.enlarge(p, size, cx), svgSize: (p) => this.svgSize(p), traceThumb: (p, w, h) => this.thumbsSeen?.add(p, w, h),
@@ -4076,8 +4088,10 @@ export default class HerdrChat extends View {
       // A render that throws keeps the last frame: say why in the dump (and on screen).
       this.renderError = `${message(e)} ${String(e?.stack ?? "").split("\n").slice(0, 4).join(" | ")}`;
       this.debug.mark();
+      this.makeCodeSoon(cx);
       return div().p(16).text_color(theme().ansi1).child(`render failed: ${this.renderError}`);
     }
+    this.makeCodeSoon(cx);
     this.renderError = null;
     const ms = Date.now() - t0;
     const p = (this.perf ??= { n: 0, total: 0, max: 0 });

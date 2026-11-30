@@ -233,19 +233,28 @@ export function blocks(it, c, opts = {}) {
     const gap = above(e.first, prev && { heading: prev.last });
     prev = e;
     let el;
+    // A finished block's retained view (main.js, retained.js) goes into the element it would be in; one that
+    // was released comes back null, and the block draws inline as a streaming one does.
+    const mounted = (wrap) => c.mountView?.(key, (view) => div().pt(gap).child(wrap(view))) ?? null;
     if (b.type === "code") {
-      el = (!b.open && c.codeView?.(key)) || codeCard(key, b.lang, b.code ?? "", b.lines, b.open, c);
       // Its `!` commands (bang.js): a bar under it for each run.
       const runs = c.runBang && !b.open ? runsInCode(b.code ?? "") : [];
-      if (runs.length) el = v_flex().min_w(0).gap(6).child(el).children(runs.map((r, j) => runBar(`${key}:${j}`, r, runs.length > 1, c, it.id)));
+      const withRuns = (x) => (runs.length ? v_flex().min_w(0).gap(6).child(x).children(runs.map((r, j) => runBar(`${key}:${j}`, r, runs.length > 1, c, it.id))) : x);
+      const live = !b.open && mounted(withRuns);
+      if (live) return live;
+      el = withRuns(codeCard(key, b.lang, b.code ?? "", b.lines, b.open, c));
     }
     else if (b.type === "mermaid") el = mermaid(key, b, c);
     else if (b.type === "image") el = picture(key, b, c);
-    else el = c.codeView?.(key) || markdown(`md-${prefix.replace(/[^a-z0-9]/gi, "")}${it.id}-${i}`, b.text, c.onLink, c.t, {
-      onSelect: c.onSelect ? (vid, sel, src, cx) => c.onSelect(vid, sel, { itemId: it.id, source: src }, cx) : null,
-      findQuery: c.findQuery ?? null,
-      findColor: c.findColor ?? null,
-    });
+    else {
+      const live = mounted((view) => view);
+      if (live) return live;
+      el = markdown(`md-${prefix.replace(/[^a-z0-9]/gi, "")}${it.id}-${i}`, b.text, c.onLink, c.t, {
+        onSelect: c.onSelect ? (vid, sel, src, cx) => c.onSelect(vid, sel, { itemId: it.id, source: src }, cx) : null,
+        findQuery: c.findQuery ?? null,
+        findColor: c.findColor ?? null,
+      });
+    }
     return div().pt(gap).child(el);
   }));
 }
