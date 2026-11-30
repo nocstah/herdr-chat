@@ -27,6 +27,25 @@ export const VIEW_AGENTS = ["claude", "codex", "antigravity"];
  *  (OmaRelay's Settings window, to show the face a file without one gives): keep it one line. */
 export const DEFAULT_FACE = "chat";
 
+/** Default chat reply style ("full" or "plain"). Other mods read this line as it is: keep it one line. */
+export const DEFAULT_REPLY_STYLE = "full";
+
+/** Shared state key broadcasting the live global reply style across open chat panes. */
+export const REPLY_STYLE_SHARED = "herdr-chat.reply-style";
+
+/** @param {any} settings data/herdr-chat/settings.json, null when it can't be read @returns {"full" | "plain"} */
+export function replyStyleOf(settings) {
+  const style = settings?.display?.replyStyle;
+  return style === "plain" || style === "full" ? style : DEFAULT_REPLY_STYLE;
+}
+
+/** settings.json with `display.replyStyle` set, the rest as it was. @param {any} settings @param {"full" | "plain"} style */
+export function withReplyStyle(settings, style) {
+  const s = settings && typeof settings === "object" && !Array.isArray(settings) ? settings : {};
+  const display = s.display && typeof s.display === "object" && !Array.isArray(s.display) ? s.display : {};
+  return { ...s, display: { ...display, replyStyle: style } };
+}
+
 /** @param {any} settings data/herdr-chat/settings.json, null when it can't be read @param {string} [agent] @returns {"chat" | "terminal"} */
 export function faceOf(settings, agent = "claude") {
   const face = settings?.[agent]?.face;

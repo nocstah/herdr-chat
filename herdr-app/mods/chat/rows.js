@@ -51,9 +51,12 @@ export function liveSteps(it, children) {
   return below.length ? below : atWork(it) ? [it] : [];
 }
 
-// The cards a work group shows: all of them while open; closed, the ones at work.
-export function groupCards(r, open, children) {
-  return open ? r.items : r.items.filter((x) => liveSteps(x, children).length);
+// The cards a work group shows: all of them while open; closed, the ones at work
+// (or none in Plain mode, so raw tool commands never peek beneath folded groups).
+export function groupCards(r, open, children, plainMode = false) {
+  if (open) return r.items;
+  if (plainMode) return [];
+  return r.items.filter((x) => liveSteps(x, children).length);
 }
 
 // What a folded agent card shows under its head: the steps at work inside it;
@@ -65,15 +68,41 @@ export function cardLive(card, children) {
   return kids.filter((k) => k.kind === "tool").slice(-1);
 }
 
+/**
+ * True when a top-level assistant item is intermediate play-by-play commentary before
+ * more tool calls in the same turn (not a final reply, error, or aborted turn).
+ */
+export function isIntermediateAssistant(items, index) {
+  const it = items[index];
+  if (!it || it.kind !== "assistant" || it.parent) return false;
+  if (it.error || it.stopReason === "error" || it.stopReason === "aborted" || it.stopReason === "length") return false;
+  if (it.stopReason === "toolUse") return true;
+  for (let i = index + 1; i < items.length; i++) {
+    const next = items[i];
+    if (!next || next.parent) continue;
+    if (next.kind === "user") return false;
+    if (next.kind === "tool" && !String(next.toolCallId ?? "").startsWith("you-")) return true;
+  }
+  return false;
+}
+
 // state: ChatState. Returns rows: {id, kind: "item"|"group"|"footer"|"activity", ...},
 // with `rows.children` (childrenOf) for the agent cards.
-export function buildRows(items, state) {
+export function buildRows(items, state, opts = {}) {
+  const plainMode = Boolean(opts?.plainMode);
   const rows = [];
   rows.children = childrenOf(items);
   let group = null;
   const notified = new Set();
   const flush = () => {
     if (!group) return;
+    if (plainMode) {
+      // Omit settled thinking-only groups in Plain mode; fold single tools into a quiet group row too.
+      const hasWorkOrLive = group.some((x) => x.kind !== "thinking" || x.streaming);
+      if (hasWorkOrLive) rows.push({ id: `g-${group[0].id}`, kind: "group", items: group });
+      group = null;
+      return;
+    }
     if (group.length === 1) rows.push({ id: group[0].id, kind: "item", item: group[0] });
     else rows.push({ id: `g-${group[0].id}`, kind: "group", items: group });
     group = null;
@@ -89,9 +118,10 @@ export function buildRows(items, state) {
     if (!foot) return;
     const last = rows[rows.length - 1];
     if (last?.kind === "item" && last.item.kind === "assistant") last.footer = foot;
-    else rows.push({ id: `f-${r.assistants[r.assistants.length - 1].id}`, kind: "footer", footer: foot });
+    else if (!plainMode) rows.push({ id: `f-${r.assistants[r.assistants.length - 1].id}`, kind: "footer", footer: foot });
   };
-  for (const it of items) {
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
     if (it.kind === "user") {
       flush();
       endRun(true);
@@ -111,6 +141,10 @@ export function buildRows(items, state) {
     if (it.kind === "tool" && String(it.toolCallId ?? "").startsWith("you-")) {
       flush();
       rows.push({ id: it.id, kind: "item", item: it });
+      continue;
+    }
+    if (plainMode && it.kind === "assistant" && isIntermediateAssistant(items, i)) {
+      (group ??= []).push(it);
       continue;
     }
     if (isWork(it)) {

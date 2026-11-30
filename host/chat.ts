@@ -33,6 +33,8 @@ import type {
 } from "./providers/types.ts";
 import { parseSwarmAction, writeSwarmGraphSvg } from "./providers/antigravity/swarm.ts";
 import { parseArtifactReviewRequest } from "./providers/antigravity/artifacts.ts";
+import { PlainSimplifier, type SimplifyRunner } from "./plain.ts";
+import type { PlainSummary } from "./timeline.ts";
 
 export type { ModelInfo, Capabilities };
 
@@ -332,6 +334,10 @@ export type ChatOptions = {
   attachments: Attachments;
   /** The state dir: other chats' registries (take_over) and the hand-off file (<stateDir>/handoff/<chat>.json). */
   stateDir?: string | null;
+  /** The Herdr app home: used to discover OmaRelay's `agentctl` for Plain mode simplification. */
+  appHome?: string | null;
+  /** Optional simplifier runner override for tests. */
+  plainRunner?: SimplifyRunner;
   /** The `hc` binary that watches the hand-off's terminal. */
   hcCommand?: string;
   /** Hand-off watch: poll interval, and how long to wait for the TUI's terminal before watching processes. */
@@ -434,6 +440,9 @@ export class Chat {
   private git: GitWatch;
   private catalog: SessionCatalog;
   private generation = 0;
+  private plain: PlainSimplifier;
+  private plainEnabled = false;
+  private plainSpace: string | null = null;
 
   constructor(opts: ChatOptions) {
     this.opts = opts;
@@ -442,6 +451,12 @@ export class Chat {
     this.render = new Renderer(opts.imageDir ?? null, (id) => this.timeline.rawOutput.get(id), opts.log, opts.cwd);
     this.files = new FileIndex(opts.cwd);
     this.catalog = new SessionCatalog(opts.adapter.sessions, opts.cwd, () => this.state.sessionFile);
+    this.plain = new PlainSimplifier({
+      appHome: opts.appHome ?? null,
+      ...(opts.plainRunner ? { runner: opts.plainRunner } : {}),
+      onUpdate: (itemId, summary) => this.applyPlainSummary(itemId, summary),
+      log: opts.log,
+    });
     this.state = {
       phase: "starting", error: null, cwd: opts.cwd, sessionFile: opts.session, sessionName: null, agentVersion: null,
       model: null, thinking: null, plan: null, usage: null, queue: { steering: [], followUp: [] }, dialog: null, dialogsPending: 0,
@@ -464,7 +479,7 @@ export class Chat {
       utility: (n) => a.utilityCommand?.(n) ?? null,
       tuiInput: (n) => a.tuiInput?.(n) ?? null,
     });
-    return mergeCommands(this.opts.view ? builtin.filter((c) => c.name === "copy") : builtin, this.agentCommands);
+    return mergeCommands(this.opts.view ? builtin.filter((c) => c.name === "copy" || c.name === "plain" || c.name === "full") : builtin, this.agentCommands);
   }
 
   /** The agent's display name, for messages ("Pi", "Claude Code"). */
@@ -553,6 +568,7 @@ export class Chat {
 
   /** Replace the whole timeline (new session, switch, resume). */
   private replaceTimeline(t: Timeline): void {
+    this.plain.reset();
     this.flush();
     const old = this.timeline;
     this.timeline = t;
@@ -565,6 +581,87 @@ export class Chat {
     const files = (it: Item) => (it.kind === "tool" || it.kind === "user" ? it.imageFiles ?? [] : []).map((f) => f.path);
     const keep = new Set(t.items.flatMap(files));
     for (const p of old.items.flatMap(files)) if (!keep.has(p)) rmSync(p, { force: true });
+    if (this.plainEnabled) this.backfillPlain();
+  }
+
+  // ---------------------------------------------------------------- Plain-mode simplification
+
+  private applyPlainSummary(itemId: string, summary: PlainSummary): void {
+    const it = this.timeline.get(itemId);
+    if (!it || it.kind !== "assistant") return;
+    it.plain = summary;
+    this.timeline.touch(it.id);
+    this.schedule();
+  }
+
+  /** Preceding top-level user prompt text for context when simplifying an assistant reply. */
+  private precedingUserPrompt(index: number): string | undefined {
+    for (let i = index - 1; i >= 0; i--) {
+      const it = this.timeline.items[i]!;
+      if (it.parent) continue;
+      if (it.kind === "user" && it.text.trim()) return it.text.trim().slice(0, 500);
+    }
+    return undefined;
+  }
+
+  /** True when an assistant item is intermediate play-by-play commentary before tool calls in the same turn. */
+  private isIntermediateAssistant(index: number): boolean {
+    const it = this.timeline.items[index];
+    if (!it || it.kind !== "assistant") return false;
+    if (it.stopReason === "toolUse") return true;
+    for (let i = index + 1; i < this.timeline.items.length; i++) {
+      const next = this.timeline.items[i]!;
+      if (next.parent) continue;
+      if (next.kind === "user") return false;
+      if (next.kind === "tool" && !String(next.toolCallId ?? "").startsWith("you-")) return true;
+    }
+    return false;
+  }
+
+  private enqueuePlainAt(index: number, force = false): void {
+    const it = this.timeline.items[index];
+    if (!it || it.kind !== "assistant" || it.parent || it.streaming) return;
+    if (!it.text.trim()) return;
+    if (!force && this.isIntermediateAssistant(index)) return;
+    if (!force && it.plain?.state === "ready") return;
+    this.plain.enqueue({
+      itemId: it.id,
+      text: it.text,
+      userPrompt: this.precedingUserPrompt(index),
+      agent: this.adapter.id,
+      space: this.plainSpace,
+      force,
+    });
+  }
+
+  /** Enqueues the newest settled final assistant replies when Plain mode turns on or history loads. */
+  private backfillPlain(limit = 8): void {
+    let queued = 0;
+    for (let i = this.timeline.items.length - 1; i >= 0 && queued < limit; i--) {
+      const it = this.timeline.items[i]!;
+      if (it.kind !== "assistant" || it.parent || it.streaming || !it.text.trim()) continue;
+      if (this.isIntermediateAssistant(i)) continue;
+      queued++;
+      this.enqueuePlainAt(i, false);
+    }
+  }
+
+  setPlainMode(enabled: boolean, space?: string | null): { enabled: boolean } {
+    const next = Boolean(enabled);
+    if (space !== undefined) this.plainSpace = typeof space === "string" && space.trim() ? space.trim() : null;
+    const changed = this.plainEnabled !== next;
+    this.plainEnabled = next;
+    if (next) this.backfillPlain();
+    else if (changed) this.plain.reset();
+    return { enabled: this.plainEnabled };
+  }
+
+  simplifyItem(itemId: string, space?: string | null, force = false): { queued: boolean } {
+    if (space !== undefined && typeof space === "string" && space.trim()) this.plainSpace = space.trim();
+    const idx = this.timeline.items.findIndex((x) => x.id === itemId);
+    if (idx < 0) return { queued: false };
+    this.enqueuePlainAt(idx, force);
+    return { queued: true };
   }
 
   private toast(level: "info" | "warning" | "error", text: string): void {
@@ -992,6 +1089,16 @@ export class Chat {
     }
     if (this.timeline.apply(ev)) {
       if (ev.type === "assistant_end" && ev.stopReason === "error") this.lastRunError = ev.error ?? "error";
+      if (ev.type === "assistant_end" && this.plainEnabled && ev.stopReason !== "toolUse") {
+        for (let i = this.timeline.items.length - 1; i >= 0; i--) {
+          const it = this.timeline.items[i]!;
+          if (it.kind === "assistant" && !it.parent && !it.streaming) {
+            this.enqueuePlainAt(i, false);
+            break;
+          }
+          if (it.kind === "user" && !it.parent) break;
+        }
+      }
       if (ev.type === "tool_started") {
         for (let i = this.timeline.items.length - 1; i >= 0; i--) {
           const it = this.timeline.items[i]!;
@@ -2071,6 +2178,7 @@ export class Chat {
   }
 
   async shutdown(): Promise<void> {
+    this.plain.reset();
     this.stopHandoffWatch();
     for (const s of this.sinks) s.bye("shutdown");
     await this.stopAgent();
@@ -2266,6 +2374,10 @@ export class Chat {
       case "set_theme":
         this.setTheme(a.colors, a.dark);
         return {};
+      case "set_plain_mode":
+        return this.setPlainMode(a.enabled === true, typeof a.space === "string" ? a.space : a.space === null ? null : undefined);
+      case "simplify_item":
+        return this.simplifyItem(String(a.item ?? ""), typeof a.space === "string" ? a.space : null, a.force === true);
     }
     throw new Error(`Unknown op: ${name}`);
   }

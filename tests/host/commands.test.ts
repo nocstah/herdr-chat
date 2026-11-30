@@ -27,7 +27,7 @@ test("menus: Pi keeps its built-ins; Claude Code and Codex get theirs, named for
     const utility = [FAKE_PI, "--no-session"];
     assert.deepEqual(builtins(pi.client.state), [
       ["model", "client"], ["thinking", "client"], ["compact", "host"], ["new", "host"], ["clear", "host"], ["name", "host"],
-      ["resume", "client"], ["reload", "host"], ["copy", "client"], ["transcript", "client"], ["tui", "client"],
+      ["resume", "client"], ["reload", "host"], ["copy", "client"], ["plain", "client"], ["full", "client"], ["transcript", "client"], ["tui", "client"],
       ["login", "client", utility, { input: "/login" }], ["settings", "client", utility, { input: "/settings" }],
       ["scoped-models", "client", utility, { input: "/scoped-models" }],
       ["fork", "client"],
@@ -45,7 +45,7 @@ test("menus: Pi keeps its built-ins; Claude Code and Codex get theirs, named for
     await c.waitFor((x) => idle(x) && x.state.commands.some((y: any) => y.name === "review"), 10_000);
     assert.deepEqual(builtins(c.state), [
       ["model", "client"], ["thinking", "client"], ["compact", "host"], ["new", "host"], ["clear", "host"], ["name", "host"],
-      ["resume", "client"], ["reload", "host"], ["copy", "client"], ["transcript", "client"], ["tui", "client"],
+      ["resume", "client"], ["reload", "host"], ["copy", "client"], ["plain", "client"], ["full", "client"], ["transcript", "client"], ["tui", "client"],
       ["login", "client", [FAKE_CLAUDE, "auth", "login"]], ["settings", "client", [FAKE_CLAUDE], { input: "/config" }], ["fork", "client"],
       // Its terminal-only commands, through its TUI (those the chat has its own way for left out).
       ...["doctor", "color", "focus", "reload-plugins", "theme", "logout", "terminal-setup", "statusline", "vim", "ide", "install-github-app", "keybindings"]
@@ -69,7 +69,7 @@ test("menus: Pi keeps its built-ins; Claude Code and Codex get theirs, named for
     const names = builtins(c.state).map((b: any[]) => b[0]);
     assert.deepEqual(builtins(c.state), [
       ["model", "client"], ["thinking", "client"], ["compact", "host"], ["new", "host"], ["clear", "host"], ["name", "host"],
-      ["resume", "client"], ["reload", "host"], ["copy", "client"], ["transcript", "client"], ["tui", "client"],
+      ["resume", "client"], ["reload", "host"], ["copy", "client"], ["plain", "client"], ["full", "client"], ["transcript", "client"], ["tui", "client"],
       ["login", "client", [FAKE_CODEX, "login"]], ["fork", "client"],
       ...["init", "status", "review", "diff", "mcp", "hooks", "export", "statusline", "vim", "ide", "logout"].map((n) => [n, "client", { input: `/${n}` }]),
     ], "no Pi-only built-ins");

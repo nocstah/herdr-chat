@@ -99,8 +99,23 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
   const branch = tiny ? null : branchChip(v, t, { width: Math.round(width * 0.6) });
   if (branch) left.push(branch);
 
-  // Right: the context, the model and its effort, the mode.
+  // Right: Plain/Full reply style toggle (this chat), context, model + effort, permission mode.
   const right = [];
+  if (!tiny && typeof v.isPlainMode === "function") {
+    const plain = v.isPlainMode();
+    const chip = underChip("chip-reply-style", t, {
+      color: plain ? t.accent : t.dim,
+      tip: plain
+        ? "Plain mode (this chat): hides technical details and summarizes changes · click for Full · /full"
+        : "Full mode (this chat): shows full technical output · click for Plain · /plain",
+      onClick: (_e, cx) => v.control("chip:reply-style", cx),
+    })
+      .when(plain, (e) => e.bg(alpha(t.accent, 0.14)))
+      .child(icon("sparkles", 11.5).text_color(plain ? t.accent : t.dim))
+      .child(plain ? "Plain" : "Full");
+    right.push(chip);
+    drawn.push("replyStyle");
+  }
   const u = s.usage;
   const cost = caps?.cost === false || tier !== "full" ? null : u?.cost ?? null;
   if (u && (u.percent != null || cost != null)) {

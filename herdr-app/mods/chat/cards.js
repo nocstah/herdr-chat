@@ -18,6 +18,7 @@ import { SPACE } from "./space.js";
 import { keepBreaks } from "./lines.js";
 import { verbatimUserMarkdown } from "./paste.js";
 import { flavorPalette, findMatchRanges, toolVerb } from "./flavor.js";
+import { plainDisplayOf } from "./plain-prune.js";
 
 const MAX_LINES = 400;
 
@@ -76,8 +77,8 @@ function images(paths, sizes, owner, c) {
 }
 
 // Under a message: when it was, copy, and (user) edit and resend. Fades in
-// on hover; the run's footer, when given, stays.
-function actions(it, footer, c, { align = "start", text } = {}) {
+// on hover; the run's footer, when given, stays (replaced in Plain mode by a quiet Show full toggle).
+function actions(it, footer, c, { align = "start", text, display = null } = {}) {
   const t = c.t;
   const on = it && c.hover === it.id;
   const btn = (id, ic, tip, fn) => h_flex().id(id).h(22).w(24).items_center().justify_center().rounded(6).cursor_pointer()
@@ -87,10 +88,20 @@ function actions(it, footer, c, { align = "start", text } = {}) {
     .when(on, (e) => e.child(copyButton(`msg:${it.id}`, text ?? it.text ?? "", c, { size: 12.5 }))
       .when(it.kind === "user", (x) => x.child(btn(`edit-${it.id}`, "pencil", "Edit and resend", (_e, cx) => c.editResend(it, cx))))
       .when(it.kind === "assistant", (x) => x.child(btn(`quote-${it.id}`, "quote", "Quote in your reply: your selection, else all of it",
-        (/** @type {any} */ _e, /** @type {import("gpui-kit").Context} */ cx) => c.quote(it, cx)))))
+        (/** @type {any} */ _e, /** @type {import("gpui-kit").Context} */ cx) => c.quote(it, cx, text ?? it.text ?? "")))))
     : null;
   let foot = null;
-  if (footer) {
+  if (c.plainMode && it?.kind === "assistant" && display?.canToggle) {
+    const showingRaw = display.mode === "full";
+    foot = h_flex().id(`plain-toggle-${it.id}`).h(20).px(7).gap(4).items_center().rounded(6).cursor_pointer()
+      .text_size(11).text_color(showingRaw ? t.accent : t.dim)
+      .when(showingRaw, (e) => e.bg(alpha(t.accent, 0.12)))
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .tooltip(showingRaw ? "Return to plain summary for this reply" : "Inspect the full technical output for this reply")
+      .on_click((_e, cx) => c.toggle(`raw:${it.id}`, cx))
+      .child(icon(showingRaw ? "sparkles" : "code", 11))
+      .child(showingRaw ? "Show plain" : "Show full");
+  } else if (footer && !c.plainMode) {
     const parts = [];
     if (footer.model) parts.push(c.modelName(footer.model));
     if (footer.ms) parts.push(duration(footer.ms));
@@ -104,10 +115,10 @@ function actions(it, footer, c, { align = "start", text } = {}) {
     .children(foot ? [foot] : []).children(acts ? [acts] : []);
 }
 
-// A message's row: its hover actions, and its right-click menu (Copy for the text selected, Copy message: `text`).
-function hoverable(el, it, c, text = it.text) {
+// A message's row: its hover actions, and its right-click menu (Copy for the text selected, Copy message: `text`, Copy original when simplified).
+function hoverable(el, it, c, text = it.text, original = null) {
   return el.id(`msg-${it.id}`).on_hover((h, cx) => c.setHover(it.id, h, cx))
-    .on_mouse_down("right", (_e, cx) => c.messageMenu?.(it, text ?? "", cx));
+    .on_mouse_down("right", (_e, cx) => c.messageMenu?.(it, text ?? "", original, cx));
 }
 
 // A long message of yours (a pasted log, a spec) folds to its first lines in
@@ -228,16 +239,34 @@ function report(it, from, text, c) {
 // the row sits inside the turn gap); else, on hover, over its last line's end.
 function assistant(it, c, footer, slot) {
   const t = c.t;
-  const over = !slot && !it.streaming && c.hover === it.id;
-  return hoverable(v_flex().relative().gap(SPACE.slotGap), it, c)
+  const display = plainDisplayOf(it, { plainMode: Boolean(c.plainMode), showRaw: c.expanded.has(`raw:${it.id}`) });
+  const showSlot = (slot || (c.plainMode && display.canToggle)) && !it.streaming;
+  const over = !showSlot && !it.streaming && c.hover === it.id;
+  const statusPill = display.mode === "plain" && !it.streaming && (display.status === "pending" || display.verified)
+    ? h_flex().gap(6).items_center().flex_wrap()
+      .when(Boolean(display.verified), (e) => {
+        const col = display.hasIssues ? t.blocked : t.ansi2;
+        return e.child(h_flex().id(`plain-verif-${it.id}`).px(8).py(3).gap(6).items_center().rounded(7)
+          .bg(alpha(col, 0.11)).border_1().border_color(alpha(col, 0.28)).text_size(12).text_color(col)
+          .child(icon(display.hasIssues ? "alert" : "check", 12).text_color(col))
+          .child(div().min_w(0).child(display.verified)));
+      })
+      .when(display.status === "pending", (e) => e.child(h_flex().id(`plain-pending-${it.id}`).px(7).py(2).gap(5).items_center().rounded(6)
+        .bg(alpha(t.accent, 0.1)).text_size(11.5).text_color(t.muted)
+        .child(spinner(10, t.accent))
+        .child(div().child("Simplifying…").loop("opacity", { from: 0.55, to: 1, period: 1400 }))))
+    : null;
+  const original = display.mode === "plain" && display.text !== (it.text ?? "") ? it.text : null;
+  return hoverable(v_flex().relative().gap(SPACE.slotGap), it, c, display.text, original)
     .when(Boolean(it.autonomous), (e) => e.child(h_flex().gap(5).items_center().text_size(11).text_color(t.dim).child(icon("rotate", 11)).child("on its own")))
-    .when(Boolean(it.text), (e) => e.child(div().text_size(14).line_height(`${SPACE.lineH}px`).child(blocks(it, c))))
+    .when(Boolean(it.text), (e) => e.child(div().text_size(14).line_height(`${SPACE.lineH}px`).child(blocks(it, c, { list: display.blocks, keyPrefix: display.keyPrefix }))))
+    .when(Boolean(statusPill), (e) => e.child(statusPill))
     .when(it.stopReason === "aborted", (e) => e.child(div().text_size(11.5).text_color(t.dim).child("Stopped")))
     .when(it.stopReason === "length", (e) => e.child(div().text_size(11.5).text_color(t.blocked).child("Stopped at the length limit")))
     .when(it.stopReason !== "aborted" && (Boolean(it.error) || it.stopReason === "error"), (e) => e.child(h_flex().gap(6).items_center().text_size(12).text_color(t.ansi1)
       .child(icon("alert", 12)).child(it.error ?? "The model returned an error")))
-    .when(slot && !it.streaming, (e) => e.child(actions(it, footer, c)))
-    .when(over, (e) => e.child(h_flex().absolute().right(0).bottom(0).pl(4).rounded(8).bg(t.background).child(actions(it, null, c))));
+    .when(showSlot, (e) => e.child(actions(it, footer, c, { text: display.text, display })))
+    .when(over, (e) => e.child(h_flex().absolute().right(0).bottom(0).pl(4).rounded(8).bg(t.background).child(actions(it, null, c, { text: display.text, display }))));
 }
 
 // "Thinking… 4s" (pulsing) while it streams; "Thought for 6s" after,
@@ -418,21 +447,26 @@ export function findMark(el, t) {
 
 // A work group: one summary row ("· 1 failed" in red when a step failed); open,
 // its steps as rows under it. The running group shows its live step; a finished
-// one is closed until opened.
+// one is closed until opened. In Plain mode, technical tool counts and live peek
+// rows stay tucked away behind a calm label ("Working…" / "Worked for 18s").
 function group(r, c) {
   const t = c.t;
   const f = flavorPalette(t);
   const s = groupSummary(r.items);
+  const plain = Boolean(c.plainMode);
   const open = c.groupOpen(r.id) ?? defaultOpen(r);
-  const members = groupCards(r, open, c.children);
-  const head = h_flex().id(`grp-${r.id}`).h(30).px(6).gap(7).items_center().rounded(8).cursor_pointer()
-    .text_size(12.5).text_color(s.running ? t.foreground : t.muted).hover((x) => x.bg(t.hover).text_color(t.foreground))
+  const members = groupCards(r, open, c.children, plain);
+  const headText = plain
+    ? (s.running ? (c.plainStep || "Working…") : s.ms != null && s.ms >= 1000 ? `Worked for ${duration(s.ms)}` : "Worked")
+    : s.text;
+  const head = h_flex().id(`grp-${r.id}`).h(plain ? 24 : 30).px(6).gap(7).items_center().rounded(8).cursor_pointer()
+    .text_size(plain ? 12 : 12.5).text_color(s.running ? t.foreground : plain ? t.dim : t.muted).hover((x) => x.bg(t.hover).text_color(t.foreground))
     .on_click((_e, cx) => c.toggle(r.id, cx))
     .child(icon(open ? "chevron-down" : "chevron-right", 12).text_color(s.running ? f.bullet : t.dim))
-    .child(div().flex_none().max_w_full().truncate().child(s.text))
+    .child(div().flex_none().max_w_full().truncate().child(headText))
     .when(s.failed > 0, (e) => e.child(div().flex_none().text_color(t.ansi1).child(`· ${s.failed} failed`)))
     .when(s.declined > 0, (e) => e.child(div().flex_none().text_color(t.blocked).child(`· ${s.declined} declined`)))
-    .when(s.ms != null && s.ms >= 1000 && !s.running, (e) => e.child(div().flex_none().text_size(11.5).text_color(t.dim).child(duration(s.ms))))
+    .when(!plain && s.ms != null && s.ms >= 1000 && !s.running, (e) => e.child(div().flex_none().text_size(11.5).text_color(t.dim).child(duration(s.ms))))
     .child(statusIcon(s.failed ? "error" : s.declined ? "declined" : s.running ? "running" : "done", t, 12));
   // Opening and closing animate the cards' height (main.js `groupAnim`):
   // an explicit height that changes once, with a native transition.
@@ -442,6 +476,7 @@ function group(r, c) {
     ? v_flex().id(`grp-cards-${r.id}`).flex_none().pl(14).pt(2).on_size_change((sz, cx) => c.groupMeasured(r.id, sz.height, cx))
       .children(shownMembers.map((m) => {
         const el = m.kind === "thinking" ? thinking(m, c)
+          : m.kind === "assistant" ? div().px(4).py(4).text_size(12.5).line_height("18px").text_color(t.muted).child(blocks(m, c))
           : m.kind === "notice" ? div().h(28).px(4).flex().items_center().child(notice(m, c)) : tool(m, c, { flat: true });
         return m.id === c.findItem ? findMark(el, t) : el;
       }))

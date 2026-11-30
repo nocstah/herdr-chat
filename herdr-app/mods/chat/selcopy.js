@@ -59,16 +59,17 @@ export function selectionForQuote(sel, itemId, whole, clipboard, plainText) {
   return null;
 }
 
-/** A message's right-click menu: Copy for the active selection (its start in the label), then Copy message.
- *  @param {string | null} selection @param {string | null | undefined} message */
-export function messageMenuItems(selection, message) {
+/** A message's right-click menu: Copy for the active selection (its start in the label), Copy message, and Copy original when simplified.
+ *  @param {string | null} selection @param {string | null | undefined} message @param {string | null | undefined} [original] */
+export function messageMenuItems(selection, message, original = null) {
   /** @type {{ id: string, label: string, text: string }[]} */
   const items = [];
   if (selection) {
     const flat = selection.replace(/\s+/g, " ").trim();
     items.push({ id: "copy", label: `Copy “${flat.length > 28 ? flat.slice(0, 27) + "…" : flat}”`, text: selection });
   }
-  if (message) items.push({ id: "copy-message", label: "Copy message", text: message });
+  if (message) items.push({ id: "copy-message", label: original && original !== message ? "Copy plain message" : "Copy message", text: message });
+  if (original && original !== message) items.push({ id: "copy-original", label: "Copy original", text: original });
   return items;
 }
 

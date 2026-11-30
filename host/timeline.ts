@@ -46,9 +46,18 @@ export type Block =
   | { type: "mermaid"; source: string; open: boolean; svg?: string; ascii?: Span[][]; error?: string }
   | { type: "image"; alt: string; src: string; path: string; size: ImageSize | null };
 export type Usage = { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number | null };
+export type PlainSummary = {
+  state: "pending" | "ready" | "fallback";
+  text?: string;
+  blocks?: Block[];
+  verified?: string | null;
+  hasIssues?: boolean;
+  model?: string | null;
+  reason?: string;
+};
 export type AssistantItem = Nested & {
   id: string; kind: "assistant"; ts: number; text: string; streaming: boolean; stopReason?: StopReason; error?: string; autonomous?: true;
-  blocks?: Block[]; model?: string; durationMs?: number; usage?: Usage;
+  blocks?: Block[]; plain?: PlainSummary; model?: string; durationMs?: number; usage?: Usage;
 };
 export type ThinkingItem = Nested & { id: string; kind: "thinking"; ts: number; text: string; streaming: boolean; durationMs?: number };
 export type ToolItem = Nested & {

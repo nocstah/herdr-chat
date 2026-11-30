@@ -30,12 +30,12 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { appHome, closeOverlay, exec, focused, hc, knownAgents, nextCommand, notify, openOverlay, panes, props, readTextFile, run, shared, spaces, terminals, theme } from "herdr";
+import { appHome, closeOverlay, exec, focused, hc, knownAgents, nextCommand, notify, openOverlay, panes, props, readTextFile, run, setShared, shared, spaces, terminals, theme } from "herdr";
 import * as fs from "fs/promises";
 import { randomBytes } from "crypto";
 import { UpdateDialog, checkHosts, checkRelease, checkRunning } from "./update.js";
 import { appHas, bare, flip, viewProps, viewTerminal } from "./faces.js";
-import { REMOTE_CHECK, VIEW_AGENTS, faceOf, flipsThere, remoteAnswer, started, withFace } from "./first-face.js";
+import { REMOTE_CHECK, REPLY_STYLE_SHARED, VIEW_AGENTS, faceOf, flipsThere, remoteAnswer, replyStyleOf, started, withFace, withReplyStyle } from "./first-face.js";
 import { cwdFor } from "./cwd.js";
 
 const CHOICES = [
@@ -306,6 +306,17 @@ async function setFirstFace(arg) {
   await fs.writeFile(SETTINGS(), JSON.stringify(withFace(settings, face, agent), null, 2) + "\n");
 }
 
+/** `new-chat.reply-style:<full|plain>`: persists settings.json's display.replyStyle and broadcasts live to open chats. */
+async function setReplyStyle(arg) {
+  if (arg !== "full" && arg !== "plain") throw new Error(`reply-style takes full or plain, not "${arg}".`);
+  const settings = await readSettings();
+  if (settings?.display?.replyStyle !== arg) {
+    await fs.mkdir(`${appHome()}/data/herdr-chat`, { recursive: true });
+    await fs.writeFile(SETTINGS(), JSON.stringify(withReplyStyle(settings, arg), null, 2) + "\n");
+  }
+  setShared(REPLY_STYLE_SHARED, arg);
+}
+
 /** What `machine` says of its own first face (first-face.js REMOTE_CHECK), asked over its core; null when it didn't
  *  answer. Kept a few seconds, for terminals starting there together. */
 const remoteChecks = new Map();
@@ -394,6 +405,12 @@ class FirstFace {
 class Commands {
   constructor(cx) {
     this.firstFace = new FirstFace(cx);
+    // Publish saved reply style into shared state so open chats inherit it live without disk polling.
+    cx.spawn(async () => {
+      try {
+        if (shared(REPLY_STYLE_SHARED) === undefined) setShared(REPLY_STYLE_SHARED, replyStyleOf(await readSettings()));
+      } catch {}
+    });
     // After an install (which reloads this mod) or at start: an update that ran, chats on older
     // code (asked first), else a newer release.
     const updates = async (now = false) => {
@@ -419,8 +436,9 @@ class Commands {
           else if (c === "flip" || c.startsWith("flip:")) await flipFace(c.slice(5), cx);
           else if (c === "update-check") await updates(true);
           else if (c.startsWith("first-face:")) await setFirstFace(c.slice(11));
+          else if (c.startsWith("reply-style:")) await setReplyStyle(c.slice(12));
         } catch (e) {
-          notify({ title: c.startsWith("continue") ? "Continue as chat" : c.startsWith("flip") || c.startsWith("first-face") ? "Chat view" : "New chat", body: String(e?.message ?? e), level: "error" });
+          notify({ title: c.startsWith("continue") ? "Continue as chat" : c.startsWith("flip") || c.startsWith("first-face") || c.startsWith("reply-style") ? "Chat view" : "New chat", body: String(e?.message ?? e), level: "error" });
         }
       }
     });

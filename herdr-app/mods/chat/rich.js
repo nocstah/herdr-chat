@@ -222,12 +222,13 @@ function edges(b) {
   return { first: HEADING.test(lines[0] ?? ""), last: HEADING.test(lines[lines.length - 1] ?? "") };
 }
 
-// An assistant message's body.
-export function blocks(it, c) {
-  const list = it.blocks?.length ? it.blocks : [{ type: "markdown", text: it.text ?? "" }];
+// An assistant message's body (`opts.list` / `opts.keyPrefix` allow Plain mode to swap in simplified blocks).
+export function blocks(it, c, opts = {}) {
+  const list = opts.list?.length ? opts.list : (it.blocks?.length ? it.blocks : [{ type: "markdown", text: it.text ?? "" }]);
+  const prefix = opts.keyPrefix ?? "";
   let prev = null;
   return v_flex().min_w(0).children(list.map((b, i) => {
-    const key = `${it.id}:${i}`;
+    const key = `${prefix}${it.id}:${i}`;
     const e = edges(b);
     const gap = above(e.first, prev && { heading: prev.last });
     prev = e;
@@ -240,7 +241,7 @@ export function blocks(it, c) {
     }
     else if (b.type === "mermaid") el = mermaid(key, b, c);
     else if (b.type === "image") el = picture(key, b, c);
-    else el = c.codeView?.(key) || markdown(`md-${it.id}-${i}`, b.text, c.onLink, c.t, {
+    else el = c.codeView?.(key) || markdown(`md-${prefix.replace(/[^a-z0-9]/gi, "")}${it.id}-${i}`, b.text, c.onLink, c.t, {
       onSelect: c.onSelect ? (vid, sel, src, cx) => c.onSelect(vid, sel, { itemId: it.id, source: src }, cx) : null,
       findQuery: c.findQuery ?? null,
       findColor: c.findColor ?? null,

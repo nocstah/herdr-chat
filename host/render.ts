@@ -222,7 +222,7 @@ export function diffLines(diff: string, path: string): { lines: DiffLine[]; adde
   return { lines, added, removed };
 }
 
-type Seen = { text?: string; streaming?: boolean; theme?: string; output?: string; status?: string; detail?: object; diff?: string | null };
+type Seen = { text?: string; plainText?: string; streaming?: boolean; theme?: string; output?: string; status?: string; detail?: object; diff?: string | null };
 
 export class Renderer {
   theme: Theme = DEFAULT_THEME;
@@ -263,7 +263,9 @@ export class Renderer {
 
   /** True when the item has a closed mermaid block (it changes with the theme). */
   hasMermaid(item: Item): boolean {
-    return item.kind === "assistant" && !!item.blocks?.some((b) => b.type === "mermaid" && !b.open);
+    if (item.kind !== "assistant") return false;
+    return !!item.blocks?.some((b) => b.type === "mermaid" && !b.open)
+      || !!item.plain?.blocks?.some((b) => b.type === "mermaid" && !b.open);
   }
 
   /** Brings an item's rich fields up to date (in place). Cheap when nothing changed. */
@@ -276,11 +278,8 @@ export class Renderer {
     }
   }
 
-  private prepareAssistant(item: AssistantItem): void {
-    const s = this.seen.get(item);
-    if (s && s.text === item.text && s.streaming === item.streaming && s.theme === this.themeKey) return;
-    this.seen.set(item, { text: item.text, streaming: item.streaming, theme: this.themeKey });
-    item.blocks = splitBlocks(item.text, item.streaming, (src) => this.picture(src)).map((b): Block => {
+  private renderBlocks(text: string, streaming: boolean): Block[] {
+    const blocks = splitBlocks(text, streaming, (src) => this.picture(src)).map((b): Block => {
       if (b.type === "markdown" || b.type === "image") return b;
       if (b.type === "code") {
         if (b.open) return { ...b, lines: highlight(b.code, b.lang, false).lines };
@@ -296,10 +295,31 @@ export class Renderer {
       return { ...b, ...this.renderMermaid(b.source) };
     });
     let spans = 0;
-    for (const b of item.blocks) {
+    for (const b of blocks) {
       if (b.type !== "code" || !b.lines) continue;
       spans += b.lines.reduce((a, l) => a + l.length, 0);
       if (spans > MAX_SPANS) delete b.lines;
+    }
+    return blocks;
+  }
+
+  private prepareAssistant(item: AssistantItem): void {
+    const plainText = item.plain?.state === "ready" && typeof item.plain.text === "string" ? item.plain.text : undefined;
+    const s = this.seen.get(item);
+    if (s && s.text === item.text && s.plainText === plainText && s.streaming === item.streaming && s.theme === this.themeKey) return;
+    const rawChanged = !s || s.text !== item.text || s.streaming !== item.streaming || s.theme !== this.themeKey;
+    const plainChanged = !s || s.plainText !== plainText || s.theme !== this.themeKey;
+    this.seen.set(item, { text: item.text, plainText, streaming: item.streaming, theme: this.themeKey });
+    if (rawChanged) {
+      item.blocks = this.renderBlocks(item.text, item.streaming);
+    }
+    if (plainChanged) {
+      if (item.plain && plainText !== undefined) {
+        item.plain = { ...item.plain, blocks: this.renderBlocks(plainText, false) };
+      } else if (item.plain?.blocks) {
+        const { blocks: _drop, ...rest } = item.plain;
+        item.plain = rest;
+      }
     }
   }
 
