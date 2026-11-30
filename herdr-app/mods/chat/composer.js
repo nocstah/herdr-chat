@@ -24,7 +24,7 @@ import { keyHint } from "./shortcuts.js";
 import { MAC } from "./platform.js";
 
 const CONTEXTS = ["HerdrChatMenu", "HerdrChatEmpty", "HerdrChatComposer", "HerdrChatAsk", "HerdrChatQuestions"];
-const EXTRA_INPUTS = ["HerdrChatFind", "HerdrChatDialog", "HerdrChatEditor"];
+const EXTRA_INPUTS = ["HerdrChatFind", "HerdrChatDialog", "HerdrChatEditor", "HerdrChatModInput"];
 const CARDS = ["HerdrChatAsk", "HerdrChatQuestions"];
 const DIGITS = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
 // Linux: a terminal app's copy/paste keys. Herdr's text fields copy/paste on Ctrl+C/V only there,

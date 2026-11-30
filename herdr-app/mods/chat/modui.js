@@ -8,6 +8,8 @@ import { div, image } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
 import { icon, alpha } from "./util.js";
 import { markdown, codeCard } from "./rich.js";
+import { copyField, pasteField } from "./composer.js";
+import { shieldTyping } from "./claim.js";
 
 const CELL_W = 7.5;
 const ROW_H = 18;
@@ -83,9 +85,19 @@ export class ModUi {
     this.v = v;
     /** plugin:key → { state, press, site, drawn } for each Input drawn */
     this.fields = new Map();
+    /** plugin:key of the currently focused mod Input, or null */
+    this.focusedKey = null;
     /** plugin:key → { value, drawn } the person's pick, until the mod draws another */
     this.picks = new Map();
     this.viewport = "";
+  }
+
+  hasFocus() {
+    return this.focusedKey !== null && this.fields.has(this.focusedKey);
+  }
+
+  activeInput() {
+    return this.focusedKey !== null ? this.fields.get(this.focusedKey)?.state ?? null : null;
   }
 
   get ui() {
@@ -115,6 +127,8 @@ export class ModUi {
           f = { state, press: n.press, site: { component, instance }, drawn: null, key: n.props?.key ?? "" };
           state.on("change", (_e, cx) => this.input(f, "change", cx));
           state.on("submit", (_e, cx) => this.input(f, "submit", cx));
+          state.on("focus", () => { this.focusedKey = key; });
+          state.on("blur", () => { if (this.focusedKey === key) this.focusedKey = null; });
           this.fields.set(key, f);
         }
         f.press = n.press;
@@ -126,7 +140,10 @@ export class ModUi {
         }
       }
     }
-    for (const k of [...this.fields.keys()]) if (!seen.has(k)) this.fields.delete(k);
+    for (const k of [...this.fields.keys()]) if (!seen.has(k)) {
+      if (this.focusedKey === k) this.focusedKey = null;
+      this.fields.delete(k);
+    }
   }
 
   input(f, kind, cx) {
@@ -365,11 +382,14 @@ export class ModUi {
   field(n, p, t) {
     const f = n.press ? this.fields.get(`${n.press.plugin}:${p.key ?? ""}`) : null;
     const input = f
-      ? Input.new(f.state).h(28).px(8).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12.5)
-      : div().h(28).px(8).flex().items_center().rounded(7).border_1().border_color(t.input).text_color(t.dim).child(String(p.value || p.placeholder || ""));
+      ? shieldTyping(div().flex_1().min_w(0).key_context("HerdrChatModInput")
+        .on_action("herdrchat_copy", (_e, cx) => copyField(f.state, cx))
+        .on_action("herdrchat_paste", (_e, cx) => pasteField(f.state, cx))
+        .child(Input.new(f.state).h(28).px(8).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12.5)))
+      : div().flex_1().min_w(0).child(div().h(28).px(8).flex().items_center().rounded(7).border_1().border_color(t.input).text_color(t.dim).child(String(p.value || p.placeholder || "")));
     return h_flex().w_full().gap(8).items_center()
       .when(Boolean(p.label), (e) => e.child(div().flex_none().text_color(t.muted).child(String(p.label))))
-      .child(div().flex_1().min_w(0).child(input));
+      .child(input);
   }
 
   select(n, p, t, id) {

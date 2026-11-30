@@ -10,6 +10,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { icon, plural } from "./util.js";
 import { copyField, pasteField, rank } from "./composer.js";
+import { shieldTyping } from "./claim.js";
 
 export const ROWS = 8;
 const ROW_H = 28;
@@ -223,7 +224,7 @@ export class Picker {
     for (const a of ["herdrchat_enter", "herdrchat_up", "herdrchat_down", "herdrchat_tab", "herdrchat_escape"]) wrap = wrap.on_action(a, (_e, cx) => actions(a, cx));
     wrap = wrap.on_action("herdrchat_copy", (_e, cx) => copyField(this.input, cx))
       .on_action("herdrchat_paste", (_e, cx) => pasteField(this.input, cx));
-    wrap = wrap.child(Input.new(this.input).h(30).px(8).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12.5));
+    wrap = shieldTyping(wrap.child(Input.new(this.input).h(30).px(8).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12.5)));
     const more = items.length > 10 ? ` · ${start + 1}–${start + list.length} of ${items.length}` : "";
     const p = this.progress;
     const reading = p ? (p.total ? ` · reading ${p.done}/${p.total}…` : " · reading…") : "";

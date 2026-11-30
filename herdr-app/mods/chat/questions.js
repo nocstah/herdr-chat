@@ -11,6 +11,7 @@ import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { alpha, icon, monoFont } from "./util.js";
 import { SPACE } from "./space.js";
 import { copyField, pasteField } from "./composer.js";
+import { shieldTyping } from "./claim.js";
 
 export class QuestionsForm {
   constructor(questions, { onChange, focusComposer }) {
@@ -252,7 +253,7 @@ export class QuestionsForm {
           .when(Boolean(c?.terminalView), (e) => e.child(h_flex().id(`dlg-q-${q.id}-terminal`).flex_none().h(24).px(10).items_center().rounded(7)
             .cursor_pointer().border_1().border_color(t.input).bg(t.raised).text_size(11.5).text_color(t.foreground)
             .hover((s) => s.bg(t.hover)).on_click((_e, cx) => c.terminalView(cx)).child("Terminal view")))))
-        .when(this.others.has(q.id), (e) => e.child(div().id(`dlg-other-${q.id}`).key_context("HerdrChatDialog")
+        .when(this.others.has(q.id), (e) => e.child(shieldTyping(div().id(`dlg-other-${q.id}`).key_context("HerdrChatDialog")
           .on_action("herdrchat_dialog_enter", (_e, cx) => {
             const out = this.key("enter", { inOther: qi });
             if (out) answer("answers", out, cx);
@@ -262,7 +263,7 @@ export class QuestionsForm {
           .on_action("herdrchat_copy", (_e, cx) => copyField(this.others.get(q.id), cx))
           .on_action("herdrchat_paste", (_e, cx) => pasteField(this.others.get(q.id), cx))
           .child(Input.new(this.others.get(q.id)).h(30).px(10).rounded(8).border_1().border_color(lit(this.optionCount(q)) ? t.accent : t.input)
-            .bg(t.background).text_size(12.5))));
+            .bg(t.background).text_size(12.5)))));
     });
     return [
       v_flex().gap(SPACE.block).children(blocks),

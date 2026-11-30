@@ -13,6 +13,7 @@ import { QuestionsForm } from "./questions.js";
 import { reasonPlaceholder } from "./reason.js";
 import { commandSteps } from "./perm-format.js";
 import { copyField, pasteField } from "./composer.js";
+import { shieldTyping } from "./claim.js";
 
 export class DialogCard {
   constructor(onChange, focusComposer) {
@@ -98,12 +99,12 @@ export class DialogCard {
       const field = d.method === "editor"
         ? Textarea.new(this.field).w_full().px(8).py(6).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12.5)
         : Input.new(this.field).h(30).px(8).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12.5);
-      const wrap = div().id("dlg-field").key_context(d.method === "editor" ? "HerdrChatEditor" : "HerdrChatDialog")
+      const wrap = shieldTyping(div().id("dlg-field").key_context(d.method === "editor" ? "HerdrChatEditor" : "HerdrChatDialog")
         .on_action("herdrchat_dialog_enter", (_e, cx) => answer("submit", null, cx))
         .on_action("herdrchat_dialog_escape", (_e, cx) => answer("cancel", null, cx))
         .on_action("herdrchat_copy", (_e, cx) => copyField(this.field, cx))
         .on_action("herdrchat_paste", (_e, cx) => pasteField(this.field, cx))
-        .child(field);
+        .child(field));
       body = v_flex().gap(8).child(wrap)
         .child(h_flex().gap(8).child(btn("dlg-submit", "Submit", true, (_e, cx) => answer("submit", null, cx))));
     }
@@ -180,12 +181,12 @@ export class DialogCard {
     };
     let wrap = null;
     if (hasDeny && this.field) {
-      wrap = div().id("dlg-field").key_context("HerdrChatDialog")
+      wrap = shieldTyping(div().id("dlg-field").key_context("HerdrChatDialog")
         .on_action("herdrchat_dialog_enter", (_e, cx) => answer("choice", this.choiceFor(d, "escape"), cx))
         .on_action("herdrchat_dialog_escape", (_e, cx) => answer("choice", this.choiceFor(d, "escape"), cx))
         .on_action("herdrchat_copy", (_e, cx) => copyField(this.field, cx))
         .on_action("herdrchat_paste", (_e, cx) => pasteField(this.field, cx))
-        .child(Input.new(this.field).h(30).px(10).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.5));
+        .child(Input.new(this.field).h(30).px(10).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.5)));
     }
     const reasonView = (msg) => {
       if (/\n|^#|\*\*/.test(msg)) {

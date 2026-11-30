@@ -9,6 +9,7 @@ import { alpha, icon, message, plural, spinner } from "./util.js";
 import { SPACE } from "./space.js";
 import { markdown } from "./rich.js";
 import { copyField, pasteField } from "./composer.js";
+import { shieldTyping, typedChar } from "./claim.js";
 import { MAC } from "./platform.js";
 import {
   artifactChoices,
@@ -33,6 +34,7 @@ export class ArtifactReviewPanel {
     this.submitting = false;
     this.lastDialogId = null;
     this.feedbackInput = null;
+    this.feedbackFocused = false;
     this.modalFocus = cx?.focus_handle?.() ?? null;
   }
 
@@ -44,8 +46,20 @@ export class ArtifactReviewPanel {
         this.view.debug?.mark?.();
         cx.notify();
       });
+      this.feedbackInput.on("focus", () => { this.feedbackFocused = true; });
+      this.feedbackInput.on("blur", () => { this.feedbackFocused = false; });
     }
     return this.feedbackInput;
+  }
+
+  hasFocus() {
+    return Boolean(this.feedbackFocused || (this.modalOpen && this.modalFocus?.is_focused?.()));
+  }
+
+  activeInput() {
+    if (this.feedbackFocused && this.feedbackInput) return this.feedbackInput;
+    if (this.modalOpen && this.modalFocus) return this.modalFocus;
+    return null;
   }
 
   feedbackValue() {
@@ -58,6 +72,7 @@ export class ArtifactReviewPanel {
 
   release() {
     this.modalOpen = false;
+    this.feedbackFocused = false;
     this.feedbackInput?.release?.();
     this.feedbackInput = null;
     this.modalFocus?.release?.();
@@ -154,6 +169,7 @@ export class ArtifactReviewPanel {
   closeModal(cx) {
     if (!this.modalOpen) return false;
     this.modalOpen = false;
+    this.feedbackFocused = false;
     this.loadError = null;
     this.view.composer?.focus?.();
     this.view.debug?.mark?.();
@@ -216,6 +232,7 @@ export class ArtifactReviewPanel {
       if (action !== "dismiss") {
         this.clearFeedback();
         this.modalOpen = false;
+        this.feedbackFocused = false;
       }
       this.view.answer("artifact", payload, cx);
       return;
@@ -246,6 +263,7 @@ export class ArtifactReviewPanel {
           .filter((a) => action === "approve_all" ? false : a.name !== artifactName);
         if (remaining.length === 0 || action === "approve_all" || action === "comment") {
           this.modalOpen = false;
+          this.feedbackFocused = false;
           this.view.composer?.focus?.();
         } else {
           this.activeName = remaining[0].name;
@@ -403,12 +421,12 @@ function renderArtifactMarkdown(id, entry, t, c, { loading = false, error = null
 function feedbackBox(panel, id, t, onSubmit, onEscape) {
   const ta = panel.feedbackInput;
   if (!ta) return null;
-  return div().id(id).w_full().key_context("HerdrChatEditor")
+  return shieldTyping(div().id(id).w_full().key_context("HerdrChatEditor")
     .on_action("herdrchat_dialog_enter", (_e, cx) => onSubmit(cx))
     .on_action("herdrchat_dialog_escape", (_e, cx) => onEscape(cx))
     .on_action("herdrchat_copy", (_e, cx) => copyField(ta, cx))
     .on_action("herdrchat_paste", (_e, cx) => pasteField(ta, cx))
-    .child(Textarea.new(ta).w_full().px(10).py(6).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.5).text_color(t.foreground));
+    .child(Textarea.new(ta).w_full().px(10).py(6).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.5).text_color(t.foreground)));
 }
 
 /** Inline Artifact Review & Approval card rendered above the composer when `state.dialog.method === "artifact"`. */
@@ -529,7 +547,9 @@ export function artifactModal(v, s, t, c) {
         if (e.key === "escape") {
           cx.stop_propagation();
           v.control("artifact:close", cx);
+          return;
         }
+        if (typedChar(e) != null) cx.stop_propagation();
       })
       .child(h_flex().flex_none().min_h(44).px(14).py(6).gap(8).items_center().border_b_1().border_color(t.border).bg(t.surface)
         .child(icon("file-text", 14).text_color(tone))

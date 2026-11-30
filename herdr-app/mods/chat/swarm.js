@@ -14,6 +14,7 @@ import { div, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
 import { alpha, icon, message, monoFont, plural, spinner, thumbnail } from "./util.js";
 import { copyField, pasteField } from "./composer.js";
+import { shieldTyping, typedChar } from "./claim.js";
 import {
   collectAttention,
   collectWorkstreams,
@@ -34,8 +35,8 @@ const SPEEDS = [1, 2, 4];
 const WORKSPACES = ["inherit", "share", "branch"];
 
 export class SwarmPanel {
-  /** @param {any} view */
-  constructor(view) {
+  /** @param {any} view @param {any} [cx] */
+  constructor(view, cx = null) {
     this.view = view;
     this.open = false;
     this.modal = false;
@@ -80,6 +81,10 @@ export class SwarmPanel {
     this.busyAction = false;
     this.lastSwarmId = null;
 
+    // Focus tracking for the modal surface and all secondary swarm text inputs.
+    this.modalFocus = cx?.focus_handle?.() ?? null;
+    this.focusedInput = null;
+
     // Lazily created GPUI text states (never created inside render)
     this.searchInput = null;
     this.postInput = null;
@@ -89,9 +94,57 @@ export class SwarmPanel {
     this.addBriefInput = null;
   }
 
+  watchInput(field, name) {
+    field.on("focus", (_e, cx) => {
+      this.focusedInput = name;
+      cx?.notify?.();
+    });
+    field.on("blur", (_e, cx) => {
+      if (this.focusedInput === name) this.focusedInput = null;
+      cx?.notify?.();
+    });
+    return field;
+  }
+
+  focusField(field, name) {
+    if (!field) return;
+    this.focusedInput = name;
+    field.focus?.();
+  }
+
+  /** Whether any swarm text input or the maximized swarm modal currently holds the keyboard. */
+  hasFocus() {
+    if (!this.open && !this.startOpen) return false;
+    return Boolean(this.focusedInput || (this.modal && this.modalFocus?.is_focused?.()));
+  }
+
+  /** The active swarm input or modal focus target to restore when the chat pane regains focus, else null. */
+  activeInput() {
+    if (this.startOpen && this.startInput) return this.startInput;
+    if (this.open) {
+      if (this.tab === "board") {
+        if (this.focusedInput === "search" && this.searchInput) return this.searchInput;
+        if (this.focusedInput === "post" && this.postInput) return this.postInput;
+      }
+      if (this.tab === "members" && this.addOpen) {
+        if (this.focusedInput === "addName" && this.addNameInput) return this.addNameInput;
+        if (this.focusedInput === "addModel" && this.addModelInput) return this.addModelInput;
+        if (this.focusedInput === "addBrief" && this.addBriefInput) return this.addBriefInput;
+      }
+      if (this.modal && this.modalFocus) return this.modalFocus;
+    }
+    return null;
+  }
+
+  clearAddFocus() {
+    if (this.focusedInput === "addName" || this.focusedInput === "addModel" || this.focusedInput === "addBrief") {
+      this.focusedInput = null;
+    }
+  }
+
   ensureSearchInput() {
     if (!this.searchInput) {
-      this.searchInput = InputState.new({ placeholder: "Filter posts…" });
+      this.searchInput = this.watchInput(InputState.new({ placeholder: "Filter posts…" }), "search");
       this.searchInput.on("change", (_e, cx) => {
         this.searchQuery = this.searchInput.value();
         cx.notify();
@@ -102,7 +155,7 @@ export class SwarmPanel {
 
   ensurePostInput() {
     if (!this.postInput) {
-      this.postInput = InputState.new({ placeholder: "Steer or post to the board… (Enter sends)" });
+      this.postInput = this.watchInput(InputState.new({ placeholder: "Steer or post to the board… (Enter sends)" }), "post");
       this.postInput.on("change", (_e, cx) => cx.notify());
     }
     return this.postInput;
@@ -115,7 +168,7 @@ export class SwarmPanel {
 
   ensureStartInput() {
     if (!this.startInput) {
-      this.startInput = TextareaState.new({ placeholder: "Describe the goal for the swarm… (Ctrl+Enter launches)" });
+      this.startInput = this.watchInput(TextareaState.new({ placeholder: "Describe the goal for the swarm… (Ctrl+Enter launches)" }), "start");
       this.startInput.set_auto_grow(2, 6);
       this.startInput.on("change", (_e, cx) => cx.notify());
     }
@@ -124,18 +177,18 @@ export class SwarmPanel {
 
   ensureAddInputs() {
     if (!this.addNameInput) {
-      this.addNameInput = InputState.new({ placeholder: "worker-name (lowercase, a-z 0-9 - _)" });
+      this.addNameInput = this.watchInput(InputState.new({ placeholder: "worker-name (lowercase, a-z 0-9 - _)" }), "addName");
       this.addNameInput.on("change", (_e, cx) => cx.notify());
     }
     if (!this.addModelInput) {
-      this.addModelInput = InputState.new({ placeholder: "Model (optional, default coordinator's)" });
+      this.addModelInput = this.watchInput(InputState.new({ placeholder: "Model (optional, default coordinator's)" }), "addModel");
       this.addModelInput.on("change", (_e, cx) => {
         this.addModel = this.addModelInput.value();
         cx.notify();
       });
     }
     if (!this.addBriefInput) {
-      this.addBriefInput = TextareaState.new({ placeholder: "Worker brief: what it owns and what done looks like…" });
+      this.addBriefInput = this.watchInput(TextareaState.new({ placeholder: "Worker brief: what it owns and what done looks like…" }), "addBrief");
       this.addBriefInput.set_auto_grow(2, 6);
       this.addBriefInput.on("change", (_e, cx) => cx.notify());
     }
@@ -146,9 +199,12 @@ export class SwarmPanel {
     this.modal = false;
     this.startOpen = false;
     this.addOpen = false;
+    this.focusedInput = null;
     for (const f of [this.searchInput, this.postInput, this.startInput, this.addNameInput, this.addModelInput, this.addBriefInput]) {
       f?.release?.();
     }
+    this.modalFocus?.release?.();
+    this.modalFocus = null;
     this.searchInput = null;
     this.postInput = null;
     this.startInput = null;
@@ -161,6 +217,9 @@ export class SwarmPanel {
     this.open = true;
     this.startOpen = false;
     this.tab = tab || "overview";
+    if (this.focusedInput === "start") this.focusedInput = null;
+    if (this.tab !== "board" && (this.focusedInput === "search" || this.focusedInput === "post")) this.focusedInput = null;
+    if (this.tab !== "members") this.clearAddFocus();
     if (this.tab === "board") {
       this.ensureBoardInputs();
       const head = this.view.store.state.swarm?.head_seq ?? 0;
@@ -168,6 +227,7 @@ export class SwarmPanel {
     }
     if (this.tab === "members" && this.addOpen) this.ensureAddInputs();
     if (this.tab === "graph") this.syncGraph(cx, true);
+    if (this.modal && !this.focusedInput) this.modalFocus?.focus?.();
     this.view.debug?.mark?.();
     cx.notify();
   }
@@ -175,7 +235,7 @@ export class SwarmPanel {
   openStart(cx) {
     this.startOpen = true;
     this.open = false;
-    this.ensureStartInput().focus();
+    this.focusField(this.ensureStartInput(), "start");
     this.view.debug?.mark?.();
     cx.notify();
   }
@@ -186,6 +246,7 @@ export class SwarmPanel {
     this.modal = false;
     this.startOpen = false;
     this.playing = false;
+    this.focusedInput = null;
     this.modelPickerMember = null;
     this.confirmKillMember = null;
     this.view.composer?.focus?.();
@@ -202,6 +263,7 @@ export class SwarmPanel {
         this.lastSwarmId = null;
         this.open = false;
         this.modal = false;
+        this.focusedInput = null;
         this.inspectedMember = null;
         this.memberDetail = null;
         this.graphData = null;
@@ -216,6 +278,7 @@ export class SwarmPanel {
     if (this.lastSwarmId !== swarm.coordinator_id) {
       this.lastSwarmId = swarm.coordinator_id;
       this.startOpen = false;
+      if (this.focusedInput === "start") this.focusedInput = null;
       this.channel = "all";
       this.sender = "all";
       this.jumpSeq = null;
@@ -329,6 +392,8 @@ export class SwarmPanel {
     this.runAction({ action: "start", task }, "Starting /swarm…", cx, () => {
       this.startInput?.set_value?.("");
       this.startOpen = false;
+      if (this.focusedInput === "start") this.focusedInput = null;
+      this.view.composer?.focus?.();
     });
   }
 
@@ -367,6 +432,8 @@ export class SwarmPanel {
       this.addModelInput?.set_value?.("");
       this.addModel = "";
       this.addOpen = false;
+      this.clearAddFocus();
+      if (this.modal) this.modalFocus?.focus?.();
     });
   }
 
@@ -383,6 +450,7 @@ export class SwarmPanel {
       this.open = true;
       if (this.tab === "board") this.ensureBoardInputs();
       if (this.tab === "members" && this.addOpen) this.ensureAddInputs();
+      if (this.modal && !this.focusedInput) this.modalFocus?.focus?.();
       this.view.debug?.mark?.();
       cx.notify();
       return;
@@ -441,17 +509,19 @@ export class SwarmPanel {
       this.tab = "board";
       this.ensureBoardInputs();
       this.postTarget = member;
-      this.postInput.focus();
+      this.focusField(this.postInput, "post");
       cx.notify();
       return;
     }
     if (sub.startsWith("post:target:")) {
       this.postTarget = sub.slice(12);
+      if (this.postInput) this.focusField(this.postInput, "post");
       cx.notify();
       return;
     }
     if (sub.startsWith("post:channel:")) {
       this.postChannel = sub.slice(13);
+      if (this.postInput) this.focusField(this.postInput, "post");
       cx.notify();
       return;
     }
@@ -468,9 +538,12 @@ export class SwarmPanel {
       const member = sub.slice(8);
       this.open = true;
       this.tab = "members";
+      this.clearAddFocus();
+      if (this.focusedInput === "search" || this.focusedInput === "post" || this.focusedInput === "start") this.focusedInput = null;
       this.modelPickerMember = null;
       this.confirmKillMember = null;
       this.fetchMember(member, cx);
+      if (this.modal) this.modalFocus?.focus?.();
       cx.notify();
       return;
     }
@@ -528,12 +601,20 @@ export class SwarmPanel {
     }
     if (sub === "add:open") {
       this.addOpen = !this.addOpen;
-      if (this.addOpen) this.ensureAddInputs();
+      if (this.addOpen) {
+        this.ensureAddInputs();
+        this.focusField(this.addNameInput, "addName");
+      } else {
+        this.clearAddFocus();
+        if (this.modal) this.modalFocus?.focus?.();
+      }
       cx.notify();
       return;
     }
     if (sub === "add:close") {
       this.addOpen = false;
+      this.clearAddFocus();
+      if (this.modal) this.modalFocus?.focus?.();
       cx.notify();
       return;
     }
@@ -629,6 +710,7 @@ export class SwarmPanel {
       modal: this.modal,
       startOpen: this.startOpen,
       tab: this.tab,
+      focusedInput: this.focusedInput,
       inspected: this.inspectedMember,
       counts: swarm?.counts ?? null,
     };
@@ -679,12 +761,12 @@ function memberChip(id, name, t, v, { active = false, suffix = "" } = {}) {
 }
 
 function fieldWrap(id, field, keyCtx, onEnter, onEsc, el) {
-  return div().id(id).flex_1().min_w(0).key_context(keyCtx)
+  return shieldTyping(div().id(id).flex_1().min_w(0).key_context(keyCtx)
     .on_action("herdrchat_dialog_enter", (_e, cx) => onEnter?.(cx))
     .on_action("herdrchat_dialog_escape", (_e, cx) => onEsc?.(cx))
     .on_action("herdrchat_copy", (_e, cx) => copyField(field, cx))
     .on_action("herdrchat_paste", (_e, cx) => pasteField(field, cx))
-    .child(el);
+    .child(el));
 }
 
 // ---------------------------------------------------------------- docked status strip
@@ -698,7 +780,7 @@ export function swarmStrip(v, s, t) {
     if (!sw?.startOpen) return null;
     const area = sw.startInput;
     if (!area) return null;
-    return v_flex().id("swarm-start-card").w_full().p(12).gap(8).rounded(10)
+    return shieldTyping(v_flex().id("swarm-start-card").w_full().p(12).gap(8).rounded(10)
       .border_1().border_color(alpha(t.accent, 0.45)).bg(t.popover)
       .child(h_flex().gap(8).items_center()
         .child(icon("sparkles", 13).text_color(t.accent))
@@ -722,7 +804,7 @@ export function swarmStrip(v, s, t) {
           primary: true,
           disabled: sw.busyAction,
           onClick: (_e, cx) => v.control("swarm:start:submit", cx),
-        })));
+        }))));
   }
 
   const sum = swarmStatusSummary(swarm);
@@ -784,11 +866,23 @@ export function swarmDrawer(v, s, t, c) {
 /** Maximized centered mission-control modal dialog (in HerdrChat.hud). */
 export function swarmModal(v, s, t, c) {
   if (!v.swarm?.open || !v.swarm.modal || !s.swarm) return null;
+  const sw = v.swarm;
   return div().id("swarm-modal-backdrop").absolute().top(0).bottom(0).left(0).right(0)
     .bg(alpha("#000000", 0.55)).flex().items_center().justify_center().p(20)
     .on_click((_e, cx) => v.control("swarm:close", cx))
     .child(div().id("swarm-modal-dialog").w_full().max_w(900).h("86%").flex().flex_col()
+      .when(Boolean(sw.modalFocus), (e) => e.track_focus(sw.modalFocus))
       .on_click((_e, cx) => cx.stop_propagation())
+      .on_key_down((e, cx) => {
+        if (e.key === "escape" && !sw.focusedInput) {
+          cx.stop_propagation();
+          if (sw.inspectedMember) v.control("swarm:inspect:close", cx);
+          else if (sw.addOpen) v.control("swarm:add:close", cx);
+          else v.control("swarm:close", cx);
+          return;
+        }
+        if (typedChar(e) != null) cx.stop_propagation();
+      })
       .child(swarmBody(v, s.swarm, t, c, true)));
 }
 
@@ -838,7 +932,7 @@ function swarmBody(v, swarm, t, c, isModal) {
   if (isModal) frame = frame.size_full().min_h(0);
   else frame = frame.max_h(440);
 
-  return frame.child(header).child(content);
+  return shieldTyping(frame.child(header).child(content));
 }
 
 // ---------------------------------------------------------------- Tab 1: Overview

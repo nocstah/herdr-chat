@@ -33,7 +33,7 @@ import { agents, appHome, closeOverlay, focused, hc, home, layout, nextCommand, 
 import { faceOf, facesOf, flip, sharedFace } from "./faces.js";
 import { activityMenuItems, formatActivityLog, messageMenuItems, selectionForQuote, updateSelection, visibleActivityEntries } from "./selcopy.js";
 import { MessageMenu } from "./msgmenu.js";
-import { HOVER_CLAIM_MS, mayClaim, typedChar } from "./claim.js";
+import { HOVER_CLAIM_MS, isKeysBusy, mayClaim, typedChar } from "./claim.js";
 
 // What each chat pane shows, for the agents list (mods/chat-agents/chat-focus.js): pane → agent's terminal.
 const SHOWS = "herdr-chat.panes";
@@ -142,7 +142,7 @@ export default class HerdrChat extends View {
     this.activityScroll = ScrollHandle.new();
     this.activityScrollCount = 0;
     this.activityPointerDown = false;
-    this.swarm = new SwarmPanel(this);
+    this.swarm = new SwarmPanel(this, cx);
     this.artifacts = new ArtifactReviewPanel(this, cx);
     this.picker = null;
     this.handoff = null;
@@ -260,7 +260,7 @@ export default class HerdrChat extends View {
     // dialog's countdown. Cheap when nothing changed (no notify).
     cx.timer.every(400, (cx) => this.tick(cx));
     this.composer.focus();
-    cx.timer.after(400, () => this.composer.focus());
+    cx.timer.after(400, () => this.focusInput());
     // The right-click menu's Open as a chat tab (chat-menu): straight on to the tab.
     if (this.peekMode && p.then === "tab") this.openAsTab(cx);
   }
@@ -430,7 +430,12 @@ export default class HerdrChat extends View {
     const me = this.myPane();
     if (me && focused()?.tab !== me.tab) return; // never take the keyboard from another tab
     if (this.picker) this.picker.focus();
+    else if (this.pastePreviewId) this.pastePreviewFocus?.focus();
+    else if (this.artifacts?.modalOpen) this.artifacts.activeInput()?.focus();
+    else if (this.swarm?.activeInput?.()) this.swarm.activeInput().focus();
+    else if (this.find) this.find.focus();
     else if (this.store.state.dialog && this.dialog.field && ["input", "editor"].includes(this.store.state.dialog.method)) this.dialog.field.focus();
+    else if (this.modUi?.activeInput?.()) this.modUi.activeInput().focus();
     else this.composer.focus();
   }
 
@@ -1753,7 +1758,9 @@ export default class HerdrChat extends View {
           if (e.key === "escape") {
             cx.stop_propagation();
             this.closePastePreview(cx);
+            return;
           }
+          if (typedChar(e) != null) cx.stop_propagation();
         })
         .child(h_flex().h(42).px(14).gap(8).items_center().border_b_1().border_color(t.border).bg(t.surface)
           .child(icon("file-text", 14).text_color(t.accent))
@@ -1841,8 +1848,10 @@ export default class HerdrChat extends View {
       this.composer.menu = null;
       this.send(cx);
     }
-    // A command that opened a picker (/resume, /thinking) leaves the keyboard in it.
+    // A command that opened a picker, modal, or swarm input (/resume, /thinking, /swarm, /artifact) leaves the keyboard in it.
     if (this.picker) this.picker.focus();
+    else if (this.artifacts?.modalOpen) this.artifacts.activeInput()?.focus();
+    else if (this.swarm?.activeInput?.()) this.swarm.activeInput().focus();
     else this.composer.focus();
     this.debug.mark();
     cx.notify();
@@ -2440,9 +2449,26 @@ export default class HerdrChat extends View {
     cx.notify();
   }
 
-  // Something in the chat other than the composer has the keys: a question card, a picker, a dialog, find, or a modal.
+  // Something in the chat other than the composer has the keys: a question card, a picker, a dialog, find,
+  // a modal, the swarm panel / launch card, or any focused secondary text input (claim.js).
   keysBusy() {
-    return Boolean(this.picker || this.store?.state?.dialog || this.find || this.composer?.askCard || this.artifacts?.modalOpen || this.pastePreviewId);
+    return isKeysBusy({
+      picker: Boolean(this.picker),
+      dialog: Boolean(this.store?.state?.dialog),
+      find: Boolean(this.find),
+      askCard: Boolean(this.composer?.askCard),
+      artifactModal: Boolean(this.artifacts?.modalOpen),
+      pastePreview: Boolean(this.pastePreviewId),
+      swarmOpen: Boolean(this.swarm?.open),
+      swarmModal: Boolean(this.swarm?.modal),
+      swarmStart: Boolean(this.swarm?.startOpen),
+      otherInputFocused: Boolean(
+        this.swarm?.hasFocus?.()
+        || this.artifacts?.hasFocus?.()
+        || this.modUi?.hasFocus?.()
+        || this.dialog?.form?.otherFocus != null,
+      ),
+    });
   }
 
   // A character typed while the chat has the keyboard outside its inputs (the conversation clicked, text selected in
