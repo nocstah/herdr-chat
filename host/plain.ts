@@ -8,7 +8,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { PlainSummary } from "./timeline.ts";
 
-const DEFAULT_TIMEOUT_MS = 60_000;
+/** Exceeds agentctl recap's 120 s model timeout so remote cold-loads (e.g. Tailscale Ollama) report agentctl's own error cleanly. */
+const DEFAULT_TIMEOUT_MS = 135_000;
 const SPACE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
 const FILE_LINK_RE = /\[[^\]]*\]\(file:\/\/[^)]+\)/i;
