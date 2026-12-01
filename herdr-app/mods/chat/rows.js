@@ -4,6 +4,8 @@
 //   among them; a lone one stays a row of its own;
 // - assistant messages that only carried tool calls (no text) are hidden,
 //   and so are info notifies (the toast says it);
+// - in Plain mode, play-by-play before more tool calls folds into the work group
+//   too (isIntermediateAssistant), but an answer never does;
 // - the last assistant row of a finished run carries the run's footer
 //   (model · time · tokens · cost), or a footer row follows the run;
 // - while Pi works (or waits on a dialog), an activity row comes last;
@@ -68,28 +70,121 @@ export function cardLive(card, children) {
   return kids.filter((k) => k.kind === "tool").slice(-1);
 }
 
+// Stop reasons that end the agent's turn: the message is its answer (or its error), whatever
+// runs after it. Claude Code, Codex, Pi and Antigravity all say "stop" only once the turn is
+// over. More work can still follow with no message of the person's in between (a background
+// task or another session waking the agent, a Code Mode script settling, a terminal view whose
+// transcript has no prompt record for the wake-up): that is a new turn, and the answer before
+// it stays an answer.
+const TURN_END = new Set(["stop", "error", "aborted", "length"]);
+
+// Tools that ask the person something (Claude Code's): the words just before one are addressed to them.
+const ASKS = new Set(["AskUserQuestion", "ExitPlanMode"]);
+
+const agentTool = (it) => it?.kind === "tool" && !String(it.toolCallId ?? "").startsWith("you-");
+
 /**
- * True when a top-level assistant item is intermediate play-by-play commentary before
- * more tool calls in the same turn (not a final reply, error, or aborted turn).
+ * Words written for the person even in the middle of a turn: a heading, a command to run
+ * (`! …`), a picture, a list of three or more points, or a long text. Claude's play-by-play
+ * ("Let me check the header first.") is none of these.
  */
-export function isIntermediateAssistant(items, index) {
+export function substantive(text) {
+  const s = String(text ?? "").trim();
+  if (s.length >= 600) return true;
+  if (/^ {0,3}#{1,6}\s+\S/m.test(s)) return true;
+  if (/^[ \t]*!\s*[^\s=!]/m.test(s)) return true;
+  if (/!\[[^\]]*\]\([^)\s]+\)/.test(s)) return true;
+  return (s.match(/^[ \t]*(?:[-*+]|\d+[.)])\s+\S/gm) ?? []).length >= 3;
+}
+
+/**
+ * True when a top-level assistant item is play-by-play commentary before more tool calls in
+ * the same turn, which Plain mode folds into the turn's work group. Never an answer: not a
+ * message that ended its turn (see TURN_END), not one that streams with no tool after it yet,
+ * not words for the person (substantive, or before a question or plan), and, once the run is
+ * over (`working` false), not the run's last words when no answer came after them (an
+ * interrupted run, or a final message with no text).
+ * @param {any[]} items
+ * @param {number} index
+ * @param {{ working?: boolean }} [opts]
+ */
+export function isIntermediateAssistant(items, index, opts = {}) {
   const it = items[index];
   if (!it || it.kind !== "assistant" || it.parent) return false;
-  if (it.error || it.stopReason === "error" || it.stopReason === "aborted" || it.stopReason === "length") return false;
-  if (it.stopReason === "toolUse") return true;
-  for (let i = index + 1; i < items.length; i++) {
+  if (it.error || TURN_END.has(it.stopReason)) return false;
+  if (substantive(it.text)) return false;
+  // The tools this message called (they follow it; the next message opens with its thinking or
+  // its text), then whether an answer came after them in this turn.
+  let called = false, answered = false;
+  let i = index + 1;
+  for (; i < items.length; i++) {
     const next = items[i];
     if (!next || next.parent) continue;
-    if (next.kind === "user") return false;
-    if (next.kind === "tool" && !String(next.toolCallId ?? "").startsWith("you-")) return true;
+    if (next.kind === "user" || next.kind === "assistant" || next.kind === "thinking") break;
+    if (agentTool(next)) {
+      if (ASKS.has(next.name)) return false;
+      called = true;
+    }
   }
-  return false;
+  if (!called && it.stopReason !== "toolUse") return false; // still writing, or nothing came of it: maybe the answer
+  for (; i < items.length; i++) {
+    const next = items[i];
+    if (!next || next.parent) continue;
+    if (next.kind === "user") break;
+    if (next.kind === "assistant" && next.text?.trim()) {
+      answered = true;
+      break;
+    }
+  }
+  return answered || Boolean(opts.working);
+}
+
+// Plain words for the kind of step at work (ToolDetail types, Code Mode's script and Poll).
+const DOING = {
+  read: "Reading files", edit: "Editing files", write: "Writing files", bash: "Running a command", search: "Searching the code",
+  web: "Looking things up online", agent: "Working with a helper agent", script: "Running a script",
+};
+
+/** The first sentence of play-by-play, without Markdown marks, code or paths, at most `max` characters. */
+export function narrationLine(text, max = 120) {
+  let s = String(text ?? "").replace(/```[\s\S]*?(```|$)/g, " ").split(/\n\s*\n/)[0] ?? "";
+  s = s.replace(/`[^`\n]*`/g, "").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*_#>]+/g, "")
+    .replace(/(?<![\w/.:~@-])(?:~\/|\.{1,2}\/|\/)?(?:[\w.@+-]+\/)+[\w.@+-]+(?![\w/])/g, "")
+    .replace(/\s+/g, " ").replace(/\s+([,.;:!?])/g, "$1").trim();
+  const first = /^(.+?[.!?…])(\s|$)/.exec(s)?.[1] ?? s;
+  if (first.replace(/[^\p{L}\p{N}]/gu, "").length < 3) return "";
+  return first.length > max ? first.slice(0, max - 1).trimEnd() + "…" : first;
+}
+
+/**
+ * Plain mode's progress line while the agent works: its newest play-by-play of this turn, folded
+ * into the work group ("Let me check the header styles first."); "Writing" while words it shows
+ * stream; else the kind of step at work ("Running a command"); else null. Never a command, a
+ * path or a tool's name.
+ */
+export function plainProgress(items) {
+  let doing = null;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    if (!it || it.parent) continue;
+    if (it.kind === "user") break;
+    if (it.kind === "assistant" && it.text?.trim()) {
+      if (isIntermediateAssistant(items, i, { working: true })) return narrationLine(it.text) || doing;
+      // On screen: its words say it (the steps after it, if any, say what runs now).
+      return it.streaming ? "Writing" : doing;
+    }
+    if (!doing && agentTool(it) && (it.status === "running" || it.status === "pending")) {
+      doing = it.name === "Poll" ? "Waiting for a script" : DOING[it.detail?.type] ?? "Working";
+    }
+  }
+  return doing;
 }
 
 // state: ChatState. Returns rows: {id, kind: "item"|"group"|"footer"|"activity", ...},
 // with `rows.children` (childrenOf) for the agent cards.
 export function buildRows(items, state, opts = {}) {
   const plainMode = Boolean(opts?.plainMode);
+  const working = state.phase === "working" || state.phase === "compacting";
   const rows = [];
   rows.children = childrenOf(items);
   let group = null;
@@ -143,7 +238,7 @@ export function buildRows(items, state, opts = {}) {
       rows.push({ id: it.id, kind: "item", item: it });
       continue;
     }
-    if (plainMode && it.kind === "assistant" && isIntermediateAssistant(items, i)) {
+    if (plainMode && it.kind === "assistant" && isIntermediateAssistant(items, i, { working })) {
       (group ??= []).push(it);
       continue;
     }
@@ -155,7 +250,6 @@ export function buildRows(items, state, opts = {}) {
     rows.push({ id: it.id, kind: "item", item: it });
   }
   flush();
-  const working = state.phase === "working" || state.phase === "compacting";
   endRun(!working);
   if (working || state.dialog) rows.push({ id: "activity", kind: "activity" });
   return rows;

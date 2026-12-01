@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { PlainSummary } from "./timeline.ts";
+import type { Item, PlainSummary } from "./timeline.ts";
 
 /** Exceeds agentctl recap's 120 s model timeout so remote cold-loads (e.g. Tailscale Ollama) report agentctl's own error cleanly. */
 const DEFAULT_TIMEOUT_MS = 135_000;
@@ -39,6 +39,59 @@ export type SimplifyResponse = {
 };
 
 export type SimplifyRunner = (job: PlainJob, signal: AbortSignal) => Promise<SimplifyResponse>;
+
+// ---------------------------------------------------------------- which replies are answers
+// The same rule as the chat mod's rows.js (isIntermediateAssistant, substantive): Plain mode folds
+// play-by-play into the turn's work group and rewrites only answers. Keep the two in step
+// (tests/host/plain.test.ts checks them against each other).
+
+/** Stop reasons that end the agent's turn: the message is its answer, whatever runs after it without a prompt. */
+const TURN_END = new Set(["stop", "error", "aborted", "length"]);
+/** Tools that ask the person something: the words just before one are addressed to them. */
+const ASKS = new Set(["AskUserQuestion", "ExitPlanMode"]);
+
+const agentTool = (it: Item | undefined): boolean => it?.kind === "tool" && !String(it.toolCallId ?? "").startsWith("you-");
+
+/** Words written for the person even mid-turn: a heading, a `! …` command, a picture, a list of three or more, or a long text. */
+export function substantive(text: string | undefined): boolean {
+  const s = String(text ?? "").trim();
+  if (s.length >= 600) return true;
+  if (/^ {0,3}#{1,6}\s+\S/m.test(s)) return true;
+  if (/^[ \t]*!\s*[^\s=!]/m.test(s)) return true;
+  if (/!\[[^\]]*\]\([^)\s]+\)/.test(s)) return true;
+  return (s.match(/^[ \t]*(?:[-*+]|\d+[.)])\s+\S/gm) ?? []).length >= 3;
+}
+
+/**
+ * True when a top-level assistant item is play-by-play before more tool calls in the same turn (rows.js has the
+ * reasons): never a message that ended its turn, one still writing with no tool after it, words for the person, or —
+ * once the run is over (`working` false) — the run's last words when no answer came after them.
+ */
+export function isIntermediateAssistant(items: readonly Item[], index: number, opts: { working?: boolean } = {}): boolean {
+  const it = items[index];
+  if (!it || it.kind !== "assistant" || it.parent) return false;
+  if (it.error || (it.stopReason && TURN_END.has(it.stopReason))) return false;
+  if (substantive(it.text)) return false;
+  let called = false;
+  let i = index + 1;
+  for (; i < items.length; i++) {
+    const next = items[i]!;
+    if (next.parent) continue;
+    if (next.kind === "user" || next.kind === "assistant" || next.kind === "thinking") break;
+    if (agentTool(next)) {
+      if (next.kind === "tool" && ASKS.has(next.name)) return false;
+      called = true;
+    }
+  }
+  if (!called && it.stopReason !== "toolUse") return false;
+  for (; i < items.length; i++) {
+    const next = items[i]!;
+    if (next.parent) continue;
+    if (next.kind === "user") break;
+    if (next.kind === "assistant" && next.text?.trim()) return true; // words after it: the answer (an error marker isn't)
+  }
+  return Boolean(opts.working);
+}
 
 /** Fast host-side gate matching packages/cli/src/plain.ts: short conversational replies skip spawning agentctl. */
 export function needsPlainRewrite(text: string): boolean {

@@ -20,8 +20,22 @@ export function normalizeReplyStyle(v) {
 
 const FENCE_OPEN_RE = /^([ \t]*)(`{3,}|~{3,})([^\n]*)$/;
 const HEADING_RE = /^ {0,3}(#{1,6})\s+(.*?)\s*$/;
-const FOLD_SECTION_RE = /^(?:verification|tests?|testing|test\s+results?|checks?(?:\s+run)?|files?\s+(?:changed|modified|touched|updated)|technical\s+details?|implementation(?:\s+details|\s+notes)?|commands?\s+run|changes?\s+by\s+file|diff|build\s+output)\b/i;
-const VERIF_SECTION_RE = /^(?:verification|tests?|testing|test\s+results?|checks?(?:\s+run)?)\b/i;
+// A technical section's heading: the whole title (a numbering, an emoji or a closing colon aside), so
+// "Testing the new flow yourself", "Check this before you merge" or "Implementation plan" stay. A bare
+// "Implementation" is often the answer itself (how something would be built), so it stays too.
+const FOLD_SECTION_RE = /^(?:verification|tests?|testing|tests?\s+run|test\s+results?|checks?(?:\s+run)?|files?\s+(?:changed|modified|touched|updated)|technical\s+details?|implementation\s+(?:details|notes)|commands?\s+run|changes?\s+by\s+file|diff|build\s+output)$/i;
+const VERIF_SECTION_RE = /^(?:verification|tests?|testing|tests?\s+run|test\s+results?|checks?(?:\s+run)?)$/i;
+// Words for the person that end a folded section even under it (a deeper heading or a bold line of its own).
+const FOR_YOU_RE = /^(?:next\s+steps?|what(?:'s|\s+is)?\s+(?:next|left)|what\s+you\s+(?:need\s+to\s+do|can\s+do|should\s+do)|to\s+do|action\s+(?:needed|required|items?)|try\s+it(?:\s+yourself|\s+out)?|how\s+to\s+(?:try|use|test)\s+it|before\s+you\s+\w+.*|summary|tl;?dr|heads\s+up|notes?(?:\s+for\s+you)?|caveats?|known\s+issues|open\s+questions?|questions?\s+for\s+you|follow[\s-]?ups?|remaining\s+work)$/i;
+const CODE_HIDDEN = "*(Code snippet hidden — click Show full to view)*";
+const BOLD_LINE_RE = /^[ \t]*(?:\*\*|__)(.+?)(?:\*\*|__)[ \t]*:?[ \t]*$/;
+const RULE_RE = /^ {0,3}(?:(?:-[ \t]*){3,}|(?:\*[ \t]*){3,}|(?:_[ \t]*){3,})$/;
+const LIST_ITEM_RE = /^[ \t]*(?:[-*+]|\d+[.)])\s+\S/;
+
+/** A heading's or bold line's title as FOLD_SECTION_RE / FOR_YOU_RE read it. */
+function sectionTitle(raw) {
+  return String(raw ?? "").replace(/[*_`]/g, "").replace(/^[^\p{L}]+/u, "").replace(/[\s:.]+$/, "").trim();
+}
 const FAILURE_SIGNAL_RE = /(?<!\b0\s)(?<!\bno\s)(?:\b[1-9]\d*\s+failed\b|\btests?\s+failed\b|\bbuild\s+failed\b|\btypecheck\s+failed\b|\bcheck(?:s)?\s+failed\b|\bexited\s+with\s+(?:code\s+)?[1-9]\d*\b|\bexit\s+(?:code\s+)?[1-9]\d*\b|\bcould\s+not\s+(?:run|verify|complete)\b|\bunable\s+to\s+(?:run|verify)\b|\bnot\s+verified\b|\bverification\s+failed\b|\bECONNREFUSED\b)/i;
 const IMAGE_MD_RE = /!\[([^\]]*)\]\(([^)\n]+)\)/g;
 const STANDALONE_IMAGE_RE = /^[ \t]*!\[([^\]]*)\]\(([^)\n]+)\)[ \t]*$/;
@@ -71,11 +85,16 @@ export function scrubInlineTech(line) {
  * - Collapses non-`!` / non-Mermaid fenced code blocks;
  * - Scrubs `file://` links and raw file paths from prose.
  *
+ * A reply whose words would all fold away (only technical sections) keeps them: it is pruned
+ * again folding only its checks, so a reply is never just "Show full".
+ *
  * @param {string} rawText
  * @param {Array<any> | null} [hostBlocks]
+ * @param {{ foldTechnical?: boolean }} [opts] false: fold only Verification/Tests/Checks sections
  * @returns {{ text: string, blocks: Array<any>, verified: string | null, hasIssues: boolean, changed: boolean }}
  */
-export function pruneMarkdown(rawText, hostBlocks = null) {
+export function pruneMarkdown(rawText, hostBlocks = null, opts = {}) {
+  const foldTechnical = opts?.foldTechnical !== false;
   const raw = String(rawText ?? "").replace(/\r\n?/g, "\n");
   if (!raw.trim()) return { text: "", blocks: [{ type: "markdown", text: "" }], verified: null, hasIssues: false, changed: false };
 
@@ -124,6 +143,8 @@ export function pruneMarkdown(rawText, hostBlocks = null) {
   let i = 0;
   let foldLevel = 0;
   let foldIsVerif = false;
+  /** Prose a technical (not checks) section folded away. */
+  let foldedProse = false;
   let foldLines = [];
 
   const finishFold = () => {
@@ -168,32 +189,61 @@ export function pruneMarkdown(rawText, hostBlocks = null) {
         continue;
       }
       for (const m of ln.matchAll(IMAGE_MD_RE)) pushImageOrMd(m[1], m[2], m[0]);
+      if (!foldIsVerif && /\p{L}{3}/u.test(ln)) foldedProse = true;
     }
     foldLevel = 0;
     foldIsVerif = false;
     foldLines = [];
   };
 
+  // Inside a folded section: its open fence (whose lines are code, not prose), and whether a list or
+  // code block has gone by (prose after it, for the person, ends the section: see foldEndsAt).
+  let foldFence = null;
+  let foldSawList = false;
+  /** Whether `line` (outside any fence) begins words for the person after the section's list or code. */
+  const foldEndsAt = (line, prevBlank) => {
+    if (RULE_RE.test(line)) return true;
+    const bold = BOLD_LINE_RE.exec(line);
+    if (bold) return FOR_YOU_RE.test(sectionTitle(bold[1]));
+    if (!foldSawList || !prevBlank || !line.trim()) return false;
+    if (/^[ \t]/.test(line) || LIST_ITEM_RE.test(line) || /^[|>]/.test(line.trim()) || line.includes("`")) return false;
+    return scrubInlineTech(line) === line && !/\bhttps?:\/\//.test(line);
+  };
+
   while (i < lines.length) {
     const line = lines[i];
 
     // Check heading boundary
-    const hm = HEADING_RE.exec(line);
+    const hm = foldFence ? null : HEADING_RE.exec(line);
     if (hm) {
       const level = hm[1].length;
-      const title = hm[2].replace(/[*_`]/g, "").trim();
-      if (foldLevel && level <= foldLevel) finishFold();
-      if (!foldLevel && FOLD_SECTION_RE.test(title)) {
+      const title = sectionTitle(hm[2]);
+      if (foldLevel && (level <= foldLevel || FOR_YOU_RE.test(title))) finishFold();
+      if (!foldLevel && FOLD_SECTION_RE.test(title) && (foldTechnical || VERIF_SECTION_RE.test(title))) {
         foldLevel = level;
         foldIsVerif = VERIF_SECTION_RE.test(title);
         foldLines = [];
+        foldFence = null;
+        foldSawList = false;
         changed = true;
         i++;
         continue;
       }
     }
 
+    if (foldLevel && !foldFence && foldEndsAt(line, i > 0 && !lines[i - 1].trim())) finishFold();
+
     if (foldLevel) {
+      const fo = FENCE_OPEN_RE.exec(line);
+      if (foldFence) {
+        const tr = line.trim();
+        if (tr.startsWith(foldFence.char.repeat(foldFence.len)) && !tr.slice(foldFence.len).replace(new RegExp(`^\\${foldFence.char}*`), "").trim()) foldFence = null;
+      } else if (fo) {
+        foldFence = { char: fo[2][0], len: fo[2].length };
+        foldSawList = true;
+      } else if (LIST_ITEM_RE.test(line)) {
+        foldSawList = true;
+      }
       foldLines.push(line);
       i++;
       continue;
@@ -228,7 +278,7 @@ export function pruneMarkdown(rawText, hostBlocks = null) {
       } else {
         changed = true;
         // Hide technical code snippets quietly (always available via Show full)
-        if (codeLines.length > 0) mdBuf.push("*(Code snippet hidden — click Show full to view)*");
+        if (codeLines.length > 0) mdBuf.push(CODE_HIDDEN);
       }
       continue;
     }
@@ -254,6 +304,10 @@ export function pruneMarkdown(rawText, hostBlocks = null) {
 
   finishFold();
   flushMd();
+
+  // Every word folded away with a technical section: keep them (paths and code still pruned).
+  const prose = blocks.some((b) => b.type === "markdown" && b.text.split(CODE_HIDDEN).join("").replace(/[^\p{L}\p{N}]/gu, "").length > 0);
+  if (!prose && foldedProse && foldTechnical) return pruneMarkdown(raw, hostBlocks, { foldTechnical: false });
 
   // Also check top-level failure signals if no explicit Verification section ran
   if (!verified && FAILURE_SIGNAL_RE.test(raw)) {
@@ -287,7 +341,8 @@ export function plainDisplayOf(it, opts = {}) {
   const rawText = String(it?.text ?? "");
   const rawBlocks = it?.blocks?.length ? it.blocks : [{ type: "markdown", text: rawText }];
 
-  if (!plainMode || showRaw) {
+  // Nothing written to prune (a picture only): shown as it is.
+  if (!plainMode || showRaw || !rawText.trim()) {
     return {
       mode: "full",
       blocks: rawBlocks,
@@ -296,7 +351,7 @@ export function plainDisplayOf(it, opts = {}) {
       verified: null,
       hasIssues: false,
       model: null,
-      canToggle: plainMode && showRaw,
+      canToggle: plainMode && showRaw && Boolean(rawText.trim()),
       keyPrefix: "",
     };
   }

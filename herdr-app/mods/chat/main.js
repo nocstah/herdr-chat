@@ -58,7 +58,7 @@ import { findMark, lineOf, planProgress, row, samePlan } from "./cards.js";
 import { fileLink, resolveFilePath } from "./paths.js";
 import { bangHash, bangKey, findAutoRan, oneLine as bangLine, runLink, tabScript } from "./bang.js";
 import { Find, searchLoaded } from "./find.js";
-import { buildRows, cardLive, defaultOpen, groupCards } from "./rows.js";
+import { buildRows, cardLive, defaultOpen, groupCards, plainProgress } from "./rows.js";
 import { space } from "./space.js";
 import { activityDrawer, backgroundStrip, emptyState, micButton, planStrip, plusButton, queueChips, queueLabels, underRow, widgetTray } from "./chrome.js";
 import { SwarmPanel, swarmDrawer, swarmModal, swarmStrip } from "./swarm.js";
@@ -3942,7 +3942,9 @@ export default class HerdrChat extends View {
     if (s.dialog) return { text: "Waiting for you", waiting: true, since: null };
     if (s.phase === "compacting") return { text: "Compacting…", since: null };
     if (s.phase !== "working") return null;
-    if (this.isPlainMode()) return { text: this.plainStep() ?? "Working", since: null };
+    // Plain mode: what the agent last said it was doing, else the kind of step at work, in plain words
+    // (the work group above it stays folded, so no raw command or path shows).
+    if (this.isPlainMode()) return { text: plainProgress(this.store.items) ?? this.plainStep() ?? "Working", since: null };
     const live = typeof s.activityText === "string" && s.activityText.trim() ? s.activityText.trim() : null;
     const items = this.store.items;
     for (let i = items.length - 1; i >= 0 && i >= items.length - 40; i--) {

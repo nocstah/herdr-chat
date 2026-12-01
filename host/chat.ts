@@ -33,7 +33,7 @@ import type {
 } from "./providers/types.ts";
 import { parseSwarmAction, writeSwarmGraphSvg } from "./providers/antigravity/swarm.ts";
 import { parseArtifactReviewRequest } from "./providers/antigravity/artifacts.ts";
-import { PlainSimplifier, type SimplifyRunner } from "./plain.ts";
+import { PlainSimplifier, isIntermediateAssistant, type SimplifyRunner } from "./plain.ts";
 import type { PlainSummary } from "./timeline.ts";
 
 export type { ModelInfo, Capabilities };
@@ -604,18 +604,19 @@ export class Chat {
     return undefined;
   }
 
-  /** True when an assistant item is intermediate play-by-play commentary before tool calls in the same turn. */
+  /** True when an assistant item is play-by-play before more tool calls in its turn (plain.ts; the mod's rows.js folds the same ones). */
   private isIntermediateAssistant(index: number): boolean {
-    const it = this.timeline.items[index];
-    if (!it || it.kind !== "assistant") return false;
-    if (it.stopReason === "toolUse") return true;
-    for (let i = index + 1; i < this.timeline.items.length; i++) {
-      const next = this.timeline.items[i]!;
-      if (next.parent) continue;
-      if (next.kind === "user") return false;
-      if (next.kind === "tool" && !String(next.toolCallId ?? "").startsWith("you-")) return true;
+    return isIntermediateAssistant(this.timeline.items, index, { working: this.state.phase === "working" || this.state.phase === "compacting" });
+  }
+
+  /** At a run's end: its last words, when no answer came after them (an interrupted run), are its answer now. */
+  private enqueueRunAnswer(): void {
+    for (let i = this.timeline.items.length - 1; i >= 0; i--) {
+      const it = this.timeline.items[i]!;
+      if (it.parent) continue;
+      if (it.kind === "user") return;
+      if (it.kind === "assistant" && !it.streaming && it.text.trim()) return this.enqueuePlainAt(i, false);
     }
-    return false;
   }
 
   private enqueuePlainAt(index: number, force = false): void {
@@ -1335,6 +1336,7 @@ export class Chat {
     } else if (this.state.activityText !== null || logChanged) {
       this.set({ activityText: null, ...(logChanged ? { activityLog: settledLog } : {}) });
     }
+    if (this.plainEnabled && wasRun) this.enqueueRunAnswer();
     this.clearCommandHint();
     this.refreshStats();
     this.git.refresh(); // a repo the run made, or a switch the watcher missed
