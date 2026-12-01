@@ -34,7 +34,7 @@ const asLines = (text) => (text ?? "").replace(/\n$/, "").split("\n").map((l) =>
 // Rows carry no vertical padding of their own: `r.gap` (space.js) is the
 // space above each one.
 export function row(r, c) {
-  return div().pt(r.gap ?? 0).child(rowBody(r, c));
+  return div().min_w(0).pt(r.gap ?? 0).child(rowBody(r, c));
 }
 
 function rowBody(r, c) {
@@ -243,28 +243,29 @@ function assistant(it, c, footer, slot) {
   const showSlot = (slot || (c.plainMode && display.canToggle)) && !it.streaming;
   const over = !showSlot && !it.streaming && c.hover === it.id;
   const statusPill = display.mode === "plain" && !it.streaming && (display.status === "pending" || display.verified)
-    ? h_flex().gap(6).items_center().flex_wrap()
+    ? h_flex().w_full().min_w(0).gap(6).items_center().flex_wrap()
       .when(Boolean(display.verified), (e) => {
         const col = display.hasIssues ? t.blocked : t.ansi2;
-        return e.child(h_flex().id(`plain-verif-${it.id}`).px(8).py(3).gap(6).items_center().rounded(7)
-          .bg(alpha(col, 0.11)).border_1().border_color(alpha(col, 0.28)).text_size(12).text_color(col)
-          .child(icon(display.hasIssues ? "alert" : "check", 12).text_color(col))
-          .child(div().min_w(0).child(display.verified)));
+        return e.child(h_flex().id(`plain-verif-${it.id}`).flex_none().max_w_full().min_w(0).overflow_hidden().px(8).py(3).gap(6).items_start().rounded(7)
+          .bg(alpha(col, 0.11)).border_1().border_color(alpha(col, 0.28)).text_size(12).line_height("18px").text_color(col)
+          .child(div().flex_none().pt(3).child(icon(display.hasIssues ? "alert" : "check", 12).text_color(col)))
+          .child(div().flex_shrink_1().min_w(0).whitespace_normal().child(display.verified)));
       })
-      .when(display.status === "pending", (e) => e.child(h_flex().id(`plain-pending-${it.id}`).px(7).py(2).gap(5).items_center().rounded(6)
+      .when(display.status === "pending", (e) => e.child(h_flex().id(`plain-pending-${it.id}`).flex_none().max_w_full().min_w(0).px(7).py(2).gap(5).items_center().rounded(6)
         .bg(alpha(t.accent, 0.1)).text_size(11.5).text_color(t.muted)
         .child(spinner(10, t.accent))
-        .child(div().child("Simplifying…").loop("opacity", { from: 0.55, to: 1, period: 1400 }))))
+        .child(div().flex_shrink_1().min_w(0).whitespace_normal().child("Simplifying…").loop("opacity", { from: 0.55, to: 1, period: 1400 }))))
     : null;
   const original = display.mode === "plain" && display.text !== (it.text ?? "") ? it.text : null;
-  return hoverable(v_flex().relative().gap(SPACE.slotGap), it, c, display.text, original)
+  return hoverable(v_flex().relative().w_full().min_w(0).gap(SPACE.slotGap), it, c, display.text, original)
     .when(Boolean(it.autonomous), (e) => e.child(h_flex().gap(5).items_center().text_size(11).text_color(t.dim).child(icon("rotate", 11)).child("on its own")))
-    .when(Boolean(it.text), (e) => e.child(div().text_size(14).line_height(`${SPACE.lineH}px`).child(blocks(it, c, { list: display.blocks, keyPrefix: display.keyPrefix }))))
+    .when(Boolean(it.text), (e) => e.child(div().w_full().min_w(0).text_size(14).line_height(`${SPACE.lineH}px`).child(blocks(it, c, { list: display.blocks, keyPrefix: display.keyPrefix }))))
     .when(Boolean(statusPill), (e) => e.child(statusPill))
     .when(it.stopReason === "aborted", (e) => e.child(div().text_size(11.5).text_color(t.dim).child("Stopped")))
     .when(it.stopReason === "length", (e) => e.child(div().text_size(11.5).text_color(t.blocked).child("Stopped at the length limit")))
-    .when(it.stopReason !== "aborted" && (Boolean(it.error) || it.stopReason === "error"), (e) => e.child(h_flex().gap(6).items_center().text_size(12).text_color(t.ansi1)
-      .child(icon("alert", 12)).child(it.error ?? "The model returned an error")))
+    .when(it.stopReason !== "aborted" && (Boolean(it.error) || it.stopReason === "error"), (e) => e.child(h_flex().w_full().min_w(0).gap(6).items_start().text_size(12).line_height("18px").text_color(t.ansi1)
+      .child(div().flex_none().pt(3).child(icon("alert", 12)))
+      .child(div().flex_1().min_w(0).whitespace_normal().child(it.error ?? "The model returned an error"))))
     .when(showSlot, (e) => e.child(actions(it, footer, c, { text: display.text, display })))
     .when(over, (e) => e.child(h_flex().absolute().right(0).bottom(0).pl(4).rounded(8).bg(t.background).child(actions(it, null, c, { text: display.text, display }))));
 }

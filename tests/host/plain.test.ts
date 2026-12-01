@@ -3,6 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PlainSimplifier, needsPlainRewrite, resolveAgentctl } from "../../host/plain.ts";
@@ -287,4 +288,155 @@ test("Renderer prepares item.plain.blocks alongside item.blocks and /plain /full
   assert.ok(names.includes("full"));
   assert.equal(parseBuiltin("/plain", list)?.name, "plain");
   assert.equal(parseBuiltin("/full", list)?.name, "full");
+});
+
+test("Plain view colored verification boxes, pending pill, and error rows constrain width and wrap text", async () => {
+  const gpuiKitSrc = `
+    function node(kind) {
+      const n = { kind, calls: [], kids: [] };
+      const p = new Proxy(n, {
+        get(t, prop) {
+          if (prop in t) return t[prop];
+          if (prop === "child") return (c) => { if (c != null) t.kids.push(c); return p; };
+          if (prop === "children") return (cs) => { for (const c of cs ?? []) if (c != null) t.kids.push(c); return p; };
+          if (prop === "when") return (on, fn) => (on ? fn(p) : p);
+          return (...a) => { t.calls.push([prop, a]); return p; };
+        },
+      });
+      return p;
+    }
+    export const div = () => node("div");
+    export const image = () => node("image");
+    export const svg = () => node("svg");
+  `;
+  const gpuiBaseSrc = `
+    import { div } from "gpui-kit";
+    export const v_flex = () => div();
+    export const h_flex = () => div();
+    export const TextView = new Proxy({}, { get: () => () => div() });
+  `;
+  const herdrSrc = `
+    export const appHome = () => "/tmp/herdr-test-home";
+    export const settings = () => ({});
+  `;
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "gpui-kit" || specifier === "gpui-base" || specifier === "herdr") {
+        return { url: "plain-cards-mock:" + specifier, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url === "plain-cards-mock:gpui-kit") return { format: "module", source: gpuiKitSrc, shortCircuit: true };
+      if (url === "plain-cards-mock:gpui-base") return { format: "module", source: gpuiBaseSrc, shortCircuit: true };
+      if (url === "plain-cards-mock:herdr") return { format: "module", source: herdrSrc, shortCircuit: true };
+      return nextLoad(url, context);
+    },
+  });
+  try {
+    const cardsUrl = new URL("../../herdr-app/mods/chat/cards.js", import.meta.url).href + "?t=" + Date.now();
+    const { row } = await import(cardsUrl);
+    const hasCall = (n: any, name: string, ...args: unknown[]) =>
+      n?.calls?.some(([k, a]: [string, unknown[]]) => k === name && (args.length === 0 || JSON.stringify(a) === JSON.stringify(args)));
+    const findNode = (n: any, pred: (x: any) => boolean): any => {
+      if (!n || typeof n !== "object") return null;
+      if (pred(n)) return n;
+      for (const k of n.kids ?? []) {
+        const hit = findNode(k, pred);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const findParent = (n: any, target: any): any => {
+      if (!n || typeof n !== "object") return null;
+      if ((n.kids ?? []).includes(target)) return n;
+      for (const k of n.kids ?? []) {
+        const hit = findParent(k, target);
+        if (hit) return hit;
+      }
+      return null;
+    };
+
+    const t = {
+      background: "#1e1222", foreground: "#eeeeef", muted: "#9c96a0", dim: "#6c6472",
+      border: "#ffffff18", accent: "#f1a3f0", hover: "#ffffff10", surface: "#241828",
+      ansi1: "#f69088", ansi2: "#69be7d", ansi3: "#cea655", ansi4: "#7faeed", ansi5: "#e191d1", ansi6: "#4cbbbe",
+      blocked: "#f0a050", working: "#7faeed",
+    };
+    const ctx: any = {
+      t, mono: "JetBrains Mono", expanded: new Set(), full: new Map(), cwd: "/tmp", colW: 420, now: 1_700_000_000_000,
+      line: "#ffffff12", codeBg: "#241828", plainMode: true, plainStep: null, children: new Map(), hover: null,
+      toggle: () => {}, copy: () => {}, copied: () => false, modelName: (m: string) => m, setHover: () => {},
+    };
+
+    const longVerif = "Unit checks passed, but the browser integration test could not run because the local preview server was stopped — click Show full for details.";
+    const readyTree = row({
+      id: "a-verif",
+      kind: "item",
+      gap: 0,
+      slot: true,
+      item: {
+        id: "a-verif",
+        kind: "assistant",
+        ts: 1_700_000_000_000,
+        text: "Fixed the crash in src/app.ts.\n\n## Verification\n- 1 failed",
+        streaming: false,
+        plain: {
+          state: "ready",
+          text: "Fixed the crash when exporting an empty table.",
+          blocks: [{ type: "markdown", text: "Fixed the crash when exporting an empty table." }],
+          verified: longVerif,
+          hasIssues: true,
+        },
+      },
+    }, ctx);
+
+    const verifBox = findNode(readyTree, (n) => hasCall(n, "id", "plain-verif-a-verif"));
+    assert.ok(verifBox, "renders plain-verif colored box");
+    assert.ok(hasCall(verifBox, "max_w_full"), "plain-verif constrains width to container");
+    assert.ok(hasCall(verifBox, "min_w", 0), "plain-verif allows shrinking to 0");
+    assert.ok(hasCall(verifBox, "overflow_hidden"), "plain-verif clips any unbreakable token");
+    assert.ok(hasCall(verifBox, "items_start"), "plain-verif aligns icon to first wrapped line");
+
+    const verifText = findNode(verifBox, (n) => (n.kids ?? []).includes(longVerif));
+    assert.ok(verifText, "contains verification text node");
+    assert.ok(hasCall(verifText, "whitespace_normal"), "verification text wraps across lines");
+    assert.ok(hasCall(verifText, "min_w", 0), "verification text can shrink below intrinsic width");
+    assert.ok(hasCall(verifText, "flex_shrink_1"), "verification text shrinks inside flex row");
+
+    const statusRow = findParent(readyTree, verifBox);
+    assert.ok(statusRow, "finds status row around plain-verif");
+    assert.ok(hasCall(statusRow, "w_full"), "status row spans column width");
+    assert.ok(hasCall(statusRow, "min_w", 0), "status row has min_w(0)");
+    assert.ok(hasCall(statusRow, "flex_wrap"), "status row wraps pills cleanly");
+
+    const pendingTree = row({
+      id: "a-pend",
+      kind: "item",
+      gap: 0,
+      slot: true,
+      item: {
+        id: "a-pend",
+        kind: "assistant",
+        ts: 1_700_000_000_000,
+        text: "Updated src/app.ts.\n\n## Verification\n- 10 passed",
+        streaming: false,
+        stopReason: "error",
+        error: "A very long error message returned by the upstream provider that must wrap cleanly inside the view area.",
+        plain: { state: "pending" },
+      },
+    }, ctx);
+
+    const pendingPill = findNode(pendingTree, (n) => hasCall(n, "id", "plain-pending-a-pend"));
+    assert.ok(pendingPill, "renders plain-pending pill");
+    assert.ok(hasCall(pendingPill, "max_w_full"), "plain-pending constrains width");
+    assert.ok(hasCall(pendingPill, "min_w", 0), "plain-pending has min_w(0)");
+
+    const errText = findNode(pendingTree, (n) => (n.kids ?? []).some((k: unknown) => typeof k === "string" && k.includes("upstream provider")));
+    assert.ok(errText, "renders assistant error text");
+    assert.ok(hasCall(errText, "whitespace_normal"), "error text wraps");
+    assert.ok(hasCall(errText, "flex_1") && hasCall(errText, "min_w", 0), "error text shrinks inside flex row");
+  } finally {
+    hooks.deregister();
+  }
 });

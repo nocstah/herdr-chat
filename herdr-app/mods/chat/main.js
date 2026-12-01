@@ -3101,7 +3101,7 @@ export default class HerdrChat extends View {
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => this.control("quota:dismiss", cx))
           .child(icon("x", 12.5))))
-      .child(div().text_size(12.5).line_height("19px").text_color(t.foreground).child(w.message))
+      .child(div().min_w(0).whitespace_normal().text_size(12.5).line_height("19px").text_color(t.foreground).child(w.message))
       .when(Boolean(w.errorId), (e) => e.child(h_flex().gap(6).items_center().text_size(11.5).text_color(t.muted)
         .child("Error ID:")
         .child(div().font_family(monoFont()).child(w.errorId))))
@@ -3133,7 +3133,7 @@ export default class HerdrChat extends View {
       const retrying = this.retryingSendId === item.id;
       return v_flex().id(`unsent-item-${idx}`).gap(6)
         .when(idx > 0, (e) => e.pt(8).border_t_1().border_color(alpha(tone, 0.22)))
-        .child(div().text_size(12).line_height("17px").text_color(t.muted).child(item.reason))
+        .child(div().min_w(0).whitespace_normal().text_size(12).line_height("17px").text_color(t.muted).child(item.reason))
         .when(Boolean(sum.preview || sum.attachments.length), (e) => e.child(
           v_flex().px(10).py(7).gap(5).rounded(7).bg(t.background).border_1().border_color(alpha(t.border, 0.9))
             .when(Boolean(sum.preview), (b) => b.child(div().text_size(12.5).line_height("18px").text_color(t.foreground).whitespace_normal().child(sum.preview)))
@@ -3893,9 +3893,9 @@ export default class HerdrChat extends View {
     const c = this.conn;
     const s = this.store.state;
     // buttons: [[id, label, control]] (the first is the main one)
-    const row = (color, iconEl, text, buttons = []) => h_flex().w_full().px(12).py(8).gap(10).items_center().rounded(10).border_1()
+    const row = (color, iconEl, text, buttons = []) => h_flex().w_full().min_w(0).px(12).py(8).gap(10).items_center().rounded(10).border_1()
       .border_color(alpha(color, 0.35)).bg(alpha(color, 0.08)).text_size(12.5).text_color(t.foreground)
-      .child(iconEl.text_color(color)).child(div().flex_1().min_w(0).child(text))
+      .child(iconEl.text_color(color)).child(div().flex_1().min_w(0).whitespace_normal().child(text))
       .children(buttons.map(([id, label, what], i) => h_flex().id(id).flex_none().h(26).px(10).items_center().rounded(6).cursor_pointer()
         .bg(i === 0 ? t.solid : t.raised).text_color(i === 0 ? t.solid_foreground : t.foreground)
         .border_1().border_color(i === 0 ? t.solid : t.input).text_size(12).hover((x) => x.opacity(0.85))
@@ -3964,7 +3964,7 @@ export default class HerdrChat extends View {
 
   // The one column everything shares: ≤ 800 px, centered, 24 px padding (12 below 600 px).
   column(el) {
-    return div().w_full().flex().justify_center().child(el.w_full().max_w(COL_MAX).px(this.pad()));
+    return div().w_full().flex().justify_center().child(el.w_full().min_w(0).max_w(COL_MAX).px(this.pad()));
   }
 
   // The widths the chat was laid out at, newest last (the E2E counts a split's reflows).

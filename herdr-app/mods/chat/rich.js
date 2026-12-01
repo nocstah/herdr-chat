@@ -116,7 +116,7 @@ function styledInline(id, text, color, onLink, t, f, { size = 14, lh = "20px", a
       .when(Boolean(r.italic), (e) => e.italic())
       .when(Boolean(r.strike), (e) => e.line_through());
     if (r.code) {
-      const pill = styleEl(div().flex_none().font_family(mono).text_size(codeSize).px(4).rounded(4).bg(f.codeBg)
+      const pill = styleEl(div().flex_none().max_w_full().min_w(0).whitespace_normal().font_family(mono).text_size(codeSize).px(4).rounded(4).bg(f.codeBg)
         .text_color(r.url ? t.accent ?? color : color))
         .child(r.text);
       if (r.url) {
@@ -185,7 +185,7 @@ function renderChunk(id, p, onLink, t, f, opts) {
         .border_l_2().border_color(ca.color).bg(ca.bg)
         .child(h_flex().gap(6).items_center().text_size(12.5).font_semibold().text_color(ca.color)
           .child(icon(ca.icon, 13).text_color(ca.color)).child(ca.label))
-        .child(div().min_w(0).child(markdown(`${id}-b`, p.body, onLink, t, opts)));
+        .child(div().w_full().min_w(0).child(markdown(`${id}-b`, p.body, onLink, t, opts)));
     }
     case "blockquote":
       return div().w_full().min_w(0).pl(12).pr(10).py(6).rounded_r(8)
