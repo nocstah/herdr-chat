@@ -37,8 +37,10 @@ if (cmd === "events") {
 }
 `;
 
-const A = "019a0000-0000-7000-8000-0000000000a1";
-const B = "019a0000-0000-7000-8000-0000000000b2";
+// Made on the day the rig files them under (2026-11-21, as UUIDv7 says it): bind.ts findRollout looks a thread up by
+// its id's day, then the last week, so an id from another day stops being found a week after this file was written.
+const A = "01a1fd8c-6900-7000-8000-0000000000a1";
+const B = "01a1fd8c-6900-7000-8000-0000000000b2";
 
 function rig(o: { sent?: boolean } = {}) {
   const d = mkdtempSync(join(tmpdir(), "herdr-chat-cv-"));
