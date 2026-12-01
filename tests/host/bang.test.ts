@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 // @ts-expect-error a plain JS module of the mod's
-import { RUN_MARK, bangHash, bangKey, bangOf, findAutoRan, oneLine, runHref, runLink, runsInCode, tabScript } from "../../herdr-app/mods/chat/bang.js";
+import { RUN_MARK, bangHash, bangKey, bangOf, findAutoRan, oneLine, runHref, runLink, runMarkKey, runsInCode, tabScript } from "../../herdr-app/mods/chat/bang.js";
 // @ts-expect-error a plain JS module of the mod's
 import { linkPaths } from "../../herdr-app/mods/chat/paths.js";
 import { TranscriptFollower } from "../../host/providers/claude/follow.ts";
@@ -12,7 +12,7 @@ import { historyOf } from "../../host/providers/claude/history.ts";
 import { bashOf, promptText } from "../../host/providers/claude/sessions.ts";
 import { Timeline } from "../../host/timeline.ts";
 import { CLAUDE_TOOLS } from "../../host/providers/claude/tools.ts";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -85,6 +85,38 @@ esac
   }
 });
 
+const hasScript = process.platform === "linux" && spawnSync("script", ["--version"], { encoding: "utf8" }).status === 0;
+
+test("a run tab drops keys typed while its commands run: only an Enter pressed once it shows its status closes it", { skip: !hasScript && "needs util-linux script for a terminal" }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "herdr-chat-bang-typeahead-"));
+  try {
+    const log = join(dir, "hc.log");
+    writeFileSync(log, "");
+    writeFileSync(join(dir, "hc"), `#!/bin/sh
+echo "$1" >> ${JSON.stringify(log)}
+[ "$1" = get ] && printf '{"argv":["bash","-c","%s"]}\\n' "$FAKE_ARGV"
+exit 0
+`, { mode: 0o755 });
+    writeFileSync(join(dir, "run.sh"), tabScript(["sleep 0.6", "echo ran"]).replace("sleep 2", ":"));
+    const noHc = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("HC_")));
+    const env = { ...noHc, PATH: `${dir}:${process.env.PATH ?? "/usr/bin:/bin"}`, HC_TERMINAL_ID: "t99", FAKE_ARGV: RUN_MARK };
+    // script(1) gives the tab's bash a terminal, as Herdr's tab does; what is written to it is typed there.
+    const child = spawn("script", ["-qfec", `bash ${join(dir, "run.sh")}`, "/dev/null"], { env, stdio: ["pipe", "ignore", "ignore"] });
+    const exited = new Promise<number | null>((done) => child.on("exit", done));
+    const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+    child.stdin.write("stray words\r");
+    await wait(1600);
+    assert.equal(readFileSync(log, "utf8"), "", "typed before the status shows: the tab stays");
+    child.stdin.write("\r");
+    const code = await Promise.race([exited, wait(5000).then(() => "timeout")]);
+    if (code === "timeout") child.kill("SIGKILL");
+    assert.notEqual(code, "timeout");
+    assert.deepEqual(readFileSync(log, "utf8").trim().split("\n"), ["get", "keep", "kill"]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Claude Code's records for a `!` run in its TUI (bash mode).
 const FILE = "/tmp/bang-test/-tmp-demo/5e1f0c2a-0000-4000-8000-000000000002.jsonl";
 function session() {
@@ -148,6 +180,21 @@ test("images the terminal view sent as @ mentions show as the message's images, 
   } finally {
     rmSync(d, { recursive: true, force: true });
   }
+});
+
+test("a run bar keeps its own mark: the same command asked again in a later message shows unrun until run there", () => {
+  const omac = ["cd ~/code/app && sh ./install.sh --app"];
+  const first = runMarkKey(omac, "a46:1:0");
+  assert.match(first, /^b-[0-9a-f]{8}$/);
+  assert.ok(!first.includes("install"));
+  assert.equal(runMarkKey([" cd ~/code/app  &&  sh ./install.sh --app "], "a46:1:0"), first, "spacing doesn't matter");
+  assert.notEqual(runMarkKey(omac, "a5n:1:0"), first, "a later message's bar for the same command");
+  assert.notEqual(runMarkKey(omac, "a5n:3:0"), runMarkKey(omac, "a5n:1:0"), "another bar of the same message");
+  // Item ids restart with the host: a bar that gets an old id back, for another command, isn't marked by the old run.
+  assert.notEqual(runMarkKey(["git pull --ff-only"], "a46:1:0"), first);
+  // An inline `! command` link (no bar) is marked by its commands, as before.
+  assert.equal(runMarkKey(omac), bangHash(bangKey(omac)));
+  assert.notEqual(runMarkKey(omac, "a46:1:0"), runMarkKey(omac));
 });
 
 test("bangHash and findAutoRan track executed `!` commands without storing raw command text", () => {

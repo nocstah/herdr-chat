@@ -304,7 +304,7 @@ function runBar(key, run, named, c, messageId) {
         : working
           ? `Queue !${cmdHint} in ${here}: runs automatically after this turn finishes`
           : `Types !${cmdHint} into ${here}: it runs there, and ${here} sees what it prints`,
-      (_e, cx) => c.runBang.run(run, "agent", cx, { queue: working, barKey: key }),
+      (e, cx) => c.runBang.run(run, "agent", cx, { queue: working, barKey: key, clicks: e?.click_count ?? null }),
       { done: ranHere, queued: queuedHere },
     )))
     // a new tab opens at once, so it never waits for the turn: only the run in the agent queues
@@ -315,7 +315,7 @@ function runBar(key, run, named, c, messageId) {
       ranTab
         ? "Executed in a new tab · Click to run again"
         : "In a terminal of its own, in this space: for a command that asks something",
-      (_e, cx) => c.runBang.run(run, "tab", cx, { queue: false, barKey: key }),
+      (e, cx) => c.runBang.run(run, "tab", cx, { queue: false, barKey: key, clicks: e?.click_count ?? null }),
       { done: ranTab, queued: queuedTab },
     ))
     .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).when(named, (e) => e.font_family(c.mono))

@@ -69,7 +69,9 @@ export const RUN_MARK = "# herdr-chat: a command an agent asked for";
 
 /**
  * The script a new tab runs (bash -c): RUN_MARK, then each command shown and run,
- * stopping at the first that fails; then its exit status, open until Enter.
+ * stopping at the first that fails; then its exit status, open until Enter. Keys typed
+ * before that (the tab opens focused, so typing meant for elsewhere lands here) are
+ * dropped, so only an Enter pressed once it shows the status closes it.
  * Enter closes the tab: Herdr wraps tab.new programs in an interactive shell that
  * stays open after the command exits (and herdr-core may have `keep` on), so the
  * script disables `keep` and kills its own terminal once `hc get` confirms RUN_MARK
@@ -79,6 +81,7 @@ export const RUN_MARK = "# herdr-chat: a command an agent asked for";
 export function tabScript(commands) {
   const end = `set +eu 2>/dev/null || true
 printf '\\n[exit %s] Enter closes this tab.' "$status"
+if [ -t 0 ]; then while read -r -t 0.2 _; do :; done; fi 2>/dev/null
 read -r _ || true
 __hc_t=\${HC_TERMINAL_ID-}
 if [ -n "$__hc_t" ]; then
@@ -126,6 +129,18 @@ export function bangHash(text) {
     h = Math.imul(h, 0x01000193) >>> 0;
   }
   return `b-${h.toString(16).padStart(8, "0")}`;
+}
+
+/**
+ * The hash a run's mark is kept under: a run bar's own (its message's block and run, with its commands, since item
+ * ids restart with the host and the key alone could later name another message's bar), else the commands' (an
+ * inline `! command` link). A bar never takes another bar's mark: a command asked for again shows unrun until run
+ * from there (or the agent's own records show it ran after that message: findAutoRan).
+ * @param {string | string[]} commands @param {string | null} [barKey]
+ */
+export function runMarkKey(commands, barKey = null) {
+  const cmds = bangKey(commands);
+  return bangHash(barKey ? `k:${barKey}\n${cmds}` : cmds);
 }
 
 /**

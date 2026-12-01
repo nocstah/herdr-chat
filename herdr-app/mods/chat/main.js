@@ -56,7 +56,7 @@ import { Store } from "./store.js";
 import { Timeline } from "./timeline.js";
 import { findMark, lineOf, planProgress, row, samePlan } from "./cards.js";
 import { fileLink, resolveFilePath } from "./paths.js";
-import { bangHash, bangKey, findAutoRan, oneLine as bangLine, runLink, tabScript } from "./bang.js";
+import { findAutoRan, oneLine as bangLine, runLink, runMarkKey, tabScript } from "./bang.js";
 import { Find, searchLoaded } from "./find.js";
 import { buildRows, cardLive, defaultOpen, groupCards, plainProgress } from "./rows.js";
 import { space } from "./space.js";
@@ -2916,7 +2916,7 @@ export default class HerdrChat extends View {
       working: this.isWorking(),
       stateOf: (/** @type {string[]} */ cmds, /** @type {string | null} */ barKey, /** @type {string | null} */ messageId) =>
         this.bangState(cmds, barKey, messageId),
-      run: (/** @type {string[]} */ cmds, /** @type {string} */ where, /** @type {any} */ cx, /** @type {{ queue?: boolean, barKey?: string } | undefined} */ opts) =>
+      run: (/** @type {string[]} */ cmds, /** @type {string} */ where, /** @type {any} */ cx, /** @type {{ queue?: boolean, barKey?: string, clicks?: number | null } | undefined} */ opts) =>
         this.runBang(cmds, where, cx, opts),
     };
   }
@@ -2936,17 +2936,13 @@ export default class HerdrChat extends View {
     return k;
   }
 
-  /** Records a `!` command run (hashes only; never stores raw command text in localStorage). */
+  /** Records a `!` command run under its bar's mark, or an inline link's (runMarkKey: hashes only, never command text). */
   markBangRan(commands, where, { barKey = null, queued = false } = {}) {
     const k = this.ensurePersistedRanBangs();
-    const hash = bangHash(bangKey(commands));
-    const barHash = barKey ? bangHash(`k:${barKey}`) : null;
-    const entry = { where, queued: Boolean(queued) };
-    this.ranBangs.set(hash, entry);
-    if (barHash) this.ranBangs.set(barHash, entry);
+    const hash = runMarkKey(commands, barKey);
+    this.ranBangs.set(hash, { where, queued: Boolean(queued) });
     if (!queued) {
       this.persistedRanBangs[hash] = where;
-      if (barHash) this.persistedRanBangs[barHash] = where;
       writeRanBangs(k, this.persistedRanBangs);
     }
   }
@@ -2954,9 +2950,8 @@ export default class HerdrChat extends View {
   /** Execution state for a `!` command bar or inline link: `{ ran, queued?, where }` or null. */
   bangState(commands, barKey = null, messageId = null) {
     this.ensurePersistedRanBangs();
-    const hash = bangHash(bangKey(commands));
-    const barHash = barKey ? bangHash(`k:${barKey}`) : null;
-    const mem = (barHash && this.ranBangs.get(barHash)) || this.ranBangs.get(hash) || null;
+    const hash = runMarkKey(commands, barKey);
+    const mem = this.ranBangs.get(hash) ?? null;
     if (mem && !mem.queued) return { ran: true, where: mem.where };
     const auto = findAutoRan(this.store.state.items, messageId, commands);
     if (auto) {
@@ -2965,7 +2960,7 @@ export default class HerdrChat extends View {
       }
       return auto;
     }
-    const saved = (barHash && this.persistedRanBangs[barHash]) || this.persistedRanBangs[hash] || null;
+    const saved = this.persistedRanBangs[hash] ?? null;
     if (saved) return { ran: true, where: saved };
     if (mem?.queued) return { ran: false, queued: true, where: mem.where };
     return null;
@@ -2992,8 +2987,10 @@ export default class HerdrChat extends View {
 
   // Runs `commands` (one run: in order, stopping at the first that fails) in the agent or a new tab,
   // queueing into the follow-up lane while the agent is working (unless `opts.queue === false` for a tab).
-  /** @param {string[]} commands @param {string} where "agent" | "tab" @param {any} cx @param {{ queue?: boolean | null, barKey?: string }} [opts] */
+  /** @param {string[]} commands @param {string} where "agent" | "tab" @param {any} cx @param {{ queue?: boolean | null, barKey?: string, clicks?: number | null }} [opts] */
   runBang(commands, where, cx, opts = {}) {
+    // Which button ran it, and how (the click count GPUI gave; keyboard activation counts as a click): never the command.
+    this.log(`run ${where}: ${opts.barKey ? `bar ${opts.barKey}` : "the run card"}${opts.clicks != null ? ` (clicks ${opts.clicks})` : ""}`);
     this.runAsk = null;
     const name = this.providerName();
     const working = this.isWorking();
