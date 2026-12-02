@@ -33,6 +33,7 @@ import { RetainedViews } from "./retained.js";
 import { agents, appHome, closeOverlay, focused, hc, home, layout, nextCommand, notify, openOverlay, panes, props, run, settings, setShared, shared, spaces, terminals, theme, updates, window as appWindow } from "herdr";
 import { faceOf, facesOf, flip, sharedFace } from "./faces.js";
 import { activityMenuItems, formatActivityLog, messageMenuItems, selectionForQuote, updateSelection, visibleActivityEntries } from "./selcopy.js";
+import { groupVerificationBlocks, verificationOpen } from "./verification.js";
 import { MessageMenu } from "./msgmenu.js";
 import { HOVER_CLAIM_MS, isKeysBusy, mayClaim, typedChar } from "./claim.js";
 
@@ -1029,11 +1030,25 @@ export default class HerdrChat extends View {
       const display = plainDisplayOf(it, { plainMode, showRaw: this.expanded.has(`raw:${it.id}`) });
       const list = display.blocks;
       if (!list?.length) continue;
-      const last = list.length - 1;
-      list.forEach((b, k) => {
+      const entries = groupVerificationBlocks(list);
+      const findQuery = this.find?.query?.trim() || "";
+      /** @type {Array<{ block: any, keySuffix: string }>} */
+      const visible = [];
+      for (const entry of entries) {
+        if (entry.kind === "verification") {
+          const toggleKey = `verif:${display.keyPrefix}${it.id}:${entry.index}`;
+          if (verificationOpen(entry, this.expanded, toggleKey, findQuery)) {
+            visible.push(...entry.blocks);
+          }
+        } else {
+          visible.push(entry);
+        }
+      }
+      const last = visible.length - 1;
+      visible.forEach(({ block: b, keySuffix }, k) => {
         // Markdown: once the stream moved past it. Code: once its fence closed.
         if (b.type === "markdown" ? it.streaming && k === last : b.type !== "code" || b.open) return;
-        const key = `${display.keyPrefix}${it.id}:${k}`;
+        const key = `${display.keyPrefix}${it.id}:${keySuffix}`;
         seen.add(key);
         this.setCodeProps(key, b, cx, it.id);
       });

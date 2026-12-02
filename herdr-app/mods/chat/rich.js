@@ -12,6 +12,7 @@ import { SPACE } from "./space.js";
 import { linkPaths } from "./paths.js";
 import { oneLine, runsInCode } from "./bang.js";
 import { decorateInlineCode, findMatchRanges, flavorPalette, inlineCodeRanges, mdChunks, parseInlineSpans, picturesAsLinks, stripHeading } from "./flavor.js";
+import { groupVerificationBlocks, verificationOpen } from "./verification.js";
 
 export { mdChunks };
 
@@ -222,40 +223,85 @@ function edges(b) {
   return { first: HEADING.test(lines[0] ?? ""), last: HEADING.test(lines[lines.length - 1] ?? "") };
 }
 
+function renderOneBlock(b, key, prefix, it, c, gap) {
+  // A finished block's retained view (main.js, retained.js) goes into the element it would be in; one that
+  // was released comes back null, and the block draws inline as a streaming one does.
+  const mounted = (wrap) => c.mountView?.(key, (view) => div().pt(gap).child(wrap(view))) ?? null;
+  let el;
+  if (b.type === "code") {
+    // Its `!` commands (bang.js): a bar under it for each run.
+    const runs = c.runBang && !b.open ? runsInCode(b.code ?? "") : [];
+    const withRuns = (x) => (runs.length ? v_flex().min_w(0).gap(6).child(x).children(runs.map((r, j) => runBar(`${key}:${j}`, r, runs.length > 1, c, it.id))) : x);
+    const live = !b.open && mounted(withRuns);
+    if (live) return live;
+    el = withRuns(codeCard(key, b.lang, b.code ?? "", b.lines, b.open, c));
+  }
+  else if (b.type === "mermaid") el = mermaid(key, b, c);
+  else if (b.type === "image") el = picture(key, b, c);
+  else {
+    const live = mounted((view) => view);
+    if (live) return live;
+    el = markdown(`md-${key.replace(/[^a-z0-9_-]/gi, "-")}`, b.text, c.onLink, c.t, {
+      onSelect: c.onSelect ? (vid, sel, src, cx) => c.onSelect(vid, sel, { itemId: it.id, source: src }, cx) : null,
+      findQuery: c.findQuery ?? null,
+      findColor: c.findColor ?? null,
+    });
+  }
+  return div().pt(gap).child(el);
+}
+
+// Collapsible Verification section (`### Verification`, `## Tests`, etc.): starts collapsed behind a
+// clickable arrow when checks pass, and auto-expands when any check failed, errored, was skipped, or couldn't run.
+function verificationSection(entry, prefix, it, c, gap) {
+  const t = c.t;
+  const toggleKey = `verif:${prefix}${it.id}:${entry.index}`;
+  const open = verificationOpen(entry, c.expanded, toggleKey, c.findQuery);
+  const meta = entry.hasIssues ? "Check issues" : entry.itemCount > 0 ? plural(entry.itemCount, "check") : null;
+  const head = h_flex()
+    .id(`verif-${toggleKey.replace(/[^a-z0-9_-]/gi, "-")}`)
+    .h(26)
+    .px(6)
+    .gap(6)
+    .items_center()
+    .rounded(6)
+    .cursor_pointer()
+    .hover((s) => s.bg(t.hover))
+    .on_click((_e, cx) => c.toggle(toggleKey, cx))
+    .child(icon(open ? "chevron-down" : "chevron-right", 12).text_color(entry.hasIssues ? t.blocked : t.dim))
+    .child(icon(entry.hasIssues ? "alert" : "check", 12).text_color(entry.hasIssues ? t.blocked : t.ansi2))
+    .child(div().text_size(13).font_medium().text_color(entry.hasIssues ? t.blocked : t.muted).child(entry.title))
+    .when(Boolean(meta), (e) => e.child(div().text_size(11.5).text_color(entry.hasIssues ? t.blocked : t.dim).child(meta)));
+  if (!open) return div().pt(gap).child(h_flex().child(head));
+  let innerPrev = null;
+  const inner = entry.blocks.map((item) => {
+    const e = edges(item.block);
+    const innerGap = above(e.first, innerPrev && { heading: innerPrev.last });
+    innerPrev = e;
+    return renderOneBlock(item.block, `${prefix}${it.id}:${item.keySuffix}`, prefix, it, c, innerGap);
+  });
+  return v_flex().w_full().min_w(0).pt(gap).gap(4)
+    .child(h_flex().child(head))
+    .child(v_flex().w_full().min_w(0).ml(6).pl(10).border_l_2().border_color(entry.hasIssues ? alpha(t.blocked, 0.45) : t.border).children(inner));
+}
+
 // An assistant message's body (`opts.list` / `opts.keyPrefix` allow Plain mode to swap in simplified blocks).
 export function blocks(it, c, opts = {}) {
   const list = opts.list?.length ? opts.list : (it.blocks?.length ? it.blocks : [{ type: "markdown", text: it.text ?? "" }]);
   const prefix = opts.keyPrefix ?? "";
+  const entries = groupVerificationBlocks(list);
   let prev = null;
-  return v_flex().min_w(0).children(list.map((b, i) => {
-    const key = `${prefix}${it.id}:${i}`;
+  return v_flex().min_w(0).children(entries.map((entry) => {
+    if (entry.kind === "verification") {
+      const gap = above(true, prev && { heading: prev.last });
+      prev = { first: true, last: false };
+      return verificationSection(entry, prefix, it, c, gap);
+    }
+    const b = entry.block;
+    const key = `${prefix}${it.id}:${entry.keySuffix}`;
     const e = edges(b);
     const gap = above(e.first, prev && { heading: prev.last });
     prev = e;
-    let el;
-    // A finished block's retained view (main.js, retained.js) goes into the element it would be in; one that
-    // was released comes back null, and the block draws inline as a streaming one does.
-    const mounted = (wrap) => c.mountView?.(key, (view) => div().pt(gap).child(wrap(view))) ?? null;
-    if (b.type === "code") {
-      // Its `!` commands (bang.js): a bar under it for each run.
-      const runs = c.runBang && !b.open ? runsInCode(b.code ?? "") : [];
-      const withRuns = (x) => (runs.length ? v_flex().min_w(0).gap(6).child(x).children(runs.map((r, j) => runBar(`${key}:${j}`, r, runs.length > 1, c, it.id))) : x);
-      const live = !b.open && mounted(withRuns);
-      if (live) return live;
-      el = withRuns(codeCard(key, b.lang, b.code ?? "", b.lines, b.open, c));
-    }
-    else if (b.type === "mermaid") el = mermaid(key, b, c);
-    else if (b.type === "image") el = picture(key, b, c);
-    else {
-      const live = mounted((view) => view);
-      if (live) return live;
-      el = markdown(`md-${prefix.replace(/[^a-z0-9]/gi, "")}${it.id}-${i}`, b.text, c.onLink, c.t, {
-        onSelect: c.onSelect ? (vid, sel, src, cx) => c.onSelect(vid, sel, { itemId: it.id, source: src }, cx) : null,
-        findQuery: c.findQuery ?? null,
-        findColor: c.findColor ?? null,
-      });
-    }
-    return div().pt(gap).child(el);
+    return renderOneBlock(b, key, prefix, it, c, gap);
   }));
 }
 
