@@ -54,15 +54,17 @@ export class RetainedViews {
       return;
     }
     if (same(cur.props, props)) return;
+    const prevBlock = cur.block;
+    cur.block = block;
     try {
       cur.entity.set_props(props);
     } catch (e) {
+      cur.block = prevBlock;
       if (!RELEASED.test(String(/** @type {any} */ (e)?.message ?? e))) throw e;
       this.died(key, { props, block });
       return;
     }
     cur.props = props;
-    cur.block = block;
   }
 
   /** Keeps the views of `keys` and releases the rest. @param {Set<string>} keys */

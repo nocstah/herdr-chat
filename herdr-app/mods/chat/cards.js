@@ -20,7 +20,7 @@ import { verbatimUserMarkdown } from "./paste.js";
 import { flavorPalette, findMatchRanges, toolVerb } from "./flavor.js";
 import { plainDisplayOf } from "./plain-prune.js";
 
-const MAX_LINES = 400;
+export const TOOL_PREVIEW = 20;
 
 const secsSince = (ts, c) => Math.max(0, Math.floor((c.now - ts) / 1000));
 
@@ -28,7 +28,37 @@ function mono(text, c, color, size = 12) {
   return div().font_family(c.mono).text_size(size).line_height("18px").text_color(color ?? c.t.muted).child(text);
 }
 
-const asLines = (text) => (text ?? "").replace(/\n$/, "").split("\n").map((l) => [{ text: l }]);
+const LINE_CACHE = new Map();
+export function asLines(text) {
+  const s = text ?? "";
+  const hit = LINE_CACHE.get(s);
+  if (hit) return hit;
+  const lines = s.replace(/\n$/, "").split("\n").map((l) => [{ text: l }]);
+  if (LINE_CACHE.size >= 32) LINE_CACHE.delete(LINE_CACHE.keys().next().value);
+  LINE_CACHE.set(s, lines);
+  return lines;
+}
+
+/** Shared output spec for `toolBody` and `main.js` retained output views. */
+export function toolOutputSpec(it, fullText = null) {
+  const d = it.detail ?? { type: "generic", tool: it.name };
+  const isDiff = d.type === "edit" && (d.diffLines?.length || d.diff);
+  const out = fullText ?? it.output ?? "";
+  if (!out || isDiff) return null;
+  const lines = fullText == null && it.outputLines?.length ? it.outputLines : asLines(out);
+  const headFirst = d.type === "read" || d.type === "script";
+  const lineText = (i) => lines[i]?.map?.((s) => s.text).join("") ?? "";
+  const alreadyNumbered = /^\s*\d+[\t│|:]/.test(lineText(0))
+    || (/^(?:Showing lines|Lines|Total Lines)/i.test(lineText(0)) && /^\s*\d+[\t│|:]/.test(lineText(1)));
+  const numbered = d.type === "read" && !alreadyNumbered;
+  return {
+    out,
+    lines,
+    headFirst,
+    first: numbered ? d.offset ?? 1 : null,
+    colorKey: d.type === "read" ? "foreground" : "muted",
+  };
+}
 
 // A row of the timeline (rows.js) → its element, before the column wrapper.
 // Rows carry no vertical padding of their own: `r.gap` (space.js) is the
@@ -402,6 +432,40 @@ export function tool(it, c, { flat = false } = {}) {
     .children(it.images?.length ? [div().px(10).pb(10).child(images(it.images, it.imageSizes, it.id, c))] : []);
 }
 
+function toolOutputParts(parts, { key, boxKey, lines, first, headFirst, color, raw, truncated = false, itemId = null }, c) {
+  const t = c.t;
+  const long = lines.length > TOOL_PREVIEW;
+  const showAll = !long || c.expanded.has(key);
+  if (truncated && !headFirst && itemId) {
+    parts.push(h_flex().gap(8).text_size(11).text_color(t.dim).child("… earlier output")
+      .child(div().id(`more-${itemId}`).text_color(t.accent).cursor_pointer().on_click((_e, cx) => c.more(itemId, cx)).child("Show all")));
+  }
+  if (long) {
+    const live = c.mountView?.(key, (view) => view) ?? null;
+    parts.push(live ?? outputBox(boxKey, lines, c, { first, cap: TOOL_PREVIEW, fromHead: headFirst, color }));
+  } else {
+    parts.push(outputBox(boxKey, lines, c, { first, cap: lines.length, fromHead: headFirst, color }));
+  }
+  if (long || (truncated && headFirst && itemId)) {
+    const foot = h_flex().gap(10).items_center().text_size(11.5);
+    if (long) {
+      foot.child(h_flex().id(`out-more-${boxKey}`).gap(4).items_center().text_color(t.accent).cursor_pointer()
+        .hover((s) => s.text_decoration_1())
+        .on_click((_e, cx) => c.toggle(key, cx))
+        .child(icon(showAll ? "chevron-up" : "chevron-down", 11))
+        .child(showAll ? "Show less" : `Show all ${plural(lines.length, "line")}`));
+    }
+    if (truncated && headFirst && itemId) {
+      foot.child(div().id(`more-${itemId}`).text_color(t.accent).cursor_pointer()
+        .hover((s) => s.text_decoration_1())
+        .on_click((_e, cx) => c.more(itemId, cx))
+        .child("Load full output"));
+    }
+    if (raw != null && c.copy) foot.child(copyButton(`tool:${boxKey}`, raw, c, { size: 11.5 }));
+    parts.push(foot);
+  }
+}
+
 function toolBody(it, d, c, flat = false) {
   const t = c.t;
   const f = flavorPalette(t);
@@ -415,8 +479,17 @@ function toolBody(it, d, c, flat = false) {
       .child(div().flex_none().font_medium().text_color(f.tool("bash")).child("$")).child(div().flex_1().min_w(0).text_color(t.foreground).child(d.command ?? "")));
   }
   // Code Mode's REPL call: the script it handed over (its title is its description).
-  if (d.type === "script" && d.code) parts.push(outputBox(`${it.id}-code`, asLines(d.code), c, { cap: MAX_LINES, color: t.foreground }));
-  const isDiff = d.type === "edit" && (d.diffLines?.length || d.diff);
+  if (d.type === "script" && d.code) {
+    toolOutputParts(parts, {
+      key: `script:${it.id}`,
+      boxKey: `${it.id}-code`,
+      lines: asLines(d.code),
+      first: null,
+      headFirst: true,
+      color: t.foreground,
+      raw: d.code,
+    }, c);
+  }
   if (d.type === "edit") {
     if (d.diffLines?.length) parts.push(diffView(it.id, d.diffLines, c));
     else if (d.diff) parts.push(textDiff(it.id, d.diff, c));
@@ -426,12 +499,19 @@ function toolBody(it, d, c, flat = false) {
   if (d.type === "generic" || (d.type !== "bash" && d.type !== "edit" && d.type !== "script" && !out)) {
     if (it.args && it.args !== "{}") parts.push(mono(it.args, c, t.dim));
   }
-  if (out && !isDiff) {
-    if (truncated) parts.push(h_flex().gap(8).text_size(11).text_color(t.dim).child("… earlier output")
-      .child(div().id(`more-${it.id}`).text_color(t.accent).cursor_pointer().on_click((_e, cx) => c.more(it.id, cx)).child("Show all")));
-    const lines = fullText == null && it.outputLines?.length ? it.outputLines : asLines(out);
-    const numbered = d.type === "read" && !/^\s*\d+[\t│|:]/.test(lines[0]?.map?.((s) => s.text).join("") ?? "");
-    parts.push(outputBox(it.id, lines, c, { first: numbered ? d.offset ?? 1 : null, cap: MAX_LINES, color: d.type === "read" ? t.foreground : t.muted }));
+  const spec = toolOutputSpec(it, fullText ?? null);
+  if (spec) {
+    toolOutputParts(parts, {
+      key: `out:${it.id}`,
+      boxKey: it.id,
+      lines: spec.lines,
+      first: spec.first,
+      headFirst: spec.headFirst,
+      color: spec.colorKey === "foreground" ? t.foreground : t.muted,
+      raw: spec.out,
+      truncated,
+      itemId: it.id,
+    }, c);
   }
   if (d.type === "bash" && d.exitCode != null) parts.push(h_flex().child(chip(`exit ${d.exitCode}`, d.exitCode === 0 ? t.dim : t.ansi1, t)));
   if (!parts.length) parts.push(div().text_size(11.5).text_color(t.dim).child(it.status === "running" ? "Running…" : "No output"));

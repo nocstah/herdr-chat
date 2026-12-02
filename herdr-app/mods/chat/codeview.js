@@ -11,15 +11,25 @@
 // length.
 
 import { View, div } from "gpui-kit";
-import { v_flex, Scrollbar } from "gpui-base";
+import { v_flex, h_flex, Scrollbar } from "gpui-base";
 import { theme } from "herdr";
-import { alpha, monoFont } from "./util.js";
+import { alpha, codeLine, monoFont, spansText } from "./util.js";
 import { LINE_H, codeCard, markdown } from "./rich.js";
+import { appZoom } from "./timeline.js";
 
 export const owners = new Map(); // owner id → the chat view (main.js)
 
 const COPY = "herdrchat_code_copy", CLEAR = "herdrchat_code_clear";
 const PAD_X = 12, PAD_Y = 8;
+const OUT_LINE_H = LINE_H - 1;
+const OUT_MAX_H = 446; // 24 lines * 18 + 4 top pad + 10 bottom scrollbar lane
+const OUT_PAD_TOP = 4;
+const OUT_PAD_BOT = 10; // dedicated bottom lane for horizontal scrollbar so it never overlaps text
+const OUT_OVERSCAN = 4;
+const OUT_BAR = 6;
+// Kept off `this` so gpui-shell's bounded rollback snapshot during `update(props)`
+// never walks thousands of syntax-highlighted span objects (10,000-object limit).
+const OUT_CACHE = new WeakMap();
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const before = (a, b) => a.r < b.r || (a.r === b.r && a.c <= b.c);
 const WORD = /[\p{L}\p{N}_$]/u;
@@ -39,6 +49,15 @@ export class CodeView extends View {
   init(props, cx) {
     this.p = props ?? {};
     if (this.p.markdown != null) return;
+    if (this.p.output) {
+      this.outTop = 0;
+      this.outLeft = 0;
+      this.outViewW = 0;
+      this.outDrag = null;
+      this.outPinned = false;
+      this.initOutputScroll();
+      return;
+    }
     this.focus = cx.focus_handle();
     this.sel = null; // {a, b}: where the press was and where the pointer is, as {r: line, c: column}
     this.dragging = false;
@@ -49,7 +68,141 @@ export class CodeView extends View {
   }
 
   update(props) {
+    const prev = this.p;
     this.p = props ?? {};
+    if (this.p.output) {
+      const linesChanged = prev?.linesId !== this.p.linesId || prev?.lines !== this.p.lines;
+      if (prev?.folded !== this.p.folded || (linesChanged && !this.p.headFirst && !this.outPinned)) {
+        this.outPinned = false;
+        this.initOutputScroll();
+      } else {
+        const m = this.outputMetrics();
+        this.outTop = clamp(this.outTop ?? 0, 0, m.maxTop);
+        this.outLeft = clamp(this.outLeft ?? 0, 0, m.maxLeft);
+      }
+    }
+  }
+
+  outputMetrics() {
+    const raw = this.p.lines ?? owners.get(this.p.owner)?.code?.block(this.p.key)?.lines ?? [];
+    const folded = Boolean(this.p.folded);
+    const previewCap = this.p.previewCap ?? 20;
+    const cacheKey = `${folded ? 1 : 0}:${previewCap}:${Boolean(this.p.headFirst) ? 1 : 0}`;
+    let cache = OUT_CACHE.get(this);
+    if (!cache || cache.linesRef !== raw || cache.cacheKey !== cacheKey) {
+      const trimmed = raw.length > 1 && !raw[raw.length - 1]?.some?.((x) => x.text) ? raw.slice(0, -1) : raw;
+      const sliceFrom = folded && !this.p.headFirst ? Math.max(0, trimmed.length - previewCap) : 0;
+      const shown = folded ? (this.p.headFirst ? trimmed.slice(0, previewCap) : trimmed.slice(sliceFrom)) : trimmed;
+      let maxChars = 0;
+      for (let i = 0; i < shown.length; i++) {
+        const len = spansText(shown[i]).length;
+        if (len > maxChars) maxChars = len;
+      }
+      cache = { linesRef: raw, cacheKey, lines: shown, sliceFrom, maxChars };
+      OUT_CACHE.set(this, cache);
+    }
+    const lines = cache.lines;
+    const n = lines.length;
+    const sliceFrom = cache.sliceFrom;
+    const first = this.p.first != null ? this.p.first + sliceFrom : null;
+    const gutterW = first != null ? Math.max(2, String(first + n).length) * 7.6 + 14 : 0;
+    const padY = OUT_PAD_TOP + OUT_PAD_BOT;
+    const totalH = n * OUT_LINE_H + OUT_PAD_TOP;
+    const textMaxH = OUT_MAX_H - OUT_PAD_BOT;
+    const textH = folded ? Math.max(OUT_LINE_H + OUT_PAD_TOP, totalH) : Math.min(textMaxH, Math.max(OUT_LINE_H + OUT_PAD_TOP, totalH));
+    const viewH = textH + OUT_PAD_BOT;
+    const maxTop = folded ? 0 : Math.max(0, totalH - textH);
+    const viewW = this.outViewW > 0 ? this.outViewW : 640;
+    const contentW = gutterW + Math.ceil(cache.maxChars * 7.5) + 20;
+    const maxLeft = Math.max(0, contentW - viewW);
+    return { lines, n, first, gutterW, totalH, textH, viewH, maxTop, viewW, contentW, maxLeft, folded };
+  }
+
+  initOutputScroll() {
+    const m = this.outputMetrics();
+    this.outTop = m.folded || this.p.headFirst ? 0 : m.maxTop;
+    this.outLeft = 0;
+  }
+
+  renderOutput(t) {
+    const m = this.outputMetrics();
+    this.outTop = clamp(this.outTop ?? 0, 0, m.maxTop);
+    this.outLeft = clamp(this.outLeft ?? 0, 0, m.maxLeft);
+    const start = m.folded ? 0 : Math.max(0, Math.floor((this.outTop - OUT_PAD_TOP) / OUT_LINE_H) - OUT_OVERSCAN);
+    const end = m.folded ? m.n : Math.min(m.n, Math.ceil((this.outTop + m.textH - OUT_PAD_TOP) / OUT_LINE_H) + OUT_OVERSCAN);
+    const base = this.p.colorKey === "foreground" ? t.foreground : t.muted;
+    const rows = [];
+    for (let i = start; i < end; i++) {
+      const line = codeLine(m.lines[i], t, base);
+      rows.push(m.first == null
+        ? div().flex_none().h(OUT_LINE_H).child(line)
+        : h_flex().flex_none().h(OUT_LINE_H)
+          .child(div().flex_none().w(m.gutterW).pr(10).text_color(t.dim).opacity(0.7).flex().justify_end().child(String(m.first + i)))
+          .child(line));
+    }
+    const overY = m.maxTop > 1;
+    const thumbH = overY ? Math.max(24, (m.textH * m.textH) / m.totalH) : 0;
+    const thumbTop = overY ? ((m.textH - thumbH) * this.outTop) / m.maxTop : 0;
+    const overX = m.maxLeft > 1 && this.outViewW > 0;
+    const thumbW = overX ? Math.max(24, (m.viewW * m.viewW) / m.contentW) : 0;
+    const thumbLeft = overX ? ((m.viewW - thumbW) * this.outLeft) / m.maxLeft : 0;
+    const id = `outv-${this.p.owner}-${this.p.key}`;
+    return div().id(id).relative().w_full().h(m.viewH).overflow_hidden()
+      .font_family(monoFont()).text_size(12).line_height(`${OUT_LINE_H}px`)
+      .on_size_change((sz, cx) => {
+        const w = sz.width / appZoom();
+        if (w > 0 && Math.abs(w - this.outViewW) > 0.5) {
+          this.outViewW = w;
+          const ml = Math.max(0, m.contentW - w);
+          if (this.outLeft > ml) this.outLeft = ml;
+          cx.notify();
+        }
+      })
+      .on_scroll_wheel((e, cx) => {
+        const z = appZoom();
+        const dx = (e.delta.x ?? 0) / z;
+        const dy = (e.delta.y ?? 0) / z;
+        const sideways = (e.modifiers?.shift && dx === 0) || Math.abs(dx) > Math.abs(dy);
+        if (sideways) {
+          const delta = e.modifiers?.shift && dx === 0 ? dy : dx;
+          const next = clamp(this.outLeft - delta, 0, m.maxLeft);
+          if (next !== this.outLeft) {
+            this.outLeft = next;
+            cx.stop_propagation();
+            cx.notify();
+          }
+          return;
+        }
+        if (m.maxTop <= 0) return;
+        const next = clamp(this.outTop - dy, 0, m.maxTop);
+        if (next !== this.outTop) {
+          this.outTop = next;
+          this.outPinned = true;
+          cx.stop_propagation();
+          cx.notify();
+        }
+      })
+      .on_window_mouse_move((e, cx) => {
+        const d = this.outDrag;
+        if (!d) return;
+        const z = appZoom();
+        if (d.axis === "x") {
+          const next = clamp(d.left + (((e.position.x - d.x) / z) * m.maxLeft) / Math.max(1, m.viewW - thumbW), 0, m.maxLeft);
+          if (next !== this.outLeft) { this.outLeft = next; cx.notify(); }
+        } else {
+          const next = clamp(d.top + (((e.position.y - d.y) / z) * m.maxTop) / Math.max(1, m.textH - thumbH), 0, m.maxTop);
+          if (next !== this.outTop) { this.outTop = next; this.outPinned = true; cx.notify(); }
+        }
+      })
+      .on_window_mouse_up("left", () => { this.outDrag = null; })
+      .child(div().relative().w_full().h(m.textH).overflow_hidden()
+        .child(v_flex().absolute().top(OUT_PAD_TOP + start * OUT_LINE_H - this.outTop).left(-this.outLeft).items_start().children(rows)))
+      .when(overY, (e) => e.child(div().id(`${id}-sy`).absolute().right(1).top(thumbTop).w(OUT_BAR).h(thumbH).rounded(3)
+        .bg(alpha(t.muted, 0.35)).hover((s) => s.bg(alpha(t.muted, 0.6)))
+        .on_mouse_down("left", (ev, cx) => { this.outDrag = { axis: "y", y: ev.position.y, top: this.outTop }; cx.stop_propagation(); })))
+      .when(overX, (e) => e.child(div().id(`${id}-sx`).absolute().bottom(1).left(thumbLeft).h(OUT_BAR).w(thumbW).rounded(3)
+        .bg(alpha(t.muted, 0.35)).hover((s) => s.bg(alpha(t.muted, 0.6)))
+        .on_mouse_down("left", (ev, cx) => { this.outDrag = { axis: "x", x: ev.position.x, left: this.outLeft }; cx.stop_propagation(); })));
   }
 
   // The selection as text (null when empty).
@@ -149,6 +302,7 @@ export class CodeView extends View {
   render() {
     const p = this.p;
     const t = theme();
+    if (p.output) return this.renderOutput(t);
     if (p.markdown != null) {
       const owner = owners.get(p.owner);
       const itemId = p.itemId ?? String(p.key ?? "").split(":")[0] ?? null;

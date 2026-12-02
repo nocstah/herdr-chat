@@ -440,13 +440,14 @@ function picture(key, b, c) {
 }
 
 // Styled lines (tool output, file excerpts) in a mono box, with an optional
-// line-number gutter starting at `first`.
-export function outputBox(key, lines, c, { first = null, cap = 400, color } = {}) {
+// line-number gutter starting at `first`. `fromHead`: show the first `cap` lines
+// (for file reads/scripts) instead of the tail (for command output).
+export function outputBox(key, lines, c, { first = null, cap = 400, fromHead = false, color } = {}) {
   const t = c.t;
   if (lines.length > 1 && !lines[lines.length - 1]?.some?.((x) => x.text)) lines = lines.slice(0, -1);
   const n = lines.length;
-  const from = Math.max(0, n - cap);
-  const shown = lines.slice(from);
+  const from = fromHead ? 0 : Math.max(0, n - cap);
+  const shown = fromHead ? lines.slice(0, cap) : lines.slice(from);
   const gutterW = first != null ? Math.max(2, String(first + n).length) * 7.6 + 14 : 0;
   const rows = shown.map((l, i) => {
     const line = codeLine(l, t, color ?? t.muted);
@@ -454,9 +455,12 @@ export function outputBox(key, lines, c, { first = null, cap = 400, color } = {}
     return h_flex().flex_none().child(div().flex_none().w(gutterW).pr(10).text_color(t.dim).opacity(0.7).flex().justify_end().child(String(first + from + i)))
       .child(line);
   });
-  return v_flex().id(`out-${key}`).w_full().overflow_x_scroll().font_family(c.mono).text_size(12).line_height(`${LINE_H - 1}px`)
-    .when(from > 0, (e) => e.child(div().text_size(11).text_color(t.dim).child(`… ${plural(from, "earlier line")}`)))
-    .children(rows);
+  // overflow_hidden() (instead of overflow_x_scroll/overflow_scroll) avoids GPUI
+  // swallowing vertical scroll-wheel events over inline tool previews; long tool
+  // outputs (> TOOL_PREVIEW lines) render in a retained CodeView with JS scrolling.
+  return v_flex().id(`out-${key}`).w_full().items_start().overflow_hidden().font_family(c.mono).text_size(12).line_height(`${LINE_H - 1}px`)
+    .when(from > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(`… ${plural(from, "earlier line")}`)))
+    .child(v_flex().flex_none().items_start().children(rows));
 }
 
 // diffLines (protocol v2): gutter with old/new numbers, +/− tints, highlighted spans.
@@ -480,10 +484,10 @@ export function diffView(key, lines, c, { cap = 600 } = {}) {
     if (tint) row = row.bg(tint);
     return row;
   });
-  return v_flex().id(`diff-${key}`).w_full().rounded(6).overflow_hidden().overflow_x_scroll().bg(c.codeBg).py(4)
+  return v_flex().id(`diff-${key}`).w_full().rounded(6).overflow_scroll().bg(c.codeBg).py(4)
     .font_family(c.mono).text_size(12).line_height(`${LINE_H}px`)
-    .children(rows)
-    .when(lines.length > cap, (e) => e.child(div().px(8).text_size(11).text_color(t.dim).child(`… ${plural(lines.length - cap, "more line")}`)));
+    .child(v_flex().flex_none().min_w_full().items_start().children(rows))
+    .when(lines.length > cap, (e) => e.child(div().flex_none().px(8).text_size(11).text_color(t.dim).child(`… ${plural(lines.length - cap, "more line")}`)));
 }
 
 // A unified diff as text (v1 hosts): +/− tints only.

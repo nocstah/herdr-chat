@@ -9,14 +9,22 @@
 // rows above move at once, so a fade would show a blank hole first (#16).
 //
 // Every height here is in layout px, the unit top() and bottom() take. With
-// the app's UI zoom other than 1, on_size_change reports zoomed px instead, so
-// a 100 px probe measures the ratio and each measure is divided by it (#28).
+// the app's UI zoom other than 1, on_size_change and wheel events report
+// zoomed px instead, so measurements are divided by settings().zoom (#28).
 
 import { div } from "gpui-kit";
 import { v_flex } from "gpui-base";
+import { settings } from "herdr";
 
 const OVERSCAN = 400;
 const EST = { user: 80, assistant: 120, thinking: 34, tool: 44, notice: 32, custom: 56, group: 40, footer: 32, activity: 38 };
+const OSC_WINDOW_MS = 1500;
+
+/** Current UI zoom factor from Herdr settings (zoomed px per layout px). */
+export function appZoom() {
+  const z = Number(settings?.()?.zoom);
+  return Number.isFinite(z) && z > 0 ? z : 1;
+}
 
 export class Timeline {
   constructor(id) {
@@ -25,13 +33,17 @@ export class Timeline {
     this.offsets = new Map();
     this.sticky = true;
     this.top = 0;
+    this.laidOutTop = 0; // `this.top` at the time `this.offsets` were computed in view()
     this.viewH = 0;
+    this.viewW = 0;
     this.total = 0;
     this.shown = [];
-    this.scale = 1; // px on_size_change reports per layout px: the UI zoom, measured by the probe
+    this.scale = appZoom(); // px on_size_change reports per layout px: settings().zoom
     this.viewRaw = 0; // the viewport's height as reported (zoomed)
     this.anchor = null; // history went in front: the rows on screen, to keep where they were [{id, dy}]
     this.heightsSeen = null; // debug only (trace()): row id → [[ms, height]…], the heights it was measured at
+    /** @type {Map<string, {prev: number, last: number, flips: number, at: number, locked: {a: number, b: number} | null}>} */
+    this.osc = new Map();
     /** @type {{id: string, passes: number, keep: boolean | null} | null} a row to bring into view (reveal) */
     this.want = null;
   }
@@ -91,20 +103,43 @@ export class Timeline {
     this.anchor = this.shown.map((id) => ({ id, dy: (this.offsets.get(id) ?? 0) - this.top }));
   }
 
-  // The probe's report: the zoom changed (or was first measured).
+  // Keeps `scale` and `viewH` aligned with settings().zoom without disturbing
+  // cached layout-px row heights or scroll offset.
+  syncZoom() {
+    const z = appZoom();
+    if (Math.abs(z - this.scale) < 0.001) return false;
+    this.scale = z;
+    if (this.viewRaw > 0) this.viewH = this.viewRaw / z;
+    this.osc.clear();
+    return true;
+  }
+
+  // Compatibility entry point: updates zoom without corrupting layout-px heights.
   rescale(k) {
     if (!(k > 0) || Math.abs(k - this.scale) < 0.001) return false;
-    const r = this.scale / k;
-    for (const [id, h] of this.heights) this.heights.set(id, h * r);
-    this.top *= r;
     this.scale = k;
-    this.viewH = this.viewRaw / k;
+    if (this.viewRaw > 0) this.viewH = this.viewRaw / k;
+    this.osc.clear();
     return true;
+  }
+
+  // Clears oscillation dampeners after an intentional user toggle/expand.
+  clearOsc(id = null) {
+    if (id == null) this.osc.clear();
+    else this.osc.delete(id);
+  }
+
+  // Rows currently locked by the oscillation guard (for debug dumps).
+  oscLocked() {
+    const out = [];
+    for (const [id, r] of this.osc) if (r.locked) out.push({ id, a: Math.round(r.locked.a), b: Math.round(r.locked.b) });
+    return out;
   }
 
   // items: the rows (rows.js); row(r): its element; onNearTop(): page older
   // items; thumb: the scrollbar's color (drawn at the pane's edge while scrolled up).
   view(items, row, { onNearTop, thumb } = {}) {
+    this.syncZoom();
     let total = 0;
     const offs = new Array(items.length);
     for (let i = 0; i < items.length; i++) {
@@ -147,36 +182,81 @@ export class Timeline {
       place = (e) => e.top(first - this.top);
     }
     this.offsets = new Map(rows.map((i) => [items[i].id, offs[i]]));
+    this.laidOutTop = this.top;
     this.shown = rows.map((i) => items[i].id);
     if (this.top < 300 && onNearTop && !this.sticky) onNearTop();
     else if (this.sticky && total < this.viewH && onNearTop) onNearTop();
     const measured = (it) => div().id(`row-${it.id}`).w_full()
       .child(row(it)).on_size_change((s, cx) => {
+      this.syncZoom();
       const h = s.height / this.scale;
+      if (!(h >= 0) || !Number.isFinite(h)) return;
       const old = this.heights.get(it.id);
       if (old !== undefined && Math.abs(old - h) < 0.01) return;
+      const now = Date.now();
+      let rec = this.osc.get(it.id);
+      if (rec?.locked) {
+        if (Math.abs(h - rec.locked.a) < 1 || Math.abs(h - rec.locked.b) < 1) return;
+        rec = undefined;
+        this.osc.delete(it.id);
+      }
+      if (old !== undefined) {
+        if (rec && Math.abs(h - rec.prev) < 1 && now - rec.at < OSC_WINDOW_MS) {
+          rec.flips++;
+          rec.prev = old;
+          rec.last = h;
+          rec.at = now;
+          if (rec.flips >= 2) {
+            const a = Math.min(old, h), b = Math.max(old, h);
+            rec.locked = { a, b };
+            if (Math.abs(old - b) >= 0.01) {
+              const was = this.h(it);
+              this.heights.set(it.id, b);
+              const off = this.offsets.get(it.id);
+              if (!this.sticky && off !== undefined && off + was <= this.laidOutTop + 1) {
+                this.top = Math.max(0, this.top + (b - was));
+              }
+            }
+            return;
+          }
+        } else {
+          this.osc.set(it.id, { prev: old, last: h, flips: 0, at: now, locked: null });
+        }
+      }
       const was = this.h(it); // the height it was laid out with: its last measure, else the estimate
       this.heights.set(it.id, h);
       this.heightsSeen?.add(it.id, Math.round(h));
-      // A row above the viewport changed size: keep the view still.
+      // Only a row strictly above the viewport shifts `top` to hold the screen still.
+      // A row straddling `top` (such as an open work group holding the card the user
+      // just expanded) stays anchored at its top instead of jumping away.
       const off = this.offsets.get(it.id);
-      if (!this.sticky && off !== undefined && off < this.top) this.top += h - was;
+      if (!this.sticky && off !== undefined && off + was <= this.laidOutTop + 1) {
+        this.top = Math.max(0, this.top + (h - was));
+      }
       // Sticky, a known row growing needs no redraw: it's pinned to the bottom.
       if (!this.sticky || old === undefined) cx.notify();
     });
     return div().id(this.id).relative().flex_1().min_h(0).w_full().overflow_hidden()
       .on_size_change((s, cx) => {
-        if (s.height === this.viewRaw) return;
+        const z = appZoom();
+        const nextH = s.height / z;
+        const nextW = (s.width ?? 0) / z;
+        if (nextW > 0 && Math.abs(nextW - this.viewW) >= 0.5) {
+          this.viewW = nextW;
+          this.osc.clear();
+        }
+        if (s.height === this.viewRaw && Math.abs(z - this.scale) < 0.001 && Math.abs(nextH - this.viewH) < 0.01) return;
+        this.scale = z;
         this.viewRaw = s.height;
-        this.viewH = s.height / this.scale;
+        this.viewH = nextH;
         cx.notify();
       })
       .on_scroll_wheel((e, cx) => {
+        const z = appZoom();
         const before = [this.top, this.sticky];
-        this.scrollBy(e.delta.y);
+        this.scrollBy(e.delta.y / z);
         if (before[0] !== this.top || before[1] !== this.sticky) cx.notify();
       })
-      .child(div().absolute().top(0).left(0).w(1).h(100).on_size_change((s, cx) => this.rescale(s.height / 100) && cx.notify()))
       .child(place(v_flex().absolute().left(0).right(0)).children(rows.map((i) => measured(items[i]))))
       .when(!this.sticky && total > this.viewH && Boolean(thumb), (e) => {
         const h = Math.max(28, (this.viewH * this.viewH) / total);

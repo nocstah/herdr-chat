@@ -101,7 +101,7 @@ export function mergeSpans(list, t, base) {
 // Span[] → one line of code: no wrapping, whitespace kept, never empty.
 export function codeLine(list, t, base) {
   const m = list?.length ? mergeSpans(list, t, base) : [];
-  if (!m.length) return div().h_full().child(" ");
+  if (!m.length) return div().flex_none().whitespace_nowrap().child(" ");
   if (m.length === 1 && !m[0].fg && !m[0].bg) return div().flex_none().whitespace_nowrap().text_color(base).child(m[0].text);
   return h_flex().flex_none().whitespace_nowrap().children(m.map((s) => span(s, t, base)));
 }

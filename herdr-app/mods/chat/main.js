@@ -53,8 +53,8 @@ import { SHORTCUTS, actionName, errors as keyErrors, keyHint, loadShortcuts, sho
 import { keepKeys } from "./keymap.js";
 import { Connection, hostSide, hostTerminal, readConfig, runsHost } from "./connection.js";
 import { Store } from "./store.js";
-import { Timeline } from "./timeline.js";
-import { findMark, lineOf, planProgress, row, samePlan } from "./cards.js";
+import { Timeline, appZoom } from "./timeline.js";
+import { TOOL_PREVIEW, asLines, findMark, lineOf, planProgress, row, samePlan, toolOutputSpec } from "./cards.js";
 import { fileLink, resolveFilePath } from "./paths.js";
 import { findAutoRan, oneLine as bangLine, runLink, runMarkKey, tabScript } from "./bang.js";
 import { Find, searchLoaded } from "./find.js";
@@ -100,8 +100,20 @@ const VIEW_IN_PLACE = new Set(["compact", "clear", "context", "init", "review", 
 // account is a tab); the mod names none of them.
 const modelTab = (p) => p.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 
-// Whether a block's view needs new props (main.js setCodeProps).
-const sameCodeProps = (p, props) => p.markdown === props.markdown && p.code === props.code && p.lang === props.lang && p.full === props.full && p.copied === props.copied && p.themeKey === props.themeKey && p.findQuery === props.findQuery && (p.lines?.length ?? 0) === (props.lines?.length ?? 0);
+const LINE_IDS = new WeakMap();
+let NEXT_LINE_ID = 0;
+const linesIdOf = (lines) => {
+  if (!lines || typeof lines !== "object") return 0;
+  let id = LINE_IDS.get(lines);
+  if (!id) { id = ++NEXT_LINE_ID; LINE_IDS.set(lines, id); }
+  return id;
+};
+
+// Whether a block's view needs new props (main.js setCodeProps / setOutputProps).
+const sameCodeProps = (p, props) =>
+  Boolean(p.output) === Boolean(props.output) && (p.output
+    ? p.linesId === props.linesId && p.first === props.first && p.headFirst === props.headFirst && p.folded === props.folded && p.previewCap === props.previewCap && p.colorKey === props.colorKey && p.themeKey === props.themeKey
+    : p.markdown === props.markdown && p.code === props.code && p.lang === props.lang && p.full === props.full && p.copied === props.copied && p.themeKey === props.themeKey && p.findQuery === props.findQuery && (p.lines?.length ?? 0) === (props.lines?.length ?? 0));
 
 export default class HerdrChat extends View {
   init(_props, cx) {
@@ -1026,7 +1038,45 @@ export default class HerdrChat extends View {
         this.setCodeProps(key, b, cx, it.id);
       });
     }
+    // Expanded long tool outputs (> TOOL_PREVIEW lines): retained CodeViews (folded preview or virtualized full view).
+    for (const id of this.expanded) {
+      if (id.includes(":")) continue;
+      const it = this.store.get(id);
+      if (!it || it.kind !== "tool") continue;
+      const spec = toolOutputSpec(it, this.full.get(id) ?? null);
+      if (spec && spec.lines.length > TOOL_PREVIEW) {
+        const key = `out:${id}`;
+        seen.add(key);
+        this.setOutputProps(key, spec, !this.expanded.has(key));
+      }
+      if (it.detail?.type === "script" && it.detail.code) {
+        const lines = asLines(it.detail.code);
+        if (lines.length > TOOL_PREVIEW) {
+          const key = `script:${id}`;
+          seen.add(key);
+          this.setOutputProps(key, { lines, first: null, headFirst: true, colorKey: "foreground" }, !this.expanded.has(key));
+        }
+      }
+    }
     this.code.keep(seen);
+  }
+
+  setOutputProps(key, spec, folded) {
+    const themeKey = themeSig(theme());
+    // Pass only small scalar props across Rust FFI; CodeView reads `spec.lines` in-process from `this.code.block(key)`.
+    const props = {
+      owner: this.uid,
+      key,
+      output: true,
+      linesId: linesIdOf(spec.lines),
+      first: spec.first,
+      headFirst: spec.headFirst,
+      folded: Boolean(folded),
+      previewCap: TOOL_PREVIEW,
+      colorKey: spec.colorKey,
+      themeKey,
+    };
+    this.code.set(key, props, spec, sameCodeProps);
   }
 
   setCodeProps(key, b, cx, itemId = null) {
@@ -1092,7 +1142,7 @@ export default class HerdrChat extends View {
         return;
       }
       if (rec.state) this.afterState(cx);
-      if (rec.upsert?.some((it) => it.kind === "assistant" && (it.blocks || it.plain))) this.syncCode(cx);
+      if (rec.upsert?.some((it) => (it.kind === "assistant" && (it.blocks || it.plain)) || (it.kind === "tool" && this.expanded.has(it.id)))) this.syncCode(cx);
     } else if (rec.t === "toast") {
       notify({ title: this.providerName(), body: rec.text, level: rec.level === "warning" ? "warning" : rec.level === "error" ? "error" : "info" });
       this.log(`toast ${rec.level}: ${rec.text}`);
@@ -2439,15 +2489,20 @@ export default class HerdrChat extends View {
   }
 
   toggle(id, cx) {
+    this.timeline.clearOsc();
+    const hadOut = this.expanded.has(`out:${id}`) || this.expanded.has(`script:${id}`);
     if (id.startsWith("g-")) {
       const r = buildRows(this.store.items, this.store.state).find((x) => x.id === id);
       const now = this.groups.get(id) ?? (r ? defaultOpen(r) : false);
       this.groups.set(id, !now);
       this.animateGroup(id, now ? "close" : "open", cx);
-    } else if (this.expanded.has(id)) this.expanded.delete(id);
-    else this.expanded.add(id);
+    } else if (this.expanded.has(id)) {
+      this.expanded.delete(id);
+      this.expanded.delete(`out:${id}`);
+      this.expanded.delete(`script:${id}`);
+    } else this.expanded.add(id);
     if (id.startsWith("code:")) this.setCodeProps(id.slice(5), null, cx);
-    else if (id.startsWith("raw:")) this.syncCode(cx);
+    else if (!id.startsWith("g-")) this.syncCode(cx);
     this.debug.mark();
     cx.notify();
   }
@@ -2471,11 +2526,14 @@ export default class HerdrChat extends View {
   }
 
   groupMeasured(id, h, cx) {
-    if (this.groupH.get(id) === h) return;
-    this.groupH.set(id, h);
+    const layoutH = h / appZoom();
+    if (!(layoutH >= 0) || !Number.isFinite(layoutH)) return;
+    const prev = this.groupH.get(id);
+    if (prev !== undefined && Math.abs(prev - layoutH) < 0.5) return;
+    this.groupH.set(id, layoutH);
     const a = this.groupAnims.get(id);
     if (a?.target === "open" && a.h == null) {
-      a.h = h;
+      a.h = layoutH;
       a.step = 1;
       cx.notify();
     }
@@ -2515,7 +2573,10 @@ export default class HerdrChat extends View {
   // Live selection from TextView.on_selection_change (Herdr 0.1.18+).
   /** @param {string} viewId @param {any} sel @param {{ itemId?: string | null, source?: string | null }} [meta] @param {import("gpui-kit").Context} [cx] */
   onTextSelection(viewId, sel, meta, cx) {
-    this.textSelection = updateSelection(this.textSelection, viewId, sel, meta);
+    const prev = this.textSelection;
+    const next = updateSelection(prev, viewId, sel, meta);
+    if (prev === next || (prev && next && prev.viewId === next.viewId && prev.itemId === next.itemId && prev.text === next.text && prev.range?.start === next.range?.start && prev.range?.end === next.range?.end)) return;
+    this.textSelection = next;
     this.debug.mark();
     cx?.notify?.();
   }
@@ -3288,8 +3349,11 @@ export default class HerdrChat extends View {
   }
 
   more(id, cx) {
-    this.fire("tool_output", { item: id }, cx, (d) => {
+    this.fire("tool_output", { item: id }, cx, (d, cx) => {
       this.full.set(id, d?.text ?? "");
+      this.expanded.add(`out:${id}`);
+      this.timeline.clearOsc();
+      this.syncCode(cx);
       this.debug.mark();
     });
   }
@@ -3876,7 +3940,7 @@ export default class HerdrChat extends View {
       update: { ...this.updater.dump(this.conn.welcome), healing: this.healing ?? null },
       widgetsOpen: this.prefs.widgetsOpen, themeSent: Boolean(this.themeSent), themeOk: this.themeOk ?? null,
       enlarged: this.enlarged ?? null, svgHover: this.svgHover ?? null, svgSizes: Object.fromEntries(this.svgSizes),
-      heightsSeen: this.timeline.heightsSeen?.dump() ?? null, thumbsSeen: this.thumbsSeen?.dump() ?? null,
+      heightsSeen: this.timeline.heightsSeen?.dump() ?? null, oscLocked: this.timeline.oscLocked(), thumbsSeen: this.thumbsSeen?.dump() ?? null,
       blocks: this.store.items.filter((it) => it.kind === "assistant" && it.blocks?.length).map((it) => ({ id: it.id, types: it.blocks.map((b) => b.type + (b.open ? "*" : "")) })),
       renderError: this.renderError ?? null,
       perf: this.perf ? { renders: this.perf.n, avgMs: +(this.perf.total / this.perf.n).toFixed(2), maxMs: this.perf.max } : null,
