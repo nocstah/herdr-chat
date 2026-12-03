@@ -57,7 +57,7 @@ import { Store } from "./store.js";
 import { Timeline, appZoom } from "./timeline.js";
 import { TOOL_PREVIEW, asLines, findMark, lineOf, planProgress, row, samePlan, toolOutputSpec } from "./cards.js";
 import { fileLink, resolveFilePath } from "./paths.js";
-import { findAutoRan, oneLine as bangLine, runLink, runMarkKey, tabScript } from "./bang.js";
+import { findAutoRan, localFolderCandidates, oneLine as bangLine, pickLocalSpace, runLink, runMarkKey, tabScript } from "./bang.js";
 import { Find, searchLoaded } from "./find.js";
 import { buildRows, cardLive, defaultOpen, groupCards, plainProgress } from "./rows.js";
 import { space } from "./space.js";
@@ -2989,6 +2989,7 @@ export default class HerdrChat extends View {
   bangTarget() {
     return {
       here: this.view ? this.providerName() : null,
+      remote: this.remoteMachine() ?? (this.view ? machineOf(this.view) : null),
       working: this.isWorking(),
       stateOf: (/** @type {string[]} */ cmds, /** @type {string | null} */ barKey, /** @type {string | null} */ messageId) =>
         this.bangState(cmds, barKey, messageId),
@@ -3061,15 +3062,47 @@ export default class HerdrChat extends View {
     cx?.notify?.();
   }
 
-  // Runs `commands` (one run: in order, stopping at the first that fails) in the agent or a new tab,
+  /** Opens a new terminal tab on this computer (for a remote session's command), in the last-visited local space (or a new local space). */
+  openLocalRunTab(commands, cx, opts = {}) {
+    this.lastRun = { where: "local", commands, at: Date.now() };
+    this.markBangRan(commands, "local", { barKey: opts?.barKey ?? null, queued: false });
+    const remoteCwd = this.cwd ?? this.store.state.cwd ?? null;
+    const localHome = home();
+    const candidates = localFolderCandidates(remoteCwd, localHome);
+    const argv = ["bash", "-c", tabScript(commands)];
+    cx?.notify?.();
+    const launch = (folder) => {
+      const space = pickLocalSpace(spaces(), shared("inapse-spaces.history"));
+      if (space) run("tab.new", { name: "run", space, ...(folder ? { folder } : {}), argv });
+      else run("space.new", { machine: "", tab: "run", ...(folder ? { folder } : {}), argv });
+    };
+    if (!cx?.spawn || candidates.length <= 1) {
+      launch(candidates[0] ?? localHome ?? null);
+      return;
+    }
+    cx.spawn(async () => {
+      let folder = localHome || null;
+      try {
+        const r = await exec("/bin/sh", ["-c", 'for d in "$@"; do [ -d "$d" ] && { printf %s "$d"; exit 0; }; done; exit 1', "sh", ...candidates], { timeout: 5000 });
+        if (r.code === 0 && r.stdout.trim()) folder = r.stdout.trim();
+      } catch {}
+      launch(folder);
+    });
+  }
+
+  // Runs `commands` (one run: in order, stopping at the first that fails) in the agent, a new tab, or locally on this computer,
   // queueing into the follow-up lane while the agent is working (unless `opts.queue === false` for a tab).
-  /** @param {string[]} commands @param {string} where "agent" | "tab" @param {any} cx @param {{ queue?: boolean | null, barKey?: string, clicks?: number | null }} [opts] */
+  /** @param {string[]} commands @param {string} where "agent" | "tab" | "local" @param {any} cx @param {{ queue?: boolean | null, barKey?: string, clicks?: number | null }} [opts] */
   runBang(commands, where, cx, opts = {}) {
     // Which button ran it, and how (the click count GPUI gave; keyboard activation counts as a click): never the command.
     this.log(`run ${where}: ${opts.barKey ? `bar ${opts.barKey}` : "the run card"}${opts.clicks != null ? ` (clicks ${opts.clicks})` : ""}`);
     this.runAsk = null;
     const name = this.providerName();
     const working = this.isWorking();
+    if (where === "local") {
+      this.openLocalRunTab(commands, cx, { barKey: opts.barKey ?? null });
+      return;
+    }
     if (where === "agent") {
       const line = bangLine(commands);
       if (!this.view || line === null) return;
@@ -3109,11 +3142,13 @@ export default class HerdrChat extends View {
     const ask = this.runAsk;
     if (!ask) return null;
     const here = this.view ? this.providerName() : null;
+    const remote = this.remoteMachine() ?? (this.view ? machineOf(this.view) : null);
     const working = this.isWorking();
     const line = bangLine(ask.commands);
     const st = this.bangState(ask.commands);
     const ranHere = Boolean(st?.ran && st.where === "agent");
     const ranTab = Boolean(st?.ran && st.where === "tab");
+    const ranLocal = Boolean(st?.ran && st.where === "local");
     const btn = (/** @type {string} */ id, /** @type {string} */ label, /** @type {boolean} */ primary, /** @type {(cx: any) => void} */ fn, /** @type {boolean} */ done = false) =>
       h_flex().id(id).h(28).px(12).gap(6).items_center().rounded(7).cursor_pointer()
         .border_1().border_color(done ? alpha(t.ansi2, 0.55) : primary ? t.solid : t.input)
@@ -3146,6 +3181,13 @@ export default class HerdrChat extends View {
           (cx) => this.runBang(ask.commands, "tab", cx, { queue: false }),
           ranTab,
         ))
+        .when(Boolean(remote), (e) => e.child(btn(
+          "run-ask-local",
+          "Run locally in new tab",
+          false,
+          (cx) => this.runBang(ask.commands, "local", cx, { queue: false }),
+          ranLocal,
+        )))
         .child(btn("run-ask-copy", "Copy", false, (cx) => { this.copy("run-ask", line ?? ask.commands.join("\n"), cx); this.runAsk = null; })));
   }
 

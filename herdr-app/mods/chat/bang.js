@@ -177,3 +177,52 @@ export function findAutoRan(items, afterMessageId, commands) {
   }
   return seenParts.size === parts.length ? { ran: true, where: "agent" } : null;
 }
+
+/**
+ * Picks a space of this computer to run a remote session's `!` command locally:
+ * the most recently visited local space in `inapse-spaces.history`, else the first
+ * local space (`!s.machine`), or null if this computer has no local space yet.
+ * @param {Array<{ id?: string, machine?: string | null }>} spaceList
+ * @param {{ list?: Array<{ space?: string }>, at?: number } | null | undefined} history
+ * @returns {string | null}
+ */
+export function pickLocalSpace(spaceList, history = null) {
+  const local = (Array.isArray(spaceList) ? spaceList : []).filter((s) => s && typeof s.id === "string" && s.id && !s.machine && !s.id.includes("/"));
+  if (!local.length) return null;
+  const ids = new Set(local.map((s) => s.id));
+  const list = Array.isArray(history?.list) ? history.list : [];
+  if (list.length) {
+    const start = Number.isInteger(history?.at) && history.at >= 0 && history.at < list.length ? history.at : list.length - 1;
+    for (let i = start; i >= 0; i--) {
+      const sp = list[i]?.space;
+      if (typeof sp === "string" && ids.has(sp)) return sp;
+    }
+  }
+  return local[0].id;
+}
+
+/**
+ * Ordered candidate local working directories when running a remote session's command
+ * on this computer: the remote path as-is (when paths match across Linux machines),
+ * the same home-relative path under `localHome` (for Linux ↔ macOS `/home/<u >/…` vs
+ * `/Users/<u>/…`), and finally `localHome` itself.
+ * @param {string | null | undefined} remoteCwd
+ * @param {string | null | undefined} localHome
+ * @returns {string[]}
+ */
+export function localFolderCandidates(remoteCwd, localHome) {
+  /** @type {string[]} */
+  const out = [];
+  const add = (/** @type {string | null | undefined} */ p) => {
+    const s = typeof p === "string" ? p.trim().replace(/\/+$/, "") : "";
+    if (s && s.startsWith("/") && !out.includes(s)) out.push(s);
+  };
+  const h = typeof localHome === "string" ? localHome.trim().replace(/\/+$/, "") : "";
+  add(remoteCwd);
+  if (typeof remoteCwd === "string" && h) {
+    const m = /^\/(?:home|Users)\/[^/]+(\/.*)$/.exec(remoteCwd.trim());
+    if (m?.[1]) add(`${h}${m[1]}`);
+  }
+  add(h);
+  return out;
+}

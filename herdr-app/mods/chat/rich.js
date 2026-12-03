@@ -314,11 +314,13 @@ export function blocks(it, c, opts = {}) {
 function runBar(key, run, named, c, messageId) {
   const t = c.t;
   const here = c.runBang.here;
+  const remote = c.runBang.remote ?? null;
   const working = Boolean(c.runBang.working);
   const line = oneLine(run);
   const st = c.runBang.stateOf?.(run, key, messageId) ?? null;
   const ranHere = Boolean(st?.ran && st.where === "agent");
   const ranTab = Boolean(st?.ran && st.where === "tab");
+  const ranLocal = Boolean(st?.ran && st.where === "local");
   const queuedHere = Boolean(st?.queued && !st.ran && st.where === "agent");
   const queuedTab = Boolean(st?.queued && !st.ran && st.where === "tab");
   const btn = (
@@ -340,7 +342,7 @@ function runBar(key, run, named, c, messageId) {
       .child(label);
   const what = run.length > 1 ? `${run.length} commands in order, stopping at the first that fails` : null;
   const cmdHint = run.length > 1 ? "…" : run[0];
-  return h_flex().min_w(0).gap(6).items_center()
+  return h_flex().min_w(0).gap(6).flex_wrap().items_center()
     .when(Boolean(here) && line !== null, (e) => e.child(btn(
       `run-here-${key}`,
       working || queuedHere ? "clock" : "corner-up-right",
@@ -360,10 +362,22 @@ function runBar(key, run, named, c, messageId) {
       queuedTab ? "Queued in new tab" : "Run in a new tab",
       ranTab
         ? "Executed in a new tab · Click to run again"
-        : "In a terminal of its own, in this space: for a command that asks something",
+        : remote
+          ? `In a terminal of its own, in this space (on ${remote}): for a command that asks something`
+          : "In a terminal of its own, in this space: for a command that asks something",
       (e, cx) => c.runBang.run(run, "tab", cx, { queue: false, barKey: key, clicks: e?.click_count ?? null }),
       { done: ranTab, queued: queuedTab },
     ))
+    .when(Boolean(remote), (e) => e.child(btn(
+      `run-local-${key}`,
+      "square-terminal",
+      "Run locally in new tab",
+      ranLocal
+        ? "Executed locally in a new tab · Click to run again"
+        : `On this computer instead of ${remote}, in a local space's new tab`,
+      (e, cx) => c.runBang.run(run, "local", cx, { queue: false, barKey: key, clicks: e?.click_count ?? null }),
+      { done: ranLocal },
+    )))
     .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).when(named, (e) => e.font_family(c.mono))
       .child(named ? `! ${run[0]}${run.length > 1 ? ` (+${run.length - 1})` : ""}` : what ?? ""));
 }

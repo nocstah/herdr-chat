@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 // @ts-expect-error a plain JS module of the mod's
-import { RUN_MARK, bangHash, bangKey, bangOf, findAutoRan, oneLine, runHref, runLink, runMarkKey, runsInCode, tabScript } from "../../herdr-app/mods/chat/bang.js";
+import { RUN_MARK, bangHash, bangKey, bangOf, findAutoRan, localFolderCandidates, oneLine, pickLocalSpace, runHref, runLink, runMarkKey, runsInCode, tabScript } from "../../herdr-app/mods/chat/bang.js";
 // @ts-expect-error a plain JS module of the mod's
 import { linkPaths } from "../../herdr-app/mods/chat/paths.js";
 import { TranscriptFollower } from "../../host/providers/claude/follow.ts";
@@ -220,4 +220,35 @@ test("bangHash and findAutoRan track executed `!` commands without storing raw c
   // Multi-command group matches either joined && or individual runs after m1
   items.push({ id: "m4", kind: "tool", toolCallId: "you-bash-3", name: "Bash", status: "done", detail: { type: "bash", command: "cd app && pnpm build" } });
   assert.deepEqual(findAutoRan(items, "m1", ["cd app", "pnpm build"]), { ran: true, where: "agent" });
+});
+
+test("pickLocalSpace and localFolderCandidates target this computer for a remote session's local run tab", () => {
+  const spaces = [
+    { id: "cypherpunk/s1", machine: "cypherpunk" },
+    { id: "local-1", machine: null },
+    { id: "local-2", machine: null },
+  ];
+  // Prefers the most recently visited local space from history (walking back from `at`)
+  const history = {
+    list: [{ space: "local-1" }, { space: "local-2" }, { space: "cypherpunk/s1" }],
+    at: 2,
+  };
+  assert.equal(pickLocalSpace(spaces, history), "local-2");
+  assert.equal(pickLocalSpace(spaces, { list: history.list, at: 0 }), "local-1");
+  // Falls back to the first local space when history has none
+  assert.equal(pickLocalSpace(spaces, null), "local-1");
+  // Returns null when only remote spaces exist (caller opens a new local space)
+  assert.equal(pickLocalSpace([{ id: "cypherpunk/s1", machine: "cypherpunk" }], history), null);
+
+  // Maps Linux remote home paths to macOS local home while preserving exact-path Linux matches
+  assert.deepEqual(localFolderCandidates("/home/noc/code/omarelay", "/Users/noc"), [
+    "/home/noc/code/omarelay",
+    "/Users/noc/code/omarelay",
+    "/Users/noc",
+  ]);
+  assert.deepEqual(localFolderCandidates("/home/noc/code/omarelay", "/home/noc"), [
+    "/home/noc/code/omarelay",
+    "/home/noc",
+  ]);
+  assert.deepEqual(localFolderCandidates(null, "/Users/noc"), ["/Users/noc"]);
 });
