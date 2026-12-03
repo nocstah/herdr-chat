@@ -6,8 +6,8 @@
 // command that asks something, such as sudo's password). No imports:
 // tests/host/bang.test.ts runs it in Node.
 
-/** `!` then the command: never `!=`, `!!` or nothing. */
-const BANG = /^!\s*([^\s=!].*)$/;
+/** `! <command>` (space after `!` required so code negations like `!stopped` never match): never `!=`, `!!` or nothing. */
+const BANG = /^!\s+([^\s=!].*)$/;
 const FENCE = /^\s*(`{3,}|~{3,})/;
 const placeholder = (/** @type {string} */ c) => /^<[^<>]+>$/.test(c);
 

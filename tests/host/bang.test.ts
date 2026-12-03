@@ -22,15 +22,20 @@ test("a block's `!` lines: one after another is one run; a line of text, a place
   assert.deepEqual(runsInCode("! a\n\n! b"), [["a", "b"]], "blank lines between keep the run");
   assert.deepEqual(runsInCode("! a\necho hi\n! b"), [["a"], ["b"]]);
   assert.deepEqual(runsInCode("! sudo pacman -S \\\n  foo bar"), [["sudo pacman -S foo bar"]], "a backslash goes on");
-  assert.deepEqual(runsInCode("! <command>\n!= x\n!! y\nls"), []);
+  assert.deepEqual(runsInCode("! <command>\n!= x\n!! y\n!stopped\n!important\nls"), []);
   assert.deepEqual(runsInCode("echo plain"), []);
 });
 
 test("an inline `! command` is a link the chat asks about; a path is still a path; a fence is left alone", () => {
   assert.equal(bangOf("! git status"), "git status");
   assert.equal(bangOf("!=x"), null);
-  const md = linkPaths("Run `! git status` then open `src/a.ts:3`.\n```\n`! not in a fence`\n```");
+  assert.equal(bangOf("!stopped"), null);
+  assert.equal(bangOf("!important"), null);
+  assert.equal(bangOf("!this.open"), null);
+  const md = linkPaths("Run `! git status` (only inserts when `!stopped`) then open `src/a.ts:3`.\n```\n`! not in a fence`\n```");
   assert.ok(md.includes(`[\`! git status\`](${runHref("git status")})`));
+  assert.ok(md.includes("only inserts when `!stopped`"), "code negations must stay plain inline code, never run links");
+  assert.ok(!md.includes(runHref("stopped")));
   assert.ok(md.includes("herdr-chat-file:"));
   assert.ok(md.includes("`! not in a fence`\n```"));
   assert.equal(runLink(runHref("echo 'a & b'")), "echo 'a & b'");
