@@ -35,7 +35,7 @@ import { faceOf, facesOf, flip, sharedFace } from "./faces.js";
 import { activityMenuItems, formatActivityLog, messageMenuItems, selectionForQuote, updateSelection, visibleActivityEntries } from "./selcopy.js";
 import { groupVerificationBlocks, verificationOpen } from "./verification.js";
 import { MessageMenu } from "./msgmenu.js";
-import { HOVER_CLAIM_MS, isKeysBusy, mayClaim, typedChar } from "./claim.js";
+import { HOVER_CLAIM_MS, consumeShieldedTyping, isKeysBusy, markTypingShielded, mayClaim, typedChar } from "./claim.js";
 
 // What each chat pane shows, for the agents list (mods/chat-agents/chat-focus.js): pane → agent's terminal.
 const SHOWS = "herdr-chat.panes";
@@ -1911,7 +1911,7 @@ export default class HerdrChat extends View {
             this.closePastePreview(cx);
             return;
           }
-          if (typedChar(e) != null) cx.stop_propagation();
+          markTypingShielded(e);
         })
         .child(h_flex().h(42).px(14).gap(8).items_center().border_b_1().border_color(t.border).bg(t.surface)
           .child(icon("file-text", 14).text_color(t.accent))
@@ -2639,7 +2639,8 @@ export default class HerdrChat extends View {
   // it): the composer takes the keyboard and the character, as in Claude's app (claim.js).
   /** @param {import("gpui-kit").KeyEvent} e @param {import("gpui-kit").Context} cx */
   typeAnywhere(e, cx) {
-    if (this.composer.focused || this.keysBusy()) return;
+    const shielded = consumeShieldedTyping(e);
+    if (shielded || this.composer.focused || this.keysBusy()) return;
     const ch = typedChar(e);
     if (ch == null) return;
     this.composer.focus();

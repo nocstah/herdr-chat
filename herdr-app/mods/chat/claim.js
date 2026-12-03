@@ -61,11 +61,50 @@ export function isKeysBusy(s) {
   );
 }
 
-/** Stops printable keystrokes inside a secondary input or modal from bubbling up to `#herdr-chat`'s `typeAnywhere`,
- *  while leaving shortcuts (Ctrl/Alt/Super chords) and control keys (Enter, Esc, Tab, Backspace, arrows) untouched.
+/** Millisecond window for correlating a child `on_key_down` shield mark with `#herdr-chat`'s `typeAnywhere`
+ *  within the same GPUI key dispatch (both run synchronously; the window only discards stale marks from
+ *  elements rendered outside `#herdr-chat`, such as a docked mod pane). */
+const SHIELD_TTL_MS = 16;
+
+/** @type {{ event: any, sig: string, at: number } | null} */
+let shieldedKey = null;
+
+function keySig(e) {
+  const ch = typedChar(e);
+  if (ch == null) return null;
+  const m = e?.modifiers ?? {};
+  return `${m.shift ? "S:" : ""}${e?.key ?? ""}:${ch}`;
+}
+
+/** Records that a printable keystroke originated inside a secondary input or modal, WITHOUT calling
+ *  `cx.stop_propagation()`. GPUI `Input` / `Textarea` elements only run `EntityInputHandler` text insertion
+ *  when `KeyDownEvent` finishes with propagation intact; stopping propagation on printable keys silently
+ *  drops every typed letter. `#herdr-chat`'s `typeAnywhere` checks `consumeShieldedTyping(e)` and stands down.
+ *  @param {any} e */
+export function markTypingShielded(e) {
+  const sig = keySig(e);
+  if (sig == null) return false;
+  shieldedKey = { event: e, sig, at: Date.now() };
+  return true;
+}
+
+/** Checks (and consumes) whether `e` was marked by a descendant `shieldTyping` / `markTypingShielded` handler
+ *  during the current key dispatch.
+ *  @param {any} e */
+export function consumeShieldedTyping(e) {
+  const cur = shieldedKey;
+  if (!cur) return false;
+  shieldedKey = null;
+  if (cur.event === e) return true;
+  const sig = keySig(e);
+  return sig != null && cur.sig === sig && Date.now() - cur.at <= SHIELD_TTL_MS;
+}
+
+/** Marks printable keystrokes inside a secondary input or modal as shielded from `#herdr-chat`'s `typeAnywhere`
+ *  without calling `cx.stop_propagation()`, so GPUI's text input handler still inserts the character.
  *  @param {any} el */
 export function shieldTyping(el) {
-  return el.on_key_down((e, cx) => {
-    if (typedChar(e) != null) cx.stop_propagation();
+  return el.on_key_down((e) => {
+    markTypingShielded(e);
   });
 }

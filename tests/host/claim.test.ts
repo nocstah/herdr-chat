@@ -5,7 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 // @ts-expect-error a plain JS module of the mod's
-import { HOVER_CLAIM_MS, isKeysBusy, mayClaim, shieldTyping, typedChar } from "../../herdr-app/mods/chat/claim.js";
+import { HOVER_CLAIM_MS, consumeShieldedTyping, isKeysBusy, markTypingShielded, mayClaim, shieldTyping, typedChar } from "../../herdr-app/mods/chat/claim.js";
 
 const none = { control: false, alt: false, platform: false, function: false, shift: false };
 const key = (key_char: string | undefined, mods: Partial<typeof none> = {}, name?: string) => ({
@@ -64,7 +64,7 @@ test("isKeysBusy: stands down composer auto-claim for swarm surfaces, modals, di
   }
 });
 
-test("shieldTyping: stops printable characters from bubbling while letting shortcuts and control keys pass through", () => {
+test("shieldTyping: shields printable keys for typeAnywhere without calling stop_propagation (so GPUI text input inserts them)", () => {
   let handler: ((e: any, cx: any) => void) | null = null;
   const el = {
     on_key_down(fn: (e: any, cx: any) => void) {
@@ -75,22 +75,37 @@ test("shieldTyping: stops printable characters from bubbling while letting short
   assert.equal(shieldTyping(el), el);
   assert.ok(handler);
 
-  const run = (ev: any) => {
+  const run = (ev: any, cloneForParent = false) => {
     let stopped = false;
     handler!(ev, { stop_propagation() { stopped = true; } });
-    return stopped;
+    const parentEv = cloneForParent ? { ...ev, modifiers: { ...ev.modifiers } } : ev;
+    const shielded = consumeShieldedTyping(parentEv);
+    return { stopped, shielded };
   };
 
-  assert.equal(run(key("h")), true);
-  assert.equal(run(key("H", { shift: true })), true);
-  assert.equal(run(key(" ")), true);
-  assert.equal(run(key("/")), true);
-  assert.equal(run(key("v", { control: true })), false, "Ctrl+V must pass through");
-  assert.equal(run(key("v", { control: true, shift: true })), false, "Ctrl+Shift+V must pass through");
-  assert.equal(run(key("\r", {}, "enter")), false, "Enter must pass through");
-  assert.equal(run(key("\x1b", {}, "escape")), false, "Escape must pass through");
-  assert.equal(run(key("\t", {}, "tab")), false, "Tab must pass through");
-  assert.equal(run(key("\x7f", {}, "backspace")), false, "Backspace must pass through");
+  // Printable characters are marked shielded (even across freshly serialized parent KeyEvent objects)
+  // while leaving propagation intact so GPUI's EntityInputHandler inserts the character.
+  assert.deepEqual(run(key("h")), { stopped: false, shielded: true });
+  assert.deepEqual(run(key("h"), true), { stopped: false, shielded: true });
+  assert.deepEqual(run(key("H", { shift: true }), true), { stopped: false, shielded: true });
+  assert.deepEqual(run(key(" "), true), { stopped: false, shielded: true });
+  assert.deepEqual(run(key("/"), true), { stopped: false, shielded: true });
+
+  // Once consumed, an unshielded printable key on #herdr-chat is not suppressed.
+  assert.equal(consumeShieldedTyping(key("h")), false);
+
+  // Shortcuts and control keys are neither stopped nor marked shielded.
+  assert.deepEqual(run(key("v", { control: true })), { stopped: false, shielded: false }, "Ctrl+V must pass through");
+  assert.deepEqual(run(key("v", { control: true, shift: true })), { stopped: false, shielded: false }, "Ctrl+Shift+V must pass through");
+  assert.deepEqual(run(key("\r", {}, "enter")), { stopped: false, shielded: false }, "Enter must pass through");
+  assert.deepEqual(run(key("\x1b", {}, "escape")), { stopped: false, shielded: false }, "Escape must pass through");
+  assert.deepEqual(run(key("\t", {}, "tab")), { stopped: false, shielded: false }, "Tab must pass through");
+  assert.deepEqual(run(key("\x7f", {}, "backspace")), { stopped: false, shielded: false }, "Backspace must pass through");
+
+  // Direct modal helper behaves identically.
+  assert.equal(markTypingShielded(key("q")), true);
+  assert.equal(consumeShieldedTyping(key("q")), true);
+  assert.equal(consumeShieldedTyping(key("q")), false);
 });
 
 test("swarm start card, drawer inputs, and maximized modal keep keystrokes and focus away from main composer", async () => {
@@ -191,6 +206,16 @@ test("swarm start card, drawer inputs, and maximized modal keep keystrokes and f
     return null;
   };
 
+  // Mirrors GPUI's dispatch_key_down: delivers KeyDownEvent from target up to root (each listener
+  // receives a fresh event snapshot, as gpui-kit serializes across Rust->JS), then only runs
+  // EntityInputHandler text insertion into the target's Input/Textarea when propagation was NOT stopped.
+  const directInputState = (node: any): any => {
+    for (const ch of node?._children ?? []) {
+      if ((ch?._tag === "Input" || ch?._tag === "Textarea") && ch._state) return ch._state;
+    }
+    return null;
+  };
+
   const bubbleKeyDown = (root: any, targetId: string, ev: any) => {
     const path = findPathById(root, targetId);
     assert.ok(path, `expected #${targetId} to be rendered`);
@@ -201,11 +226,15 @@ test("swarm start card, drawer inputs, and maximized modal keep keystrokes and f
     };
     for (let i = path.length - 1; i >= 0; i--) {
       for (const fn of path[i]._keyDown ?? []) {
-        fn(ev, cx);
+        const snapshot = { ...ev, modifiers: { ...(ev.modifiers ?? {}) } };
+        fn(snapshot, cx);
         if (stopped) break;
       }
       if (stopped) break;
     }
+    const ch = typedChar(ev);
+    const inputState = directInputState(path[path.length - 1]);
+    if (!stopped && ch != null && inputState) inputState.replace(ch);
     return { stopped };
   };
 
@@ -261,7 +290,8 @@ test("swarm start card, drawer inputs, and maximized modal keep keystrokes and f
           });
         },
         typeAnywhere(e: any, c: any) {
-          if (composer.focused || v.keysBusy()) return;
+          const shielded = consumeShieldedTyping(e);
+          if (shielded || composer.focused || v.keysBusy()) return;
           const ch = typedChar(e);
           if (ch == null) return;
           composer.focus();
@@ -288,9 +318,20 @@ test("swarm start card, drawer inputs, and maximized modal keep keystrokes and f
 
     const startRoot = startH.wrapRoot(swarmStrip(startH.v, startH.v.store.state, theme));
     const startKey = bubbleKeyDown(startRoot, "swarm-start-field", key("a"));
-    assert.equal(startKey.stopped, true, "printable key in startInput is shielded before #herdr-chat");
+    assert.equal(startKey.stopped, false, "printable key in startInput must keep propagation open for GPUI text input");
+    assert.equal(startH.v.swarm.startInput.value(), "a", "GPUI text input must receive typed characters in startInput");
     assert.equal(startH.composer.text, "", "main composer must receive nothing");
     assert.equal(startH.composer.focused, false, "main composer must not steal focus");
+
+    // Defense in depth: even if keysBusy() were false, shieldTyping alone still keeps typeAnywhere out.
+    const savedKeysBusy = startH.v.keysBusy;
+    startH.v.keysBusy = () => false;
+    const shieldOnlyKey = bubbleKeyDown(startRoot, "swarm-start-field", key("b"));
+    startH.v.keysBusy = savedKeysBusy;
+    assert.equal(shieldOnlyKey.stopped, false);
+    assert.equal(startH.v.swarm.startInput.value(), "ab");
+    assert.equal(startH.composer.text, "");
+    assert.equal(startH.composer.focused, false);
 
     // Control keys / shortcuts pass through fieldWrap so Ctrl+Enter / Esc / paste actions work.
     assert.equal(bubbleKeyDown(startRoot, "swarm-start-field", key("\r", { control: true }, "enter")).stopped, false);
@@ -334,22 +375,32 @@ test("swarm start card, drawer inputs, and maximized modal keep keystrokes and f
     assert.equal(modalH.v.swarm.activeInput(), modalH.v.swarm.postInput);
 
     const modalBoardRoot = modalH.wrapRoot(swarmModal(modalH.v, modalH.v.store.state, theme, renderCtx));
-    for (const id of ["swarm-post-field", "swarm-board-search", "swarm-modal-dialog"]) {
+    for (const [id, input] of [
+      ["swarm-post-field", modalH.v.swarm.postInput],
+      ["swarm-board-search", modalH.v.swarm.searchInput],
+      ["swarm-modal-dialog", null],
+    ] as const) {
       const res = bubbleKeyDown(modalBoardRoot, id, key("x"));
-      assert.equal(res.stopped, true, `printable key in #${id} must stop before #herdr-chat`);
+      assert.equal(res.stopped, false, `printable key in #${id} must keep propagation open for GPUI text input`);
+      if (input) assert.equal(input.value(), "x", `#${id} must receive typed text`);
       assert.equal(modalH.composer.text, "", `typing in #${id} must not reach main composer`);
       assert.equal(modalH.composer.focused, false, `typing in #${id} must not focus main composer`);
     }
 
-    // Members -> Add worker inputs in modal are also shielded and track focus.
+    // Members -> Add worker inputs in modal are also shielded and receive typed characters.
     modalH.v.control("swarm:tab:members", modalH.cx);
     modalH.v.control("swarm:add:open", modalH.cx);
     assert.equal(modalH.v.swarm.focusedInput, "addName");
     assert.equal(modalH.v.swarm.activeInput(), modalH.v.swarm.addNameInput);
     const modalMembersRoot = modalH.wrapRoot(swarmModal(modalH.v, modalH.v.store.state, theme, renderCtx));
-    for (const id of ["swarm-add-name", "swarm-add-model", "swarm-add-brief"]) {
+    for (const [id, input] of [
+      ["swarm-add-name", modalH.v.swarm.addNameInput],
+      ["swarm-add-model", modalH.v.swarm.addModelInput],
+      ["swarm-add-brief", modalH.v.swarm.addBriefInput],
+    ] as const) {
       const res = bubbleKeyDown(modalMembersRoot, id, key("w"));
-      assert.equal(res.stopped, true, `printable key in #${id} must stop before #herdr-chat`);
+      assert.equal(res.stopped, false, `printable key in #${id} must keep propagation open for GPUI text input`);
+      assert.equal(input.value(), "w", `#${id} must receive typed text`);
       assert.equal(modalH.composer.text, "", `typing in #${id} must not reach main composer`);
     }
 
@@ -377,7 +428,8 @@ test("swarm start card, drawer inputs, and maximized modal keep keystrokes and f
     assert.equal(dockH.v.keysBusy(), true);
     const dockRoot = dockH.wrapRoot(swarmDrawer(dockH.v, dockH.v.store.state, theme, renderCtx));
     const dockKey = bubbleKeyDown(dockRoot, "swarm-post-field", key("z"));
-    assert.equal(dockKey.stopped, true);
+    assert.equal(dockKey.stopped, false);
+    assert.equal(dockH.v.swarm.postInput.value(), "z");
     assert.equal(dockH.composer.text, "");
     assert.equal(dockH.composer.focused, false);
 

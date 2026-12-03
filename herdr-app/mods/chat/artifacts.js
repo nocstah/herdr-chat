@@ -9,7 +9,7 @@ import { alpha, icon, message, plural, spinner } from "./util.js";
 import { SPACE } from "./space.js";
 import { markdown } from "./rich.js";
 import { copyField, pasteField } from "./composer.js";
-import { shieldTyping, typedChar } from "./claim.js";
+import { markTypingShielded, shieldTyping } from "./claim.js";
 import { MAC } from "./platform.js";
 import {
   artifactChoices,
@@ -549,7 +549,7 @@ export function artifactModal(v, s, t, c) {
           v.control("artifact:close", cx);
           return;
         }
-        if (typedChar(e) != null) cx.stop_propagation();
+        markTypingShielded(e);
       })
       .child(h_flex().flex_none().min_h(44).px(14).py(6).gap(8).items_center().border_b_1().border_color(t.border).bg(t.surface)
         .child(icon("file-text", 14).text_color(tone))

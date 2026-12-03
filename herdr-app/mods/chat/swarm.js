@@ -14,7 +14,7 @@ import { div, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
 import { alpha, icon, message, monoFont, plural, spinner, thumbnail } from "./util.js";
 import { copyField, pasteField } from "./composer.js";
-import { shieldTyping, typedChar } from "./claim.js";
+import { markTypingShielded, shieldTyping } from "./claim.js";
 import {
   collectAttention,
   collectWorkstreams,
@@ -760,8 +760,9 @@ function memberChip(id, name, t, v, { active = false, suffix = "" } = {}) {
     .child(`@${name}${suffix}`);
 }
 
-function fieldWrap(id, field, keyCtx, onEnter, onEsc, el) {
-  return shieldTyping(div().id(id).flex_1().min_w(0).key_context(keyCtx)
+function fieldWrap(id, field, keyCtx, onEnter, onEsc, el, { full = false } = {}) {
+  const box = full ? div().id(id).w_full().min_w(0) : div().id(id).flex_1().min_w(0);
+  return shieldTyping(box.key_context(keyCtx)
     .on_action("herdrchat_dialog_enter", (_e, cx) => onEnter?.(cx))
     .on_action("herdrchat_dialog_escape", (_e, cx) => onEsc?.(cx))
     .on_action("herdrchat_copy", (_e, cx) => copyField(field, cx))
@@ -795,7 +796,8 @@ export function swarmStrip(v, s, t) {
         "HerdrChatEditor",
         (cx) => v.control("swarm:start:submit", cx),
         (cx) => v.control("swarm:start:close", cx),
-        Textarea.new(area).w_full().px(8).py(6).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12.5),
+        Textarea.new(area).w_full().px(8).py(6).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12.5).text_color(t.foreground),
+        { full: true },
       ))
       .child(h_flex().gap(8).items_center()
         .child(div().flex_1().text_size(11).text_color(t.dim).child("Spawns coordinated parallel agents in this Antigravity session."))
@@ -881,7 +883,7 @@ export function swarmModal(v, s, t, c) {
           else v.control("swarm:close", cx);
           return;
         }
-        if (typedChar(e) != null) cx.stop_propagation();
+        markTypingShielded(e);
       })
       .child(swarmBody(v, s.swarm, t, c, true)));
 }
@@ -1280,7 +1282,7 @@ function renderMembersTab(v, swarm, t) {
           onClick: (_e, cx) => v.control(`swarm:add:ws:${ws}`, cx),
         }))))
       .child(fieldWrap("swarm-add-brief", sw.addBriefInput, "HerdrChatEditor", (cx) => v.control("swarm:add:submit", cx), (cx) => v.control("swarm:add:close", cx),
-        Textarea.new(sw.addBriefInput).w_full().px(8).py(6).rounded(6).border_1().border_color(t.input).bg(t.surface).text_size(12)))
+        Textarea.new(sw.addBriefInput).w_full().px(8).py(6).rounded(6).border_1().border_color(t.input).bg(t.surface).text_size(12).text_color(t.foreground), { full: true }))
       .child(h_flex().justify_end().gap(6)
         .child(smallBtn("swarm-add-submit", sw.busyAction ? "Spawning…" : "Spawn worker", t, {
           primary: true,
