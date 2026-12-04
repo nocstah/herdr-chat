@@ -67,13 +67,57 @@ export function facesOf(doc, terminal) {
     /** @type {any} */ let term = null;
     /** @type {any} */ let parent = null;
     /** @type {any} */ let view = null;
+    /** @type {any} */ let viewParent = null;
     walk(t.root, (n, p) => {
       if (!term && n.content?.terminal === terminal) { term = n; parent = p; }
-      if (!view && n.content?.mod === VIEW_MOD && n.content?.props?.attach === terminal) view = n;
+      if (!view && n.content?.mod === VIEW_MOD && n.content?.props?.attach === terminal) { view = n; viewParent = p; }
     });
-    if (term) return { space: s.id, tab: t.id, term, parent, view };
+    if (term) return { space: s.id, tab: t.id, tabNode: t, term, parent, view, viewParent };
   }
   return null;
+}
+
+/**
+ * Keeps the paired face in the same split container and size as the currently visible face before flipping:
+ * splitting a Chat view (e.g. Split down) can wrap the visible pane in a new container while leaving its hidden
+ * sibling in an outer container; reuniting them keeps Chat <-> Terminal flips in the exact split slot.
+ */
+export function syncFacePlacement(tabNode, moving, fromParent, anchor, toParent, insertAfter = false) {
+  if (!moving || !anchor) return;
+  if (anchor.size) moving.size = { ...anchor.size };
+  else delete moving.size;
+  if (!tabNode || !fromParent || !toParent || fromParent === toParent) return;
+  if (!Array.isArray(fromParent.children) || !Array.isArray(toParent.children)) return;
+  const oldIdx = fromParent.children.indexOf(moving);
+  if (oldIdx < 0) return;
+  fromParent.children.splice(oldIdx, 1);
+  const anchorIdx = toParent.children.indexOf(anchor);
+  if (anchorIdx < 0) {
+    fromParent.children.splice(oldIdx, 0, moving);
+    return;
+  }
+  toParent.children.splice(insertAfter ? anchorIdx + 1 : anchorIdx, 0, moving);
+  if (fromParent === tabNode.root) {
+    if (fromParent.children.length === 1 && Array.isArray(fromParent.children[0]?.children)) {
+      const sole = fromParent.children[0];
+      delete sole.size;
+      tabNode.root = sole;
+    }
+    return;
+  }
+  if (fromParent.children.length > 1) return;
+  /** @type {any} */ let gp = null;
+  walk(tabNode.root, (n, p) => { if (!gp && n === fromParent) gp = p; });
+  if (!Array.isArray(gp?.children)) return;
+  const gi = gp.children.indexOf(fromParent);
+  if (gi < 0) return;
+  if (fromParent.children.length === 0) gp.children.splice(gi, 1);
+  else {
+    const sole = fromParent.children[0];
+    if (fromParent.size) sole.size = { ...fromParent.size };
+    else delete sole.size;
+    gp.children.splice(gi, 1, sole);
+  }
 }
 
 /** Which face shows now: "chat" when the view is in the document and the terminal is hidden, else "terminal". */
@@ -138,10 +182,13 @@ export async function flip(cx, terminal, face, props = null) {
         view = { id: `p${randomBytes(16).toString("hex")}`, type: "block", content: { mod: VIEW_MOD, props: { ...props, attach: id } }, ...(f.term.size ? { size: f.term.size } : {}) };
         sibs.splice(sibs.indexOf(f.term) + 1, 0, view);
         created = true;
+      } else {
+        syncFacePlacement(f.tabNode, view, f.viewParent, f.term, f.parent, true);
       }
       delete view.hidden;
       f.term.hidden = true;
     } else {
+      if (view) syncFacePlacement(f.tabNode, f.term, f.parent, view, f.viewParent, false);
       delete f.term.hidden;
       if (view) view.hidden = true;
     }

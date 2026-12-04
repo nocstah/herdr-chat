@@ -447,7 +447,7 @@ export function activityDrawer(v, s, t) {
             .child(selectableText(vid, sp.rest, true, live))
         : selectableText(vid, e.text, isTool, live);
       return h_flex().id(`act-entry-${i}`).flex_none().w_full().min_w(0).gap(8).items_start().text_size(12).line_height("17px")
-        .on_mouse_down("right", (_ev, cx) => v.openActivityMenu?.(e.text, cx))
+        .on_mouse_down("right", (_ev, cx) => { cx.stop_propagation(); v.openActivityMenu?.(e.text, cx); })
         .child(div().flex_none().font_family(mono).text_size(10.5).pt(1).text_color(t.dim).child(clockTime(e.ts)))
         .child(mark)
         .child(body);

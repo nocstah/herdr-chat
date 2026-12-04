@@ -30,9 +30,10 @@ import { fps_monitor } from "gpui-fps";
 import { v_flex, h_flex, Popup, ScrollHandle } from "gpui-base";
 import * as herdr from "herdr";
 import { RetainedViews } from "./retained.js";
-import { agents, appHome, closeOverlay, focused, hc, home, layout, nextCommand, notify, openOverlay, panes, props, run, settings, setShared, shared, spaces, terminals, theme, updates, window as appWindow } from "herdr";
+import { agents, appHome, closeOverlay, focused, hc, home, keys, layout, nextCommand, notify, openOverlay, panes, props, run, settings, setShared, shared, spaces, terminals, theme, updates, window as appWindow } from "herdr";
 import { faceOf, facesOf, flip, sharedFace } from "./faces.js";
 import { activityMenuItems, formatActivityLog, messageMenuItems, selectionForQuote, updateSelection, visibleActivityEntries } from "./selcopy.js";
+import { buildChatMenu, paneMenuItems, resolveChatPane } from "./panemenu.js";
 import { groupVerificationBlocks, verificationOpen } from "./verification.js";
 import { MessageMenu } from "./msgmenu.js";
 import { HOVER_CLAIM_MS, consumeShieldedTyping, isKeysBusy, markTypingShielded, mayClaim, typedChar } from "./claim.js";
@@ -120,8 +121,8 @@ export default class HerdrChat extends View {
   init(_props, cx) {
     const p = props() ?? {};
     if (p.messageMenu) {
-      // A message's right-click menu, opened by a chat as a popup (msgmenu.js).
-      this.messageMenuView = new MessageMenu(p.messageMenu);
+      // Right-click menu (copy + pane actions), opened by a chat as a popup (msgmenu.js).
+      this.messageMenuView = new MessageMenu(p.messageMenu, cx);
       return;
     }
     if (p.viewer) {
@@ -2685,20 +2686,89 @@ export default class HerdrChat extends View {
     this.pointerInAt = 0;
   }
 
-  /** @param {{ it: any, text: string, original?: string | null }} look @param {string | null} [selection] */
-  openMessageMenu(look, selection = this.textSelection?.text ?? null) {
-    const items = messageMenuItems(selection, look.text, look.original ?? null);
-    if (items.length) openOverlay({ mod: MOD, kind: "popup", props: { messageMenu: { items } }, width: 250, height: 10 + items.length * 26 });
+  /** Resolves this chat's live PaneInfo (falls back to shared pane maps / focus before lookupPlace settles). */
+  resolvePane() {
+    return resolveChatPane({
+      place: this.place,
+      allPanes: panes(),
+      focused: focused(),
+      view: this.view,
+      hostAddr: !this.view && !this.sub ? hostTerminal(this.chat)?.address ?? null : null,
+      viewPanes: /** @type {Record<string, string> | null} */ (shared(VIEW_PANES)),
+      showPanes: /** @type {Record<string, string> | null} */ (shared(SHOWS)),
+      peekMode: this.peekMode,
+      mod: MOD,
+    });
   }
 
-  /** Right-click menu on an Activity log entry: Copy active selection, Copy entry, and Copy all activity.
+  /** Pane metadata for the right-click menu, or null in peek overlays / outside a tab. */
+  paneMenuTarget() {
+    const me = this.resolvePane();
+    if (!me) return null;
+    return {
+      pane: me.pane,
+      tab: me.tab ?? null,
+      zoomed: Boolean(me.zoomed),
+      view: this.view ?? null,
+      host: !this.view && !this.sub ? hostTerminal(this.chat)?.address ?? null : null,
+      sub: Boolean(this.sub),
+    };
+  }
+
+  /** Active text selection across chat prose or finished code blocks, or null. */
+  activeSelectionText() {
+    if (this.textSelection?.text) return this.textSelection.text;
+    for (const v of this.codeSel?.values?.() ?? []) {
+      const text = v?.selectedText?.();
+      if (text) return text;
+    }
+    return null;
+  }
+
+  /** Opens the unified Chat view right-click popup (optional copy items + pane actions).
+   *  @param {Array<{ id: string, label: string, text: string }>} [copyItems] */
+  openContextMenu(copyItems = []) {
+    this.pressIn();
+    let keyBindings = [];
+    try { keyBindings = keys() ?? []; } catch {}
+    const paneItems = paneMenuItems(this.paneMenuTarget(), {
+      keyBindings,
+      mac: MAC,
+      flipKey: keyHint("flip"),
+    });
+    const menu = buildChatMenu(copyItems, paneItems);
+    if (!menu.items.length) return;
+    openOverlay({
+      mod: MOD,
+      kind: "popup",
+      props: { messageMenu: { items: menu.items } },
+      width: menu.width,
+      height: menu.height,
+    });
+  }
+
+  /** Right-click anywhere in the Chat view outside messages/activity rows: pane menu (plus active selection Copy). */
+  openPaneMenu() {
+    this.pressIn();
+    if (this.pastePreviewId || this.artifacts?.modalOpen || this.swarm?.modal || this.swarm?.startOpen) return;
+    const sel = this.activeSelectionText();
+    this.openContextMenu(sel ? messageMenuItems(sel, null) : []);
+  }
+
+  /** @param {{ it: any, text: string, original?: string | null }} look @param {string | null} [selection] */
+  openMessageMenu(look, selection = this.activeSelectionText()) {
+    const items = messageMenuItems(selection, look.text, look.original ?? null);
+    this.openContextMenu(items);
+  }
+
+  /** Right-click menu on an Activity log entry: Copy active selection, Copy entry, Copy all activity, plus pane actions.
    *  @param {string} entryText */
   openActivityMenu(entryText) {
     const sel = this.textSelection?.itemId === "activity" ? this.textSelection.text : null;
     const entries = this.activityLogEntries();
     const all = entries.length > 1 ? formatActivityLog(entries) : null;
     const items = activityMenuItems(sel, entryText, all);
-    if (items.length) openOverlay({ mod: MOD, kind: "popup", props: { messageMenu: { items } }, width: 250, height: 10 + items.length * 26 });
+    this.openContextMenu(items);
   }
 
   // Text selected in a code block (codeview.js), on ⌘C.
@@ -3668,6 +3738,7 @@ export default class HerdrChat extends View {
     else if (c.startsWith("paste:")) this.collapsePaste(c.slice(6), cx);
     else if (c.startsWith("wheel:")) this.wheel(Number(c.slice(6)), cx);
     else if (c === "outside") this.outside(cx);
+    else if (c === "menu") this.openPaneMenu();
     else if (c.startsWith("shortcut:")) this.shortcut(c.slice(9), cx);
     else if (c.startsWith("type:")) { this.composer.set(this.composer.value + c.slice(5)); this.updateMenu(cx); } // E2E: when the window drops keys
   }
@@ -3833,7 +3904,8 @@ export default class HerdrChat extends View {
   }
 
   close() {
-    if (this.viewer || this.termbar || this.messageMenuView) return;
+    if (this.messageMenuView) { this.messageMenuView.close?.(); return; }
+    if (this.viewer || this.termbar) return;
     this.rootFocus?.release?.();
     this.activityScroll?.release?.();
     this.swarm?.release?.();
@@ -4325,7 +4397,7 @@ export default class HerdrChat extends View {
       .on_key_down((e, cx) => this.typeAnywhere(e, cx))
       .on_hover((h, cx) => this.hoverClaim(h, cx))
       .on_mouse_down("left", () => this.pressIn())
-      .on_mouse_down("right", () => this.pressIn())
+      .on_mouse_down("right", () => this.openPaneMenu())
       .on_mouse_down_out(() => { this.keysElsewhere = true; });
     if (this.rootFocus) root = root.track_focus(this.rootFocus);
 

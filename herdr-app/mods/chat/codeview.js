@@ -215,6 +215,12 @@ export class CodeView extends View {
     return out.join("\n");
   }
 
+  /** Active code selection as text (for right-click Copy), or null when nothing is selected. */
+  selectedText() {
+    if (!this.sel || this.p.markdown != null || this.p.output) return null;
+    return this.selected(String(this.p.code ?? "").replace(/\n$/, "").split("\n"));
+  }
+
   // A redraw, and the chat's debug dump (main.js) rewritten with it.
   changed(cx) {
     cx.notify();

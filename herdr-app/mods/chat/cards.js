@@ -145,10 +145,13 @@ function actions(it, footer, c, { align = "start", text, display = null } = {}) 
     .children(foot ? [foot] : []).children(acts ? [acts] : []);
 }
 
-// A message's row: its hover actions, and its right-click menu (Copy for the text selected, Copy message: `text`, Copy original when simplified).
+// A message's row: its hover actions, and its right-click menu (Copy for the text selected, Copy message: `text`, Copy original when simplified, plus pane actions).
 function hoverable(el, it, c, text = it.text, original = null) {
   return el.id(`msg-${it.id}`).on_hover((h, cx) => c.setHover(it.id, h, cx))
-    .on_mouse_down("right", (_e, cx) => c.messageMenu?.(it, text ?? "", original, cx));
+    .on_mouse_down("right", (_e, cx) => {
+      cx.stop_propagation();
+      c.messageMenu?.(it, text ?? "", original, cx);
+    });
 }
 
 // A long message of yours (a pasted log, a spec) folds to its first lines in
