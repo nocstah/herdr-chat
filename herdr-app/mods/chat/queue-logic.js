@@ -1,4 +1,4 @@
-// Pure helpers for editing queued messages from the composer via Arrow Up.
+// Pure helpers for queued-message keyboard actions in the composer (Arrow Up to edit, Enter to send immediately).
 // Kept free of gpui-kit / herdr imports so Node unit tests exercise it directly.
 
 /**
@@ -99,4 +99,46 @@ export function resolveComposerUp({ value = "", chips = [], history = null, queu
     if (item) return { kind: "edit_queued", item };
   }
   return { kind: "recall" };
+}
+
+/**
+ * Decides what pressing Enter (`mode === "auto"`) on an empty composer does:
+ * - `{ kind: "send_now" }`: composer is empty (no text or attachments), no dialog/picker/menu is open,
+ *   not walking sent history or discarding a queued edit, no send-now is already in flight, and at least
+ *   one queued steering message supports immediate delivery (`queue.steeringSendNow`).
+ * - `{ kind: "noop" }`: otherwise do nothing.
+ *
+ * @param {{
+ *   mode?: string,
+ *   value?: string,
+ *   chips?: unknown[],
+ *   dialog?: unknown,
+ *   picker?: unknown,
+ *   menu?: unknown,
+ *   history?: unknown,
+ *   editingQueued?: boolean,
+ *   sendingNow?: boolean,
+ *   queue?: any,
+ * }} state
+ * @returns {{ kind: "send_now" } | { kind: "noop" }}
+ */
+export function resolveEmptyComposerEnter({
+  mode = "auto",
+  value = "",
+  chips = [],
+  dialog = null,
+  picker = null,
+  menu = null,
+  history = null,
+  editingQueued = false,
+  sendingNow = false,
+  queue = null,
+} = {}) {
+  if (mode !== "auto") return { kind: "noop" };
+  if (dialog || picker || menu || history || editingQueued || sendingNow) return { kind: "noop" };
+  const empty = !String(value ?? "").trim() && (!Array.isArray(chips) || chips.length === 0);
+  if (!empty) return { kind: "noop" };
+  const steering = Array.isArray(queue?.steering) ? queue.steering : [];
+  if (steering.length > 0 && Boolean(queue?.steeringSendNow)) return { kind: "send_now" };
+  return { kind: "noop" };
 }

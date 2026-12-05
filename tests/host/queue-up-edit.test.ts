@@ -8,6 +8,7 @@ import {
   editableQueuedItems,
   pickEditableQueuedForUp,
   resolveComposerUp,
+  resolveEmptyComposerEnter,
   trackQueueOrder,
   // @ts-expect-error plain JS module of the mod
 } from "../../herdr-app/mods/chat/queue-logic.js";
@@ -143,6 +144,85 @@ test("resolveComposerUp chooses edit_queued on empty composer, noop while in fli
   assert.deepEqual(
     resolveComposerUp({ value: "", chips: [], history: null, queueEditing: false, queue: { steering: [], followUp: [] }, order: [] }),
     { kind: "recall" },
+  );
+});
+
+test("resolveEmptyComposerEnter triggers send_now on empty Enter when steering can send immediately", () => {
+  const sendableQueue = {
+    steering: ["check foo first"],
+    steeringIds: ["s1"],
+    steeringRemovable: [true],
+    steeringSendNow: true,
+    followUp: [],
+  };
+
+  // Empty composer + sendable queued steer -> send immediately on Enter.
+  assert.deepEqual(
+    resolveEmptyComposerEnter({ mode: "auto", value: "", chips: [], queue: sendableQueue }),
+    { kind: "send_now" },
+  );
+
+  // Whitespace-only composer also counts as empty.
+  assert.deepEqual(
+    resolveEmptyComposerEnter({ mode: "auto", value: "   \n", chips: [], queue: sendableQueue }),
+    { kind: "send_now" },
+  );
+
+  // Alt+Enter (followUp mode) on empty composer does NOT trigger send_now.
+  assert.deepEqual(
+    resolveEmptyComposerEnter({ mode: "followUp", value: "", chips: [], queue: sendableQueue }),
+    { kind: "noop" },
+  );
+
+  // Typed text or attached chips -> noop (normal send handles them).
+  assert.deepEqual(
+    resolveEmptyComposerEnter({ mode: "auto", value: "another steer", chips: [], queue: sendableQueue }),
+    { kind: "noop" },
+  );
+  assert.deepEqual(
+    resolveEmptyComposerEnter({ mode: "auto", value: "", chips: [{ kind: "image", path: "/tmp/a.png" }], queue: sendableQueue }),
+    { kind: "noop" },
+  );
+
+  // Non-sendable steering lane (e.g. Codex/Pi) or empty steering lane (even with followUp queued) -> noop.
+  assert.deepEqual(
+    resolveEmptyComposerEnter({ mode: "auto", value: "", chips: [], queue: { ...sendableQueue, steeringSendNow: false } }),
+    { kind: "noop" },
+  );
+  assert.deepEqual(
+    resolveEmptyComposerEnter({
+      mode: "auto",
+      value: "",
+      chips: [],
+      queue: { steering: [], followUp: ["after this run"], followUpIds: ["f1"], followUpRemovable: [true], steeringSendNow: true },
+    }),
+    { kind: "noop" },
+  );
+
+  // Dialog, picker, menu, history recall, emptied queued edit, or in-flight send-now -> noop.
+  assert.deepEqual(
+    resolveEmptyComposerEnter({ mode: "auto", value: "", chips: [], dialog: { id: "d1" }, queue: sendableQueue }),
+    { kind: "noop" },
+  );
+  assert.deepEqual(
+    resolveEmptyComposerEnter({ mode: "auto", value: "", chips: [], picker: { kind: "model" }, queue: sendableQueue }),
+    { kind: "noop" },
+  );
+  assert.deepEqual(
+    resolveEmptyComposerEnter({ mode: "auto", value: "", chips: [], menu: { kind: "slash", items: [{}] }, queue: sendableQueue }),
+    { kind: "noop" },
+  );
+  assert.deepEqual(
+    resolveEmptyComposerEnter({ mode: "auto", value: "", chips: [], history: { list: ["old"], i: 0, text: "" }, queue: sendableQueue }),
+    { kind: "noop" },
+  );
+  assert.deepEqual(
+    resolveEmptyComposerEnter({ mode: "auto", value: "", chips: [], editingQueued: true, queue: sendableQueue }),
+    { kind: "noop" },
+  );
+  assert.deepEqual(
+    resolveEmptyComposerEnter({ mode: "auto", value: "", chips: [], sendingNow: true, queue: sendableQueue }),
+    { kind: "noop" },
   );
 });
 

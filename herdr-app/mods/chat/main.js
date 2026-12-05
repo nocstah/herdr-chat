@@ -83,7 +83,7 @@ import { MAC } from "./platform.js";
 import { pickFiles } from "./file-picker.js";
 import { assembleMessageWithPastes, canUnpackInline, createPastedChip, formatCount, pasteChipTitle, rebalancePasteModes } from "./paste.js";
 import { failedSendSummary, mergeDraftIntoComposer, removeFailedSend, retainFailedSend } from "./unsent.js";
-import { resolveComposerUp } from "./queue-logic.js";
+import { resolveComposerUp, resolveEmptyComposerEnter } from "./queue-logic.js";
 import { GLASS_SHARED, glassTint, resolveChatGlass } from "./glass.js";
 import { DEFAULT_REPLY_STYLE, REPLY_STYLE_SHARED, normalizeReplyStyle, plainDisplayOf } from "./plain-prune.js";
 
@@ -1273,6 +1273,7 @@ export default class HerdrChat extends View {
       }
       return this.flash(`Couldn't attach pasted text: ${failedPaste.error} (click the chip to retry or remove)`, cx);
     }
+    const wasEditingQueued = Boolean(this.editingQueued);
     if (mode === "auto" && this.editingQueued?.lane === "followUp") mode = "followUp";
     this.editingQueued = null;
     const message = this.composer.message();
@@ -1282,7 +1283,25 @@ export default class HerdrChat extends View {
     const files = this.composer.chips.filter((c) => c.kind === "file").map((c) => c.path);
     const pastes = this.composer.pasteChips();
     const hasAttachments = images.length > 0 || files.length > 0 || pastes.length > 0;
-    if (!rawText.trim() && !hasAttachments) return;
+    if (!rawText.trim() && !hasAttachments) {
+      const emptyEnter = resolveEmptyComposerEnter({
+        mode,
+        value: rawText,
+        chips: this.composer.chips,
+        dialog: this.store.state.dialog,
+        picker: this.picker,
+        menu: this.composer.menu?.items?.length ? this.composer.menu : null,
+        history: this.composer.history,
+        editingQueued: wasEditingQueued,
+        sendingNow: Boolean(this.sendingNow),
+        queue: this.store.state.queue,
+      });
+      if (emptyEnter.kind === "send_now") {
+        if (this.composer.value) this.composer.clear();
+        return this.queueRow("send-now", null, cx);
+      }
+      return;
+    }
     const text = assembleMessageWithPastes(rawText, pastes, files, this.store.state.cwd || this.cwd);
     const m = /^\/(\S+)\s*([\s\S]*)$/.exec(rawText.trim());
     // /reload on a host older than the install restarts the host, not just the agent.
@@ -4325,11 +4344,31 @@ export default class HerdrChat extends View {
     const upQueued = !s.dialog && !this.composer.value.trim() && !this.composer.chips.length && !this.composer.history
       ? this.store.editableQueuedForUp()
       : null;
+    const sendNowOnEnter = resolveEmptyComposerEnter({
+      mode: "auto",
+      value: this.composer.value,
+      chips: this.composer.chips,
+      dialog: s.dialog,
+      picker: this.picker,
+      menu: this.composer.menu?.items?.length ? this.composer.menu : null,
+      history: this.composer.history,
+      editingQueued: Boolean(this.editingQueued),
+      sendingNow: Boolean(this.sendingNow),
+      queue: s.queue,
+    }).kind === "send_now";
     const hintText = this.flashText?.text ?? (s.dialog
       ? (s.dialog.method === "permission" ? "Answer above · Esc denies" : s.dialog.method === "artifact" ? "Review above · Enter approves · Esc dismisses" : "Answer above · Esc cancels")
       : working
-      ? [upQueued && "↑ edits queued", sendKey && `${sendKey} ${s.capabilities?.steer === false ? "queues" : "steers"}`, followKey && `${followKey} after this run`, "Esc stops"].filter(Boolean).join(" · ")
-      : upQueued ? "↑ edits queued"
+      ? [
+          upQueued && "↑ edits queued",
+          sendNowOnEnter
+            ? sendKey && `${sendKey} sends now`
+            : sendKey && `${sendKey} ${s.capabilities?.steer === false ? "queues" : "steers"}`,
+          !sendNowOnEnter && followKey && `${followKey} after this run`,
+          "Esc stops",
+        ].filter(Boolean).join(" · ")
+      : upQueued || (sendNowOnEnter && sendKey)
+      ? [upQueued && "↑ edits queued", sendNowOnEnter && sendKey && `${sendKey} sends now`].filter(Boolean).join(" · ")
       : this.peekMode && this.composer.focused && !this.composer.value ? "Esc closes" : null);
     // A new chat's card is the full one (+, hint and mic in it); once there's a conversation it's a reply's, one
     // row as in the Claude app, and those go under it.

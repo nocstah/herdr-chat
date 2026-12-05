@@ -351,11 +351,17 @@ export function queueChips(v, s, t) {
           .child(btn("remove", "Remove from the queue", "remove")));
     });
     const sending = Boolean(v.sendingNow);
+    const enterKey = keyHint("steer");
+    const enterLabel = enterKey === "↩" ? "Enter" : enterKey;
+    const sendTip = withKey(
+      enterLabel ? `Send queued message immediately (${enterLabel} when empty)` : "Send queued message immediately",
+      "sendNow",
+    );
     const sendBtn = sendNow ? h_flex().id(`queued-send-now-${kind}`).flex_none().h(18).px(6).gap(4).items_center().rounded(5)
       .bg(alpha(color, 0.16)).text_color(color).font_medium()
       .when(sending, (e) => e.opacity(0.75))
       .when(!sending, (e) => e.cursor_pointer().hover((st) => st.bg(alpha(color, 0.28)).text_color(t.foreground))
-        .tooltip(withKey("Send queued message immediately", "sendNow"))
+        .tooltip(sendTip)
         .on_click((_e, cx) => { cx.stop_propagation(); v.control("queue:send-now", cx); }))
       .child(sending ? spinner(10, color) : icon("arrow-up", 10.5))
       .child(sending ? "Sending…" : "Send immediately") : null;
