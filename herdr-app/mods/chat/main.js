@@ -97,6 +97,7 @@ import { assembleMessageWithPastes, canUnpackInline, createPastedChip, formatCou
 import { failedSendSummary, mergeDraftIntoComposer, removeFailedSend, retainFailedSend } from "./unsent.js";
 import { resolveComposerUp, resolveEmptyComposerEnter } from "./queue-logic.js";
 import { GLASS_SHARED, glassTint, resolveChatGlass } from "./glass.js";
+import { ChatPet } from "./pet.js";
 import { DEFAULT_REPLY_STYLE, REPLY_STYLE_SHARED, normalizeReplyStyle, plainDisplayOf } from "./plain-prune.js";
 
 const COL_MAX = 800;
@@ -231,6 +232,7 @@ export default class HerdrChat extends View {
       });
     }
     this.glassFile = null;
+    this.chatPet = new ChatPet();
     if (shared(GLASS_SHARED) === undefined) {
       cx.spawn(async (cx) => {
         try {
@@ -4657,11 +4659,45 @@ export default class HerdrChat extends View {
       .on_mouse_down_out(() => { this.keysElsewhere = true; });
     if (this.rootFocus) root = root.track_focus(this.rootFocus);
 
+    let lastAssistantStop = null;
+    const chatItems = this.store.items;
+    if (Array.isArray(chatItems)) {
+      for (let i = chatItems.length - 1; i >= 0; i--) {
+        if (chatItems[i]?.kind === "assistant") { lastAssistantStop = chatItems[i]?.stopReason ?? null; break; }
+      }
+    }
+    const chatPet = this.chatPet?.render({
+      working: this.isWorking(),
+      hasDialog: Boolean(s.dialog) || pendingArtifactsOf(s.artifacts).length > 0,
+      hasRunAsk: Boolean(this.runAsk),
+      viewStatus: this.viewStatus ?? null,
+      phase: s.phase ?? null,
+      lastStopReason: lastAssistantStop,
+      providerId: this.providerId(),
+      provider: this.providerName(),
+      chatKey: this.view || this.viewAttach || this.chat,
+      colW: this.colW(),
+      activityLog: s.activityLog,
+      items: this.store.items,
+      swarm: s.swarm,
+      t,
+      paneId: this.place?.pane ?? null,
+      cx,
+      isClosed: () => Boolean(this.closed),
+    }) ?? null;
+    const petOffsetTop = chatPet ? -(chatPet.height - 6) : 0;
+    const bottomWithPet = chatPet
+      ? v_flex().relative().w_full().child(bottom)
+          .child(chatPet.left !== null && chatPet.left !== undefined
+            ? div().absolute().top(petOffsetTop).left(chatPet.left).child(chatPet.el)
+            : div().absolute().top(petOffsetTop).right(10).child(chatPet.el))
+      : bottom;
+
     if (empty) {
       // Startup notices (an extension's warning) don't end the empty state: they show under it.
       const notes = rows.filter((r) => r.kind === "item" && r.item.kind === "notice").slice(-3);
       return this.hud(root.child(v_flex().flex_1().min_h(0).justify_center().pb(40)
-        .child(this.column(v_flex().gap(18).child(emptyState(this, t)).child(bottom)
+        .child(this.column(v_flex().gap(18).child(emptyState(this, t)).child(bottomWithPet)
           .when(notes.length > 0, (e) => e.child(v_flex().gap(2).children(notes.map((r) => row(r, c)))))))), t, floats);
     }
     // Find's match: its row, or in a work group, its own step (cards.js, c.findItem).
@@ -4746,7 +4782,7 @@ export default class HerdrChat extends View {
         .when(Boolean(selPill && pillPos), (e) => e.child(div().absolute().left(pillPos.left).top(pillPos.top).child(selPill))))
       // ↓ Latest (and any docked selection notification) sits on the timeline's bottom edge, over the gap above the composer, not the text.
       // pt: room between the last output and the composer (feedback row 5)
-      .child(div().relative().flex_none().pt(20).pb(6).child(this.column(bottom))
+      .child(div().relative().flex_none().pt(20).pb(6).child(this.column(bottomWithPet))
         .when(Boolean(dockedPill || latestPill), (e) => e.child(div().absolute().top(-14).left(0).right(0).flex().justify_center()
           .child(h_flex().gap(8).items_center().children([dockedPill, latestPill].filter(Boolean)))))), t, floats);
   }
