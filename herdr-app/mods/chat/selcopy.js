@@ -35,6 +35,183 @@ export function updateSelection(current, viewId, sel, meta = {}) {
 }
 
 /**
+ * Updates the active CodeView selection snapshot.
+ * Only clears when `key` matches the currently tracked code block so a clear/blur from a
+ * previously selected code block cannot clobber a newer selection in another block.
+ *
+ * @typedef {{ key: string, itemId: string | null, text: string, lang: string | null, position: { x: number, y: number } | null }} CodeSelection
+ * @param {CodeSelection | null | undefined} current
+ * @param {string} key
+ * @param {{ text?: string, itemId?: string | null, lang?: string | null, position?: { x: number, y: number } | null } | null | undefined} sel
+ * @returns {CodeSelection | null}
+ */
+export function updateCodeSelection(current, key, sel) {
+  const text = typeof sel?.text === "string" ? sel.text : "";
+  if (!text.trim()) return current?.key === key ? null : (current ?? null);
+  return {
+    key,
+    itemId: sel?.itemId ?? null,
+    text,
+    lang: typeof sel?.lang === "string" && sel.lang ? sel.lang : null,
+    position: sel?.position ? { x: sel.position.x, y: sel.position.y } : null,
+  };
+}
+
+/**
+ * Whether a timeline item represents output from an agent (assistant reply, thinking,
+ * custom agent output, or a subagent report card — never the user's own prompt bubble).
+ * @param {{ kind?: string, from?: string | null, text?: string | null } | null | undefined} item
+ * @returns {boolean}
+ */
+export function isAgentOutputItem(item) {
+  if (!item || typeof item !== "object") return false;
+  if (item.kind === "assistant" || item.kind === "thinking" || item.kind === "custom") return true;
+  if (item.kind === "user") {
+    return Boolean(item.from) || /^\s*<hc\s+from="[^"]*"/.test(String(item.text ?? ""));
+  }
+  return false;
+}
+
+/**
+ * Resolves the active agent-output selection eligible for the floating "Ctrl+L to add to chat"
+ * notification and shortcut. Returns `null` when nothing is selected or only the user's own
+ * message bubble is selected.
+ *
+ * @typedef {{ kind: "text" | "code", itemId: string | null, text: string, markdown: string | null, lang: string | null, position: { x: number, y: number } | null, inTimeline: boolean }} AgentChatSelection
+ * @param {ChatSelection | null | undefined} textSel
+ * @param {CodeSelection | null | undefined} codeSel
+ * @param {(id: string) => { kind?: string, from?: string | null, text?: string | null } | null | undefined} [getItem]
+ * @returns {AgentChatSelection | null}
+ */
+export function agentSelectionForChat(textSel, codeSel, getItem) {
+  if (codeSel?.text?.trim()) {
+    const item = codeSel.itemId && typeof getItem === "function" ? getItem(codeSel.itemId) : null;
+    if (!item || isAgentOutputItem(item)) {
+      return {
+        kind: "code",
+        itemId: codeSel.itemId ?? null,
+        text: codeSel.text,
+        markdown: null,
+        lang: codeSel.lang ?? null,
+        position: codeSel.position ? { x: codeSel.position.x, y: codeSel.position.y } : null,
+        inTimeline: true,
+      };
+    }
+  }
+  if (textSel?.text?.trim()) {
+    if (textSel.itemId === "activity") {
+      return {
+        kind: "text",
+        itemId: "activity",
+        text: textSel.text,
+        markdown: textSel.markdown ?? null,
+        lang: null,
+        position: textSel.position ? { x: textSel.position.x, y: textSel.position.y } : null,
+        inTimeline: false,
+      };
+    }
+    const item = textSel.itemId && typeof getItem === "function" ? getItem(textSel.itemId) : null;
+    if (isAgentOutputItem(item)) {
+      return {
+        kind: "text",
+        itemId: textSel.itemId ?? null,
+        text: textSel.text,
+        markdown: textSel.markdown ?? null,
+        lang: null,
+        position: textSel.position ? { x: textSel.position.x, y: textSel.position.y } : null,
+        inTimeline: true,
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Formats an agent-output selection as a Markdown blockquote for the chat composer.
+ * Preserves Markdown formatting on prose selections; wraps single-line code selections in
+ * inline code and multi-line code selections in a fenced code block inside the quote.
+ *
+ * @param {{ kind?: "text" | "code", text?: string | null, markdown?: string | null, lang?: string | null } | null | undefined} sel
+ * @returns {string}
+ */
+export function formatSelectionQuote(sel) {
+  if (!sel) return "";
+  if (sel.kind === "code") {
+    const body = String(sel.text ?? "").replace(/^(?:[ \t]*\r?\n)+|(?:\r?\n[ \t]*)+$/g, "");
+    if (!body.trim()) return "";
+    if (!body.includes("\n")) {
+      const one = body.trim();
+      const maxTicks = Math.max(0, ...(one.match(/`+/g) ?? []).map((s) => s.length));
+      const ticks = "`".repeat(maxTicks + 1);
+      const pad = one.startsWith("`") || one.endsWith("`") ? " " : "";
+      return `> ${ticks}${pad}${one}${pad}${ticks}`;
+    }
+    const maxTicks = Math.max(0, ...(body.match(/`+/g) ?? []).map((s) => s.length));
+    const fence = "`".repeat(Math.max(3, maxTicks + 1));
+    const lang = String(sel.lang ?? "").replace(/[^a-z0-9_+#.-]/gi, "");
+    const fenced = `${fence}${lang}\n${body}\n${fence}`;
+    return fenced.split("\n").map((l) => (l.trim() ? `> ${l}` : ">")).join("\n");
+  }
+  const raw = String(sel.markdown ?? sel.text ?? "").trim();
+  if (!raw) return "";
+  return raw.split("\n").map((l) => (l.trim() ? `> ${l}` : ">")).join("\n");
+}
+
+/**
+ * Appends a formatted quote block to the current composer draft, leaving a blank line
+ * after it so the user can immediately type a question or instruction.
+ *
+ * @param {string | null | undefined} draft
+ * @param {string} quoteBlock
+ * @returns {string}
+ */
+export function appendQuoteToDraft(draft, quoteBlock) {
+  const base = String(draft ?? "").trimEnd();
+  if (!quoteBlock) return String(draft ?? "");
+  return `${base ? `${base}\n\n` : ""}${quoteBlock}\n\n`;
+}
+
+/**
+ * Computes `{ left, top }` (in timeline-local layout pixels) for the floating selection
+ * notification pill, or `null` when it should dock centered above the composer instead
+ * (e.g. Select-All with no pointer position, unknown bounds, or scrolled out of view).
+ *
+ * Uses `bounds.width / viewW` to self-calibrate against Herdr's UI zoom regardless of
+ * whether pointer/bounds coordinates are reported in zoomed or layout pixels.
+ *
+ * @param {{
+ *   position: { x: number, y: number } | null | undefined,
+ *   bounds: { x: number, y: number, width: number, height: number } | null | undefined,
+ *   zoom?: number,
+ *   viewW: number,
+ *   viewH: number,
+ *   scrollDelta?: number,
+ *   pillW?: number,
+ *   pillH?: number,
+ * }} opts
+ * @returns {{ left: number, top: number } | null}
+ */
+export function placeSelectionPill({ position, bounds, zoom = 1, viewW, viewH, scrollDelta = 0, pillW = 190, pillH = 28 }) {
+  if (!position || !bounds || !(viewW > 0) || !(viewH > 0)) return null;
+  const fallbackZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  const scale = bounds.width > 0 ? bounds.width / viewW : fallbackZoom;
+  if (!(scale > 0) || !Number.isFinite(scale)) return null;
+  const localX = (position.x - bounds.x) / scale;
+  const localY = (position.y - bounds.y) / scale - (Number.isFinite(scrollDelta) ? scrollDelta : 0);
+  if (localX < -40 || localX > viewW + 40) return null;
+  if (localY < -20 || localY > viewH + 20) return null;
+  const EDGE = 12;
+  const GAP = 14;
+  const maxLeft = Math.max(EDGE, viewW - pillW - EDGE);
+  const left = Math.max(EDGE, Math.min(maxLeft, localX - pillW / 2));
+  let top = localY + GAP;
+  if (top + pillH > viewH - EDGE) top = localY - pillH - GAP;
+  const maxTop = Math.max(EDGE, viewH - pillH - EDGE);
+  top = Math.max(EDGE, Math.min(maxTop, top));
+  return { left: Math.round(left), top: Math.round(top) };
+}
+
+/**
  * Picks the passage to quote for an assistant message:
  * 1. The live selection inside that message (preferring its Markdown slice when available),
  * 2. Else a clipboard snippet that matches part of the message (`plainText` fallback),

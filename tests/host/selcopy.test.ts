@@ -1,8 +1,9 @@
 // Native TextView selection state, quoting, and message context menu (herdr-app/mods/chat/selcopy.js).
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 // @ts-expect-error a plain JS module of the mod's
-import { activityMenuItems, activityRowIds, formatActivityLog, messageMenuItems, selectionForQuote, updateSelection, visibleActivityEntries } from "../../herdr-app/mods/chat/selcopy.js";
+import { activityMenuItems, activityRowIds, agentSelectionForChat, appendQuoteToDraft, formatActivityLog, formatSelectionQuote, isAgentOutputItem, messageMenuItems, placeSelectionPill, selectionForQuote, updateCodeSelection, updateSelection, visibleActivityEntries } from "../../herdr-app/mods/chat/selcopy.js";
 
 const plainText = (s: string) =>
   s.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*_`~#>|•]/g, " ").replace(/^\s*[-+]\s+/gm, " ")
@@ -111,4 +112,275 @@ test("activityMenuItems, formatActivityLog, and activityRowIds support Activity 
     "Workspace check complete",
   ]);
   assert.deepEqual(visibleActivityEntries([{ ts: 1000, kind: "status", text: "Working... 4s" }], false), []);
+});
+
+test("updateCodeSelection, isAgentOutputItem, and agentSelectionForChat accept agent outputs and ignore user bubbles", () => {
+  const c1 = updateCodeSelection(null, "a1:0", { text: "const x = 1;", itemId: "a1", lang: "ts", position: { x: 200, y: 300 } });
+  assert.deepEqual(c1, { key: "a1:0", itemId: "a1", text: "const x = 1;", lang: "ts", position: { x: 200, y: 300 } });
+  // Clears from a different code block must not drop the active code selection.
+  assert.deepEqual(updateCodeSelection(c1, "a2:0", null), c1);
+  // Whitespace-only selection clears the matching key.
+  assert.equal(updateCodeSelection(c1, "a1:0", { text: "   \n  " }), null);
+
+  const items = new Map<string, any>([
+    ["u1", { id: "u1", kind: "user", text: "Fix the bug" }],
+    ["r1", { id: "r1", kind: "user", from: "t7 review", text: "Found an issue" }],
+    ["r2", { id: "r2", kind: "user", text: '<hc from="t8">Done checking</hc>' }],
+    ["a1", { id: "a1", kind: "assistant", text: "The **token** expired." }],
+    ["t1", { id: "t1", kind: "thinking", text: "Let me trace the auth flow." }],
+    ["x1", { id: "x1", kind: "custom", text: "Custom extension output" }],
+    ["n1", { id: "n1", kind: "notice", text: "Connected" }],
+  ]);
+  const getItem = (id: string) => items.get(id) ?? null;
+
+  assert.equal(isAgentOutputItem(items.get("u1")), false);
+  assert.equal(isAgentOutputItem(items.get("n1")), false);
+  assert.equal(isAgentOutputItem(items.get("a1")), true);
+  assert.equal(isAgentOutputItem(items.get("t1")), true);
+  assert.equal(isAgentOutputItem(items.get("r1")), true);
+  assert.equal(isAgentOutputItem(items.get("r2")), true);
+  assert.equal(isAgentOutputItem(items.get("x1")), true);
+
+  // Assistant prose selection is eligible inside the timeline.
+  const assistantSel = updateSelection(null, "md-a1", { text: "token", range: { start: 4, end: 13 }, position: { x: 300, y: 200 } }, { itemId: "a1", source: "The **token** expired." });
+  assert.deepEqual(agentSelectionForChat(assistantSel, null, getItem), {
+    kind: "text",
+    itemId: "a1",
+    text: "token",
+    markdown: "**token**",
+    lang: null,
+    position: { x: 300, y: 200 },
+    inTimeline: true,
+  });
+
+  // User prompt bubble selection never triggers the agent-output notification.
+  const userSel = updateSelection(null, "md-u1", { text: "Fix the bug", position: { x: 300, y: 120 } }, { itemId: "u1", source: "Fix the bug" });
+  assert.equal(agentSelectionForChat(userSel, null, getItem), null);
+
+  // Subagent report, thinking, and custom items are eligible.
+  const reportSel = updateSelection(null, "rp-r1", { text: "Found an issue" }, { itemId: "r1", source: "Found an issue" });
+  assert.equal(agentSelectionForChat(reportSel, null, getItem)?.itemId, "r1");
+  const thinkSel = updateSelection(null, "th-t1", { text: "trace the auth" }, { itemId: "t1", source: "Let me trace the auth flow." });
+  assert.equal(agentSelectionForChat(thinkSel, null, getItem)?.itemId, "t1");
+
+  // Activity drawer selection is eligible, docked above the composer (inTimeline: false).
+  const actSel = updateSelection(null, "act-md-1000-0", { text: "pytest failed" }, { itemId: "activity" });
+  assert.equal(agentSelectionForChat(actSel, null, getItem)?.inTimeline, false);
+
+  // Code block selection is eligible and takes priority when active.
+  assert.deepEqual(agentSelectionForChat(null, c1, getItem), {
+    kind: "code",
+    itemId: "a1",
+    text: "const x = 1;",
+    lang: "ts",
+    markdown: null,
+    position: { x: 200, y: 300 },
+    inTimeline: true,
+  });
+});
+
+test("formatSelectionQuote and appendQuoteToDraft format prose, inline code, and fenced code blocks cleanly", () => {
+  // Prose prefers Markdown slice and preserves blank lines inside the quote.
+  assert.equal(
+    formatSelectionQuote({ kind: "text", text: "bold\n\nsecond", markdown: "**bold**\n\nsecond" }),
+    "> **bold**\n>\n> second",
+  );
+
+  // Single-line code selection uses inline code inside a quote (and escapes embedded backticks).
+  assert.equal(
+    formatSelectionQuote({ kind: "code", text: "  const x = 1;  ", lang: "ts" }),
+    "> `const x = 1;`",
+  );
+  assert.equal(
+    formatSelectionQuote({ kind: "code", text: "const s = `hi`;", lang: "ts" }),
+    "> ``const s = `hi`;``",
+  );
+
+  // Multi-line code selection wraps in a fenced block with language and preserves indentation.
+  assert.equal(
+    formatSelectionQuote({ kind: "code", text: "\n  if (ok) {\n    run();\n  }\n", lang: "ts" }),
+    "> ```ts\n>   if (ok) {\n>     run();\n>   }\n> ```",
+  );
+
+  // Nested triple backticks widen the fence automatically.
+  assert.equal(
+    formatSelectionQuote({ kind: "code", text: "```md\nhello\n```", lang: "markdown" }),
+    "> ````markdown\n> ```md\n> hello\n> ```\n> ````",
+  );
+
+  // Appending to an empty draft vs an existing draft stacks quotes cleanly with trailing blank line.
+  const q1 = formatSelectionQuote({ kind: "text", text: "first part" });
+  const q2 = formatSelectionQuote({ kind: "text", text: "second part" });
+  const d1 = appendQuoteToDraft("", q1);
+  assert.equal(d1, "> first part\n\n");
+  assert.equal(appendQuoteToDraft(`${d1}Compare with:`, q2), "> first part\n\nCompare with:\n\n> second part\n\n");
+});
+
+test("placeSelectionPill positions near the selection, flips near the bottom, tracks scroll, and calibrates zoom", () => {
+  const bounds = { x: 240, y: 40, width: 800, height: 600 };
+
+  // Normal middle placement: centered on cursor X, 14 px below cursor Y.
+  assert.deepEqual(
+    placeSelectionPill({ position: { x: 640, y: 300 }, bounds, zoom: 1, viewW: 800, viewH: 600, pillW: 190, pillH: 28 }),
+    { left: 305, top: 274 },
+  );
+
+  // Near bottom of timeline: flips above cursor instead of overlapping the composer edge.
+  assert.deepEqual(
+    placeSelectionPill({ position: { x: 640, y: 610 }, bounds, zoom: 1, viewW: 800, viewH: 600, pillW: 190, pillH: 28 }),
+    { left: 305, top: 528 },
+  );
+
+  // Clamped horizontally to left and right edges.
+  assert.equal(
+    placeSelectionPill({ position: { x: 245, y: 300 }, bounds, zoom: 1, viewW: 800, viewH: 600, pillW: 190, pillH: 28 })?.left,
+    12,
+  );
+  assert.equal(
+    placeSelectionPill({ position: { x: 1035, y: 300 }, bounds, zoom: 1, viewW: 800, viewH: 600, pillW: 190, pillH: 28 })?.left,
+    598,
+  );
+
+  // Scrolling down moves the pill up by scrollDelta; scrolling out of view falls back to docked (null).
+  assert.deepEqual(
+    placeSelectionPill({ position: { x: 640, y: 300 }, bounds, zoom: 1, viewW: 800, viewH: 600, scrollDelta: 80, pillW: 190, pillH: 28 }),
+    { left: 305, top: 194 },
+  );
+  assert.equal(
+    placeSelectionPill({ position: { x: 640, y: 300 }, bounds, zoom: 1, viewW: 800, viewH: 600, scrollDelta: 400, pillW: 190, pillH: 28 }),
+    null,
+  );
+
+  // Self-calibrates when GPUI reports zoomed window bounds (e.g. zoom 1.25 -> 1000 px wide for 800 layout px).
+  const zoomedBounds = { x: 300, y: 50, width: 1000, height: 750 };
+  assert.deepEqual(
+    placeSelectionPill({ position: { x: 800, y: 375 }, bounds: zoomedBounds, zoom: 1.25, viewW: 800, viewH: 600, pillW: 190, pillH: 28 }),
+    { left: 305, top: 274 },
+  );
+
+  // Missing pointer position (Select-All) or bounds docks cleanly above the composer (null).
+  assert.equal(placeSelectionPill({ position: null, bounds, zoom: 1, viewW: 800, viewH: 600 }), null);
+  assert.equal(placeSelectionPill({ position: { x: 640, y: 300 }, bounds: null, zoom: 1, viewW: 800, viewH: 600 }), null);
+});
+
+test("CodeView reports settled code selections (drag, double-click, clear) to the owning chat view", async () => {
+  const gpuiKitSrc = `
+    function makeNode(tag) {
+      const node = { _tag: tag, _id: null, _children: [], _mouseDown: new Map(), _winMouseMove: [], _winMouseUp: new Map(), _mouseDownOut: [], _actions: new Map() };
+      const proxy = new Proxy(node, {
+        get(target, prop) {
+          if (prop in target) return target[prop];
+          if (prop === "id") return (v) => { target._id = v; return proxy; };
+          if (prop === "on_mouse_down") return (btn, fn) => { target._mouseDown.set(btn, fn); return proxy; };
+          if (prop === "on_window_mouse_move") return (fn) => { target._winMouseMove.push(fn); return proxy; };
+          if (prop === "on_window_mouse_up") return (btn, fn) => { target._winMouseUp.set(btn, fn); return proxy; };
+          if (prop === "on_mouse_down_out") return (fn) => { target._mouseDownOut.push(fn); return proxy; };
+          if (prop === "on_action") return (a, fn) => { target._actions.set(a, fn); return proxy; };
+          if (prop === "child") return (ch) => { if (ch != null) target._children.push(ch); return proxy; };
+          if (prop === "children") return (chs) => { if (Array.isArray(chs)) for (const ch of chs) if (ch != null) target._children.push(ch); return proxy; };
+          if (prop === "when") return (cond, fn) => (cond ? fn(proxy) : proxy);
+          if (prop === "hover") return (fn) => { fn(makeNode("hover")); return proxy; };
+          return () => proxy;
+        },
+      });
+      return proxy;
+    }
+    export class View {}
+    export const div = () => makeNode("div");
+    export const image = () => makeNode("image");
+    export const svg = () => makeNode("svg");
+  `;
+  const gpuiBaseSrc = `
+    import { div } from "gpui-kit";
+    export const v_flex = () => div();
+    export const h_flex = () => div();
+    export const Scrollbar = { horizontal: () => div(), vertical: () => div() };
+    export const TextView = { markdown: () => div() };
+  `;
+  const herdrSrc = `
+    export const appHome = () => "/tmp/herdr-test-home";
+    export const settings = () => ({ zoom: 1 });
+    export const theme = () => ({
+      background: "#111111", surface: "#181818", raised: "#222222", hover: "#2a2a2a",
+      border: "#333333", input: "#444444", foreground: "#eeeeee", muted: "#aaaaaa",
+      dim: "#777777", accent: "#5599ff", selection: "#334466",
+    });
+  `;
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "gpui-kit" || specifier === "gpui-base" || specifier === "herdr") {
+        return { url: `codeview-sel-mock:${specifier}`, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url === "codeview-sel-mock:gpui-kit") return { format: "module", source: gpuiKitSrc, shortCircuit: true };
+      if (url === "codeview-sel-mock:gpui-base") return { format: "module", source: gpuiBaseSrc, shortCircuit: true };
+      if (url === "codeview-sel-mock:herdr") return { format: "module", source: herdrSrc, shortCircuit: true };
+      return nextLoad(url, context);
+    },
+  });
+
+  const walk = (node: any, pred: (n: any) => boolean): any => {
+    if (!node || typeof node !== "object") return null;
+    if (pred(node)) return node;
+    for (const ch of node._children ?? []) {
+      const hit = walk(ch, pred);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  try {
+    const modUrl = new URL("../../herdr-app/mods/chat/codeview.js", import.meta.url).href + `?t=${Date.now()}`;
+    const { CodeView, owners }: any = await import(modUrl);
+
+    const events: Array<{ key: string; sel: any }> = [];
+    const owner = {
+      codeSel: new Map(),
+      debug: { mark() {} },
+      onCodeSelection(key: string, sel: any) { events.push({ key, sel }); },
+    };
+    owners.set("v-test", owner);
+
+    const cx = { focus_handle: () => ({ focus() {} }), notify() {} };
+    const cv = new CodeView();
+    cv.init({ owner: "v-test", key: "a1:0", itemId: "a1", lang: "ts", code: "const alpha = 42;\nreturn alpha;" }, cx);
+    const tree = cv.render();
+
+    // Find the selectable content node (has left mouse_down + window_mouse_up).
+    const content = walk(tree, (n) => n._mouseDown?.has("left") && n._winMouseUp?.has("left"));
+    assert.ok(content, "expected CodeView content element with selection handlers");
+
+    // 1. Double-clicking "alpha" settles immediately and reports to owner with lang + itemId + position.
+    content._mouseDown.get("left")({ click_count: 2, local_position: { x: 12 + 7 * 7.5, y: 12 }, position: { x: 350, y: 220 }, modifiers: {} }, cx);
+    assert.equal(events.length, 1);
+    assert.deepEqual(events[0], {
+      key: "a1:0",
+      sel: { text: "alpha", itemId: "a1", lang: "ts", position: { x: 350, y: 220 } },
+    });
+
+    // 2. Dragging suppresses reporting mid-drag (clears stale pill on press) and reports on mouse-up.
+    events.length = 0;
+    content._mouseDown.get("left")({ click_count: 1, local_position: { x: 12, y: 12 }, position: { x: 300, y: 220 }, modifiers: {} }, cx);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].sel, null);
+    content._winMouseMove[0]({ local_position: { x: 12 + 5 * 7.5, y: 12 }, position: { x: 340, y: 220 } }, cx);
+    assert.equal(events.length, 1, "must not report mid-drag");
+    content._winMouseUp.get("left")({ position: { x: 340, y: 220 } }, cx);
+    assert.equal(events.length, 2);
+    assert.deepEqual(events[1], {
+      key: "a1:0",
+      sel: { text: "const", itemId: "a1", lang: "ts", position: { x: 340, y: 220 } },
+    });
+
+    // 3. Clearing the code selection notifies owner with null.
+    events.length = 0;
+    cv.clear(cx);
+    assert.deepEqual(events, [{ key: "a1:0", sel: null }]);
+
+    owners.delete("v-test");
+  } finally {
+    hooks.deregister();
+  }
 });

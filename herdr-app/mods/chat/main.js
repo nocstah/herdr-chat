@@ -32,7 +32,19 @@ import * as herdr from "herdr";
 import { RetainedViews } from "./retained.js";
 import { agents, appHome, closeOverlay, focused, hc, home, keys, layout, nextCommand, notify, openOverlay, panes, props, run, settings, setShared, shared, spaces, terminals, theme, updates, window as appWindow } from "herdr";
 import { faceOf, facesOf, flip, sharedFace } from "./faces.js";
-import { activityMenuItems, formatActivityLog, messageMenuItems, selectionForQuote, updateSelection, visibleActivityEntries } from "./selcopy.js";
+import {
+  activityMenuItems,
+  agentSelectionForChat,
+  appendQuoteToDraft,
+  formatActivityLog,
+  formatSelectionQuote,
+  messageMenuItems,
+  placeSelectionPill,
+  selectionForQuote,
+  updateCodeSelection,
+  updateSelection,
+  visibleActivityEntries,
+} from "./selcopy.js";
 import { buildChatMenu, paneMenuItems, resolveChatPane } from "./panemenu.js";
 import { groupVerificationBlocks, verificationOpen } from "./verification.js";
 import { MessageMenu } from "./msgmenu.js";
@@ -179,7 +191,13 @@ export default class HerdrChat extends View {
     this.groupAnims = new Map(); // work group id → {target, step, h} while it slides
     this.groupH = new Map(); // work group id → its cards' natural height
     // Finished blocks' retained views, made only in the chat's own call (retained.js says why).
-    this.code = new RetainedViews((props, cx) => cx.new(CodeView, props), (key) => this.codeSel.delete(key));
+    this.code = new RetainedViews((props, cx) => cx.new(CodeView, props), (key) => {
+      this.codeSel.delete(key);
+      if (this.codeSelection?.key === key) {
+        this.codeSelection = null;
+        this.codeSelectionTop = null;
+      }
+    });
     this.codeViews = this.code.views;
     this.codeHop = null; // the timer that makes the views asked for (makeCodeSoon)
     this.codeSel = new Map(); // code block key → its CodeView (codeview.js registers itself): the E2E's chat.codesel // "<item>:<block>" → {entity, props}: finished code blocks (codeview.js)
@@ -268,8 +286,24 @@ export default class HerdrChat extends View {
       onRemoveChip: (ch, cx) => this.handleRemoveChip(ch, cx),
       skills: () => this.commandList().filter((c) => c.source === "skill").map((c) => ({ command: c.name, name: c.name.replace(/^skill:/, "") })),
     });
-    // Live TextView selection reported via TextView.on_selection_change (Herdr 0.1.18+).
+    // Live TextView & CodeView selections (Herdr 0.1.18+): drives Copy, right-click menus, and Ctrl+L quote-to-chat.
     this.textSelection = null;
+    this.textSelectionTop = null;
+    this.codeSelection = null;
+    this.codeSelectionTop = null;
+    this.timelineBounds = null;
+    this.closed = false;
+    this.wakeRender = null;
+    // Nested retained CodeView entities receive their own Context in callbacks; waking this owner-scoped
+    // task lets their selection changes and flashes re-render HerdrChat on the very next frame.
+    cx.spawn(async (cx) => {
+      while (!this.closed) {
+        await new Promise((r) => { this.wakeRender = r; });
+        this.wakeRender = null;
+        if (this.closed) break;
+        cx.notify();
+      }
+    });
     // A copy key in the composer with no text of its own selected: copy the active chat selection.
     this.composer.copyMiss = (cx) => this.copySelectedText(cx);
     // The chat's own hold on the keyboard: a click on the conversation keeps the keys here, for typeAnywhere.
@@ -313,10 +347,16 @@ export default class HerdrChat extends View {
     this.debug?.mark();
   }
 
-  flash(text, cx) {
+  /** Requests a re-render of HerdrChat even when called from a nested retained CodeView callback. */
+  notifyChat(cx, nested = false) {
+    cx?.notify?.();
+    if (nested || !cx?.notify) this.wakeRender?.();
+  }
+
+  flash(text, cx, nested = false) {
     this.flashText = text ? { text, at: Date.now() } : null;
     this.debug.mark();
-    cx?.notify();
+    this.notifyChat(cx, nested);
   }
 
   // ---- where this chat lives ---------------------------------------------------
@@ -883,6 +923,7 @@ export default class HerdrChat extends View {
     const next = normalizeReplyStyle(style);
     this.replyStyleOverride = next;
     this.seenPlainMode = this.isPlainMode();
+    this.clearSelections(cx);
     this.syncPlainHost(cx);
     this.syncCode(cx);
     this.flash(
@@ -1103,7 +1144,7 @@ export default class HerdrChat extends View {
     const findQuery = this.find?.query?.trim() || "";
     const resolvedItemId = itemId ?? cur?.props?.itemId ?? this.code.wanted.get(key)?.props?.itemId ?? String(key).replace(/^(?:plain|pruned):/, "").split(":")[0];
     const props = block.type === "markdown" ? { owner: this.uid, key, itemId: resolvedItemId, markdown: block.text ?? "", id: `md-${key.replace(/[^a-z0-9_-]/gi, "-")}`, themeKey, findQuery }
-      : { owner: this.uid, key, lang: block.lang ?? null, code: block.code ?? "", lines: block.lines ?? null,
+      : { owner: this.uid, key, itemId: resolvedItemId, lang: block.lang ?? null, code: block.code ?? "", lines: block.lines ?? null,
         full: this.expanded.has(`code:${key}`), copied: this.copiedAt.has(`code:${key}`), themeKey };
     this.code.set(key, props, block, sameCodeProps);
   }
@@ -1146,6 +1187,9 @@ export default class HerdrChat extends View {
       this.store.snapshot(rec);
       this.loadedAt = Date.now();
       this.textSelection = null;
+      this.textSelectionTop = null;
+      this.codeSelection = null;
+      this.codeSelectionTop = null;
       if (!this.cwd) this.cwd = this.store.state.cwd;
       this.full.clear();
       this.afterState(cx);
@@ -2105,7 +2149,12 @@ export default class HerdrChat extends View {
       case "latest": this.timeline.toBottom(); break;
       case "find": return this.openFind(cx);
       case "focusComposer":
-        if (this.picker) this.picker = null;
+        if (this.picker) {
+          this.picker = null;
+          this.composer.focus();
+          break;
+        }
+        if (this.addSelectionToChat(cx)) return;
         this.composer.focus();
         break;
       case "newChat": return this.newChat(cx);
@@ -2465,6 +2514,7 @@ export default class HerdrChat extends View {
       else if (this.store.state.dialog) this.answer("cancel", null, cx);
       else if (this.runAsk) this.runAsk = null;
       else if (this.store.working()) this.abort(cx);
+      else if (this.clearSelections(cx)) this.composer.focus();
       else if (this.activityOpen && this.activityLogEntries().length > 0) {
         this.activityOpen = false;
         this.activityPointerDown = false;
@@ -2606,21 +2656,98 @@ export default class HerdrChat extends View {
   }
 
   // Live selection from TextView.on_selection_change (Herdr 0.1.18+).
-  /** @param {string} viewId @param {any} sel @param {{ itemId?: string | null, source?: string | null }} [meta] @param {import("gpui-kit").Context} [cx] */
+  /** @param {string} viewId @param {any} sel @param {{ itemId?: string | null, source?: string | null, nested?: boolean }} [meta] @param {import("gpui-kit").Context} [cx] */
   onTextSelection(viewId, sel, meta, cx) {
     const prev = this.textSelection;
     const next = updateSelection(prev, viewId, sel, meta);
-    if (prev === next || (prev && next && prev.viewId === next.viewId && prev.itemId === next.itemId && prev.text === next.text && prev.range?.start === next.range?.start && prev.range?.end === next.range?.end)) return;
+    if (prev === next || (prev && next && prev.viewId === next.viewId && prev.itemId === next.itemId && prev.text === next.text && prev.range?.start === next.range?.start && prev.range?.end === next.range?.end && prev.position?.x === next.position?.x && prev.position?.y === next.position?.y)) return;
     this.textSelection = next;
+    if (next) {
+      this.textSelectionTop = this.timeline.top;
+      if (this.codeSelection) {
+        this.codeSelection = null;
+        this.codeSelectionTop = null;
+      }
+    } else {
+      this.textSelectionTop = null;
+    }
     this.debug.mark();
-    cx?.notify?.();
+    this.notifyChat(cx, Boolean(meta?.nested));
+  }
+
+  // Live selection reported by a finished code block (codeview.js).
+  /** @param {string} key @param {{ text?: string, itemId?: string | null, lang?: string | null, position?: { x: number, y: number } | null } | null} sel @param {import("gpui-kit").Context} [cx] */
+  onCodeSelection(key, sel, cx) {
+    const prev = this.codeSelection;
+    const next = updateCodeSelection(prev, key, sel);
+    if (prev === next || (prev && next && prev.key === next.key && prev.text === next.text && prev.position?.x === next.position?.x && prev.position?.y === next.position?.y)) return;
+    this.codeSelection = next;
+    if (next) {
+      this.codeSelectionTop = this.timeline.top;
+      if (this.textSelection) {
+        this.textSelection = null;
+        this.textSelectionTop = null;
+      }
+    } else {
+      this.codeSelectionTop = null;
+    }
+    this.debug.mark();
+    this.notifyChat(cx, true);
+  }
+
+  /** Clears active TextView/CodeView selections and returns true if any selection was cleared. */
+  clearSelections(cx) {
+    const had = Boolean(this.textSelection || this.codeSelection);
+    this.textSelection = null;
+    this.textSelectionTop = null;
+    this.codeSelection = null;
+    this.codeSelectionTop = null;
+    for (const [key, v] of this.codeSel ?? []) {
+      if (v?.sel) {
+        v.sel = null;
+        v.dragging = false;
+        try { cx?.notify?.(this.codeViews.get(key)?.entity); } catch {}
+      }
+    }
+    return had;
+  }
+
+  selectionNotificationHidden() {
+    return Boolean(
+      this.pastePreviewId
+      || this.artifacts?.modalOpen
+      || this.swarm?.modal
+      || this.swarm?.startOpen
+      || this.picker,
+    );
+  }
+
+  /** Active agent-output selection eligible for the Ctrl+L quote notification and action. */
+  activeAgentSelection() {
+    if (this.selectionNotificationHidden()) return null;
+    return agentSelectionForChat(this.textSelection, this.codeSelection, (id) => this.store.get(id));
+  }
+
+  /** Quotes the active agent-output selection into the composer and focuses it (Ctrl+L or pill click). */
+  addSelectionToChat(cx, snapshot = null) {
+    const sel = snapshot ?? this.activeAgentSelection();
+    if (!sel) return false;
+    const body = formatSelectionQuote(sel);
+    if (!body) return false;
+    this.clearSelections(cx);
+    if (this.picker) this.picker = null;
+    this.composer.set(appendQuoteToDraft(this.composer.value, body));
+    this.composer.focus();
+    this.lastQuote = { item: sel.itemId, part: true, source: sel.kind === "code" ? "code-selection" : "selection", len: body.length };
+    this.flash("Added selection to chat", cx);
+    return true;
   }
 
   // Copy active chat TextView selection directly (Super+C / Ctrl+Shift+C / Ctrl+Insert),
   // cross-platform and synchronous without shelling out or touching the clipboard on empty selection.
   /** @param {import("gpui-kit").Context} cx */
   copySelectedText(cx) {
-    const text = this.textSelection?.text ?? "";
+    const text = this.activeSelectionText() ?? "";
     if (text) {
       cx.write_to_clipboard(text);
       this.copied = text.length;
@@ -2663,6 +2790,7 @@ export default class HerdrChat extends View {
     if (shielded || this.composer.focused || this.keysBusy()) return;
     const ch = typedChar(e);
     if (ch == null) return;
+    this.clearSelections(cx);
     this.composer.focus();
     this.composer.typeText(ch);
     cx.stop_propagation();
@@ -2794,7 +2922,7 @@ export default class HerdrChat extends View {
   copySelection(text, cx) {
     cx.write_to_clipboard(text);
     this.lastCopy = { id: "code-selection", len: text.length, text: text.slice(0, 500) };
-    this.flash(`Copied ${text.length} character${text.length === 1 ? "" : "s"}`, cx);
+    this.flash(`Copied ${text.length} character${text.length === 1 ? "" : "s"}`, cx, true);
   }
 
   copy(id, text, cx) {
@@ -3592,6 +3720,7 @@ export default class HerdrChat extends View {
         break;
       }
       case "latest": this.timeline.toBottom(); break;
+      case "selection:add": return this.addSelectionToChat(cx);
       case "send": return this.send(cx);
       case "peek:tab": return this.openAsTab(cx);
       case "peek:close": return this.closePeek();
@@ -3741,7 +3870,13 @@ export default class HerdrChat extends View {
       const [r0, c0, r1, c1] = c.split(":").slice(-4).map(Number);
       const key = c.slice(8).split(":").slice(0, -4).join(":");
       const v = this.codeSel.get(key);
-      if (v) { v.sel = { a: { r: r0, c: c0 }, b: { r: r1, c: c1 } }; v.focus?.focus(); try { cx.notify(this.codeViews.get(key)?.entity); } catch { this.code.died(key); cx.notify(); } }
+      if (v) {
+        v.sel = { a: { r: r0, c: c0 }, b: { r: r1, c: c1 } };
+        v.focus?.focus();
+        const text = v.selectedText?.() ?? null;
+        this.onCodeSelection(key, text ? { text, itemId: v.p?.itemId ?? null, lang: v.p?.lang ?? null, position: null } : null, cx);
+        try { cx.notify(this.codeViews.get(key)?.entity); } catch { this.code.died(key); cx.notify(); }
+      }
       else this.log(`codesel: no code block ${key}`);
       return;
     }
@@ -3925,6 +4060,8 @@ export default class HerdrChat extends View {
   close() {
     if (this.messageMenuView) { this.messageMenuView.close?.(); return; }
     if (this.viewer || this.termbar) return;
+    this.closed = true;
+    this.wakeRender?.();
     this.rootFocus?.release?.();
     this.activityScroll?.release?.();
     this.swarm?.release?.();
@@ -4083,7 +4220,7 @@ export default class HerdrChat extends View {
         ...(r.footer ? { footer: r.footer } : {}), ...(r.kind === "item" ? { item: r.item.kind } : {}) })),
       activity: this.activity(), activityOpen: this.supportsActivity() && this.activityOpen, activityLogCount: this.activityLogEntries().length, failedSends: this.failedSends?.length ?? 0, lastCopy: this.lastCopy ?? null,
       codeViews: { made: this.code.views.size, wanted: this.code.wanted.size, dead: this.code.dead },
-      codeBlocks: [...this.codeSel].map(([key, v]) => ({ key, linesW: Math.round(v.linesW), viewW: Math.round(v.viewW), sel: v.sel, focused: Boolean(v.focus?.is_focused?.()) })), lastOpen: this.lastOpen ?? null, editorTerm: this.editorTerm ?? null, lastQuote: this.lastQuote ?? null,
+      codeBlocks: [...this.codeSel].map(([key, v]) => ({ key, linesW: Math.round(v.linesW), viewW: Math.round(v.viewW), sel: v.sel, focused: Boolean(v.focus?.is_focused?.()) })), lastOpen: this.lastOpen ?? null, editorTerm: this.editorTerm ?? null, lastQuote: this.lastQuote ?? null, selectionOffer: Boolean(this.activeAgentSelection()),
       find: this.find ? { query: this.find.query, matches: this.find.matches.length, total: this.find.total, cur: this.find.cur, current: this.find.current?.id ?? null, rowId: this.find.rowId, busy: this.find.busy, label: this.find.label() } : null,
       statusesShown: this.visibleStatuses().map((x) => x.key), statusesHidden: this.prefs.hiddenStatuses, footerChips: this.footerChips ?? null, composerCompact: this.composerCompact ?? null, branch: this.branchShown ?? null, plusOpen: Boolean(this.plusOpen), dictation: this.dictation ?? null,
       update: { ...this.updater.dump(this.conn.welcome), healing: this.healing ?? null },
@@ -4453,24 +4590,85 @@ export default class HerdrChat extends View {
       onNearTop: () => this.wantOlder(),
       thumb: alpha(t.muted, 0.35),
     });
+    const recordTimelineBounds = (e, cx) => {
+      if (!e?.bounds) return;
+      const b = e.bounds;
+      const prev = this.timelineBounds;
+      const changed = !prev || Math.abs(prev.x - b.x) > 0.5 || Math.abs(prev.y - b.y) > 0.5 || Math.abs(prev.width - b.width) > 0.5 || Math.abs(prev.height - b.height) > 0.5;
+      this.timelineBounds = { x: b.x, y: b.y, width: b.width, height: b.height };
+      if (changed && this.activeAgentSelection()) cx?.notify?.();
+    };
+    const activeSel = this.activeAgentSelection();
+    const addKey = keyHint("focusComposer");
+    const pillW = addKey ? Math.round(148 + addKey.length * 6.5) : 112;
+    const pillH = 28;
+    const selTop = activeSel ? (activeSel.kind === "code" ? this.codeSelectionTop : this.textSelectionTop) : null;
+    const pillPos = activeSel && activeSel.inTimeline
+      ? placeSelectionPill({
+          position: activeSel.position,
+          bounds: this.timelineBounds,
+          zoom: appZoom(),
+          viewW: this.timeline.viewW || (this.width ? this.width / appZoom() : 0),
+          viewH: this.timeline.viewH,
+          scrollDelta: selTop != null ? this.timeline.top - selTop : 0,
+          pillW,
+          pillH,
+        })
+      : null;
+    const selPill = activeSel
+      ? h_flex()
+          .id("selection-add-chat")
+          .h(pillH)
+          .px(9)
+          .gap(6)
+          .items_center()
+          .rounded(14)
+          .bg(t.popover)
+          .border_1()
+          .border_color(alpha(t.accent, 0.45))
+          .text_size(12)
+          .text_color(t.foreground)
+          .cursor_pointer()
+          .shadow_md()
+          .hover((x) => x.bg(t.hover).border_color(alpha(t.accent, 0.7)))
+          .tooltip(addKey ? `Add selected text to chat (${addKey})` : "Add selected text to chat")
+          .on_mouse_down("left", (_e, cx) => {
+            this.pressIn();
+            cx.stop_propagation();
+            this.addSelectionToChat(cx, activeSel);
+          })
+          .child(icon("quote", 12).text_color(t.accent))
+          .when(Boolean(addKey), (e) => e
+            .child(div().px(5).py(1).rounded(5).bg(alpha(t.accent, 0.14)).border_1().border_color(alpha(t.accent, 0.3))
+              .text_size(11).font_medium().text_color(t.accent).child(addKey))
+            .child(div().text_color(t.muted).child("to add to chat")))
+          .when(!addKey, (e) => e.child("Add to chat"))
+      : null;
+    const dockedPill = selPill && !pillPos ? selPill : null;
+    const latestPill = !this.timeline.sticky
+      ? h_flex().id("latest").h(26).px(11).gap(6).items_center()
+          .rounded(13).bg(t.popover).border_1().border_color(t.input).text_size(12).text_color(t.foreground).cursor_pointer().shadow_md()
+          .hover((x) => x.bg(t.hover)).on_click((_e, cx) => this.control("latest", cx))
+          .child(icon("arrow-down", 12)).child("Latest")
+      : null;
     return this.hud(root
       // Find's bar: a strip above the timeline (never over a message), at the column's right.
       .when(Boolean(this.find), (e) => e.child(div().flex_none().pt(8).pb(4)
         .child(this.column(h_flex().justify_end().child(this.find?.view(t, (a, cx) => this.findAction(a, cx)))))))
-      .child(div().relative().flex_1().min_h(0).flex().flex_col()
+      .child(div().id("chat-timeline-wrap").relative().flex_1().min_h(0).flex().flex_col()
+        .on_mouse_down("left", recordTimelineBounds)
+        .on_window_mouse_up("left", recordTimelineBounds)
         .child(timeline)
         // Scrolled up: a band of background at the bottom edge, so ↓ Latest sits on it, never on text.
         // Over glass, only across the column: the sides stay clear.
         .when(!this.timeline.sticky, (e) => e.child(div().absolute().bottom(0).left(0).right(0).flex().justify_center()
-          .child(div().h(16).w_full().when(gPlan.active, (b) => b.max_w(COL_MAX)).bg(alpha(t.background, 0.92))))))
-      // ↓ Latest sits on the timeline's bottom edge, over the gap above the composer, not the text.
+          .child(div().h(16).w_full().when(gPlan.active, (b) => b.max_w(COL_MAX)).bg(alpha(t.background, 0.92)))))
+        .when(Boolean(selPill && pillPos), (e) => e.child(div().absolute().left(pillPos.left).top(pillPos.top).child(selPill))))
+      // ↓ Latest (and any docked selection notification) sits on the timeline's bottom edge, over the gap above the composer, not the text.
       // pt: room between the last output and the composer (feedback row 5)
       .child(div().relative().flex_none().pt(20).pb(6).child(this.column(bottom))
-        .when(!this.timeline.sticky, (e) => e.child(div().absolute().top(-14).left(0).right(0).flex().justify_center()
-          .child(h_flex().id("latest").h(26).px(11).gap(6).items_center()
-            .rounded(13).bg(t.popover).border_1().border_color(t.input).text_size(12).text_color(t.foreground).cursor_pointer().shadow_md()
-            .hover((x) => x.bg(t.hover)).on_click((_e, cx) => this.control("latest", cx))
-            .child(icon("arrow-down", 12)).child("Latest"))))), t, floats);
+        .when(Boolean(dockedPill || latestPill), (e) => e.child(div().absolute().top(-14).left(0).right(0).flex().justify_center()
+          .child(h_flex().gap(8).items_center().children([dockedPill, latestPill].filter(Boolean)))))), t, floats);
   }
 
   // The terminal view's floating switch, the paste preview modal, and the FPS HUD (debug/fps): on top

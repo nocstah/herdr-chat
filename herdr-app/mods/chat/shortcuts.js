@@ -32,7 +32,7 @@ export const SHORTCUTS = {
   top: "Scroll to the top of the conversation (older messages load as it gets there)",
   latest: "Scroll to the latest message",
   find: "Find in the chat (the whole conversation, older messages too)",
-  focusComposer: "Focus the composer",
+  focusComposer: "Add selected agent text to the chat, or focus the composer",
   newChat: "New chat in this folder, same agent",
   flip: "Show the terminal this chat is the view of (Ctrl+Shift+J in the terminal flips back)",
   expandInfo: "Expand or collapse the live activity info log",

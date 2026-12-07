@@ -32,7 +32,7 @@ fields; Esc stops the run anywhere.
 | `top` | none (Linux: Ctrl+Home) | Scrolls to the top of the conversation. Older messages load in front as it gets there; press it again to go further back. |
 | `latest` | ⇧⌘B (`cmd-shift-b`) | Scrolls to the latest message. |
 | `find` | ⌘F (`cmd-f`) | Opens find in the chat (Linux: Ctrl+F). It looks through the whole conversation, older messages too: your messages, the answers, notices and a tool's title. It starts at the latest match and marks its row; Enter or ↑ goes to the match before, Shift+Enter or ↓ to the one after, and Esc closes it. A match in folded work opens its group. On macOS ⌘F is also Herdr's terminal find, which a chat pane has no terminal for. |
-| `focusComposer` | ⌘L (`cmd-l`) | Puts the keyboard back in the composer and closes an open picker. |
+| `focusComposer` | ⌘L (`cmd-l`) | When output text or code from an agent is selected (a small floating notification reminds you), quotes it into the composer and focuses it; otherwise closes an open picker and puts the keyboard back in the composer. |
 | `newChat` | ⇧⌘N (`cmd-shift-n`) | Opens a new chat tab with the same agent in the same folder. |
 | `flip` | ⇧⌘J (`cmd-shift-j`) | In a terminal's chat view: shows the Claude Code, Codex or Antigravity terminal in its place (as Ovis's Mod+Shift+J). The same chord in that terminal, Herdr's global `flip` key, shows the chat again. |
 | `expandInfo` | ⌃O (`ctrl-o`) | Expands or collapses the scrollable live activity info log above the composer, keeping every status and tool update of the current or latest run. |

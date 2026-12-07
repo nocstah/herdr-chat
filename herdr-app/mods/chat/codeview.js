@@ -227,11 +227,28 @@ export class CodeView extends View {
     owners.get(this.p.owner)?.debug?.mark();
   }
 
+  /** Reports this code block's settled or cleared selection to the owning chat view. */
+  reportSelection(position, cx) {
+    if (this.p.markdown != null || this.p.output) return;
+    const owner = owners.get(this.p.owner);
+    if (!owner?.onCodeSelection) return;
+    const text = this.selectedText();
+    const itemId = this.p.itemId ?? String(this.p.key ?? "").replace(/^(?:plain|pruned):/, "").split(":")[0] ?? null;
+    owner.onCodeSelection(
+      this.p.key,
+      text && text.trim()
+        ? { text, itemId, lang: this.p.lang ?? null, position: position ? { x: position.x, y: position.y } : null }
+        : null,
+      cx,
+    );
+  }
+
   clear(cx) {
     if (!this.sel) return;
     this.sel = null;
     this.dragging = false;
     this.changed(cx);
+    this.reportSelection(null, cx);
   }
 
   body(rendered, texts, t) {
@@ -273,6 +290,8 @@ export class CodeView extends View {
         else this.sel = { a: p, b: p };
         this.dragging = e.click_count < 2;
         this.changed(cx);
+        if (e.click_count >= 2) this.reportSelection(e.position ?? null, cx);
+        else owners.get(this.p.owner)?.onCodeSelection?.(this.p.key, null, cx);
       })
       .on_window_mouse_move((e, cx) => {
         if (!this.dragging || !this.sel) return;
@@ -281,7 +300,11 @@ export class CodeView extends View {
         this.sel = { a: this.sel.a, b: p };
         this.changed(cx);
       })
-      .on_window_mouse_up("left", () => { this.dragging = false; })
+      .on_window_mouse_up("left", (e, cx) => {
+        if (!this.dragging) return;
+        this.dragging = false;
+        this.reportSelection(e?.position ?? null, cx);
+      })
       // The wheel never moves the lines (up/down scrolls the chat: overflow_scroll on both axes
       // keeps GPUI from turning it sideways); a sideways swipe goes nowhere.
       .on_scroll_wheel((e, cx) => { if (Math.abs(e.delta.x) > Math.abs(e.delta.y)) cx.stop_propagation(); })
@@ -318,7 +341,7 @@ export class CodeView extends View {
         (/** @type {string} */ url, /** @type {import("gpui-kit").Context} */ cx) => (owner ? owner.onLink(url, cx) : cx.open_url(url)),
         t,
         {
-          onSelect: owner ? (vid, sel, src, cx) => owner.onTextSelection(vid, sel, { itemId, source: src }, cx) : null,
+          onSelect: owner ? (vid, sel, src, cx) => owner.onTextSelection(vid, sel, { itemId, source: src, nested: true }, cx) : null,
           findQuery: p.findQuery || null,
           findColor: p.findQuery ? alpha(t.ansi3 ?? t.accent, 0.35) : null,
         },
