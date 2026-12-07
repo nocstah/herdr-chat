@@ -39,7 +39,7 @@ import { processTree } from "../tui.ts";
 import { CLAUDE_TOOLS } from "./tools.ts";
 import { AgentError } from "../types.ts";
 import type {
-  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BackgroundDetail, Capabilities, Disposition, ImageBlock,
+  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BackgroundDetail, Capabilities, Disposition, ForkToTabPlan, ImageBlock,
   NormalizedEvent, PromptMode, ProviderAdapter, SessionSource, StartInfo, UsageInfo,
 } from "../types.ts";
 
@@ -874,6 +874,27 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
 
   canSendQueuedNow(): boolean {
     return this.live && !this.disposed && !this.quitSaid && this.status !== "blocked" && this.queue.waiting.length > 0;
+  }
+
+  readonly nativeForkToTab = true;
+
+  canForkQueued(): boolean {
+    return this.live && !this.disposed && !this.quitSaid && Boolean(this.file);
+  }
+
+  /** Native Claude Code fork in a sibling terminal tab (`--resume <id> --fork-session <prompt>`). */
+  async planForkToTab(p: { text: string; images: ImageBlock[]; imagePaths: string[] }): Promise<ForkToTabPlan> {
+    if (!this.file) throw new Error("No active Claude Code session to fork yet.");
+    const sessionId = sessionIdOf(this.file);
+    const files = p.images.length ? this.sendImages(p.images) : [];
+    const prompt = files.length ? `${files.map(mention).join(" ")} ${p.text}`.trim() : p.text.trim();
+    const modes = new Set(["default", "acceptEdits", "auto", "plan", "bypassPermissions", "dontAsk"]);
+    const argv = [this.opts.command, "--resume", sessionId, "--fork-session"];
+    if (this.model) argv.push("--model", this.model);
+    if (this.effort) argv.push("--effort", this.effort);
+    if (this.mode && modes.has(this.mode)) argv.push("--permission-mode", this.mode);
+    if (prompt) argv.push(prompt);
+    return { kind: "terminal", argv, folder: this.opts.cwd, name: "claude", nativeFork: true };
   }
 
   /** Press Claude Code's `chat:sendNow` chord (from its screen hint, else `ctrl+x ctrl+s`) to deliver queued inputs now. */

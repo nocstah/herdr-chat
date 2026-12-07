@@ -101,6 +101,8 @@ import { DEFAULT_REPLY_STYLE, REPLY_STYLE_SHARED, normalizeReplyStyle, plainDisp
 
 const COL_MAX = 800;
 const APP_READ_AFTER_ECHO = 380; // ms from seeing a label echo to just before the app's next read (beforeAppRead)
+const CONSUMED_INITIAL_PROMPTS = new Set();
+const INITIAL_PROMPT_MAX_AGE_MS = 120_000;
 let VIEWS = 0;
 
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
@@ -272,6 +274,15 @@ export default class HerdrChat extends View {
     this.failedSends = [];
     this.inflightSends = new Map();
     this.retryingSendId = null;
+    this.queueForkingId = null;
+    const initPrompt = p.initialPrompt;
+    this.pendingInitialPrompt =
+      initPrompt &&
+      typeof initPrompt.nonce === "string" &&
+      !CONSUMED_INITIAL_PROMPTS.has(initPrompt.nonce) &&
+      Date.now() - Number(initPrompt.at ?? 0) < INITIAL_PROMPT_MAX_AGE_MS
+        ? { nonce: initPrompt.nonce, text: String(initPrompt.text ?? ""), images: Array.isArray(initPrompt.images) ? initPrompt.images : [] }
+        : null;
     this.ranTabIds = new Set();
     /** In-memory executed/queued `!` command state for this chat (hashes only). @type {Map<string, { where: "agent" | "tab", queued: boolean }>} */
     this.ranBangs = new Map();
@@ -313,6 +324,7 @@ export default class HerdrChat extends View {
       chat: this.chat,
       cwd: this.cwd ?? home(),
       session: p.session ?? null,
+      forkFrom: p.forkFrom ?? null,
       provider: this.provider,
       hostEnv: p.hostEnv ?? null,
       // Continue as chat on a top-level Pi TUI (new-chat's continueInPlace): its pid, model and thinking.
@@ -1267,6 +1279,14 @@ export default class HerdrChat extends View {
     // The strip's steps stay open while the same plan is on, not for the next one.
     if (!samePlan(this.planShown, s.plan)) this.planOpen = false;
     this.planShown = s.plan;
+    if (this.pendingInitialPrompt && s.phase === "idle") {
+      const init = this.pendingInitialPrompt;
+      this.pendingInitialPrompt = null;
+      CONSUMED_INITIAL_PROMPTS.add(init.nonce);
+      if (init.text.trim() || init.images.length) {
+        this.fire("send", { text: init.text, images: init.images, mode: "auto" }, cx);
+      }
+    }
   }
 
   // ---- ops ------------------------------------------------------------------------
@@ -2257,6 +2277,27 @@ export default class HerdrChat extends View {
     }
     const q = /** @type {{steeringIds?: (string | null)[]}} */ (this.store.state.queue);
     const lane = q?.steeringIds?.includes(id) ? "steer" : "followUp";
+    if (op === "fork") {
+      if (this.sub) return this.flash("Forking isn't available in a sub-agent's chat", cx);
+      if (this.queueForkingId) return;
+      this.queueForkingId = id;
+      this.debug.mark();
+      cx.notify();
+      cx.spawn(async (cx) => {
+        try {
+          const plan = await this.req("queue_fork", { message: id }, cx);
+          this.openForkedTab(plan, cx);
+        } catch (e) {
+          const err = message(e);
+          this.flash(/Unknown op/.test(err) ? "Restart the chat to fork queued messages" : err, cx);
+        } finally {
+          this.queueForkingId = null;
+          this.debug.mark();
+          cx.notify();
+        }
+      });
+      return;
+    }
     if (op === "remove") return this.fire("queue_remove", { message: id }, cx);
     if (op === "run-now") {
       return this.fire("queue_run_now", { message: id }, cx, (d, cx) => {
@@ -2300,6 +2341,45 @@ export default class HerdrChat extends View {
       return;
     }
     this.log(`unknown queue control ${op}`);
+  }
+
+  /** Opens a sibling tab for a forked queued message and sends it immediately. */
+  openForkedTab(plan, cx) {
+    const me = this.myPane();
+    const sp = this.findPlace()?.space ?? (me ? spaces().find((x) => x.tabs.some((tb) => tb.id === me.tab))?.id ?? null : null);
+    if (plan?.kind === "terminal" && Array.isArray(plan.argv) && plan.argv.length) {
+      const dir = plan.folder ?? this.cwd ?? this.store.state.cwd ?? null;
+      run("tab.new", { name: plan.name || this.providerId(), ...(sp ? { space: sp } : {}), ...(dir ? { folder: dir } : {}), argv: plan.argv });
+      this.flash(plan.nativeFork ? "Forked to a new tab" : "Opened in a new tab with transcript link", cx);
+      this.debug.mark();
+      return;
+    }
+    if (plan?.kind === "chat") {
+      const provider = plan.provider || this.providerId();
+      const cwd = plan.cwd ?? this.cwd ?? this.store.state.cwd ?? null;
+      const chat = `c-${randomBytes(4).toString("hex")}`;
+      const hostEnv = props()?.hostEnv;
+      const nonce = randomBytes(6).toString("hex");
+      this.lastNewChat = chat;
+      run("tab.new", {
+        name: provider,
+        ...(sp ? { space: sp } : {}),
+        mod: MOD,
+        props: {
+          chat,
+          provider,
+          ...(cwd ? { cwd } : {}),
+          ...(plan.session ? { session: plan.session } : {}),
+          ...(plan.forkFrom ? { forkFrom: plan.forkFrom } : {}),
+          initialPrompt: { nonce, at: Date.now(), text: plan.text ?? "", images: Array.isArray(plan.images) ? plan.images : [] },
+          ...(hostEnv ? { hostEnv } : {}),
+        },
+      });
+      this.flash(plan.nativeFork ? "Forked to a new tab" : "Opened in a new tab", cx);
+      this.debug.mark();
+      return;
+    }
+    this.flash("Couldn't fork message into a new tab", cx);
   }
 
   // A new chat tab beside this one: same agent, this folder, or `cwd` on `session` (/resume, another folder's).

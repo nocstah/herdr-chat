@@ -23,7 +23,7 @@ import { agentEnv } from "../env.ts";
 import type { McpFailure } from "../mcp.ts";
 import type {
   ProviderAdapter, AdapterHost, AdapterOptions, Capabilities, StartInfo, NormalizedEvent, AskAnswer, ImageBlock, Ask,
-  ModelInfo, AgentCommand, AgentModel, SessionInfo, SessionScope, SessionSource, UsageInfo, PromptMode, Disposition, PermissionMode, PermissionChoice, Question, ForkPoint,
+  ModelInfo, AgentCommand, AgentModel, SessionInfo, SessionScope, SessionSource, UsageInfo, PromptMode, Disposition, PermissionMode, PermissionChoice, Question, ForkPoint, ForkToTabPlan,
 } from "../types.ts";
 
 type Rec = Record<string, any>;
@@ -1404,5 +1404,40 @@ export class CodexAdapter implements ProviderAdapter {
     }
     if (effort && this.settings.effort !== effort) await this.setThinking(effort).catch((e) => this.host?.log(`fork: effort ${effort}: ${errText(e)}`));
     return { text: turns[i]!.text };
+  }
+
+  readonly nativeForkToTab = true;
+
+  canForkQueued(): boolean {
+    return Boolean(this.proc && this.thread);
+  }
+
+  /** Forks this thread on Codex without disturbing the live run, then hands the forked rollout to a new chat tab. */
+  async planForkToTab(p: { text: string; images: ImageBlock[]; imagePaths: string[] }): Promise<ForkToTabPlan> {
+    const threadId = this.requireThread();
+    const { model } = this.settings;
+    const r = await this.require().request("thread/fork", {
+      threadId,
+      excludeTurns: true,
+      cwd: this.opts.cwd,
+      config: THREAD_CONFIG,
+      ...(model ? { model } : {}),
+    }, 60_000);
+    const t: Rec = r?.thread ?? {};
+    const forkedId = str(t.id);
+    const forkedPath = str(t.path);
+    if (!forkedId && !forkedPath) throw new Error("Codex did not return a forked thread.");
+    if (forkedId && forkedId !== threadId) {
+      await this.proc?.request("thread/unsubscribe", { threadId: forkedId }, 10_000).catch(() => {});
+    }
+    return {
+      kind: "chat",
+      provider: "codex",
+      cwd: this.opts.cwd,
+      session: forkedPath ?? forkedId ?? null,
+      text: p.text,
+      images: p.imagePaths,
+      nativeFork: true,
+    };
   }
 }

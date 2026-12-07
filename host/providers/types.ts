@@ -506,7 +506,32 @@ export interface ProviderAdapter {
    * text for the composer. Emits the `session` events, like `switchSession`.
    */
   fork?(point: string): Promise<{ text: string }>;
+
+  // ---- fork queued message into a sibling tab (leaves the live run undisturbed)
+  /** Optional: true when a queued message can be forked into a new sibling tab right now. */
+  canForkQueued?(): boolean;
+  /** Optional: true when `planForkToTab` performs a native conversation fork (false: transcript-linked new tab). */
+  readonly nativeForkToTab?: boolean;
+  /** Optional: prepare a sibling tab launch plan for a popped queued message. */
+  planForkToTab?(p: { text: string; images: ImageBlock[]; imagePaths: string[] }): Promise<ForkToTabPlan>;
 }
+
+/** Launch plan for forking a queued message into a sibling tab and sending it immediately. */
+export type ForkToTabPlan =
+  | { kind: "terminal"; argv: string[]; folder: string; name: string; nativeFork: boolean }
+  | {
+      kind: "chat";
+      provider: string;
+      cwd: string;
+      /** Forked session file to resume (e.g. Codex/Pi), or null when `forkFrom` forks on start (Claude). */
+      session?: string | null;
+      /** Source session file for providers that fork via CLI flags on start (Claude `--fork-session`). */
+      forkFrom?: string | null;
+      /** Queued prompt text and image paths to send immediately once the forked chat starts. */
+      text: string;
+      images: string[];
+      nativeFork: boolean;
+    };
 
 /** A message the session can be forked before: the agent's id for it, and its text as typed. */
 export type ForkPoint = { id: string; text: string };
@@ -517,6 +542,8 @@ export type AdapterOptions = {
   command: string;
   /** Extra arguments for the agent (after `--` on the host's command line). */
   args: string[];
+  /** Optional source session file to fork from on first start (native Claude `--fork-session`). */
+  forkFrom?: string | null;
   log: (msg: string) => void;
 };
 

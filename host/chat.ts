@@ -29,7 +29,7 @@ import type { ModUi } from "./modui.ts";
 import { presentTool, prettyArgs } from "./tools.ts";
 import { AgentError } from "./providers/types.ts";
 import type {
-  ProviderAdapter, AdapterHost, NormalizedEvent, EventOf, Capabilities, Ask, AskAnswer, ModelInfo, PermissionChoice, Question, AgentModel, ForkPoint, PlanLimits, Background, QuotaWarning, SwarmSnapshot, ArtifactEntry,
+  ProviderAdapter, AdapterHost, NormalizedEvent, EventOf, Capabilities, Ask, AskAnswer, ModelInfo, PermissionChoice, Question, AgentModel, ForkPoint, ForkToTabPlan, PlanLimits, Background, QuotaWarning, SwarmSnapshot, ArtifactEntry,
 } from "./providers/types.ts";
 import { parseSwarmAction, writeSwarmGraphSvg } from "./providers/antigravity/swarm.ts";
 import { parseArtifactReviewRequest } from "./providers/antigravity/artifacts.ts";
@@ -317,6 +317,10 @@ export type Queue = {
   followUpKinds?: QueueKind[];
   /** True when the agent can deliver queued steering message(s) immediately. */
   steeringSendNow?: boolean;
+  /** True when removable queued message rows can be forked into a new sibling tab. */
+  forkable?: boolean;
+  /** True when `queue_fork` performs a native conversation fork (false: transcript-linked new tab). */
+  forkNative?: boolean;
 };
 
 export type Patch = { state: Partial<ChatState>; upsert: WireItem[]; remove: string[] };
@@ -1143,16 +1147,23 @@ export class Chat {
     const steeringIds = steering.map((_, i) => ev.steeringIds?.[i] ?? null);
     const followUpIds = [...ev.followUp.map((_, i) => ev.followUpIds?.[i] ?? null), ...this.held.map((h) => h.id)];
     const fromOf = (id: string | null): string | null => (id && (this.unconfirmed.get(id)?.from ?? this.held.find((h) => h.id === id)?.from)) || null;
+    const steeringRemovable = steeringIds.map((id) => this.removable(id));
+    const followUpRemovable = followUpIds.map((id) => this.removable(id));
     const steeringSendNow = steering.length > 0 && this.adapter.alive && Boolean(this.adapter.sendQueuedNow) && (this.adapter.canSendQueuedNow?.() ?? true);
+    const followUpKinds: QueueKind[] = [...ev.followUp.map(() => "message" as const), ...this.held.map((h) => h.kind ?? "message")];
+    const hasForkableRow =
+      steeringRemovable.some(Boolean) ||
+      followUpRemovable.some((ok, i) => ok && followUpKinds[i] === "message");
+    const forkable = hasForkableRow && this.adapter.alive && Boolean(this.adapter.planForkToTab) && (this.adapter.canForkQueued?.() ?? true);
     const q: Queue = {
       steering, followUp, steeringIds, followUpIds,
-      steeringRemovable: steeringIds.map((id) => this.removable(id)), followUpRemovable: followUpIds.map((id) => this.removable(id)),
+      steeringRemovable, followUpRemovable,
       ...(steeringSendNow ? { steeringSendNow: true } : {}),
+      ...(forkable ? { forkable: true, forkNative: this.adapter.nativeForkToTab !== false } : {}),
     };
     const steeringFrom = steeringIds.map(fromOf);
     const followUpFrom = followUpIds.map(fromOf);
     if ([...steeringFrom, ...followUpFrom].some(Boolean)) Object.assign(q, { steeringFrom, followUpFrom });
-    const followUpKinds: QueueKind[] = [...ev.followUp.map(() => "message" as const), ...this.held.map((h) => h.kind ?? "message")];
     if (followUpKinds.some((k) => k !== "message")) q.followUpKinds = followUpKinds;
     this.set({ queue: q });
   }
@@ -1796,6 +1807,40 @@ export class Chat {
     return { sent };
   }
 
+  /**
+   * queue_fork: pop a removable queued message and return a sibling-tab launch plan
+   * that forks this conversation (or links its transcript) and sends the message immediately.
+   */
+  async queueFork(id: string): Promise<ForkToTabPlan> {
+    if (!id) throw new Error("Which message? Pass `message`: its id from state.queue");
+    const held = this.held.find((h) => h.id === id);
+    if (held?.kind === "tab" || held?.kind === "bang") {
+      throw new Error("Commands can't be forked into a new conversation tab.");
+    }
+    if (!this.adapter.alive) throw new Error(`${this.agent} is not running.`);
+    if (!this.adapter.planForkToTab || !(this.adapter.canForkQueued?.() ?? true)) {
+      throw new Error(`${this.agent} can't fork a queued message into a new tab right now.`);
+    }
+    const m = await this.takeQueued(id);
+    try {
+      const blocks = m.images.length ? (await loadImages(m.images)).map((i) => ({ data: i.data, mimeType: i.mimeType })) : [];
+      return await this.adapter.planForkToTab({ text: m.text, images: blocks, imagePaths: m.images });
+    } catch (e) {
+      // Restore the message if planning failed so nothing typed by the user is ever lost.
+      const args = {
+        text: m.text,
+        images: m.images,
+        ...(m.from ? { from: m.from } : {}),
+        ...(m.echo === false ? { echo: false } : {}),
+        ...(m.noBang ? { noBang: true } : {}),
+      };
+      try {
+        await this.send({ ...args, mode: m.lane === "steer" ? "steer" : "followUp" });
+      } catch {}
+      throw e;
+    }
+  }
+
   dialogAnswer(args: { dialog?: string; value?: unknown; confirmed?: unknown; cancelled?: unknown; choice?: unknown; message?: unknown; answers?: unknown; artifactAction?: unknown; artifact?: unknown }): Record<string, never> {
     const id = String(args.dialog ?? "");
     const d = this.dialogs.find((x) => x.id === id);
@@ -2227,6 +2272,8 @@ export class Chat {
         return this.queueMove(String(a.message ?? ""), String(a.to ?? ""));
       case "queue_send_now":
         return this.queueSendNow(typeof a.message === "string" && a.message ? a.message : undefined);
+      case "queue_fork":
+        return this.queueFork(String(a.message ?? ""));
       case "queue_tab":
         return this.queueTab({
           commands: a.commands,

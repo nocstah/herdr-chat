@@ -14,7 +14,7 @@ import { sessionPath, sessionIdOf, sessionFiles, describeSession, liveHolder, re
 import { BackgroundPoller } from "./background.ts";
 import type {
   ProviderAdapter, AdapterHost, AdapterOptions, Capabilities, StartInfo, NormalizedEvent, AskAnswer, ImageBlock, ModelInfo,
-  AgentCommand, AgentModel, SessionSource, UsageInfo, PromptMode, Disposition, PermissionMode, PermissionChoice, ForkPoint, Question,
+  AgentCommand, AgentModel, SessionSource, UsageInfo, PromptMode, Disposition, PermissionMode, PermissionChoice, ForkPoint, ForkToTabPlan, Question,
 } from "../types.ts";
 import { CLAUDE_TOOLS } from "./tools.ts";
 import { ClaudeModSurface, modUiEnabled } from "./modui.ts";
@@ -63,7 +63,7 @@ export class ClaudeAdapter implements ProviderAdapter {
    * prompt, so until then the start resumes `from` at `at` again, and the
    * history is `from`'s up to `at`. `file`: the fork's own transcript.
    */
-  private forked: { from: string; fromFile: string; at: string; file: string } | null = null;
+  private forked: { from: string; fromFile: string; at?: string | null; file: string } | null = null;
   private models: Rec[] = [];
   private commandList: Rec[] = [];
   /** The model alias we launch with (`--model`), once the user picked one. */
@@ -125,8 +125,18 @@ export class ClaudeAdapter implements ProviderAdapter {
     this.supportsSendNow = false;
     let id: string;
     let resume = false;
-    // A fork not on disk yet starts as that fork again (a /reload before its first prompt).
-    const fork = this.forked && session === this.forked.file && !existsSync(session) ? this.forked : null;
+    // A fork not on disk yet starts as that fork again (a /reload before its first prompt),
+    // or a brand-new forked sibling tab launched via `--fork-from <sourceFile>`.
+    if (!this.forked && this.opts.forkFrom && (!session || !existsSync(session)) && existsSync(this.opts.forkFrom)) {
+      this.forked = {
+        from: sessionIdOf(this.opts.forkFrom),
+        fromFile: this.opts.forkFrom,
+        at: null,
+        file: session ?? sessionPath(this.opts.cwd, randomUUID()),
+      };
+      this.opts.forkFrom = null;
+    }
+    const fork = this.forked && (!session || session === this.forked.file) && !existsSync(this.forked.file) ? this.forked : null;
     if (!fork) this.forked = null;
     if (fork) {
       id = sessionIdOf(fork.file);
@@ -147,7 +157,7 @@ export class ClaudeAdapter implements ProviderAdapter {
       "--permission-mode", this.permissionMode, "--thinking-display", "summarized",
       ...(this.modelValue ? ["--model", this.modelValue] : []),
       ...(this.effort ? ["--effort", this.effort] : []),
-      ...(fork ? ["--resume", fork.from, "--fork-session", "--session-id", id, "--resume-session-at", fork.at] : resume ? ["--resume", id] : ["--session-id", id]),
+      ...(fork ? ["--resume", fork.from, "--fork-session", "--session-id", id, ...(fork.at ? ["--resume-session-at", fork.at] : [])] : resume ? ["--resume", id] : ["--session-id", id]),
       ...this.opts.args,
     ];
     host.log(`spawn ${this.opts.command} ${args.join(" ")}`);
@@ -591,7 +601,7 @@ export class ClaudeAdapter implements ProviderAdapter {
 
   async history(): Promise<NormalizedEvent[]> {
     if (this.file && existsSync(this.file)) return this.mapper.resume(historyEvents(this.file));
-    if (this.forked && this.forked.file === this.file) return this.mapper.resume(historyEvents(this.forked.fromFile, this.forked.at));
+    if (this.forked && this.forked.file === this.file) return this.mapper.resume(historyEvents(this.forked.fromFile, this.forked.at ?? undefined));
     return [];
   }
 
@@ -726,6 +736,24 @@ export class ClaudeAdapter implements ProviderAdapter {
     if (p.at) this.forked = { from: this.sessionId, fromFile: from, at: p.at, file: sessionPath(this.opts.cwd, randomUUID()) };
     await this.restart(p.at ? this.forked!.file : null);
     return { text: p.text };
+  }
+  readonly nativeForkToTab = true;
+
+  canForkQueued(): boolean {
+    return Boolean(this.proc && this.sessionId && this.file && existsSync(this.file));
+  }
+
+  async planForkToTab(p: { text: string; images: ImageBlock[]; imagePaths: string[] }): Promise<ForkToTabPlan> {
+    if (!this.file || !existsSync(this.file)) throw new Error("No active Claude Code session to fork yet.");
+    return {
+      kind: "chat",
+      provider: "claude",
+      cwd: this.opts.cwd,
+      forkFrom: this.file,
+      text: p.text,
+      images: p.imagePaths,
+      nativeFork: true,
+    };
   }
 }
 

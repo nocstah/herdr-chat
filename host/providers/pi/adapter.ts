@@ -3,7 +3,9 @@
 // the core's commands. The settle fallback (a `get_state` probe after a quiet
 // spell) lives here because it is Pi's.
 import { execFile } from "node:child_process";
-import { basename, dirname } from "node:path";
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { PiProcess } from "./rpc.ts";
 import type { PiRecord, Oversized } from "./rpc.ts";
 import { contentText, echoText, countImages, imageBlocks, resultText, resultImages } from "./content.ts";
@@ -12,7 +14,7 @@ import { jsonlFiles } from "../../jsonl.ts";
 import { newId } from "../../timeline.ts";
 import type {
   ProviderAdapter, AdapterHost, AdapterOptions, Capabilities, StartInfo, NormalizedEvent, AssistantBlock, AskAnswer, ImageBlock,
-  ModelInfo, AgentCommand, AgentModel, SessionSource, UsageInfo, PromptMode, Disposition, StopReason, Usage, EventOf, ForkPoint,
+  ModelInfo, AgentCommand, AgentModel, SessionSource, UsageInfo, PromptMode, Disposition, StopReason, Usage, EventOf, ForkPoint, ForkToTabPlan,
 } from "../types.ts";
 import { PI_TOOLS } from "./tools.ts";
 import { userText } from "./skill.ts";
@@ -155,6 +157,7 @@ export class PiAdapter implements ProviderAdapter {
   private opts: AdapterOptions;
   private proc: PiProcess | null = null;
   private host: AdapterHost | null = null;
+  private sessionFile: string | null = null;
   private activity = 0;
   private probeTimer: NodeJS.Timeout | null = null;
   /**
@@ -230,7 +233,8 @@ export class PiAdapter implements ProviderAdapter {
     const model = mapModel(st.model);
     if (model) this.emitModel(model);
     if (typeof st.thinkingLevel === "string") this.emit({ type: "thinking", level: st.thinkingLevel });
-    this.emit({ type: "session", file: typeof st.sessionFile === "string" ? st.sessionFile : null, name: typeof st.sessionName === "string" ? st.sessionName : null });
+    this.sessionFile = typeof st.sessionFile === "string" ? st.sessionFile : null;
+    this.emit({ type: "session", file: this.sessionFile, name: typeof st.sessionName === "string" ? st.sessionName : null });
   }
 
   private emitModel(model: ModelInfo): void {
@@ -722,5 +726,51 @@ export class PiAdapter implements ProviderAdapter {
     if (d?.cancelled) throw new Error("An extension cancelled the fork");
     await this.afterSessionChange();
     return { text: typed(String(d?.text ?? "")) };
+  }
+
+  readonly nativeForkToTab = true;
+
+  canForkQueued(): boolean {
+    return Boolean(this.proc && this.sessionFile && existsSync(this.sessionFile));
+  }
+
+  /** Clones Pi's current session JSONL with a fresh session id + parentSession so a sibling tab opens the fork without touching the live run. */
+  async planForkToTab(p: { text: string; images: ImageBlock[]; imagePaths: string[] }): Promise<ForkToTabPlan> {
+    const src = this.sessionFile;
+    if (!src || !existsSync(src)) throw new Error("No active Pi session file to fork yet.");
+    const lines = readFileSync(src, "utf8").split("\n").filter((l) => l.trim().length > 0);
+    const id = randomUUID();
+    const now = new Date().toISOString();
+    const out: string[] = [];
+    let wroteHeader = false;
+    for (const line of lines) {
+      let parsed: Rec;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        continue; // ignore a partial line mid-write
+      }
+      if (!wroteHeader && parsed.type === "session") {
+        out.push(JSON.stringify({ ...parsed, id, timestamp: now, parentSession: src }));
+        wroteHeader = true;
+      } else {
+        out.push(line);
+      }
+    }
+    if (!wroteHeader) {
+      out.unshift(JSON.stringify({ type: "session", version: 3, id, timestamp: now, cwd: this.opts.cwd, parentSession: src }));
+    }
+    const stamp = now.replace(/[:.]/g, "-");
+    const dest = join(dirname(src), `${stamp}_${id}.jsonl`);
+    writeFileSync(dest, out.join("\n") + "\n", { mode: 0o600 });
+    return {
+      kind: "chat",
+      provider: "pi",
+      cwd: this.opts.cwd,
+      session: dest,
+      text: p.text,
+      images: p.imagePaths,
+      nativeFork: true,
+    };
   }
 }

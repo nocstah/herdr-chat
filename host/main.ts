@@ -58,6 +58,8 @@ async function serve(a: Args, extra: { hint?: string; warning?: string | null } 
   const stateDir = resolve(a.flags.get("state-dir")?.[0] ?? defaultStateDir());
   const sessionArg = a.flags.get("session")?.[0];
   const session = sessionArg ? resolve(sessionArg) : null;
+  const forkFromArg = a.flags.get("fork-from")?.[0];
+  const forkFrom = forkFromArg ? resolve(forkFromArg) : null;
   const previous = readRegistry(stateDir, chatId);
   const view = a.flags.get("attach")?.[0] ?? null;
   const provider = a.flags.get("provider")?.[0] ?? previous?.provider ?? DEFAULT_PROVIDER;
@@ -105,7 +107,7 @@ async function serve(a: Args, extra: { hint?: string; warning?: string | null } 
       ? new CodexTerminalAdapter({ cwd, args: [], log, command: "codex", terminal: view, hc: hcBin, sentDir: join(stateDir, "sent") })
       : view
         ? new ClaudeTerminalAdapter({ cwd, args: [], log, command: "claude", terminal: view, hc: hcBin, sentDir: join(stateDir, "sent") })
-        : createAdapter(provider, { cwd, args: a.after, log, ...(agentCommand ? { command: agentCommand } : {}) });
+        : createAdapter(provider, { cwd, args: a.after, log, ...(agentCommand ? { command: agentCommand } : {}), ...(!previous && forkFrom ? { forkFrom } : {}) });
   log(`serve chat=${chatId} cwd=${cwd} session=${session ?? "-"} provider=${provider} cmd=${agentCommand ?? "(default)"}${view ? ` view=${view}` : ""} pid=${process.pid}`);
 
   // Images saved by an earlier run of this chat belong to items that no longer exist.

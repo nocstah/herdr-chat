@@ -304,6 +304,9 @@ export function queueChips(v, s, t) {
   const q = s.queue ?? {};
   const mono = monoFont();
   const upTargetId = v.upQueuedId?.() ?? null;
+  const canForkQueue = Boolean(q.forkable) && !v.sub;
+  const forkNative = q.forkNative !== false;
+  const forkingId = v.queueForkingId ?? null;
   const lane = (kind, texts, ids, removable, from, color, iconName, title, { sendNow = false, kinds = null } = {}) => {
     if (!texts?.length) return null;
     const rows = texts.map((x, i) => {
@@ -315,6 +318,8 @@ export function queueChips(v, s, t) {
       const canEdit = can && !isTab;
       const isUpTarget = canEdit && id === upTargetId;
       const canMove = can && !isTab && !isBang;
+      const canFork = can && canForkQueue && !isTab && !isBang;
+      const isForking = Boolean(id && forkingId === id);
       const env = unwrapHc(x);
       const who = from?.[i] ?? env.from;
       const text = (env.from ? env.text : x).trim();
@@ -322,6 +327,17 @@ export function queueChips(v, s, t) {
         .hover((st) => st.text_color(t.foreground).bg(t.hover)).tooltip(tip)
         .on_click((_e, cx) => { cx.stop_propagation(); v.control(`queue:${what}:${id}`, cx); })
         .child(icon(name === "move" ? "arrow-left-right" : "x", 11.5));
+      const forkTip = forkNative
+        ? "Fork conversation to a new tab and send this immediately"
+        : "Open a new tab linked to this transcript and send immediately";
+      const forkBtn = canFork ? h_flex().id(`queued-fork-${kind}-${i}`).flex_none().h(20).px(6).gap(4).items_center().rounded(5)
+        .bg(alpha(color, 0.14)).text_size(11).font_medium().text_color(color)
+        .when(isForking, (e) => e.opacity(0.75))
+        .when(!isForking, (e) => e.cursor_pointer().hover((st) => st.bg(alpha(color, 0.24)).text_color(t.foreground))
+          .tooltip(forkTip)
+          .on_click((_e, cx) => { cx.stop_propagation(); v.control(`queue:fork:${id}`, cx); }))
+        .child(isForking ? spinner(10, color) : icon("git-branch", 10))
+        .child(isForking ? "Forking…" : "Fork") : null;
       const editBtn = canEdit ? h_flex().id(`queued-edit-${kind}-${i}`).flex_none().h(20).px(6).gap(4).items_center().rounded(5).cursor_pointer()
         .bg(alpha(color, 0.14)).text_size(11).font_medium().text_color(color)
         .hover((st) => st.bg(alpha(color, 0.24)).text_color(t.foreground))
@@ -346,6 +362,7 @@ export function queueChips(v, s, t) {
         .child(div().flex_1().min_w(0).truncate().when(isTab || isBang, (e) => e.font_family(mono).text_size(11.5)).text_color(t.foreground).child(text))
         .when(can, (e) => e
           .when(Boolean(runNowBtn), (x) => x.child(runNowBtn))
+          .when(Boolean(forkBtn), (x) => x.child(forkBtn))
           .when(Boolean(editBtn), (x) => x.child(editBtn))
           .when(canMove, (x) => x.child(btn("move", kind === "steer" ? "Move to the follow-ups (after this run)" : "Steer with it now (next turn)", "move")))
           .child(btn("remove", "Remove from the queue", "remove")));

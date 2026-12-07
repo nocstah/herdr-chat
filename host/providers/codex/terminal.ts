@@ -36,7 +36,7 @@ import { readImageFile } from "./adapter.ts";
 import { CODEX_TOOLS } from "./tools.ts";
 import { AgentError } from "../types.ts";
 import type {
-  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, Capabilities, Disposition, ImageBlock, NormalizedEvent,
+  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, Capabilities, Disposition, ForkToTabPlan, ImageBlock, NormalizedEvent,
   PromptMode, ProviderAdapter, SessionSource, StartInfo, UsageInfo,
 } from "../types.ts";
 
@@ -711,6 +711,26 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     }
     if (command) return { disposition: "handled" };
     return { disposition: p.busy ? "queued" : "started" };
+  }
+
+  readonly nativeForkToTab = true;
+
+  canForkQueued(): boolean {
+    return this.live && !this.disposed && !this.quitSaid && Boolean(this.thread);
+  }
+
+  /** Native Codex fork in a sibling terminal tab (`codex fork --no-daemon <threadId> <prompt>`). */
+  async planForkToTab(p: { text: string; images: ImageBlock[]; imagePaths: string[] }): Promise<ForkToTabPlan> {
+    if (!this.thread) throw new Error("No active Codex session to fork yet.");
+    if (p.images.length && !this.opts.sentDir) throw new Error(NO_IMAGES);
+    const files = p.images.length ? saveImages(this.opts.sentDir!, p.images) : [];
+    const argv = [this.opts.command, "fork", "--no-daemon"];
+    if (this.modelNow) argv.push("-m", this.modelNow);
+    if (this.effortNow) argv.push("-c", `model_reasoning_effort="${this.effortNow}"`);
+    for (const f of files) argv.push("-i", f);
+    argv.push(this.thread);
+    if (p.text.trim()) argv.push(p.text.trim());
+    return { kind: "terminal", argv, folder: this.opts.cwd, name: "codex", nativeFork: true };
   }
 
   async clearQueue(): Promise<string[]> {

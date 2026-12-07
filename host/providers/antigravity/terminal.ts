@@ -48,7 +48,7 @@ import { waitForPrompt } from "../prompt-wait.ts";
 import type { PromptWait } from "../prompt-wait.ts";
 import { AgentError } from "../types.ts";
 import type {
-  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BackgroundDetail, Capabilities, Disposition, ImageBlock,
+  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BackgroundDetail, Capabilities, Disposition, ForkToTabPlan, ImageBlock,
   NormalizedEvent, PermissionMode, PromptMode, ProviderAdapter, QuotaWarning, SessionSource, StartInfo, UsageInfo,
 } from "../types.ts";
 
@@ -1598,6 +1598,39 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     this.queued.splice(idx, 1);
     this.publishQueue();
     return true;
+  }
+
+  readonly nativeForkToTab = false;
+
+  canForkQueued(): boolean {
+    return this.live && !this.disposed && !this.quitSaid;
+  }
+
+  /**
+   * Opens a sibling Antigravity tab (`agy -i <prompt>`) carrying current model/effort/mode and
+   * a one-line link to this conversation's transcript so the new agent can read prior context on demand.
+   */
+  async planForkToTab(p: { text: string; images: ImageBlock[]; imagePaths: string[] }): Promise<ForkToTabPlan> {
+    if (p.images.length && !this.opts.sentDir) throw new Error(NO_IMAGES);
+    const files = p.images.length ? saveImages(this.opts.sentDir!, p.images) : [];
+    const body = files.length ? withImageLines(p.text, files) : p.text;
+    const ref = this.file
+      ? `[Forked from conversation ${this.conversationId ?? ""}: prior transcript at ${this.file} — read it if you need earlier context.]`
+      : this.conversationId
+        ? `[Forked from conversation ${this.conversationId} — inspect it if you need earlier context.]`
+        : "";
+    const prompt = ref ? (body.trim() ? `${ref}\n\n${body}` : ref) : body;
+    const group = this.modelNow ? findModelGroup(this.catalog, this.modelNow) : undefined;
+    const modelArg = group ? (this.effortNow ? group.variants[this.effortNow] : null) ?? group.defaultId : this.modelNow;
+    const effortArg = this.effortNow && (EFFORT_ORDER as readonly string[]).includes(this.effortNow) ? this.effortNow : null;
+    const cliModes = new Set(["accept-edits", "auto", "plan"]);
+    const modeArg = this.modeNow && cliModes.has(this.modeNow) ? this.modeNow : null;
+    const argv = [this.opts.command];
+    if (modelArg) argv.push("--model", modelArg);
+    if (effortArg) argv.push("--effort", effortArg);
+    if (modeArg) argv.push("--mode", modeArg);
+    argv.push("-i", prompt);
+    return { kind: "terminal", argv, folder: this.opts.cwd, name: "antigravity", nativeFork: false };
   }
 
   canSendQueuedNow(): boolean {
