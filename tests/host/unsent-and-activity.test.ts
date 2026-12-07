@@ -143,6 +143,27 @@ test("mergeActivityLog collapses ticking elapsed timers, preserves timer resets,
   assert.deepEqual(settled.map((e) => e.text), ["$ git status", "Workspace check reveals cleanup..."]);
   assert.deepEqual(settleActivityLog([{ text: "Working...", ts: 1000, kind: "status" }]), []);
   assert.deepEqual(settleActivityLog([{ text: "Thinking... 2s", ts: 1000, kind: "status" }]), []);
+
+  // Step-prefixed Antigravity status lines (`3/5 steps · ...`) collapse ticks, pair cleanly onto `$ ...` tool rows, and settle.
+  let stepTool: ActivityEntry[] = [];
+  stepTool = mergeActivityLog(stepTool, "$ npm test", "tool", 1000) ?? stepTool;
+  stepTool = mergeActivityLog(stepTool, "3/5 steps · $ npm test · Run tests · 4s", "status", 5000) ?? stepTool;
+  stepTool = mergeActivityLog(stepTool, "3/5 steps · $ npm test · Run tests · 9s", "status", 10000) ?? stepTool;
+  assert.equal(stepTool.length, 1);
+  assert.equal(stepTool[0]!.kind, "tool");
+  assert.equal(stepTool[0]!.text, "$ npm test · Run tests · 9s");
+
+  let stepGeneric: ActivityEntry[] = [];
+  stepGeneric = mergeActivityLog(stepGeneric, "$ npm run build", "tool", 1000) ?? stepGeneric;
+  stepGeneric = mergeActivityLog(stepGeneric, "3/5 steps · Running command... 5s", "status", 6000) ?? stepGeneric;
+  assert.equal(stepGeneric.length, 1);
+  assert.equal(stepGeneric[0]!.text, "$ npm run build · 5s");
+
+  assert.deepEqual(settleActivityLog([
+    { text: "3/5 steps · Checking type definitions... 6s", ts: 1000, kind: "status" },
+    { text: "3/5 steps · Working... 2s", ts: 3000, kind: "status" },
+    { text: "3/5 steps · Running command... 1s", ts: 4000, kind: "status" },
+  ]).map((e) => e.text), ["3/5 steps · Checking type definitions... 6s"]);
 });
 
 test("readAgyRunningCommand extracts active command above spinner and ignores completed Ran lines", () => {

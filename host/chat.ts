@@ -181,9 +181,12 @@ export type ActivityEntry = { text: string; ts: number; kind?: "status" | "tool"
 const MAX_ACTIVITY_LOG = 200;
 const TRAILING_ELAPSED_RE = /(?:\s*[·•—–-]\s*|\s+)\(?((?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)\)?\s*$/i;
 const TRAILING_DOTS_RE = /(?:\.{3}|…)\s*$/;
+const LEADING_STEP_PREFIX_RE = /^\d+\/\d+\s+steps?\s*[·•]\s*/i;
 const GENERIC_RUNNING_CMD_RE = /^Running command$/i;
 const GENERIC_WORKING_RE = /^Working$/i;
 const GENERIC_IN_PROGRESS_RE = /^(?:Working|Thinking|Running command)$/i;
+
+const stripStepPrefix = (s: string) => s.replace(LEADING_STEP_PREFIX_RE, "").trim();
 
 /** Parse trailing elapsed seconds (e.g. `"Running command... 12s"` -> 12, `"1m 5s"` -> 65), or null. */
 export function activityElapsed(text: string): { label: string; seconds: number } | null {
@@ -230,19 +233,21 @@ export function mergeActivityLog(
     const lastKind = last.kind ?? "status";
     const lastStem = activityStem(last.text);
     const nextStem = activityStem(text);
+    const lastBody = stripStepPrefix(lastStem);
+    const nextBody = stripStepPrefix(nextStem);
     const prevElapsed = activityElapsed(last.text);
     const nextElapsed = activityElapsed(text);
     const timerReset = Boolean(prevElapsed && nextElapsed && prevElapsed.seconds - nextElapsed.seconds >= 2);
 
     // Suppress generic "Working..." spinner fallback once substantive activity exists;
     // when an initial "Working..." placeholder is followed by real work, replace it in place.
-    if (kind === "status" && GENERIC_WORKING_RE.test(nextStem)) {
-      if (lastKind === "status" && GENERIC_WORKING_RE.test(lastStem) && !timerReset) {
+    if (kind === "status" && GENERIC_WORKING_RE.test(nextBody)) {
+      if (lastKind === "status" && GENERIC_WORKING_RE.test(lastBody) && !timerReset) {
         return replaceLast(text, "status");
       }
       return null;
     }
-    if (lastKind === "status" && GENERIC_WORKING_RE.test(lastStem)) {
+    if (lastKind === "status" && GENERIC_WORKING_RE.test(lastBody)) {
       return [...log.slice(0, -1), { text, ts: now, kind }];
     }
 
@@ -254,18 +259,20 @@ export function mergeActivityLog(
         return replaceLast(text, "status");
       }
     } else if (kind === "status" && lastKind === "tool") {
-      if (lastStem && (nextStem === lastStem || (lastStem.length >= 4 && nextStem.startsWith(lastStem))) && !timerReset) {
-        return replaceLast(text, "tool");
+      if (lastStem && (nextBody === lastStem || (lastStem.length >= 4 && nextBody.startsWith(lastStem))) && !timerReset) {
+        const cleanText = stripStepPrefix(text);
+        return replaceLast(cleanText || text, "tool");
       }
-      if (lastStem.startsWith("$ ") && GENERIC_RUNNING_CMD_RE.test(nextStem) && !timerReset) {
+      if (lastStem.startsWith("$ ") && GENERIC_RUNNING_CMD_RE.test(nextBody) && !timerReset) {
         return nextElapsed ? replaceLast(`${lastStem} · ${nextElapsed.label}`, "tool") : null;
       }
     } else if (kind === "tool" && lastKind === "status" && nextStem.startsWith("$ ")) {
-      if (GENERIC_RUNNING_CMD_RE.test(lastStem)) {
+      if (GENERIC_RUNNING_CMD_RE.test(lastBody)) {
         return replaceLast(prevElapsed && !nextElapsed ? `${text} · ${prevElapsed.label}` : text, "tool");
       }
-      if (lastStem === nextStem || (nextStem.length >= 4 && lastStem.startsWith(nextStem))) {
-        return replaceLast(prevElapsed && !nextElapsed ? `${lastStem} · ${prevElapsed.label}` : last.text, "tool");
+      if (lastBody === nextStem || (nextStem.length >= 4 && lastBody.startsWith(nextStem))) {
+        const cleanLast = stripStepPrefix(last.text);
+        return replaceLast(prevElapsed && !nextElapsed ? `${lastBody} · ${prevElapsed.label}` : cleanLast || last.text, "tool");
       }
     }
   }
@@ -282,7 +289,7 @@ export function settleActivityLog(log: ActivityEntry[]): ActivityEntry[] {
   while (end > 0) {
     const e = log[end - 1]!;
     if ((e.kind ?? "status") !== "status") break;
-    if (!GENERIC_IN_PROGRESS_RE.test(activityStem(e.text))) break;
+    if (!GENERIC_IN_PROGRESS_RE.test(stripStepPrefix(activityStem(e.text)))) break;
     end--;
   }
   return end === log.length ? log : log.slice(0, end);

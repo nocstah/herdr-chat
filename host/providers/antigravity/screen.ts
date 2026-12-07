@@ -56,10 +56,49 @@ export type AgyArtifactReviewScreen = {
   names: string[];
 };
 
+export type AgyScreenStep = {
+  text: string;
+  status: "pending" | "in_progress" | "completed" | "skipped" | "failed";
+};
+
+export type AgyScreenTask = {
+  /** HH:MM:SS clock timestamp shown in `[07:52:01]`. */
+  clock: string;
+  /** Command or description shown in the task box. */
+  title: string;
+  state: "running" | "done" | "failed" | "stopped";
+};
+
+export type AgyScreenBackground = {
+  /** True when Antigravity's main composer layout is visible (not a dialog or slash overlay). */
+  atMainScreen: boolean;
+  /** Count from the status bar (`N task(s) · /tasks`), or null when absent. */
+  statusTaskCount: number | null;
+  /** Live rows parsed from the background-tasks box below the composer. */
+  tasks: AgyScreenTask[];
+};
+
+type AgyComposerLayout = {
+  topRule: number;
+  bottomRule: number;
+  lastRule: number;
+  box: string[];
+  taskBox: string[];
+  below: string[];
+};
+
 const SOLID_RE = /^\s*─{8,}\s*$/;
 const COMPOSER_RE = /^>\s*(?:$|Auto mode:|Plan mode:|Accept-edits mode:|Type a message|Ask anything|[^\d])/i;
 const STATUS_LEFT_RE = /^(?:\?\s+for shortcuts|esc to cancel|Press up to edit queued messages)\b/i;
-const STATUS_RIGHT_RE = /^(?:(auto|plan|accept-edits)\s*·\s*)?(.+?)(?:\s*·\s*(low|medium|high|xhigh|max))?$/i;
+const STATUS_MODE_RE = /^(auto|plan|accept-edits)$/i;
+const STATUS_EFFORT_RE = /^(minimal|low|medium|high|xhigh|max)$/i;
+const STATUS_TRAILING_RE = /^(?:\/\s*(?:tasks|artifact(?:\s+to\s+review)?)|\d+\s+(?:tasks?(?:\(s\))?|artifacts?|agents?))$/i;
+const STATUS_TASK_COUNT_RE = /(?:^|[·•]\s*)(\d+)\s+tasks?(?:\(s\))?(?:\s*[·•]\s*\/tasks)?\b/i;
+const BG_TASK_LOOSE_RE = /^\s{1,6}[●○◐◓◑◒✓✔✗✕✖⊘]\s+\[\d{2}:\d{2}:\d{2}\]\s+\S/;
+const BG_TASK_LINE_RE = /^\s{1,6}([●○◐◓◑◒✓✔✗✕✖⊘])\s+\[(\d{2}:\d{2}:\d{2})\]\s+(.+?)\s+(running|done|finished|failed|canceled|cancelled|stopped)\s*$/i;
+const STEP_PREFIX_RE = /^\d+\/\d+\s+steps?\s*[·•]\s*/i;
+const STEP_TREE_FIRST_RE = /^\s{1,6}[⎿└╰]\s+([✓✔●◐◓◑◒○◌✗✕✖⊘–—-])\s+(\S.*)$/;
+const STEP_TREE_ITEM_RE = /^\s{2,10}([✓✔●◐◓◑◒○◌✗✕✖⊘–—-])\s+(\S.*)$/;
 
 // Overlays opened by slash commands (/model, /effort, /config, /permissions, /resume, /help…).
 const OVERLAY_HINT_RE = /(?:Keyboard:.*\besc\b|enter\s+Select\s+esc\b|\besc\s+Go\s+Back\b|\besc\s+to\s+(?:go\s+back|close)\b)/i;
@@ -92,6 +131,7 @@ function columns(text: string): { label: string; description?: string } {
  * Parse Antigravity CLI's bottom status line, e.g.:
  *   `? for shortcuts                                 auto · Gemini 4 Neon · xhigh`
  *   `esc to cancel                                   accept-edits · Gemini 4 Neon · high`
+ *   `esc to cancel        auto · Gemini 4 Neon · xhigh · 1 task(s) · /tasks`
  *   `? for shortcuts                                        Gemini 4 Neon · xhigh`
  */
 export function readAgyStatusBar(screen: string): AgyStatusBar | null {
@@ -102,18 +142,134 @@ export function readAgyStatusBar(screen: string): AgyStatusBar | null {
     // Right segment sits after 2+ spaces (or is the whole trimmed line when left side is empty).
     const parts = raw.trim().split(/\s{2,}/);
     const right = parts.at(-1)?.trim() ?? "";
-    if (!right || !right.includes("·") && !STATUS_LEFT_RE.test(parts[0] ?? "")) continue;
+    if (!right || (!right.includes("·") && !STATUS_LEFT_RE.test(parts[0] ?? ""))) continue;
     // Ignore status lines where the right part is clearly a hint rather than a model/mode line.
     if (STATUS_LEFT_RE.test(right) || /Navigate|Confirm|shortcuts/i.test(right)) continue;
-    const m = STATUS_RIGHT_RE.exec(right);
-    if (!m) continue;
-    const mode = (m[1]?.toLowerCase() ?? "default") as AgyMode;
-    const modelName = m[2]?.trim() || null;
-    const effort = m[3]?.toLowerCase() ?? null;
-    if (!modelName) continue;
+    const segs = right.split(/\s*·\s*/).map((s) => s.trim()).filter(Boolean);
+    while (segs.length > 1 && STATUS_TRAILING_RE.test(segs.at(-1)!)) segs.pop();
+    if (!segs.length || STATUS_TRAILING_RE.test(segs[0]!)) continue;
+    let mode: AgyMode = "default";
+    if (segs.length >= 2 && STATUS_MODE_RE.test(segs[0]!)) {
+      mode = segs.shift()!.toLowerCase() as AgyMode;
+    }
+    let effort: string | null = null;
+    if (segs.length >= 2 && STATUS_EFFORT_RE.test(segs.at(-1)!)) {
+      effort = segs.pop()!.toLowerCase();
+    }
+    const modelName = segs.join(" · ").trim() || null;
+    if (!modelName || STATUS_MODE_RE.test(modelName)) continue;
     return { mode, modelName, effort };
   }
   return null;
+}
+
+/**
+ * Locate Antigravity's bottom composer box (`──── / > ... / ────`), accounting for an
+ * optional stacked background-tasks box (`──── / ● [HH:MM:SS] ... running / ────`)
+ * drawn directly beneath the composer above the status bar.
+ */
+function findAgyComposer(
+  lines: string[],
+  opts: { ruleRe?: RegExp; maxBelow?: number; maxScanTail?: number } = {},
+): AgyComposerLayout | null {
+  const ruleRe = opts.ruleRe ?? SOLID_RE;
+  const maxBelow = opts.maxBelow ?? 2;
+  const maxScanTail = opts.maxScanTail ?? 6;
+  let lastRule = -1;
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - maxScanTail); i--) {
+    if (ruleRe.test(lines[i]!)) {
+      lastRule = i;
+      break;
+    }
+  }
+  if (lastRule < 1) return null;
+  const below = lines.slice(lastRule + 1).filter((l) => !blank(l));
+  if (below.length > maxBelow) return null;
+  if (below.some((l) => OVERLAY_HINT_RE.test(l))) return null;
+
+  let prevRule = -1;
+  for (let i = lastRule - 1; i >= Math.max(0, lastRule - 18); i--) {
+    if (ruleRe.test(lines[i]!)) {
+      prevRule = i;
+      break;
+    }
+  }
+  if (prevRule >= 0) {
+    const candBox = lines.slice(prevRule + 1, lastRule);
+    const isTaskBox = candBox.some((l) => BG_TASK_LOOSE_RE.test(l))
+      && !candBox.some((l) => COMPOSER_RE.test(l) || /^!(?:\s|$)/.test(l));
+    if (isTaskBox) {
+      let aboveRule = -1;
+      for (let i = prevRule - 1; i >= Math.max(0, prevRule - 14); i--) {
+        if (ruleRe.test(lines[i]!)) {
+          aboveRule = i;
+          break;
+        }
+      }
+      if (aboveRule >= 0) {
+        return {
+          topRule: aboveRule,
+          bottomRule: prevRule,
+          lastRule,
+          box: lines.slice(aboveRule + 1, prevRule),
+          taskBox: candBox,
+          below,
+        };
+      }
+    }
+    return { topRule: prevRule, bottomRule: lastRule, lastRule, box: candBox, taskBox: [], below };
+  }
+  return {
+    topRule: -1,
+    bottomRule: lastRule,
+    lastRule,
+    box: lines.slice(Math.max(0, lastRule - 4), lastRule),
+    taskBox: [],
+    below,
+  };
+}
+
+/** Find an indented Antigravity `update_steps` checklist tree ending at `scanEnd` (`  ⎿  ✓ ...` / `  └ ✓ ...`). */
+function findStepsTreeRange(lines: string[], scanEnd: number): { start: number; end: number } | null {
+  if (scanEnd < 0) return null;
+  let foundLead = -1;
+  const minIdx = Math.max(0, scanEnd - 40);
+  for (let i = scanEnd; i >= minIdx; i--) {
+    const raw = lines[i]!;
+    if (STEP_TREE_FIRST_RE.test(raw)) {
+      foundLead = i;
+      break;
+    }
+    if (STEP_TREE_ITEM_RE.test(raw)) continue;
+    if (!blank(raw) && !SOLID_RE.test(raw) && !SPINNER_LINE_RE.test(raw) && !TIP_START_RE.test(raw) && indent(raw) >= 4) {
+      continue;
+    }
+    break;
+  }
+  return foundLead >= 0 ? { start: foundLead, end: scanEnd } : null;
+}
+
+function stepGlyphStatus(glyph: string): AgyScreenStep["status"] {
+  if (glyph === "✓" || glyph === "✔") return "completed";
+  if (glyph === "●" || glyph === "◐" || glyph === "◓" || glyph === "◑" || glyph === "◒") return "in_progress";
+  if (glyph === "✗" || glyph === "✕" || glyph === "✖") return "failed";
+  if (glyph === "⊘" || glyph === "–" || glyph === "—" || glyph === "-") return "skipped";
+  return "pending";
+}
+
+function parseStepsTree(lines: string[], range: { start: number; end: number }): AgyScreenStep[] {
+  const out: AgyScreenStep[] = [];
+  for (let i = range.start; i <= range.end; i++) {
+    const raw = lines[i]!;
+    const m = i === range.start ? STEP_TREE_FIRST_RE.exec(raw) : STEP_TREE_ITEM_RE.exec(raw);
+    if (m) {
+      out.push({ status: stepGlyphStatus(m[1]!), text: m[2]!.trim() });
+    } else if (out.length && !blank(raw)) {
+      const prev = out[out.length - 1]!;
+      prev.text = joinWrapped([prev.text, raw]);
+    }
+  }
+  return out;
 }
 
 /** Strip a trailing status bar line (if present) so dialog scanning looks at the dialog itself. */
@@ -459,30 +615,9 @@ export function agyAtPrompt(screen: string): boolean {
   if (readAgyPrompt(screen)) return false;
   const lines = screenLines(screen);
   if (lines.length < 3) return false;
-  const tail = lines.slice(-12);
-  // Find the last horizontal rule near the bottom.
-  let bottomRule = -1;
-  for (let i = tail.length - 1; i >= 0; i--) {
-    if (SOLID_RE.test(tail[i]!)) {
-      bottomRule = i;
-      break;
-    }
-  }
-  if (bottomRule < 1) return false;
-  const below = tail.slice(bottomRule + 1).filter((l) => !blank(l));
-  // At prompt: at most 1 status-bar line below the bottom rule, and no overlay hints.
-  if (below.length > 1) return false;
-  if (below.some((l) => OVERLAY_HINT_RE.test(l))) return false;
-  // Find the top rule of the prompt box and verify the `>` prompt line lies between them.
-  let topRule = -1;
-  for (let i = bottomRule - 1; i >= 0; i--) {
-    if (SOLID_RE.test(tail[i]!)) {
-      topRule = i;
-      break;
-    }
-  }
-  const box = tail.slice(topRule >= 0 ? topRule + 1 : Math.max(0, bottomRule - 4), bottomRule);
-  return box.some((l) => COMPOSER_RE.test(l));
+  const comp = findAgyComposer(lines, { maxBelow: 1, maxScanTail: 12 });
+  if (!comp) return false;
+  return comp.box.some((l) => COMPOSER_RE.test(l));
 }
 
 /**
@@ -494,29 +629,12 @@ export function agyInShellMode(screen: string): boolean {
   if (readAgyPrompt(screen)) return false;
   const lines = screenLines(screen);
   if (lines.length < 3) return false;
-  const tail = lines.slice(-12);
-  let bottomRule = -1;
-  for (let i = tail.length - 1; i >= 0; i--) {
-    if (SOLID_RE.test(tail[i]!)) {
-      bottomRule = i;
-      break;
-    }
-  }
-  if (bottomRule < 1) return false;
-  const below = tail.slice(bottomRule + 1).filter((l) => !blank(l));
-  if (below.some((l) => OVERLAY_HINT_RE.test(l))) return false;
-  let topRule = -1;
-  for (let i = bottomRule - 1; i >= 0; i--) {
-    if (SOLID_RE.test(tail[i]!)) {
-      topRule = i;
-      break;
-    }
-  }
-  const box = tail.slice(topRule >= 0 ? topRule + 1 : Math.max(0, bottomRule - 4), bottomRule);
-  const first = box.find((l) => !blank(l));
+  const comp = findAgyComposer(lines, { maxBelow: 2, maxScanTail: 12 });
+  if (!comp) return false;
+  const first = comp.box.find((l) => !blank(l));
   if (first && /^!(?:\s|$)/.test(first)) return true;
   if (first && /^>/.test(first)) return false;
-  return below.some((l) => /\bactivated\s+bash\s+mode\b/i.test(l));
+  return comp.below.some((l) => /\bactivated\s+bash\s+mode\b/i.test(l));
 }
 
 const QUOTA_SIGNAL_RE = /\b(?:individual\s+quota|quota\s+(?:reached|exceeded|exhausted|limit)|out\s+of\s+(?:quota|credits)|insufficient\s+(?:quota|credits)|credits?\s+(?:exhausted|depleted|reached)|usage\s+limit(?:\s+(?:reached|exceeded))?|hit\s+your\s+(?:limit|quota|usage\s+limit)|reached\s+(?:your|the)\s+(?:daily|weekly|hourly|monthly|plan|usage|rate|message|request)?\s*(?:quota|limit)|rate\s+limit(?:\s+(?:reached|exceeded))?|too\s+many\s+requests|upgrade\s+your\s+(?:subscription|plan)\s+to\s+increase\s+your\s+limits?)\b/i;
@@ -561,33 +679,14 @@ export function readAgyQuotaWarning(screen: string): AgyQuotaWarning | null {
   if (lines.length < 4) return null;
 
   // Locate Antigravity's idle composer (`────` / `> ...` / `────` / status line(s) without `esc to cancel`).
-  let bottomRule = -1;
-  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 5); i--) {
-    if (SOLID_RE.test(lines[i]!)) {
-      bottomRule = i;
-      break;
-    }
-  }
-  if (bottomRule < 2) return null;
-  const below = lines.slice(bottomRule + 1).filter((l) => !blank(l));
-  // Allow up to 2 wrapped status rows below the bottom rule on narrow panes; reject overlays and active turns.
-  if (below.length === 0 || below.length > 2) return null;
-  if (below.some((l) => OVERLAY_HINT_RE.test(l) || /^esc to cancel\b/i.test(l.trim()))) return null;
-  if (!below.some((l) => STATUS_LEFT_RE.test(l.trim()) || Boolean(readAgyStatusBar(l)))) return null;
-
-  let topRule = -1;
-  for (let i = bottomRule - 1; i >= Math.max(0, bottomRule - 8); i--) {
-    if (SOLID_RE.test(lines[i]!)) {
-      topRule = i;
-      break;
-    }
-  }
-  if (topRule < 1) return null;
-  const box = lines.slice(topRule + 1, bottomRule);
-  if (!box.some((l) => COMPOSER_RE.test(l))) return null;
+  const comp = findAgyComposer(lines, { maxBelow: 2, maxScanTail: 5 });
+  if (!comp || comp.topRule < 1 || comp.below.length === 0) return null;
+  if (comp.below.some((l) => /^esc to cancel\b/i.test(l.trim()))) return null;
+  if (!comp.below.some((l) => STATUS_LEFT_RE.test(l.trim()) || Boolean(readAgyStatusBar(l)))) return null;
+  if (!comp.box.some((l) => COMPOSER_RE.test(l))) return null;
 
   // Scan up to 16 lines above the composer's top rule for an unindented column-0 `⚠ ` warning.
-  let end = topRule - 1;
+  let end = comp.topRule - 1;
   while (end >= 0 && blank(lines[end]!)) end--;
   if (end < 0) return null;
 
@@ -658,31 +757,13 @@ export function readAgyInterrupted(screen: string): string | null {
   const lines = screenLines(screen);
   if (lines.length < 4) return null;
 
-  let bottomRule = -1;
-  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 5); i--) {
-    if (SOLID_RE.test(lines[i]!)) {
-      bottomRule = i;
-      break;
-    }
-  }
-  if (bottomRule < 2) return null;
-  const below = lines.slice(bottomRule + 1).filter((l) => !blank(l));
-  if (below.length === 0 || below.length > 2) return null;
-  if (below.some((l) => OVERLAY_HINT_RE.test(l) || /^esc to cancel\b/i.test(l.trim()))) return null;
-  if (!below.some((l) => STATUS_LEFT_RE.test(l.trim()) || Boolean(readAgyStatusBar(l)))) return null;
+  const comp = findAgyComposer(lines, { maxBelow: 2, maxScanTail: 5 });
+  if (!comp || comp.topRule < 1 || comp.below.length === 0) return null;
+  if (comp.below.some((l) => /^esc to cancel\b/i.test(l.trim()))) return null;
+  if (!comp.below.some((l) => STATUS_LEFT_RE.test(l.trim()) || Boolean(readAgyStatusBar(l)))) return null;
+  if (!comp.box.some((l) => COMPOSER_RE.test(l))) return null;
 
-  let topRule = -1;
-  for (let i = bottomRule - 1; i >= Math.max(0, bottomRule - 8); i--) {
-    if (SOLID_RE.test(lines[i]!)) {
-      topRule = i;
-      break;
-    }
-  }
-  if (topRule < 1) return null;
-  const box = lines.slice(topRule + 1, bottomRule);
-  if (!box.some((l) => COMPOSER_RE.test(l))) return null;
-
-  let end = topRule - 1;
+  let end = comp.topRule - 1;
   while (end >= 0) {
     const raw = lines[end]!;
     if (blank(raw) || TIP_START_RE.test(raw) || /^esc to dismiss\s*$/i.test(raw.trim())) {
@@ -724,14 +805,8 @@ export function readAgyInterrupted(screen: string): string | null {
   return message;
 }
 
-/**
- * Reads Antigravity CLI's live updating working/thinking status line (prefixed by
- * a braille spinner, e.g. `⣿ The \`usage.test.ts\` file seems crucial…` or
- * `⠋ Thinking…`) sitting directly above the optional `│ Tip:` line and composer.
- * Returns null when idle, blocked on a dialog, in a slash overlay, or when no
- * active spinner sits at the bottom of the transcript area.
- */
-export function readAgyWorkingStatus(screen: string): string | null {
+/** Internal scan of the active braille spinner block and optional trailing `update_steps` tree. */
+function scanAgyWorkingBlock(screen: string): { status: string; steps: AgyScreenStep[] } | null {
   if (readAgyPrompt(screen)) return null;
   const lines = screenLines(screen);
   if (!lines.length) return null;
@@ -740,31 +815,13 @@ export function readAgyWorkingStatus(screen: string): string | null {
 
   // Locate the bottom of the live transcript area (above the composer box if drawn, else above the status bar).
   let scanEnd = lines.length - 1;
-  let bottomRule = -1;
-  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 6); i--) {
-    if (SOLID_RE.test(lines[i]!)) {
-      bottomRule = i;
-      break;
-    }
-  }
-  if (bottomRule >= 1) {
-    const below = lines.slice(bottomRule + 1).filter((l) => !blank(l));
-    if (below.some((l) => OVERLAY_HINT_RE.test(l) || IDLE_STATUS_RE.test(l))) return null;
-    const isComposerFooter = below.length <= 2
-      && !below.some((l) => SPINNER_LINE_RE.test(l))
-      && (below.length === 0 || below.some((l) => STATUS_LEFT_RE.test(l.trim()) || Boolean(readAgyStatusBar(l))));
-    if (isComposerFooter) {
-      let topRule = -1;
-      for (let i = bottomRule - 1; i >= Math.max(0, bottomRule - 14); i--) {
-        if (SOLID_RE.test(lines[i]!)) {
-          topRule = i;
-          break;
-        }
-      }
-      if (topRule >= 0) {
-        const box = lines.slice(topRule + 1, bottomRule);
-        if (!box.some((l) => SPINNER_LINE_RE.test(l))) scanEnd = topRule - 1;
-      }
+  const comp = findAgyComposer(lines, { maxBelow: 2, maxScanTail: 6 });
+  if (comp) {
+    if (comp.below.some((l) => IDLE_STATUS_RE.test(l))) return null;
+    const isComposerFooter = !comp.below.some((l) => SPINNER_LINE_RE.test(l))
+      && (comp.below.length === 0 || comp.below.some((l) => STATUS_LEFT_RE.test(l.trim()) || Boolean(readAgyStatusBar(l))));
+    if (isComposerFooter && comp.topRule >= 0 && !comp.box.some((l) => SPINNER_LINE_RE.test(l))) {
+      scanEnd = comp.topRule - 1;
     }
   }
   if (scanEnd === lines.length - 1) {
@@ -779,10 +836,12 @@ export function readAgyWorkingStatus(screen: string): string | null {
     }
   }
 
-  // Skip trailing blank lines, callout/tip lines (`│ Tip: …`, `┃ …`), and wrapped `Tip:` blocks right above the composer.
+  // Skip trailing blank lines, callout/tip lines (`│ Tip: …`, `┃ …`), wrapped `Tip:` blocks,
+  // and any indented `update_steps` checklist tree right above the composer.
+  let steps: AgyScreenStep[] = [];
   while (scanEnd >= 0) {
     const raw = lines[scanEnd]!;
-    if (blank(raw) || CALLOUT_LINE_RE.test(raw) || TIP_START_RE.test(raw)) {
+    if (blank(raw) || TIP_START_RE.test(raw) || (!STEP_TREE_FIRST_RE.test(raw) && CALLOUT_LINE_RE.test(raw))) {
       scanEnd--;
       continue;
     }
@@ -797,6 +856,12 @@ export function readAgyWorkingStatus(screen: string): string | null {
     }
     if (tipAt >= 0) {
       scanEnd = tipAt - 1;
+      continue;
+    }
+    const tree = findStepsTreeRange(lines, scanEnd);
+    if (tree) {
+      steps = parseStepsTree(lines, tree);
+      scanEnd = tree.start - 1;
       continue;
     }
     break;
@@ -818,8 +883,70 @@ export function readAgyWorkingStatus(screen: string): string | null {
   if (start < 0) return null;
 
   const first = SPINNER_LINE_RE.exec(lines[start]!)![1]!;
-  const text = joinWrapped([first, ...lines.slice(start + 1, scanEnd + 1)]).replace(/\s+/g, " ").trim();
-  return text || null;
+  const status = joinWrapped([first, ...lines.slice(start + 1, scanEnd + 1)]).replace(/\s+/g, " ").trim();
+  return status ? { status, steps } : null;
+}
+
+/**
+ * Reads Antigravity CLI's live updating working/thinking status line (prefixed by
+ * a braille spinner, e.g. `⣿ 3/5 steps · The \`usage.test.ts\` file seems crucial… 13s`
+ * or `⠋ Thinking…`) sitting directly above the optional steps checklist, `│ Tip:` line,
+ * and composer. Returns null when idle, blocked on a dialog, in a slash overlay, or when
+ * no active spinner sits at the bottom of the transcript area.
+ */
+export function readAgyWorkingStatus(screen: string): string | null {
+  return scanAgyWorkingBlock(screen)?.status ?? null;
+}
+
+/**
+ * Reads Antigravity CLI's live `update_steps` checklist tree rendered under the active
+ * spinner (`  ⎿  ✓ ... / ● ... / ○ ...`), or null when none is shown on screen.
+ */
+export function readAgyScreenSteps(screen: string): AgyScreenStep[] | null {
+  const block = scanAgyWorkingBlock(screen);
+  return block && block.steps.length ? block.steps : null;
+}
+
+/**
+ * Reads Antigravity CLI's background tasks box drawn beneath the composer
+ * (`  ● [07:52:01] <cmd> running`) and any `N task(s) · /tasks` suffix on the status bar.
+ */
+export function readAgyBackgroundTasks(screen: string): AgyScreenBackground {
+  if (readAgyPrompt(screen)) return { atMainScreen: false, statusTaskCount: null, tasks: [] };
+  const lines = screenLines(screen);
+  if (lines.length < 3) return { atMainScreen: false, statusTaskCount: null, tasks: [] };
+  const comp = findAgyComposer(lines, { maxBelow: 2, maxScanTail: 6 });
+  if (!comp || !comp.box.some((l) => COMPOSER_RE.test(l) || /^!(?:\s|$)/.test(l))) {
+    return { atMainScreen: false, statusTaskCount: null, tasks: [] };
+  }
+  let statusTaskCount: number | null = null;
+  for (const l of comp.below) {
+    const m = STATUS_TASK_COUNT_RE.exec(l);
+    if (m?.[1]) {
+      const n = Number.parseInt(m[1], 10);
+      if (Number.isFinite(n)) statusTaskCount = n;
+    }
+  }
+  const tasks: AgyScreenTask[] = [];
+  const grouped: string[] = [];
+  for (const raw of comp.taskBox) {
+    if (blank(raw)) continue;
+    if (BG_TASK_LOOSE_RE.test(raw)) grouped.push(raw);
+    else if (grouped.length > 0) grouped[grouped.length - 1] = `${grouped[grouped.length - 1]} ${raw.trim()}`;
+  }
+  for (const row of grouped) {
+    const m = BG_TASK_LINE_RE.exec(row);
+    if (!m) continue;
+    const rawState = m[4]!.toLowerCase();
+    const state: AgyScreenTask["state"] = rawState === "running" ? "running"
+      : rawState === "failed" ? "failed"
+        : rawState === "canceled" || rawState === "cancelled" || rawState === "stopped" ? "stopped"
+          : "done";
+    const title = m[3]!.replace(/\s+/g, " ").trim();
+    if (!title) continue;
+    tasks.push({ clock: m[2]!, title, state });
+  }
+  return { atMainScreen: true, statusTaskCount, tasks };
 }
 
 const RUNNING_CMD_HEADER_RE = /^\s*[○●◐◓◑◒⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+(?:Running\s+\((.+)\)|Running\s+command:\s*(.+)|\$\s+(.+))$/i;
@@ -834,9 +961,9 @@ export function readAgyRunningCommand(screen: string): string | null {
   const lines = screenLines(screen);
   if (!lines.length) return null;
   let spinnerIdx = -1;
-  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 20); i--) {
+  for (let i = lines.length - 1; i >= Math.max(0, lines.length - 36); i--) {
     const m = SPINNER_LINE_RE.exec(lines[i]!);
-    if (m && /^Running command\b/i.test(m[1]!.trim())) {
+    if (m && /^Running command\b/i.test(m[1]!.trim().replace(STEP_PREFIX_RE, ""))) {
       spinnerIdx = i;
       break;
     }
@@ -1002,28 +1129,13 @@ export function stripAgyTerminalChrome(screen: string): string[] {
   while (lines.length > 0 && !lines[lines.length - 1]!.trim()) lines.pop();
   if (lines.length === 0) return [];
 
-  const searchStart = Math.max(0, lines.length - 18);
-  let bottomRule = -1;
-  for (let i = lines.length - 1; i >= searchStart; i--) {
-    if (CHROME_RULE_RE.test(lines[i]!)) {
-      bottomRule = i;
-      break;
-    }
-  }
+  const comp = findAgyComposer(lines, { ruleRe: CHROME_RULE_RE, maxBelow: 4, maxScanTail: 18 });
   let cut = lines.length;
-  if (bottomRule >= 0) {
-    const below = lines.slice(bottomRule + 1).filter((l) => l.trim());
-    const looksLikeFooter = below.length === 0
-      || (below.length <= 4 && below.every((l) => CHROME_FOOTER_RE.test(l) || Boolean(readAgyStatusBar(l)) || /\s{6,}\S/.test(l) || /\b(?:low|medium|high|xhigh|max)\s*$/i.test(l)));
+  if (comp) {
+    const looksLikeFooter = comp.below.length === 0
+      || comp.below.every((l) => CHROME_FOOTER_RE.test(l) || Boolean(readAgyStatusBar(l)) || /\s{6,}\S/.test(l) || /\b(?:low|medium|high|xhigh|max)\s*$/i.test(l));
     if (looksLikeFooter) {
-      let topRule = -1;
-      for (let i = bottomRule - 1; i >= Math.max(0, bottomRule - 8); i--) {
-        if (CHROME_RULE_RE.test(lines[i]!)) {
-          topRule = i;
-          break;
-        }
-      }
-      cut = topRule >= 0 ? topRule : bottomRule;
+      cut = comp.topRule >= 0 ? comp.topRule : comp.bottomRule;
     }
   }
 
@@ -1032,6 +1144,11 @@ export function stripAgyTerminalChrome(screen: string): string[] {
     const last = body[body.length - 1]!;
     if (!last.trim() || CHROME_FOOTER_RE.test(last) || SPINNER_LINE_RE.test(last) || TIP_START_RE.test(last) || /^esc to dismiss\s*$/i.test(last.trim())) {
       body.pop();
+      continue;
+    }
+    const tree = findStepsTreeRange(body, body.length - 1);
+    if (tree && tree.start > 0 && SPINNER_LINE_RE.test(body[tree.start - 1]!)) {
+      body.length = tree.start;
       continue;
     }
     // Wrapped continuation of a trailing `Tip:` callout right above the composer.

@@ -1090,3 +1090,274 @@ test("Antigravity queues `!` bang runs and new-tab runs while working, drains th
     r.done();
   }
 });
+
+test("Antigravity live steps (update_steps), steps-tree activity ticker, and background tasks surface in Chat state with live log detail", async () => {
+  const prevWork = process.env.HERDR_CHAT_WORK_STATUS_MS;
+  const prevTail = process.env.HERDR_CHAT_TAIL_MS;
+  process.env.HERDR_CHAT_WORK_STATUS_MS = "35";
+  process.env.HERDR_CHAT_TAIL_MS = "35";
+  const r = rig();
+  try {
+    const taskLog = join(r.d, "agy-data", "brain", A, ".system_generated", "tasks", "task-213.log");
+    mkdirSync(dirname(taskLog), { recursive: true });
+    writeFileSync(taskLog, "Running suite...\n✔ 480 passed\n");
+
+    const startedIso = new Date().toISOString();
+    r.write(A, [
+      { step_index: 0, type: "USER_INPUT", status: "DONE", created_at: startedIso, content: "<USER_REQUEST>\nShip selection notify\n</USER_REQUEST>" },
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: startedIso,
+        model: "gemini-4-neon-xhigh",
+        tool_calls: [
+          {
+            name: "update_steps",
+            args: {
+              steps: JSON.stringify([
+                { title: "Add selection helpers", status: "done" },
+                { title: "Wire Ctrl+L notification", status: "done" },
+                { title: "Run unit tests", status: "in_progress" },
+                { title: "Build and install", status: "pending" },
+              ]),
+            },
+          },
+          {
+            name: "run_command",
+            args: {
+              CommandLine: JSON.stringify("npm test"),
+              toolSummary: JSON.stringify("Run full test suite"),
+            },
+          },
+        ],
+      },
+      { step_index: 2, type: "GENERIC", status: "DONE", created_at: startedIso, content: "OK" },
+      {
+        step_index: 3,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: startedIso,
+        content: [
+          `Created At: ${startedIso}`,
+          `Tool is running as a background task with task id: ${A}/task-213`,
+          "Task Description: npm test",
+          `Task logs are available at: file://${taskLog}`,
+        ].join("\n"),
+      },
+    ]);
+
+    r.screen([
+      "⣿ 2/4 steps · Checking test failures across host modules... 13s",
+      "  └ ✓ Add selection helpers",
+      "    ✓ Wire Ctrl+L notification",
+      "    ● Run unit tests",
+      "    ○ Build and install",
+      "────────────────────────────────────────────────────────────────────────",
+      ">",
+      "────────────────────────────────────────────────────────────────────────",
+      "  ● [07:52:01] npm test running",
+      "────────────────────────────────────────────────────────────────────────",
+      "esc to cancel               auto · Gemini 4 Neon · xhigh · 1 task(s) · /tasks",
+    ].join("\n"));
+
+    r.event({
+      terminals: [{
+        address: "t5",
+        state: "live",
+        foreground: { pid: 4000, name: "fish", argv: ["fish", "-ic", "agy"] },
+        status: { app: "antigravity", state: "working" },
+      }],
+    });
+
+    const chat = new Chat({
+      chat: "c-agy-steps-bg",
+      cwd: r.d,
+      session: null,
+      adapter: r.adapter,
+      terminal: null,
+      attachments: new Attachments(join(r.d, "att")),
+      view: "t5",
+      log: () => {},
+    });
+    chat.sinks.push({ patch: () => {}, snapshot: () => {}, toast: () => {}, bye: () => {} });
+    chat.start(null);
+    await chat.whenReady(5000);
+
+    // 1. Plan replayed from history `update_steps` without noisy raw `update_steps` tool card.
+    await until("plan populated from history", () => (chat.state.plan?.steps.length ?? 0) === 4);
+    assert.deepEqual(chat.state.plan, {
+      steps: [
+        { text: "Add selection helpers", status: "completed" },
+        { text: "Wire Ctrl+L notification", status: "completed" },
+        { text: "Run unit tests", status: "in_progress" },
+        { text: "Build and install", status: "pending" },
+      ],
+    });
+    assert.equal(chat.timeline.items.some((i) => i.kind === "tool" && i.name === "update_steps"), false);
+    assert.ok(chat.timeline.items.some((i) => i.kind === "notice" && i.source === "plan" && /Plan created · 4 steps/.test(i.text)));
+
+    // 2. Live thinking activity ticker parsed cleanly above steps tree and stacked background task box.
+    await until("activityText populated", () => chat.state.activityText === "2/4 steps · Checking test failures across host modules... 13s");
+    assert.equal(chat.state.model?.name, "Gemini 4 Neon");
+    assert.equal(chat.state.thinking, "xhigh");
+
+    // 3. Background task surfaced with live log activity and expandable detail.
+    await until("background task surfaced", () => (chat.state.background?.tasks.length ?? 0) === 1);
+    assert.equal(chat.state.background!.shells, 1);
+    assert.equal(chat.state.background!.tasks[0]!.id, "task-213");
+    assert.equal(chat.state.background!.tasks[0]!.title, "npm test");
+    assert.equal(chat.state.background!.tasks[0]!.activity, "✔ 480 passed");
+    const detail = (await chat.op("background_detail", { task: "task-213" })) as { detail: any };
+    assert.ok(detail.detail);
+    assert.equal(detail.detail.title, "npm test");
+    assert.equal(detail.detail.outputFile, taskLog);
+    assert.match(detail.detail.output, /✔ 480 passed/);
+
+    // 4. Live update_steps advances plan to 3/4, and SYSTEM_MESSAGE finishes background task.
+    r.write(A, [
+      {
+        step_index: 4,
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: new Date().toISOString(),
+        content: `<SYSTEM_MESSAGE>\nTask id "${A}/task-213" finished with result:\nCommand exited with code 0.\nLog: file://${taskLog}\n</SYSTEM_MESSAGE>`,
+      },
+      {
+        step_index: 5,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: new Date().toISOString(),
+        tool_calls: [{
+          name: "update_steps",
+          args: {
+            steps: JSON.stringify([
+              { title: "Add selection helpers", status: "done" },
+              { title: "Wire Ctrl+L notification", status: "done" },
+              { title: "Run unit tests", status: "done" },
+              { title: "Build and install", status: "in_progress" },
+            ]),
+          },
+        }],
+      },
+      { step_index: 6, type: "GENERIC", status: "DONE", created_at: new Date().toISOString(), content: "OK" },
+    ]);
+    await until("plan advanced to 3/4", () => chat.state.plan?.steps[2]?.status === "completed" && chat.state.plan?.steps[3]?.status === "in_progress");
+    await until("background task marked done", () => chat.state.background?.tasks[0]?.state === "done" && chat.state.background?.shells === 0);
+
+    // 5. Enriched `3/4 steps · Running command... 5s` turns into `$ npm run build · ... · 5s` without losing step prefix.
+    r.write(A, [
+      {
+        step_index: 7,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: new Date().toISOString(),
+        tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("npm run build"), toolSummary: JSON.stringify("Build release tarball") } }],
+      },
+    ]);
+    r.screen([
+      "⣻  3/4 steps · Running command... 5s",
+      "  ⎿  ✓ Add selection helpers",
+      "     ✓ Wire Ctrl+L notification",
+      "     ✓ Run unit tests",
+      "     ● Build and install",
+      "────────────────────────────────────────────────────────────────────────",
+      ">",
+      "────────────────────────────────────────────────────────────────────────",
+      "esc to cancel                               auto · Gemini 4 Neon · xhigh",
+    ].join("\n"));
+    await until("enriched step-prefixed command activity", () =>
+      chat.state.activityText === "3/4 steps · $ npm run build · Build release tarball · 5s",
+    );
+
+    await chat.shutdown();
+  } finally {
+    if (prevWork === undefined) delete process.env.HERDR_CHAT_WORK_STATUS_MS;
+    else process.env.HERDR_CHAT_WORK_STATUS_MS = prevWork;
+    if (prevTail === undefined) delete process.env.HERDR_CHAT_TAIL_MS;
+    else process.env.HERDR_CHAT_TAIL_MS = prevTail;
+    r.done();
+  }
+});
+
+test("Antigravity screen steps act as live fallback before update_steps lands in transcript, then yield to full transcript titles", async () => {
+  const prevWork = process.env.HERDR_CHAT_WORK_STATUS_MS;
+  const prevTail = process.env.HERDR_CHAT_TAIL_MS;
+  process.env.HERDR_CHAT_WORK_STATUS_MS = "35";
+  process.env.HERDR_CHAT_TAIL_MS = "35";
+  const r = rig();
+  try {
+    r.write(A, [
+      { step_index: 0, type: "USER_INPUT", status: "DONE", content: "<USER_REQUEST>\nRefactor parser\n</USER_REQUEST>" },
+    ]);
+    r.screen([
+      "⠋ 1/2 steps · Thinking...",
+      "  ⎿  ✓ Inspect parser",
+      "     ● Update regexes",
+      "────────────────────────────────────────────────────────────────────────",
+      ">",
+      "────────────────────────────────────────────────────────────────────────",
+      "esc to cancel                               auto · Gemini 4 Neon · xhigh",
+    ].join("\n"));
+    r.event({
+      terminals: [{
+        address: "t5",
+        state: "live",
+        foreground: { pid: 4000, name: "fish", argv: ["fish", "-ic", "agy"] },
+        status: { app: "antigravity", state: "working" },
+      }],
+    });
+
+    const chat = new Chat({
+      chat: "c-agy-screen-plan",
+      cwd: r.d,
+      session: null,
+      adapter: r.adapter,
+      terminal: null,
+      attachments: new Attachments(join(r.d, "att")),
+      view: "t5",
+      log: () => {},
+    });
+    chat.sinks.push({ patch: () => {}, snapshot: () => {}, toast: () => {}, bye: () => {} });
+    chat.start(null);
+    await chat.whenReady(5000);
+
+    await until("screen fallback plan surfaced", () => (chat.state.plan?.steps.length ?? 0) === 2);
+    assert.deepEqual(chat.state.plan, {
+      steps: [
+        { text: "Inspect parser", status: "completed" },
+        { text: "Update regexes", status: "in_progress" },
+      ],
+    });
+
+    // Once transcript emits authoritative full titles, screen fallback stops overwriting them.
+    r.write(A, [
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [{
+          name: "update_steps",
+          args: {
+            steps: JSON.stringify([
+              { title: "Inspect parser thoroughly", status: "done" },
+              { title: "Update regexes and add tests", status: "in_progress" },
+            ]),
+          },
+        }],
+      },
+      { step_index: 2, type: "GENERIC", status: "DONE", content: "OK" },
+    ]);
+    await until("transcript plan overrode fallback", () => chat.state.plan?.steps[0]?.text === "Inspect parser thoroughly");
+    await pause(100);
+    assert.equal(chat.state.plan?.steps[1]?.text, "Update regexes and add tests");
+
+    await chat.shutdown();
+  } finally {
+    if (prevWork === undefined) delete process.env.HERDR_CHAT_WORK_STATUS_MS;
+    else process.env.HERDR_CHAT_WORK_STATUS_MS = prevWork;
+    if (prevTail === undefined) delete process.env.HERDR_CHAT_TAIL_MS;
+    else process.env.HERDR_CHAT_TAIL_MS = prevTail;
+    r.done();
+  }
+});

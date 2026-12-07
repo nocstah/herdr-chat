@@ -107,9 +107,15 @@ export const ANTIGRAVITY_TOOLS: ToolMap = {
       }
       case "edit_file": {
         const path = str(a.Path) ?? str(a.path) ?? "";
-        const diff = typeof a.Target === "string" || typeof a.Replacement === "string"
-          ? diffFromEdits(rel(path), { oldText: str(a.Target) ?? "", newText: str(a.Replacement) ?? "" })
-          : null;
+        let diff: string | null = null;
+        if (Array.isArray(a.Edits) && a.Edits.length) {
+          const edits = a.Edits
+            .filter((e): e is Rec => Boolean(e && typeof e === "object"))
+            .map((e) => ({ oldText: str(e.Target) ?? "", newText: str(e.Replacement) ?? "" }));
+          diff = edits.length ? diffFromEdits(rel(path), { edits }) : null;
+        } else if (typeof a.Target === "string" || typeof a.Replacement === "string") {
+          diff = diffFromEdits(rel(path), { oldText: str(a.Target) ?? "", newText: str(a.Replacement) ?? "" });
+        }
         return { title: `Edit ${rel(path)}`.trim(), detail: { type: "edit", path, diff } };
       }
       case "replace_file_content": {
@@ -172,6 +178,17 @@ export const ANTIGRAVITY_TOOLS: ToolMap = {
         const taskId = str(a.TaskId);
         const short = taskId ? taskId.split("/").pop() : "";
         return { title: `Task ${action}${short ? ` ${short}` : ""}`, detail: { type: "generic", tool: "manage_task" } };
+      }
+      case "manage_subagents": {
+        const action = str(a.Action) ?? "list";
+        return { title: `Subagents ${action}`, detail: { type: "generic", tool: "manage_subagents" } };
+      }
+      case "update_steps": {
+        const steps = Array.isArray(a.steps) ? a.steps : [];
+        return {
+          title: steps.length ? `Update steps (${steps.length})` : "Clear steps",
+          detail: { type: "generic", tool: "update_steps" },
+        };
       }
       case "ask_question": {
         const qs = Array.isArray(a.questions) ? a.questions : [];

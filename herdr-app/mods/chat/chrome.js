@@ -384,17 +384,22 @@ export function queueChips(v, s, t) {
 export function planStrip(v, s, t) {
   const plan = s.plan;
   if (!plan?.steps?.length) return null;
-  const { done, total, current } = planProgress(plan);
-  const finished = done === total;
+  const { done, total, current, completed, skipped, failed, finished } = planProgress(plan);
   const open = v.planOpen;
   const BAR = 56;
+  const countLabel = finished
+    ? (skipped > 0 ? `${completed}/${total} done` : `${total}/${total} done`)
+    : `${done}/${total}`;
+  const barColor = finished ? t.ansi2 : failed > 0 ? t.ansi1 : t.accent;
   const head = h_flex().id("plan-strip").h(28).px(10).gap(8).items_center().text_size(12).cursor_pointer()
     .hover((st) => st.bg(t.hover)).tooltip(open ? "Hide the steps" : "Show every step")
     .on_click((_e, cx) => v.control("plan", cx))
-    .child(icon(finished ? "circle-check" : "list-checks", 12).text_color(finished ? t.ansi2 : t.dim))
-    .child(div().flex_none().text_color(t.muted).child(finished ? `${total}/${total} done` : `${done}/${total}`))
+    .child(icon(finished ? "circle-check" : failed > 0 ? "alert" : "list-checks", 12).text_color(finished ? t.ansi2 : failed > 0 ? t.ansi1 : t.dim))
+    .child(div().flex_none().text_color(t.muted).child(countLabel))
     .child(div().flex_none().w(BAR).h(4).rounded(2).bg(alpha(t.muted, 0.2))
-      .child(div().h_full().rounded(2).w(Math.round((BAR * done) / total)).bg(finished ? t.ansi2 : t.accent)))
+      .child(div().h_full().rounded(2).w(Math.round((BAR * done) / total)).bg(barColor)))
+    .when(failed > 0, (e) => e.child(div().flex_none().text_color(t.ansi1).child(`· ${failed} failed`)))
+    .when(skipped > 0, (e) => e.child(div().flex_none().text_color(t.dim).child(`· ${skipped} skipped`)))
     .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(finished ? "" : current ?? ""))
     .child(icon(open ? "chevron-down" : "chevron-up", 11).text_color(t.dim));
   return v_flex().w_full().rounded(10).border_1().border_color(t.border).bg(t.surface).overflow_hidden()

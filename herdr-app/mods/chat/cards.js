@@ -691,12 +691,19 @@ function plan(it, c) {
 }
 
 // A plan's progress (a subagent's card, or the strip's state.plan): how many
-// steps are done, and the step it's on (in progress, else the first pending one).
+// steps are done, and the step it's on (in progress, else the first pending or failed one).
 export function planProgress(plan) {
   const steps = plan.steps ?? [];
-  const done = steps.filter((x) => x.status === "completed").length;
-  const current = steps.find((x) => x.status === "in_progress") ?? steps.find((x) => x.status === "pending") ?? null;
-  return { done, total: steps.length, current: current?.text ?? null };
+  const completed = steps.filter((x) => x.status === "completed").length;
+  const skipped = steps.filter((x) => x.status === "skipped").length;
+  const failed = steps.filter((x) => x.status === "failed").length;
+  const done = completed + skipped;
+  const finished = steps.length > 0 && done === steps.length;
+  const current = steps.find((x) => x.status === "in_progress")
+    ?? steps.find((x) => x.status === "pending")
+    ?? steps.find((x) => x.status === "failed")
+    ?? null;
+  return { done, total: steps.length, current: current?.text ?? null, completed, skipped, failed, finished };
 }
 
 // Whether `next` carries on `prev` (a step's text kept), as the host's markers count it.
@@ -710,13 +717,16 @@ export function planSteps(p, t) {
     .child(v_flex().gap(3).children((p.steps ?? []).map((x) => {
       const st = x.status;
       const mark = st === "completed" ? icon("circle-check", 13).text_color(t.ansi2)
-        : st === "in_progress" ? icon("circle-half", 13).text_color(t.accent) : icon("circle", 13).text_color(t.dim);
+        : st === "in_progress" ? icon("circle-half", 13).text_color(t.accent)
+          : st === "failed" ? icon("x", 13).text_color(t.ansi1)
+            : st === "skipped" ? icon("ban", 12).text_color(t.dim)
+              : icon("circle", 13).text_color(t.dim);
       return h_flex().gap(8).items_start().text_size(13)
         .child(div().pt(3).child(mark))
         .child(div().flex_1().min_w(0).line_height("20px")
-          .text_color(st === "completed" ? t.dim : st === "in_progress" ? t.foreground : t.muted)
-          .when(st === "completed", (e) => e.line_through())
-          .when(st === "in_progress", (e) => e.font_medium())
+          .text_color(st === "completed" || st === "skipped" ? t.dim : st === "failed" ? t.ansi1 : st === "in_progress" ? t.foreground : t.muted)
+          .when(st === "completed" || st === "skipped", (e) => e.line_through())
+          .when(st === "in_progress" || st === "failed", (e) => e.font_medium())
           .child(x.text));
     })));
 }

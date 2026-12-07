@@ -15,7 +15,7 @@
 //   completion reports (surfaced as a compact info notice).
 import { cleanToolOutput, decodeToolArgs } from "./tools.ts";
 import { findModelGroup, parseModelId, type AgyModelGroup } from "./models.ts";
-import type { AssistantBlock, ModelInfo, NormalizedEvent, StopReason, Usage } from "../types.ts";
+import type { AssistantBlock, ModelInfo, NormalizedEvent, PlanStep, StopReason, Usage } from "../types.ts";
 
 type Rec = Record<string, any>;
 
@@ -67,7 +67,37 @@ export function modelInfoOf(rawId: string, catalog: AgyModelGroup[] = []): { inf
   };
 }
 
-type PendingCall = { callId: string; name: string; args: Rec };
+const AGY_STEP_STATUS: Record<string, PlanStep["status"]> = {
+  done: "completed",
+  completed: "completed",
+  in_progress: "in_progress",
+  inprogress: "in_progress",
+  skipped: "skipped",
+  failed: "failed",
+  pending: "pending",
+};
+
+/** Parse Antigravity's `update_steps` tool arguments into normalized `PlanStep[]`, or null if malformed. */
+export function parseAgySteps(args: unknown): PlanStep[] | null {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return null;
+  const raw = (args as Rec).steps;
+  if (!Array.isArray(raw)) return null;
+  const steps: PlanStep[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Rec;
+    const rawText = typeof rec.title === "string" ? rec.title
+      : typeof rec.text === "string" ? rec.text
+        : typeof rec.step === "string" ? rec.step : "";
+    const text = rawText.trim();
+    if (!text) continue;
+    const key = typeof rec.status === "string" ? rec.status.trim().toLowerCase() : "";
+    steps.push({ text, status: AGY_STEP_STATUS[key] ?? "pending" });
+  }
+  return steps;
+}
+
+type PendingCall = { callId: string; name: string; args: Rec; skipTool?: boolean };
 
 export type FollowerOptions = {
   history?: boolean;
@@ -94,6 +124,12 @@ export class AgyTranscriptFollower {
 
   usage(): { contextTokens: number | null; contextWindow: number | null } {
     return { contextTokens: this.contextTokens, contextWindow: null };
+  }
+
+  /** Next pending tool call waiting for a `GENERIC` result (FIFO), without removing it. */
+  peekPending(): { callId: string; name: string; args: Rec } | null {
+    const c = this.pending[0];
+    return c ? { callId: c.callId, name: c.name, args: c.args } : null;
   }
 
   /** Pending `run_command` tool-call command lines (for recovering exact unwrapped commands on approval screens). */
@@ -205,11 +241,21 @@ export class AgyTranscriptFollower {
         }
 
         const stepTag = step ?? ++this.seq;
+        const plans: PlanStep[][] = [];
         for (let i = 0; i < calls.length; i++) {
           const tc = calls[i]!;
           const name = typeof tc.name === "string" && tc.name ? tc.name : "tool";
           const args = decodeToolArgs(tc.args);
           const callId = `agy-${stepTag}-${i}`;
+          if (name === "update_steps") {
+            const parsedSteps = parseAgySteps(args);
+            if (parsedSteps !== null) {
+              // Keep FIFO alignment with the upcoming `GENERIC` ("OK") result without rendering a raw tool card.
+              this.pending.push({ callId, name, args, skipTool: true });
+              plans.push(parsedSteps);
+              continue;
+            }
+          }
           const index = content.length;
           content.push({ type: "toolCall", callId, name, args });
           this.pending.push({ callId, name, args });
@@ -229,6 +275,7 @@ export class AgyTranscriptFollower {
           ...(usage ? { usage } : {}),
           ...t,
         });
+        for (const steps of plans) out.push({ type: "plan", steps, ...t });
         if (!this.history && this.contextTokens !== null) out.push({ type: "turn_end" });
         this.turn = calls.length ? "running" : "ended";
         return out;
@@ -237,9 +284,10 @@ export class AgyTranscriptFollower {
       case "GENERIC": {
         const call = this.pending.shift();
         if (!call) return out;
+        if (call.skipTool) return out;
         const rawContent = typeof r.content === "string" ? cleanToolOutput(r.content) : "";
         const err = typeof r.error === "string" && r.error.trim() ? r.error.trim() : "";
-        const isError = r.status === "ERROR" || Boolean(err);
+        const isError = r.status === "ERROR" || r.status === "CANCELED" || Boolean(err);
         const output = rawContent || err;
         const declined = isError && DECLINED_RE.test(`${err}\n${rawContent}`);
         out.push({

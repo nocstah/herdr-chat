@@ -1,7 +1,7 @@
 // Antigravity CLI's TUI screen reader (host/providers/antigravity/screen.ts).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { agyAtPrompt, agyInShellMode, agyMovesTo, agyPromptKey, extractAgyShellOutput, parseAgyPermissionBody, parseAgyShellExitCode, readAgyInterrupted, readAgyPrompt, readAgyQuotaWarning, readAgySendNowKey, readAgyStatusBar, readAgyWorkingStatus, screenShowsAgyShellRunning, stripAgyTerminalChrome } from "../../host/providers/antigravity/screen.ts";
+import { agyAtPrompt, agyInShellMode, agyMovesTo, agyPromptKey, extractAgyShellOutput, parseAgyPermissionBody, parseAgyShellExitCode, readAgyBackgroundTasks, readAgyInterrupted, readAgyPrompt, readAgyQuotaWarning, readAgyRunningCommand, readAgyScreenSteps, readAgySendNowKey, readAgyStatusBar, readAgyWorkingStatus, screenShowsAgyShellRunning, stripAgyTerminalChrome } from "../../host/providers/antigravity/screen.ts";
 
 const IDLE_AUTO = `
 ────────────────────────────────────────────────────────────────────────
@@ -553,4 +553,113 @@ test("extractAgyShellOutput strips TUI chrome, Tips, ANSI escapes, and command e
   assert.equal(parseAgyShellExitCode("error: missing file\nProcess exited with code 127"), 127);
   assert.equal(parseAgyShellExitCode("Command exited with code 1."), 1);
   assert.equal(parseAgyShellExitCode("all good"), null);
+});
+
+test("readAgyStatusBar strips trailing task/artifact status annotations without corrupting model or effort", () => {
+  assert.deepEqual(
+    readAgyStatusBar("esc to cancel                           auto · Gemini 4 Neon · xhigh · 1 task(s) · /tasks"),
+    { mode: "auto", modelName: "Gemini 4 Neon", effort: "xhigh" },
+  );
+  assert.deepEqual(
+    readAgyStatusBar("? for shortcuts          accept-edits · Gemini 3.8 Flash · high · 2 tasks · /tasks"),
+    { mode: "accept-edits", modelName: "Gemini 3.8 Flash", effort: "high" },
+  );
+  assert.deepEqual(
+    readAgyStatusBar("? for shortcuts          auto · Gemini 4 Neon · xhigh · 1 artifact · /artifact to review"),
+    { mode: "auto", modelName: "Gemini 4 Neon", effort: "xhigh" },
+  );
+  assert.deepEqual(
+    readAgyStatusBar("? for shortcuts          Gemini 3.8 Flash · 1 task(s) · /tasks"),
+    { mode: "default", modelName: "Gemini 3.8 Flash", effort: null },
+  );
+  // Wrapped second line carrying only the tasks hint falls back to the model line above it.
+  assert.deepEqual(
+    readAgyStatusBar("auto · Gemini 4 Neon · xhigh\n1 task(s) · /tasks"),
+    { mode: "auto", modelName: "Gemini 4 Neon", effort: "xhigh" },
+  );
+});
+
+test("readAgyWorkingStatus and readAgyScreenSteps parse live steps tree with and without stacked background tasks box", () => {
+  const stepsThinking = [
+    "● Ran 2 commands (npm test) (ctrl+o to expand)",
+    "⣿ 3/5 steps · `TypeError` stems from module caching conflicts where cross-test element factories return Proxy functions... 13s",
+    "  └ ✓ Add selection-to-chat helpers to selcopy.js",
+    "    ✓ Wire selection notification and Ctrl+L in herdr-chat",
+    "    ✓ Update shortcut docs and start page description",
+    "    ● Add unit tests and run checks",
+    "    ○ Build and install updated herdr-chat",
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "esc to cancel                               auto · Gemini 4 Neon · xhigh",
+  ].join("\n");
+  assert.equal(
+    readAgyWorkingStatus(stepsThinking),
+    "3/5 steps · `TypeError` stems from module caching conflicts where cross-test element factories return Proxy functions... 13s",
+  );
+  assert.deepEqual(readAgyScreenSteps(stepsThinking), [
+    { status: "completed", text: "Add selection-to-chat helpers to selcopy.js" },
+    { status: "completed", text: "Wire selection notification and Ctrl+L in herdr-chat" },
+    { status: "completed", text: "Update shortcut docs and start page description" },
+    { status: "in_progress", text: "Add unit tests and run checks" },
+    { status: "pending", text: "Build and install updated herdr-chat" },
+  ]);
+
+  // With stacked background tasks box beneath the composer + `⎿` lead glyph + wrapped step + failed/skipped glyphs + Tip.
+  const stepsWithBg = [
+    "○ Running (npm run build && npm test)",
+    "⣻  3/5 steps · Running command... 2s",
+    "  ⎿  ✓ First step",
+    "     ✗ Second step that wraps",
+    "       across two lines",
+    "     ⊘ Skipped step",
+    "     ● Run checks",
+    "     ○ Finish up",
+    "└ Tip: Press ctrl+g to open an external editor.",
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "  ● [07:50:58] cd /tmp/demo && npm test running",
+    "────────────────────────────────────────────────────────────────────────",
+    "esc to cancel                 auto · Gemini 4 Neon · xhigh · 1 task(s) · /tasks",
+  ].join("\n");
+  assert.equal(readAgyWorkingStatus(stepsWithBg), "3/5 steps · Running command... 2s");
+  assert.equal(readAgyRunningCommand(stepsWithBg), "npm run build && npm test");
+  assert.deepEqual(readAgyScreenSteps(stepsWithBg), [
+    { status: "completed", text: "First step" },
+    { status: "failed", text: "Second step that wraps across two lines" },
+    { status: "skipped", text: "Skipped step" },
+    { status: "in_progress", text: "Run checks" },
+    { status: "pending", text: "Finish up" },
+  ]);
+  assert.deepEqual(readAgyBackgroundTasks(stepsWithBg), {
+    atMainScreen: true,
+    statusTaskCount: 1,
+    tasks: [{ clock: "07:50:58", title: "cd /tmp/demo && npm test", state: "running" }],
+  });
+  assert.equal(agyAtPrompt(stepsWithBg), true);
+
+  // Idle prompt with stacked background task box still recognizes quota warnings, interruptions, and chrome stripping.
+  const idleWithBg = [
+    "● Ran (npm test)",
+    "Interrupted · What should Antigravity CLI do instead?",
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "  ● [07:52:01] cd /tmp/demo && npm run watch",
+    "    --fast running",
+    "────────────────────────────────────────────────────────────────────────",
+    "? for shortcuts               auto · Gemini 4 Neon · xhigh · 1 task(s) · /tasks",
+  ].join("\n");
+  assert.equal(agyAtPrompt(idleWithBg), true);
+  assert.equal(readAgyInterrupted(idleWithBg), "Interrupted · What should Antigravity CLI do instead?");
+  assert.deepEqual(readAgyBackgroundTasks(idleWithBg), {
+    atMainScreen: true,
+    statusTaskCount: 1,
+    tasks: [{ clock: "07:52:01", title: "cd /tmp/demo && npm run watch --fast", state: "running" }],
+  });
+  assert.deepEqual(stripAgyTerminalChrome(idleWithBg), ["● Ran (npm test)", "Interrupted · What should Antigravity CLI do instead?"]);
+
+  // Dialog hides main screen -> atMainScreen is false so background tasks aren't falsely expired.
+  assert.deepEqual(readAgyBackgroundTasks(EDIT_DIALOG), { atMainScreen: false, statusTaskCount: null, tasks: [] });
 });

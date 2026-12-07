@@ -27,10 +27,11 @@ import type { AgyBindIO, AgyBinding } from "./bind.ts";
 import { AgyTranscriptFollower, modelInfoOf } from "./items.ts";
 import { commandAnswer, EFFORT_ORDER, findModelGroup, newLines, parseModelLabel, parseModelsOutput, startingState } from "./models.ts";
 import type { AgyModelGroup } from "./models.ts";
-import { agyAtPrompt, agyMovesTo, agyPromptKey, extractAgyShellOutput, parseAgyPermissionBody, readAgyArtifactReview, readAgyInterrupted, readAgyPrompt, readAgyQuotaWarning, readAgyRunningCommand, readAgySendNowKey, readAgyStatusBar, readAgyWorkingStatus } from "./screen.ts";
-import type { AgyMode, AgyPrompt, AgyRow } from "./screen.ts";
+import { agyAtPrompt, agyMovesTo, agyPromptKey, extractAgyShellOutput, parseAgyPermissionBody, readAgyArtifactReview, readAgyBackgroundTasks, readAgyInterrupted, readAgyPrompt, readAgyQuotaWarning, readAgyRunningCommand, readAgyScreenSteps, readAgySendNowKey, readAgyStatusBar, readAgyWorkingStatus } from "./screen.ts";
+import type { AgyMode, AgyPrompt, AgyRow, AgyScreenBackground } from "./screen.ts";
 import { AgyArtifactTracker, formatArtifactReviewSubmission } from "./artifacts.ts";
 import type { ArtifactEntry, ArtifactReviewRequest } from "./artifacts.ts";
+import { AgyBackgroundTracker } from "./background.ts";
 import { sendAgyBang } from "./bang.ts";
 import {
   buildSwarmActionPrompt,
@@ -47,7 +48,7 @@ import { waitForPrompt } from "../prompt-wait.ts";
 import type { PromptWait } from "../prompt-wait.ts";
 import { AgentError } from "../types.ts";
 import type {
-  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, Capabilities, Disposition, ImageBlock,
+  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BackgroundDetail, Capabilities, Disposition, ImageBlock,
   NormalizedEvent, PermissionMode, PromptMode, ProviderAdapter, QuotaWarning, SessionSource, StartInfo, UsageInfo,
 } from "../types.ts";
 
@@ -86,6 +87,15 @@ function isTruncatedRecord(r: Rec): boolean {
   if (Array.isArray(r.truncated_fields) && r.truncated_fields.length > 0) return true;
   if (typeof r.content === "string" && TRUNCATED_RE.test(r.content)) return true;
   if (typeof r.thinking === "string" && TRUNCATED_RE.test(r.thinking)) return true;
+  if (Array.isArray(r.tool_calls)) {
+    for (const tc of r.tool_calls) {
+      const args = tc && typeof tc === "object" ? (tc as Rec).args : null;
+      if (!args || typeof args !== "object") continue;
+      for (const v of Object.values(args as Rec)) {
+        if (typeof v === "string" && TRUNCATED_RE.test(v)) return true;
+      }
+    }
+  }
   return false;
 }
 
@@ -246,6 +256,12 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
   private abortRequested = false;
   private sawWorkingScreen = false;
   private workTimer: NodeJS.Timeout | null = null;
+  private bgTracker = new AgyBackgroundTracker();
+  private bgKey = "null";
+  private bgTimer: NodeJS.Timeout | null = null;
+  private lastScreenBg: AgyScreenBackground | null = null;
+  private sawTranscriptPlan = false;
+  private screenPlanKey = "";
   private swarmEtag: string | null = null;
   private catalog: AgyModelGroup[] = [];
   private catalogAt = 0;
@@ -452,11 +468,12 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     this.setActivityText(null);
   }
 
-  /** Replace Antigravity's generic `"Running command... 7s"` spinner text with the real pending command/summary when known. */
+  /** Replace Antigravity's generic `"Running command... 7s"` (or `"3/5 steps · Running command... 7s"`) spinner text with the real pending command/summary when known. */
   private enrichWorkingStatus(status: string, screen: string): string {
-    const m = /^Running command(?:\.{3}|…)?(?:\s*\(?((?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)\)?)?$/i.exec(status.trim());
+    const m = /^(\d+\/\d+\s+steps?\s*[·•]\s*)?Running command(?:\.{3}|…)?(?:\s*\(?((?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)\)?)?$/i.exec(status.trim());
     if (!m) return status;
-    const elapsed = m[1]?.replace(/\s+/g, " ").trim() || "";
+    const stepPrefix = m[1] ? `${m[1].replace(/\s+/g, " ").trim()} ` : "";
+    const elapsed = m[2]?.replace(/\s+/g, " ").trim() || "";
     this.tail();
     const info = this.follower?.pendingCommandInfo() ?? null;
     const rawCmd = info?.command || readAgyRunningCommand(screen) || "";
@@ -467,12 +484,51 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       const summary = rawSummary && !/^Running command/i.test(rawSummary) && !cmd.toLowerCase().includes(rawSummary.toLowerCase())
         ? firstLine(rawSummary, 60)
         : "";
-      return `$ ${cmd}${summary ? ` · ${summary}` : ""}${suffix}`;
+      return `${stepPrefix}$ ${cmd}${summary ? ` · ${summary}` : ""}${suffix}`;
     }
     if (rawSummary && !/^Running command/i.test(rawSummary)) {
-      return `${firstLine(rawSummary, 96)}${suffix}`;
+      return `${stepPrefix}${firstLine(rawSummary, 96)}${suffix}`;
     }
     return status;
+  }
+
+  private publishBackground(force = false): void {
+    const snap = this.bgTracker.snapshot();
+    const key = snap ? JSON.stringify({ shells: snap.shells, monitors: snap.monitors, tasks: snap.tasks }) : "null";
+    if (force || key !== this.bgKey) {
+      this.bgKey = key;
+      this.emit({ type: "background", background: snap });
+    }
+    if (snap && !this.bgTimer && !this.disposed) {
+      this.bgTimer = setInterval(() => this.publishBackground(), 1000);
+      this.bgTimer.unref();
+    } else if (!snap && this.bgTimer) {
+      clearInterval(this.bgTimer);
+      this.bgTimer = null;
+    }
+  }
+
+  private clearBackground(): void {
+    if (this.bgTimer) {
+      clearInterval(this.bgTimer);
+      this.bgTimer = null;
+    }
+    this.bgTracker.clear();
+    this.lastScreenBg = null;
+    if (this.bgKey !== "null") {
+      this.bgKey = "null";
+      this.emit({ type: "background", background: null });
+    }
+  }
+
+  private syncScreenFallbackSteps(screen: string): void {
+    if (this.sawTranscriptPlan) return;
+    const steps = readAgyScreenSteps(screen);
+    if (!steps?.length) return;
+    const key = JSON.stringify(steps);
+    if (key === this.screenPlanKey) return;
+    this.screenPlanKey = key;
+    this.emit({ type: "plan", steps });
   }
 
   private async pollWorkStatus(): Promise<void> {
@@ -480,11 +536,14 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     if (active() && !this.answering && this.agyRuns()) {
       const text = await this.screenText();
       if (active() && !this.answering && text !== null) {
+        this.lastScreenBg = readAgyBackgroundTasks(text);
+        if (this.bgTracker.syncScreen(this.lastScreenBg)) this.publishBackground();
         const status = readAgyWorkingStatus(text);
         if (status) {
           this.sawWorkingScreen = true;
           this.interruptedNow = null;
           this.setActivityText(this.enrichWorkingStatus(status, text));
+          this.syncScreenFallbackSteps(text);
         } else {
           this.setActivityText(null);
           if (this.handleScreenInterruption(text)) {
@@ -537,6 +596,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     this.stopWorkStatus();
     this.settle(true);
     this.clearQueued();
+    this.clearBackground();
     this.clearSwarm();
     this.clearArtifacts();
     this.emit({ type: "notice", level: "warning", source: "host", text: "Antigravity's terminal has ended." });
@@ -633,6 +693,8 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     if (this.disposed || !this.live || !this.agyRuns()) return;
     const text = await this.screenText();
     if (!text || this.disposed) return;
+    this.lastScreenBg = readAgyBackgroundTasks(text);
+    if (this.bgTracker.syncScreen(this.lastScreenBg)) this.publishBackground();
     if (this.status !== "working" && this.status !== "blocked") {
       const warn = readAgyQuotaWarning(text);
       if (warn && this.running) this.settle();
@@ -678,6 +740,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
             this.quitSaid = true;
             this.stopWorkStatus();
             this.settle();
+            this.clearBackground();
             this.clearSwarm();
             this.clearArtifacts();
             this.emit({ type: "notice", level: "info", source: "host", text: "Antigravity quit in its terminal. Start it there again and this view follows it." });
@@ -706,6 +769,9 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       this.abortAllBangRuns();
       this.recentBangs.length = 0;
       this.clearQueued();
+      this.clearBackground();
+      this.sawTranscriptPlan = false;
+      this.screenPlanKey = "";
       this.swarmEtag = null;
       this.artifactTracker = this.dataDir && b.id ? new AgyArtifactTracker(this.dataDir, b.id) : null;
       this.artifactOnlyBlock = false;
@@ -802,6 +868,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     const fullFile = fullTranscriptPath(this.file);
     let ended = false;
     let artifactsChanged = false;
+    let bgChanged = false;
     const tracker = this.ensureArtifactTracker();
     for (const { text, end } of lines) {
       if (!text.trim()) {
@@ -840,6 +907,10 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
         for (const k of this.fullCache.keys()) if (k <= step) this.fullCache.delete(k);
       }
       if (tracker?.feed(r)) artifactsChanged = true;
+      const pendingCall = r && typeof r === "object" && !Array.isArray(r) && (r as Rec).type === "GENERIC"
+        ? this.follower.peekPending()
+        : null;
+      if (this.bgTracker.observeRecord(r, pendingCall)) bgChanged = true;
       const before = this.follower.turn;
       const fed = this.follower.feed(r);
       if (r && typeof r === "object" && !Array.isArray(r) && (r as Rec).type === "USER_INPUT" && this.bangWatchers.size > 0) {
@@ -848,9 +919,13 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       if (r && typeof r === "object" && !Array.isArray(r) && (r as Rec).type === "SHELL_EXEC" && this.consumeNativeShellExec(r as Rec, fed)) {
         continue;
       }
-      for (const ev of fed) this.emit(this.matchEcho(withImages(ev)));
+      for (const ev of fed) {
+        if (ev.type === "plan") this.sawTranscriptPlan = true;
+        this.emit(this.matchEcho(withImages(ev)));
+      }
       if (this.follower.turn !== before) ended = this.follower.turn === "ended";
     }
+    if (bgChanged) this.publishBackground();
     if (artifactsChanged && tracker) {
       tracker.scanDisk();
       this.publishArtifacts();
@@ -1423,12 +1498,18 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     }
     const past = new AgyTranscriptFollower({ history: true, catalog: () => this.catalog });
     const tracker = this.ensureArtifactTracker();
+    this.bgTracker.clear();
+    this.sawTranscriptPlan = false;
+    this.screenPlanKey = "";
     const out: NormalizedEvent[] = [];
     const now = new Map<string, NormalizedEvent>();
     for (const rec of parsed) {
       const full = typeof rec.step_index === "number" ? this.fullCache.get(rec.step_index) ?? rec : rec;
       tracker?.feed(full);
+      const pendingCall = full.type === "GENERIC" ? past.peekPending() : null;
+      this.bgTracker.observeRecord(full, pendingCall);
       for (const ev of past.feed(full)) {
+        if (ev.type === "plan") this.sawTranscriptPlan = true;
         if (ev.type === "model" || ev.type === "thinking") now.set(ev.type, ev);
         else out.push(withImages(ev));
       }
@@ -1439,6 +1520,8 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       tracker.scanDisk(this.isArtifactBlockedStatus() ? 1 : 0);
       this.publishArtifacts(true);
     }
+    if (this.lastScreenBg) this.bgTracker.syncScreen(this.lastScreenBg, Date.now(), { dropStale: true });
+    this.publishBackground();
     this.usageNow = past.usage();
     if (this.usageNow.contextTokens !== null) queueMicrotask(() => this.emit({ type: "turn_end" }));
     past.setLive();
@@ -1823,7 +1906,8 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
   kill(): void {
     this.disposed = true;
     this.abortAllBangRuns();
-    for (const t of [this.tailTimer, this.sessionTimer, this.eventsRetry, this.askTimer, this.workTimer]) if (t) clearTimeout(t);
+    for (const t of [this.tailTimer, this.sessionTimer, this.eventsRetry, this.askTimer, this.workTimer, this.bgTimer]) if (t) clearTimeout(t);
+    this.bgTimer = null;
     this.events?.kill();
     this.events = null;
   }
@@ -1928,6 +2012,10 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
 
   async setName(): Promise<void> {
     throw new Error(NOT_HERE);
+  }
+
+  backgroundDetail(id: string): BackgroundDetail | null {
+    return this.bgTracker.detail(id);
   }
 
   // ---------------------------------------------------------------- native /swarm

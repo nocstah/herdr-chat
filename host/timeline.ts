@@ -67,7 +67,7 @@ export type ToolItem = Nested & {
 };
 export type NoticeItem = Nested & { id: string; kind: "notice"; ts: number; level: "info" | "warning" | "error"; source: "notify" | "retry" | "compaction" | "extension_error" | "host" | "queue" | "plan"; text: string; spans?: Span[] };
 export type CustomItem = Nested & { id: string; kind: "custom"; ts: number; customType: string; text: string };
-export type PlanStep = { text: string; status: "pending" | "in_progress" | "completed" };
+export type PlanStep = { text: string; status: "pending" | "in_progress" | "completed" | "skipped" | "failed" };
 /** A list of steps: the agent's plan (chat state, shown above the composer), or a subagent's card. */
 export type Plan = { explanation?: string; steps: PlanStep[] };
 /** A subagent's plan: a card in its group. */
@@ -133,7 +133,7 @@ function addUsage(a: Usage | undefined, b: Usage | undefined): Usage | undefined
 
 const STOP_REASONS = new Set<string>(["stop", "length", "toolUse", "error", "aborted"]);
 
-const planDone = (p: Plan): boolean => p.steps.every((s) => s.status === "completed");
+const planDone = (p: Plan): boolean => p.steps.every((s) => s.status === "completed" || s.status === "skipped");
 const sameTexts = (a: Plan, b: Plan): boolean => a.steps.length === b.steps.length && a.steps.every((s, i) => s.text === b.steps[i]?.text);
 
 function planOf(ev: EventOf<"plan" | "subagent_plan">): Plan {

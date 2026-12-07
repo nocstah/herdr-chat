@@ -1,7 +1,11 @@
 // Antigravity CLI's transcript records and tools (items.ts, tools.ts).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { AgyTranscriptFollower, extractUserText } from "../../host/providers/antigravity/items.ts";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AgyTranscriptFollower, extractUserText, parseAgySteps } from "../../host/providers/antigravity/items.ts";
+import { AGY_BG_LINGER_MS, AgyBackgroundTracker } from "../../host/providers/antigravity/background.ts";
 import { ANTIGRAVITY_TOOLS, cleanToolOutput, decodeToolArgs } from "../../host/providers/antigravity/tools.ts";
 import { applyResult, presentTool } from "../../host/tools.ts";
 
@@ -174,4 +178,177 @@ test("AgyTranscriptFollower maps a full turn, pairs tool calls across history->l
   const evShellFail = f.feed({ step_index: 9, type: "SHELL_EXEC", status: "DONE", command: "false", exit_code: 1, error_message: "failed" });
   assert.equal((evShellFail[1] as any).isError, true);
   assert.match((evShellFail[1] as any).output, /Command exited with code 1/);
+});
+
+test("AgyTranscriptFollower maps update_steps to plan events, preserves parallel FIFO pairing, and marks CANCELED tools as errors", () => {
+  assert.deepEqual(
+    parseAgySteps({
+      steps: [
+        { title: "Step 1", status: "done" },
+        { title: "Step 2", status: "in_progress" },
+        { title: "Step 3", status: "skipped" },
+        { title: "Step 4", status: "failed" },
+        { title: "Step 5", status: "pending" },
+      ],
+    }),
+    [
+      { text: "Step 1", status: "completed" },
+      { text: "Step 2", status: "in_progress" },
+      { text: "Step 3", status: "skipped" },
+      { text: "Step 4", status: "failed" },
+      { text: "Step 5", status: "pending" },
+    ],
+  );
+  assert.deepEqual(parseAgySteps({ steps: [] }), []);
+  assert.equal(parseAgySteps({ notSteps: true }), null);
+
+  const f = new AgyTranscriptFollower({ history: true });
+  f.feed({ step_index: 0, type: "USER_INPUT", status: "DONE", content: "<USER_REQUEST>\nBuild feature\n</USER_REQUEST>" });
+
+  // Parallel update_steps + run_command: emits plan (no update_steps tool card), keeps run_command FIFO-aligned.
+  const ev1 = f.feed({
+    step_index: 1,
+    type: "PLANNER_RESPONSE",
+    status: "DONE",
+    created_at: "2026-12-07T00:50:00Z",
+    tool_calls: [
+      {
+        name: "update_steps",
+        args: {
+          steps: JSON.stringify([
+            { title: "Implement helpers", status: "done" },
+            { title: "Run tests", status: "in_progress" },
+            { title: "Install package", status: "pending" },
+          ]),
+        },
+      },
+      { name: "run_command", args: { CommandLine: '"npm test"' } },
+    ],
+  });
+  assert.equal(ev1.filter((e) => e.type === "tool_call").length, 1);
+  assert.equal((ev1.find((e) => e.type === "tool_call") as any).name, "run_command");
+  const planEv = ev1.find((e) => e.type === "plan") as any;
+  assert.ok(planEv);
+  assert.deepEqual(planEv.steps, [
+    { text: "Implement helpers", status: "completed" },
+    { text: "Run tests", status: "in_progress" },
+    { text: "Install package", status: "pending" },
+  ]);
+  assert.equal(f.turn, "running");
+
+  // First GENERIC belongs to update_steps ("OK") -> consumed silently without emitting tool_ended.
+  assert.deepEqual(f.feed({ step_index: 2, type: "GENERIC", status: "DONE", content: "Created At: 2026-12-07T07:50:01+07:00\nOK" }), []);
+
+  // Second GENERIC belongs to run_command and was CANCELED -> paired with agy-1-1 and marked isError.
+  const ev3 = f.feed({ step_index: 3, type: "GENERIC", status: "CANCELED", content: "Created At: 2026-12-07T07:50:02+07:00\nStep was canceled" });
+  assert.equal(ev3.length, 1);
+  assert.equal(ev3[0]!.type, "tool_ended");
+  assert.equal((ev3[0] as any).callId, "agy-1-1");
+  assert.equal((ev3[0] as any).name, "run_command");
+  assert.equal((ev3[0] as any).isError, true);
+
+  // Solo update_steps call still keeps turn running and emits plan.
+  const ev4 = f.feed({
+    step_index: 4,
+    type: "PLANNER_RESPONSE",
+    status: "DONE",
+    tool_calls: [{ name: "update_steps", args: { steps: JSON.stringify([{ title: "Implement helpers", status: "done" }]) } }],
+  });
+  assert.equal(ev4.filter((e) => e.type === "tool_call").length, 0);
+  assert.equal(ev4.filter((e) => e.type === "plan").length, 1);
+  assert.equal(f.turn, "running");
+  assert.deepEqual(f.feed({ step_index: 5, type: "GENERIC", status: "DONE", content: "OK" }), []);
+
+  // Multi-edit edit_file Edits array diff presentation.
+  const multiEd = presentTool(
+    ANTIGRAVITY_TOOLS,
+    "edit_file",
+    { Path: "/proj/src/a.ts", Edits: [{ Target: "const x = 1;", Replacement: "const x = 2;" }] },
+    "/proj",
+  );
+  assert.equal(multiEd.title, "Edit src/a.ts");
+  assert.match((multiEd.detail as any).diff, /-const x = 1;\n\+const x = 2;/);
+});
+
+test("AgyBackgroundTracker tracks start, live logs, fail/cancel/finish, screen sync, stale drop, and linger pruning", () => {
+  const d = mkdtempSync(join(tmpdir(), "herdr-chat-agy-bg-"));
+  try {
+    const log1 = join(d, "task-10.log");
+    writeFileSync(log1, "line 1\n\x1b[32mcompiling widgets\x1b[0m\n");
+    const tr = new AgyBackgroundTracker();
+    const t0 = 1_700_000_000_000;
+
+    // 1. Background task launched from GENERIC status=RUNNING.
+    assert.equal(
+      tr.observeRecord(
+        {
+          type: "GENERIC",
+          status: "RUNNING",
+          created_at: new Date(t0).toISOString(),
+          content: `Created At: 2026-12-07T07:50:00+07:00\nTool is running as a background task with task id: conv-1/task-10\nTask Description: npm run check\nTask logs are available at: file://${log1}`,
+        },
+        { name: "run_command", args: { CommandLine: "npm run check" } },
+        t0,
+      ),
+      true,
+    );
+    const snap1 = tr.snapshot(t0 + 1000);
+    assert.ok(snap1);
+    assert.equal(snap1.shells, 1);
+    assert.equal(snap1.tasks[0]!.id, "task-10");
+    assert.equal(snap1.tasks[0]!.activity, "compiling widgets");
+    const det1 = tr.detail("task-10");
+    assert.ok(det1 && det1.outputFile === log1 && det1.output?.includes("compiling widgets"));
+
+    // 2. Non-zero exit in SYSTEM_MESSAGE marks task failed and lingers until AGY_BG_LINGER_MS.
+    assert.equal(
+      tr.observeRecord(
+        {
+          type: "SYSTEM_MESSAGE",
+          status: "DONE",
+          created_at: new Date(t0 + 2000).toISOString(),
+          content: 'Task id "conv-1/task-10" finished with result:\nCommand exited with code 2.\n',
+        },
+        null,
+        t0 + 2000,
+      ),
+      true,
+    );
+    const snapFail = tr.snapshot(t0 + 3000);
+    assert.ok(snapFail);
+    assert.equal(snapFail.shells, 0);
+    assert.equal(snapFail.tasks[0]!.state, "failed");
+    assert.equal(tr.snapshot(t0 + 2000 + AGY_BG_LINGER_MS + 1), null);
+
+    // 3. manage_task cancel marks a running task stopped.
+    tr.observeRecord(
+      {
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: new Date(t0 + 20_000).toISOString(),
+        content: "Tool is running as a background task with task id: conv-1/task-11\nTask Description: sleep 60",
+      },
+      { name: "run_command", args: { CommandLine: "sleep 60" } },
+      t0 + 20_000,
+    );
+    tr.observeRecord({ type: "GENERIC", status: "DONE", created_at: new Date(t0 + 21_000).toISOString(), content: 'Task "conv-1/task-11" cancelled.' }, null, t0 + 21_000);
+    assert.equal(tr.snapshot(t0 + 21_500)?.tasks[0]?.state, "stopped");
+
+    // 4. Orphaned running task from old history is dropped immediately when idle main screen reports 0 tasks.
+    const tr2 = new AgyBackgroundTracker();
+    tr2.observeRecord(
+      {
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: new Date(t0).toISOString(),
+        content: "Tool is running as a background task with task id: conv-1/task-old\nTask Description: old job",
+      },
+      null,
+      t0,
+    );
+    tr2.syncScreen({ atMainScreen: true, statusTaskCount: null, tasks: [] }, t0 + 10_000, { dropStale: true });
+    assert.equal(tr2.snapshot(t0 + 10_000), null);
+  } finally {
+    rmSync(d, { recursive: true, force: true });
+  }
 });
