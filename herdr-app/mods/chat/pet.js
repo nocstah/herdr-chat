@@ -398,8 +398,9 @@ class ChatRoamer {
   }
 }
 
-function renderBubble(t, id, bubble) {
+function renderBubble(t, id, bubble, scale = 1) {
   if (!bubble?.text) return null;
+  const s = clamp(scale, 0.8, 3.5, 1.0);
   const col = {
     working: t.working,
     blocked: t.blocked,
@@ -407,18 +408,23 @@ function renderBubble(t, id, bubble) {
     done: t.done ?? t.accent,
     accent: t.accent,
   }[bubble.tone] ?? t.accent;
+  const fs = Math.max(9.5, Math.round(10.5 * s * 10) / 10);
+  const px = Math.max(5, Math.round(7 * s));
+  const py = Math.max(1.5, Math.round(2 * s * 2) / 2);
+  const big = s >= 1.8;
   return h_flex()
     .id(id)
     .flex_none()
-    .px(7)
-    .py(1.5)
+    .px(px)
+    .py(py)
     .items_center()
-    .rounded(9)
-    .border_1()
-    .border_color(tint(col, "88"))
-    .bg(tint(t.popover ?? t.surface ?? "#161b1c", "eb"))
-    .shadow_sm()
-    .text_size(10)
+    .rounded(Math.max(8, Math.round(10 * s)))
+    .when(big, (el) => el.border_2().shadow_md())
+    .when(!big, (el) => el.border_1().shadow_sm())
+    .border_color(tint(col, big ? "b8" : "88"))
+    .bg(tint(t.popover ?? t.surface ?? "#161b1c", big ? "f4" : "eb"))
+    .whitespace_nowrap()
+    .text_size(fs)
     .font_semibold()
     .text_color(bubble.tone === "blocked" || bubble.tone === "failed" ? col : t.foreground)
     .child(bubble.text);
@@ -464,6 +470,9 @@ export class ChatPet {
     this.partyAnims = new Map();
     this.timerPending = false;
     this.lastHeartbeatAt = 0;
+    this.lastReportedVisible = null;
+    this.lastReportedPane = null;
+    this.wasFocused = false;
     this.pokedUntil = 0;
     this.pokeCount = 0;
     this.lastToolKey = null;
@@ -496,6 +505,43 @@ export class ChatPet {
     });
   }
 
+  _reportVisibility(paneId, visible, now) {
+    if (!paneId || typeof herdr.setShared !== "function") return;
+    const vis = Boolean(visible);
+    const focusedPane = typeof herdr.focused === "function" ? herdr.focused()?.pane : null;
+    const isFocused = Boolean(focusedPane && focusedPane === paneId);
+    const gainedFocus = isFocused && !this.wasFocused;
+    this.wasFocused = isFocused;
+
+    const cur = typeof herdr.shared === "function" ? herdr.shared(PET_CHAT_VISIBLE_SHARED) : null;
+    const existingEntry = cur?.panes?.[paneId];
+    const changed = gainedFocus
+      || this.lastReportedVisible !== vis
+      || this.lastReportedPane !== paneId
+      || existingEntry?.visible !== vis;
+    const staleHeartbeat = vis && now - this.lastHeartbeatAt >= HEARTBEAT_MS;
+    if (!changed && !staleHeartbeat) return;
+
+    this.lastReportedVisible = vis;
+    this.lastReportedPane = paneId;
+    this.lastHeartbeatAt = now;
+
+    const panesMap = {};
+    if (cur?.panes && typeof cur.panes === "object") {
+      for (const [k, v] of Object.entries(cur.panes)) {
+        if (!v || typeof v !== "object") continue;
+        const at = Number(v.at) || 0;
+        if (k !== paneId && now - at <= 60_000) panesMap[k] = v;
+      }
+    }
+    panesMap[paneId] = { visible: vis, at: now };
+    const topPane = vis ? paneId : (cur?.pane === paneId ? null : (cur?.pane ?? null));
+    const topAt = vis ? now : (cur?.pane === paneId ? 0 : (Number(cur?.at) || 0));
+    try {
+      herdr.setShared(PET_CHAT_VISIBLE_SHARED, { pane: topPane, at: topAt, panes: panesMap });
+    } catch {}
+  }
+
   /**
    * Renders the inline Chat view pet + optional Swarm Party companions above the composer.
    * Returns `{ el, width, height, left, rightAnchored }` or `null` when hidden.
@@ -519,15 +565,24 @@ export class ChatPet {
     cx,
     isClosed,
   }) {
+    const now = Date.now();
     const cfg = typeof herdr.shared === "function" ? herdr.shared(PET_SHARED) : null;
-    if (!cfg || typeof cfg !== "object" || cfg.enabled === false) return null;
+    if (!cfg || typeof cfg !== "object" || cfg.enabled === false) {
+      this._reportVisibility(paneId, false, now);
+      return null;
+    }
     const mode = cfg.chatView ?? "working";
-    if (mode === "off") return null;
+    if (mode === "off") {
+      this._reportVisibility(paneId, false, now);
+      return null;
+    }
 
     const asset = resolveChatPetAsset(cfg, { providerId: providerId || provider, chatKey });
-    if (!asset?.ready || !asset?.cacheBase) return null;
+    if (!asset?.ready || !asset?.cacheBase) {
+      this._reportVisibility(paneId, false, now);
+      return null;
+    }
 
-    const now = Date.now();
     const transitions = cfg.transitions !== false;
     const speed = clamp(cfg.speed, 0.25, 4, 1);
     const raw = deriveChatPetStatus({ working, hasDialog, hasRunAsk, viewStatus, phase, lastStopReason });
@@ -538,7 +593,10 @@ export class ChatPet {
     if (mode === "working") {
       const lingeringDone = this.anim.state === "done" && this.anim.doneAt !== null && now - this.anim.doneAt < DONE_LINGER_MS;
       const activeNow = this.anim.state === "working" || this.anim.state === "blocked" || this.anim.state === "failed" || lingeringDone || partyWorkers.length > 0;
-      if (!activeNow) return null;
+      if (!activeNow) {
+        this._reportVisibility(paneId, false, now);
+        return null;
+      }
     }
 
     // Track live tool for busyTool (park while typing) + micro speech bubble (brief 3.5s display per tool change)
@@ -558,13 +616,15 @@ export class ChatPet {
     const ch = Number(asset.cellH) > 0 ? Number(asset.cellH) : CELL_H;
     const width = Math.max(24, Math.round((height * cw) / ch));
 
+    const bubbleScale = clamp(cfg.bubbleScale, 0.8, 3.5, 1.0);
     // Autonomous composer patrol when `roam` is enabled (and not overridden by poke)
     let roamX = null;
     let nextDelay = null;
     const roamOn = cfg.roam !== false;
     if (roamOn) {
       const partyReserve = partyWorkers.length > 0 ? partyWorkers.length * Math.round(width * 0.72) + 8 : 0;
-      this.roamer.setBounds(14, Math.max(14, (Number(colW) || 720) - width - partyReserve - 14));
+      const bubbleReserve = cfg.bubbles !== false ? Math.max(width, Math.round(74 * bubbleScale)) : width;
+      this.roamer.setBounds(14, Math.max(14, (Number(colW) || 720) - bubbleReserve - partyReserve - 14));
       const busyTool = Boolean(liveTool) && now - this.lastToolAt < 6_000;
       const step = this.roamer.step({ state: this.anim.state, busyTool, now });
       roamX = step.x;
@@ -621,12 +681,8 @@ export class ChatPet {
 
     this._schedule(cx, nextDelay, isClosed);
 
-    // Heartbeat so the Floating Pet avoids doubling up on the focused Chat view
-    const focusedPane = typeof herdr.focused === "function" ? herdr.focused()?.pane : null;
-    if (paneId && (!focusedPane || focusedPane === paneId) && now - this.lastHeartbeatAt >= HEARTBEAT_MS) {
-      this.lastHeartbeatAt = now;
-      try { herdr.setShared?.(PET_CHAT_VISIBLE_SHARED, { pane: paneId, at: now }); } catch {}
-    }
+    // Immediately publish per-pane visibility so the Floating Pet yields on Frame 0 with zero blink
+    this._reportVisibility(paneId, true, now);
 
     const themeObj = t ?? (typeof herdr.theme === "function" ? herdr.theme() : {});
     const showToolBubble = Boolean(liveTool) && now - this.lastToolAt < 3_600;
@@ -655,21 +711,22 @@ export class ChatPet {
       },
     });
 
-    const bubbleEl = renderBubble(themeObj, "chat-pet-bubble", bubble);
+    const bubbleEl = renderBubble(themeObj, "chat-pet-bubble", bubble, bubbleScale);
     const groupEl = h_flex()
       .id("chat-pet-group")
       .items_end()
       .gap(4)
       .child(
         v_flex()
-          .items_center()
+          .items_start()
           .gap(2)
           .when(Boolean(bubbleEl), (n) => n.child(bubbleEl))
           .child(mainSprite.el),
       )
       .when(partyEls.length > 0, (n) => n.children(partyEls));
 
-    const totalH = height + (bubbleEl ? 22 : 0);
+    const bubbleH = bubbleEl ? Math.max(22, Math.ceil(22 * bubbleScale) + 4) : 0;
+    const totalH = height + bubbleH;
     return {
       el: groupEl,
       width,
