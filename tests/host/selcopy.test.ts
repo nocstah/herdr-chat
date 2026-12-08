@@ -49,13 +49,16 @@ test("selectionForQuote prefers live selection on the target message, then clipb
   });
 });
 
-test("messageMenuItems: Copy for the selection (its start in the label), then Copy message; none without either", () => {
-  const items = messageMenuItems("Alpha  beta\ngamma delta epsilon zeta eta theta", "The whole answer.");
-  assert.deepEqual(items.map((i: { id: string }) => i.id), ["copy", "copy-message"]);
+test("messageMenuItems: Copy for the selection (its start in the label), then Copy message and Copy for chat; none without either", () => {
+  const items = messageMenuItems("Alpha  beta\ngamma delta epsilon zeta eta theta", "**The** whole [answer](file:///a/b.ts).");
+  assert.deepEqual(items.map((i: { id: string }) => i.id), ["copy", "copy-message", "copy-chat"]);
   assert.equal(items[0].label, "Copy “Alpha beta gamma delta epsi…”");
   assert.equal(items[0].text, "Alpha  beta\ngamma delta epsilon zeta eta theta");
-  assert.equal(items[1].text, "The whole answer.");
-  assert.deepEqual(messageMenuItems(null, "x").map((i: { id: string }) => i.id), ["copy-message"]);
+  assert.equal(items[1].text, "**The** whole [answer](file:///a/b.ts).");
+  assert.equal(items[2].label, "Copy for chat");
+  assert.equal(items[2].icon, "message-circle");
+  assert.equal(items[2].text, "The whole answer.");
+  assert.deepEqual(messageMenuItems(null, "x").map((i: { id: string }) => i.id), ["copy-message", "copy-chat"]);
   assert.deepEqual(messageMenuItems(null, ""), []);
 });
 

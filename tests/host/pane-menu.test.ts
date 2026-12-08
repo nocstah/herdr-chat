@@ -159,18 +159,22 @@ test("buildChatMenu combines copy and pane sections with separators and accurate
   assert.equal(paneOnly.width, 244);
   assert.equal(paneOnly.height, 14 + 6 * 31 + 9);
 
-  // Message right-click with selection: copy items, separator, pane items, separator, Close pane.
-  const copyItems = messageMenuItems("selected words", "full message");
+  // Message right-click with selection: copy items (selection + message + chat), separator, pane items, separator, Close pane.
+  const copyItems = messageMenuItems("selected words", "**full** message");
   const combined = buildChatMenu(copyItems, paneItems);
-  assert.equal(combined.items.length, 8);
+  assert.equal(combined.items.length, 9);
   assert.equal(combined.items[0].kind, "copy");
   assert.equal(combined.items[1].kind, "copy");
-  assert.equal(combined.items[2].id, "pane-rename");
-  assert.equal(combined.items[2].separator, true);
-  assert.equal(combined.items[7].id, "pane-close");
-  assert.equal(combined.items[7].separator, true);
+  assert.equal(combined.items[2].kind, "copy");
+  assert.equal(combined.items[2].id, "copy-chat");
+  assert.equal(combined.items[2].icon, "message-circle");
+  assert.equal(combined.items[2].text, "full message");
+  assert.equal(combined.items[3].id, "pane-rename");
+  assert.equal(combined.items[3].separator, true);
+  assert.equal(combined.items[8].id, "pane-close");
+  assert.equal(combined.items[8].separator, true);
   assert.equal(combined.width, 276);
-  assert.equal(combined.height, 14 + 8 * 31 + 2 * 9);
+  assert.equal(combined.height, 14 + 9 * 31 + 2 * 9);
 
   // Peek mode (no pane items) + no copy items -> empty.
   assert.deepEqual(buildChatMenu([], []), { items: [], width: 0, height: 0 });
@@ -291,6 +295,12 @@ test("MessageMenu renders icons/shortcuts, runs pane commands/close/copy, and ha
     assert.deepEqual(copied, ["Hello world"]);
     assert.deepEqual(closed, ["ov-1"]);
 
+    // Clicking Copy for chat writes formatted text to clipboard and closes overlay.
+    const copyChatRow = findById(tree, "chat-msg-menu-copy-chat");
+    assert.ok(copyChatRow);
+    copyChatRow._clicks[0]({}, cx);
+    assert.deepEqual(copied, ["Hello world", "Hello world"]);
+
     // Clicking Split right runs pane.split { direction: "right", pane: "pChat" }.
     const splitRight = findById(tree, "chat-msg-menu-pane-split-right");
     assert.ok(splitRight);
@@ -307,13 +317,14 @@ test("MessageMenu renders icons/shortcuts, runs pane commands/close/copy, and ha
       ["pane.close", { pane: "pChat" }],
     ]);
 
-    // Keyboard navigation: down -> down -> down (lands on Split right, index 2) -> enter.
+    // Keyboard navigation: down × 4 (lands on Split right, index 3) -> enter.
     ran.length = 0;
     const rootKey = tree._keyDown[0];
     rootKey({ key: "down" }, cx); // 0: copy-message
-    rootKey({ key: "down" }, cx); // 1: pane-rename
-    rootKey({ key: "down" }, cx); // 2: pane-split-right
-    assert.equal(menu.at, 2);
+    rootKey({ key: "down" }, cx); // 1: copy-chat
+    rootKey({ key: "down" }, cx); // 2: pane-rename
+    rootKey({ key: "down" }, cx); // 3: pane-split-right
+    assert.equal(menu.at, 3);
     rootKey({ key: "enter" }, cx);
     assert.deepEqual(ran, [["pane.split", { direction: "right", pane: "pChat" }]]);
 

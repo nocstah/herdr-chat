@@ -8,6 +8,7 @@ import { v_flex, h_flex, TextareaState, Textarea, Scrollbar } from "gpui-base";
 import { alpha, icon, message, plural, spinner } from "./util.js";
 import { SPACE } from "./space.js";
 import { markdown } from "./rich.js";
+import { formatForChat } from "./chat-copy.js";
 import { copyField, pasteField } from "./composer.js";
 import { markTypingShielded, shieldTyping } from "./claim.js";
 import { MAC } from "./platform.js";
@@ -311,6 +312,12 @@ export class ArtifactReviewPanel {
       }
       return;
     }
+    if (cmd.startsWith("copy-chat:")) {
+      const name = cmd.slice(10);
+      const entry = this.allArtifacts(this.view.store.state).find((a) => a.name === name);
+      if (entry?.content) this.view.copy(`artifact-chat:${name}`, formatForChat(entry.content), cx);
+      return;
+    }
     if (cmd.startsWith("copy:")) {
       const name = cmd.slice(5);
       const entry = this.allArtifacts(this.view.store.state).find((a) => a.name === name);
@@ -527,6 +534,7 @@ export function artifactModal(v, s, t, c) {
     : [];
   const tabs = artifactTabs(all, active?.name ?? null, t, (name, cx) => panel.select(name, cx), "art-modal");
   const copied = active ? v.copiedAt?.has?.(`artifact:${active.name}`) : false;
+  const copiedChat = active ? v.copiedAt?.has?.(`artifact-chat:${active.name}`) : false;
   const tone = active ? artifactStatusTone(active.status, t) : t.muted;
   const sizeLabel = active ? formatArtifactBytes(active.sizeBytes) : null;
 
@@ -563,6 +571,9 @@ export function artifactModal(v, s, t, c) {
         .child(div().flex_1())
         .when(Boolean(active?.content), (e) => e.child(
           smallHeaderBtn("art-modal-copy", copied ? "check" : "copy", copied ? "Copied" : "Copy", "Copy Markdown", t, (_e, cx) => v.control(`artifact:copy:${active.name}`, cx)),
+        ))
+        .when(Boolean(active?.content), (e) => e.child(
+          smallHeaderBtn("art-modal-copy-chat", copiedChat ? "check" : "message-circle", copiedChat ? "Copied" : "Copy for chat", "Copy clean text for Telegram, WhatsApp…", t, (_e, cx) => v.control(`artifact:copy-chat:${active.name}`, cx)),
         ))
         .when(Boolean(active?.path), (e) => e.child(
           smallHeaderBtn("art-modal-file", "book", "Open file", `Open ${active.name} in files viewer`, t, (_e, cx) => v.control(`artifact:file:${active.name}`, cx)),

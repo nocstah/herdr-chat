@@ -19,6 +19,7 @@ import { keepBreaks } from "./lines.js";
 import { verbatimUserMarkdown } from "./paste.js";
 import { flavorPalette, findMatchRanges, toolVerb } from "./flavor.js";
 import { plainDisplayOf } from "./plain-prune.js";
+import { formatForChat } from "./chat-copy.js";
 
 export const TOOL_PREVIEW = 20;
 
@@ -106,19 +107,25 @@ function images(paths, sizes, owner, c) {
   }));
 }
 
-// Under a message: when it was, copy, and (user) edit and resend. Fades in
+// Under a message: when it was, copy (Markdown + chat-ready plain text for agent replies), and (user) edit and resend. Fades in
 // on hover; the run's footer, when given, stays (replaced in Plain mode by a quiet Show full toggle).
-function actions(it, footer, c, { align = "start", text, display = null } = {}) {
+function actions(it, footer, c, { align = "start", text, display = null, chatCopy = false } = {}) {
   const t = c.t;
   const on = it && c.hover === it.id;
+  const rawText = text ?? it?.text ?? "";
   const btn = (id, ic, tip, fn) => h_flex().id(id).h(22).w(24).items_center().justify_center().rounded(6).cursor_pointer()
     .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip).on_click(fn).child(icon(ic, 12.5));
   const acts = it ? h_flex().gap(2).items_center().opacity(on ? 1 : 0).transition("opacity", { duration: 120, easing: "ease-out" })
     .child(div().id(`ts-${it.id}`).px(4).text_size(11).text_color(t.dim).tooltip(absTime(it.ts)).child(relTime(it.ts, c.now)))
-    .when(on, (e) => e.child(copyButton(`msg:${it.id}`, text ?? it.text ?? "", c, { size: 12.5 }))
+    .when(on, (e) => e.child(copyButton(`msg:${it.id}`, rawText, c, { size: 12.5, tip: chatCopy ? "Copy Markdown" : "Copy" }))
+      .when(chatCopy && Boolean(rawText), (x) => x.child(copyButton(`msg-chat:${it.id}`, () => formatForChat(rawText), c, {
+        size: 12,
+        label: "Chat",
+        tip: "Copy for chat (Telegram, WhatsApp…)",
+      })))
       .when(it.kind === "user", (x) => x.child(btn(`edit-${it.id}`, "pencil", "Edit and resend", (_e, cx) => c.editResend(it, cx))))
       .when(it.kind === "assistant", (x) => x.child(btn(`quote-${it.id}`, "quote", "Quote in your reply: your selection, else all of it",
-        (/** @type {any} */ _e, /** @type {import("gpui-kit").Context} */ cx) => c.quote(it, cx, text ?? it.text ?? "")))))
+        (/** @type {any} */ _e, /** @type {import("gpui-kit").Context} */ cx) => c.quote(it, cx, rawText)))))
     : null;
   let foot = null;
   if (c.plainMode && it?.kind === "assistant" && display?.canToggle) {
@@ -246,7 +253,7 @@ function report(it, from, text, c) {
   const open = !long || c.expanded.has(`report:${it.id}`);
   const shown = open ? text : lines.slice(0, REPORT_LINES).join("\n").slice(0, 1000).trimEnd() + "\n\n…";
   // Its actions sit in the header (a click there doesn't fold the card): no row under it.
-  const acts = h_flex().id(`report-acts-${it.id}`).flex_none().on_click((_e, cx) => cx.stop_propagation()).child(actions(it, null, c, { text }));
+  const acts = h_flex().id(`report-acts-${it.id}`).flex_none().on_click((_e, cx) => cx.stop_propagation()).child(actions(it, null, c, { text, chatCopy: true }));
   return hoverable(v_flex(), it, c)
     .child(v_flex().id(`report-${it.id}`).w_full().rounded(10).border_1().border_color(t.border).bg(t.surface).overflow_hidden()
       .child(h_flex().id(`report-head-${it.id}`).h(30).px(10).gap(7).items_center().text_size(12).text_color(t.muted)
@@ -299,8 +306,8 @@ function assistant(it, c, footer, slot) {
     .when(it.stopReason !== "aborted" && (Boolean(it.error) || it.stopReason === "error"), (e) => e.child(h_flex().w_full().min_w(0).gap(6).items_start().text_size(12).line_height("18px").text_color(t.ansi1)
       .child(div().flex_none().pt(3).child(icon("alert", 12)))
       .child(div().flex_1().min_w(0).whitespace_normal().child(it.error ?? "The model returned an error"))))
-    .when(showSlot, (e) => e.child(actions(it, footer, c, { text: display.text, display })))
-    .when(over, (e) => e.child(h_flex().absolute().right(0).bottom(0).pl(4).rounded(8).bg(t.background).child(actions(it, null, c, { text: display.text, display }))));
+    .when(showSlot, (e) => e.child(actions(it, footer, c, { text: display.text, display, chatCopy: true })))
+    .when(over, (e) => e.child(h_flex().absolute().right(0).bottom(0).pl(4).rounded(8).bg(t.background).child(actions(it, null, c, { text: display.text, display, chatCopy: true }))));
 }
 
 // "Thinking… 4s" (pulsing) while it streams; "Thought for 6s" after,

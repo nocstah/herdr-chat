@@ -48,6 +48,7 @@ import {
 import { buildChatMenu, paneMenuItems, resolveChatPane } from "./panemenu.js";
 import { groupVerificationBlocks, verificationOpen } from "./verification.js";
 import { MessageMenu } from "./msgmenu.js";
+import { formatForChat } from "./chat-copy.js";
 import { HOVER_CLAIM_MS, consumeShieldedTyping, isKeysBusy, markTypingShielded, mayClaim, typedChar } from "./claim.js";
 
 // What each chat pane shows, for the agents list (mods/chat-agents/chat-focus.js): pane → agent's terminal.
@@ -3845,6 +3846,18 @@ export default class HerdrChat extends View {
         }
         if (what.startsWith("picker:scope:")) return this.picker?.scope(Number(what.slice(13)), cx);
         if (what.startsWith("picker:")) return this.picker?.choose(Number(what.slice(7)), cx);
+        if (what.startsWith("copy-chat:")) {
+          const it = this.store.get(what.slice(10));
+          if (it) {
+            const text = it.kind === "user"
+              ? typedText(it)
+              : it.kind === "assistant"
+                ? plainDisplayOf(it, { plainMode: this.isPlainMode(), showRaw: this.expanded.has(`raw:${it.id}`) }).text
+                : it.text ?? "";
+            this.copy(`msg-chat:${it.id}`, formatForChat(text), cx);
+          }
+          break;
+        }
         if (what.startsWith("copy:")) {
           const it = this.store.get(what.slice(5));
           if (it) {

@@ -387,13 +387,19 @@ function plainLines(code) {
 }
 
 // A copy button that shows ✓ for 1.5 s after copying.
-export function copyButton(id, text, c, { size = 12, label = null } = {}) {
+/**
+ * @param {string} id
+ * @param {string | (() => string)} text
+ * @param {any} c
+ * @param {{ size?: number, label?: string | null, ic?: string, tip?: string, doneTip?: string }} [opts]
+ */
+export function copyButton(id, text, c, { size = 12, label = null, ic = "copy", tip = "Copy", doneTip = "Copied" } = {}) {
   const t = c.t;
   const done = c.copied(id);
   return h_flex().id(`copy-${id}`).h(22).px(6).gap(5).items_center().rounded(6).cursor_pointer()
     .text_size(11.5).text_color(done ? t.ansi2 : t.dim).hover((s) => s.bg(t.hover).text_color(done ? t.ansi2 : t.foreground))
-    .tooltip(done ? "Copied" : "Copy").on_click((_e, cx) => c.copy(id, text, cx))
-    .child(icon(done ? "check" : "copy", size)).when(Boolean(label), (e) => e.child(done ? "Copied" : label));
+    .tooltip(done ? doneTip : tip).on_click((_e, cx) => c.copy(id, typeof text === "function" ? text() : text, cx))
+    .child(icon(done ? "check" : ic, size)).when(Boolean(label), (e) => e.child(done ? doneTip : label));
 }
 
 // A code card: highlighted monospace lines, capped at CODE_CAP lines until

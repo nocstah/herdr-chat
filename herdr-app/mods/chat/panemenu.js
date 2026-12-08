@@ -202,13 +202,13 @@ export function planClosePane(target, allPanes = []) {
 }
 
 /** Combines context-specific copy items with pane items and computes popup dimensions.
- *  @param {Array<{ id: string, label: string, text: string }>} [copyItems]
+ *  @param {Array<{ id: string, label: string, text: string, icon?: string }>} [copyItems]
  *  @param {any[]} [paneItems] */
 export function buildChatMenu(copyItems = [], paneItems = []) {
   const copy = (Array.isArray(copyItems) ? copyItems : []).map((it) => ({
     ...it,
     kind: "copy",
-    icon: "copy",
+    icon: it.icon ?? "copy",
   }));
   const pane = (Array.isArray(paneItems) ? paneItems : []).map((it, i) => (
     i === 0 && copy.length > 0 ? { ...it, separator: true } : { ...it }

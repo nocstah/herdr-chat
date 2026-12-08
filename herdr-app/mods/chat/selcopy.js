@@ -2,6 +2,7 @@
 // Herdr 0.1.18+ reports settled selections through TextView.on_selection_change({ text, range, position }),
 // so copy, right-click menus, and quoting read the live selection directly without shelling out or touching
 // the system clipboard.
+import { formatForChat } from "./chat-copy.js";
 
 /**
  * Updates the active TextView selection snapshot.
@@ -236,16 +237,22 @@ export function selectionForQuote(sel, itemId, whole, clipboard, plainText) {
   return null;
 }
 
-/** A message's right-click menu: Copy for the active selection (its start in the label), Copy message, and Copy original when simplified.
+/** A message's right-click menu: Copy for the active selection (its start in the label), Copy message, Copy for chat, and Copy original when simplified.
  *  @param {string | null} selection @param {string | null | undefined} message @param {string | null | undefined} [original] */
 export function messageMenuItems(selection, message, original = null) {
-  /** @type {{ id: string, label: string, text: string }[]} */
+  /** @type {{ id: string, label: string, text: string, icon?: string }[]} */
   const items = [];
   if (selection) {
     const flat = selection.replace(/\s+/g, " ").trim();
     items.push({ id: "copy", label: `Copy “${flat.length > 28 ? flat.slice(0, 27) + "…" : flat}”`, text: selection });
   }
-  if (message) items.push({ id: "copy-message", label: original && original !== message ? "Copy plain message" : "Copy message", text: message });
+  if (message) {
+    items.push({ id: "copy-message", label: original && original !== message ? "Copy plain message" : "Copy message", text: message });
+    const chatText = formatForChat(message);
+    if (chatText) {
+      items.push({ id: "copy-chat", label: "Copy for chat", text: chatText, icon: "message-circle" });
+    }
+  }
   if (original && original !== message) items.push({ id: "copy-original", label: "Copy original", text: original });
   return items;
 }
