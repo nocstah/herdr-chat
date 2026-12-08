@@ -23,6 +23,7 @@ import { sendAgyBang } from "../../host/providers/antigravity/bang.ts";
 import { transcriptPath } from "../../host/providers/antigravity/bind.ts";
 import type { AgyBindIO } from "../../host/providers/antigravity/bind.ts";
 import {
+  applyScreenSwarmOverlay,
   buildSwarmActionPrompt,
   clearSwarmReaderCache,
   computeSwarmGraph,
@@ -33,6 +34,7 @@ import {
   resolveSwarmFrameFile,
   writeSwarmGraphSvg,
 } from "../../host/providers/antigravity/swarm.ts";
+import { readAgyPrompt, readAgyScreenSwarm } from "../../host/providers/antigravity/screen.ts";
 import { DEFAULT_THEME } from "../../host/mermaid.ts";
 import {
   collectAttention,
@@ -995,9 +997,132 @@ test("SwarmPanel never creates GPUI InputState/TextareaState during render and p
     const rawTree = renderStrict(() => swarmDrawer(vRaw, vRaw.store.state, theme, renderCtx));
     assert.ok(rawTree);
     assert.equal(countTag(rawTree, "Input"), 0);
+
+    // 9. Docked strip renders live worker rows + elapsed timers when collapsed, and a Done badge when finished.
+    const liveOverlaySnap = applyScreenSwarmOverlay(
+      snap,
+      {
+        title: snap.title,
+        summary: "Running tests",
+        posts: 3,
+        done: false,
+        agents: [
+          { name: "api-1", swarmWorker: true, label: "worker: Swarm Worker (api-1)", status: "working", activity: "Checking token rotation edge cases...", elapsed: "4m12s" },
+          { name: "ui-1", swarmWorker: true, label: "worker: Swarm Worker (ui-1)", status: "blocked", activity: "Blocked · Bash", elapsed: "1m05s" },
+        ],
+      },
+      null,
+      Date.now(),
+    );
+    const { v: vLive } = makeView(liveOverlaySnap);
+    const liveStripTree = renderStrict(() => swarmStrip(vLive, vLive.store.state, theme));
+    const liveStripText = collectText(liveStripTree);
+    assert.ok(liveStripText.includes("@api-1"), "collapsed strip should show live worker @api-1");
+    assert.ok(liveStripText.includes("Checking token rotation edge cases..."), "collapsed strip should show live worker thinking");
+    assert.ok(liveStripText.includes("4m12s"), "collapsed strip should show worker elapsed timer");
+    assert.ok(liveStripText.includes("@ui-1"), "collapsed strip should show blocked worker @ui-1");
+
+    const doneSnap = {
+      ...liveOverlaySnap,
+      done: true,
+      done_summary: "All tasks merged",
+      counts: { ...liveOverlaySnap.counts, working: 0, blocked: 0, workers_working: 0 },
+    };
+    const { v: vDone } = makeView(doneSnap);
+    const doneStripTree = renderStrict(() => swarmStrip(vDone, vDone.store.state, theme));
+    const doneStripText = collectText(doneStripTree);
+    assert.ok(doneStripText.includes("Done"), "completed swarm strip should show Done badge");
   } finally {
     hooks.deregister();
     delete (globalThis as any).__swarmPanelTestState;
+    rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test("applyScreenSwarmOverlay merges live worker thinking, approval blocks, elapsed timers, and plain-prose thinking fallback", () => {
+  clearSwarmReaderCache();
+  const d = mkdtempSync(join(tmpdir(), "herdr-chat-swarm-overlay-"));
+  const dataDir = join(d, "agy-data");
+  try {
+    const swarmDir = join(dataDir, "brain", COORD_ID, ".system_generated", "swarm");
+    mkdirSync(swarmDir, { recursive: true });
+    writeFileSync(
+      join(swarmDir, "members.json"),
+      JSON.stringify({
+        title: "Metrics rollout",
+        members: {
+          coordinator: { conversation_id: COORD_ID, model: "gemini-4-neon", role: "coordinator", wake_mode: "mentions", last_read_seq: 1, killed: false },
+          "api-1": { conversation_id: WORKER_A_ID, model: "gemini-4-neon", role: "worker", wake_mode: "", last_read_seq: 1, killed: false },
+          "ui-1": { conversation_id: WORKER_B_ID, model: "gemini-4-neon", role: "worker", wake_mode: "mentions", last_read_seq: 1, killed: false },
+        },
+      }),
+    );
+    writeJsonl(transcriptPath(dataDir, COORD_ID), [
+      { step_index: 0, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "swarm_wait", args: {} }] },
+      { step_index: 1, type: "GENERIC", status: "DONE", content: "waiting" },
+    ]);
+    // Worker A has ONLY plain-prose thinking (no **bold** heading, no tool calls yet).
+    writeJsonl(transcriptPath(dataDir, WORKER_A_ID), [
+      { step_index: 0, type: "PLANNER_RESPONSE", status: "RUNNING", thinking: "Inspecting cache invalidation rules across routes", tool_calls: [] },
+    ]);
+    // Worker B looks waiting on disk until live CLI screen shows it blocked on approval.
+    writeJsonl(transcriptPath(dataDir, WORKER_B_ID), [
+      { step_index: 0, type: "PLANNER_RESPONSE", status: "DONE", content: "Ready for review", tool_calls: [] },
+    ]);
+    writeJsonl(join(swarmDir, "board.jsonl"), [
+      { seq: 1, agent: "coordinator", text: "@api-1 @ui-1 begin rollout", time: "2026-12-08 10:00:00", channel: "main" },
+    ]);
+
+    const base = readSwarmSnapshot(dataDir, COORD_ID)!;
+    assert.equal(base.members.find((m) => m.name === "api-1")?.activity, "Inspecting cache invalidation rules across routes");
+    assert.equal(base.latest_post?.seq, 1);
+    assert.equal(base.latest_post?.agent, "coordinator");
+    assert.equal(base.counts.blocked, 0);
+
+    const screen = [
+      "┃ worker needs approval for Bash",
+      "┃ ● Bash(pnpm test)",
+      "┃ ctrl+k approve · alt+j manage",
+      "────────────────────────────────────────────────────────────────────────",
+      ">",
+      "────────────────────────────────────────────────────────────────────────",
+      "  ● Swarm(Metrics rollout) Live telemetry · 2 posts",
+      "  ● Agent(worker: Swarm Worker (api-1)) Refactoring cache middleware... · 6m10s",
+      "  ● Agent(worker: Swarm Worker (ui-1)) Blocked · Bash · 2m03s",
+      "────────────────────────────────────────────────────────────────────────",
+      "? for shortcuts          auto · Gemini 4 Neon · xhigh · 2 subagent(s)",
+    ].join("\n");
+
+    const screenSwarm = readAgyScreenSwarm(screen);
+    const workerAsk = readAgyPrompt(screen);
+    assert.equal(workerAsk?.kind, "worker_approval");
+    const overlaid = applyScreenSwarmOverlay(
+      base,
+      screenSwarm,
+      workerAsk?.kind === "worker_approval" ? workerAsk : null,
+      Date.now(),
+    );
+
+    const api = overlaid.members.find((m) => m.name === "api-1")!;
+    const ui = overlaid.members.find((m) => m.name === "ui-1")!;
+    assert.equal(api.status, "working");
+    assert.equal(api.activity, "Refactoring cache middleware...");
+    assert.equal(api.elapsed, "6m10s");
+    assert.equal(ui.status, "blocked");
+    assert.equal(ui.elapsed, "2m03s");
+    assert.equal(ui.failure?.kind, "approval");
+    assert.match(ui.failure?.message ?? "", /pnpm test/);
+    assert.equal(overlaid.counts.blocked, 1);
+    assert.ok(overlaid.system_attention.some((a) => a.kind === "approval" && a.member === "ui-1"));
+    assert.notEqual(overlaid.etag, base.etag);
+
+    const sum = swarmStatusSummary(overlaid)!;
+    assert.equal(sum.activeWorkers.length, 2);
+    assert.equal(sum.activeWorkers[0]?.name, "ui-1"); // blocked worker sorted first
+    assert.equal(sum.activeWorkers[1]?.name, "api-1");
+    assert.equal(sum.latestPost?.seq, 1);
+    assert.equal(sum.done, false);
+  } finally {
     rmSync(d, { recursive: true, force: true });
   }
 });

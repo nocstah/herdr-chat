@@ -268,6 +268,38 @@ test("AgyTranscriptFollower maps update_steps to plan events, preserves parallel
   );
   assert.equal(multiEd.title, "Edit src/a.ts");
   assert.match((multiEd.detail as any).diff, /-const x = 1;\n\+const x = 2;/);
+
+  // Swarm tools get readable titles instead of raw snake_case names.
+  assert.equal(presentTool(ANTIGRAVITY_TOOLS, "swarm", { action: "add", name: "api-1" }, "/proj").title, "Swarm add @api-1");
+  assert.equal(presentTool(ANTIGRAVITY_TOOLS, "swarm", { action: "title", title: "Metrics rollout" }, "/proj").title, "Swarm title: Metrics rollout");
+  assert.equal(presentTool(ANTIGRAVITY_TOOLS, "swarm", { action: "kill", name: "api-1" }, "/proj").title, "Swarm stop @api-1");
+  assert.equal(presentTool(ANTIGRAVITY_TOOLS, "swarm", { action: "model", name: "api-1", model: "gemini-4-neon" }, "/proj").title, "Swarm model @api-1 → gemini-4-neon");
+  assert.equal(presentTool(ANTIGRAVITY_TOOLS, "swarm_wait", { mode: "mentions" }, "/proj").title, "Waiting for swarm @mentions");
+  assert.equal(presentTool(ANTIGRAVITY_TOOLS, "swarm_wait", { mode: "anything" }, "/proj").title, "Waiting for any swarm board message");
+  assert.equal(presentTool(ANTIGRAVITY_TOOLS, "read_board", { since: 12, channel: "ui" }, "/proj").title, "Read board #ui after #12");
+  assert.equal(presentTool(ANTIGRAVITY_TOOLS, "post_message", { message: "@api-1 please verify tests" }, "/proj").title, "Post to board: @api-1 please verify tests");
+
+  // Live swarm board wakeup SYSTEM_MESSAGE emits run_cause and resumes turn; history ignores it.
+  const liveFollower = new AgyTranscriptFollower();
+  const wakeEv = liveFollower.feed({
+    step_index: 6,
+    type: "SYSTEM_MESSAGE",
+    status: "DONE",
+    content: "[Message] sender=swarm content=[swarm] new board message #14 from @api-1",
+  });
+  assert.deepEqual(wakeEv, [{ type: "run_cause", text: "Swarm board message #14" }]);
+  assert.equal(liveFollower.turn, "running");
+
+  const histFollower = new AgyTranscriptFollower({ history: true });
+  assert.deepEqual(
+    histFollower.feed({
+      step_index: 0,
+      type: "SYSTEM_MESSAGE",
+      status: "DONE",
+      content: "[Message] content=[board] the latest message is #15",
+    }),
+    [],
+  );
 });
 
 test("AgyBackgroundTracker tracks start, live logs, fail/cancel/finish, screen sync, stale drop, and linger pruning", () => {

@@ -445,7 +445,7 @@ export function mdChunks(text) {
   return out.length ? out : [{ kind: "prose", text: " ", heading: false }];
 }
 
-const TOOL_VERB_RE = /^(\$|REPL|Read|Edit|Write|Grep|Find|List|Fetch|Search|Agent|Task|Question|Message|Schedule|Workflow|Run|Bash|Waiting)(\s+[\s\S]*|\s*)$/;
+const TOOL_VERB_RE = /^(\$|REPL|Read|Edit|Write|Grep|Find|List|Fetch|Search|Agent|Task|Question|Message|Schedule|Workflow|Run|Bash|Waiting|Swarm|Post)(\s+[\s\S]*|\s*)$/;
 
 const VERB_KIND = {
   $: "bash",
@@ -462,6 +462,8 @@ const VERB_KIND = {
   Fetch: "web",
   Agent: "agent",
   Task: "agent",
+  Swarm: "agent",
+  Post: "agent",
   Waiting: "wait",
 };
 

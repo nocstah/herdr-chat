@@ -4375,10 +4375,23 @@ export default class HerdrChat extends View {
     // (the work group above it stays folded, so no raw command or path shows).
     if (this.isPlainMode()) return { text: plainProgress(this.store.items) ?? this.plainStep() ?? "Working", since: null };
     const live = typeof s.activityText === "string" && s.activityText.trim() ? s.activityText.trim() : null;
+    const swarmLead = (() => {
+      if (!s.swarm || s.swarm.done) return null;
+      const ms = Array.isArray(s.swarm.members) ? s.swarm.members : [];
+      const lead = ms.find((m) => !m.role_worker && !m.killed && m.name !== "coordinator" && m.status === "blocked")
+        ?? ms.find((m) => !m.role_worker && !m.killed && m.name !== "coordinator" && m.status === "working" && m.activity)
+        ?? ms.find((m) => !m.role_worker && !m.killed && m.name !== "coordinator" && m.status === "working")
+        ?? null;
+      if (!lead) return null;
+      const detail = lead.status === "blocked" ? (lead.failure?.message || lead.activity || "Needs approval") : (lead.activity || "Working…");
+      return `@${lead.name} · ${detail}`;
+    })();
     const items = this.store.items;
     for (let i = items.length - 1; i >= 0 && i >= items.length - 40; i--) {
       const it = items[i];
       if (it.kind === "tool" && (it.status === "running" || it.status === "pending")) {
+        // When the coordinator is parked in `swarm_wait`, surface live swarm worker activity instead of a frozen wait label.
+        if (it.name === "swarm_wait" && (live || swarmLead)) return { text: live ?? swarmLead, since: null };
         // Code Mode: a Poll says what it waits for ("Waiting for #12 Run the tests"), a script its description.
         if (it.name === "Poll" && it.title) return { text: it.title, since: it.ts };
         if (it.name === "REPL" && it.title && it.title !== "REPL") return { text: `Running ${it.title}`, since: it.ts };
@@ -4386,11 +4399,11 @@ export default class HerdrChat extends View {
         return { text: `Running ${it.name}`, since: it.ts };
       }
       // Its row counts the seconds, or the live row of the folded card it's in (rows.js liveSteps).
-      if (it.kind === "thinking" && it.streaming) return { text: live ?? "Working", since: null };
-      if (it.kind === "assistant" && it.streaming) return { text: it.text ? "Writing" : (live ?? "Working"), since: null };
+      if (it.kind === "thinking" && it.streaming) return { text: live ?? swarmLead ?? "Working", since: null };
+      if (it.kind === "assistant" && it.streaming) return { text: it.text ? "Writing" : (live ?? swarmLead ?? "Working"), since: null };
       if (it.kind === "user") break;
     }
-    return { text: live ?? "Working", since: null };
+    return { text: live ?? swarmLead ?? "Working", since: null };
   }
 
   // The one column everything shares: ≤ 800 px, centered, 24 px padding (12 below 600 px).

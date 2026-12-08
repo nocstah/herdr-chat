@@ -1,7 +1,7 @@
 // Antigravity CLI's TUI screen reader (host/providers/antigravity/screen.ts).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { agyAtPrompt, agyInShellMode, agyMovesTo, agyPromptKey, extractAgyShellOutput, parseAgyPermissionBody, parseAgyShellExitCode, readAgyBackgroundTasks, readAgyInterrupted, readAgyPrompt, readAgyQuotaWarning, readAgyRunningCommand, readAgyScreenSteps, readAgySendNowKey, readAgyStatusBar, readAgyWorkingStatus, screenShowsAgyShellRunning, stripAgyTerminalChrome } from "../../host/providers/antigravity/screen.ts";
+import { agyAtPrompt, agyInShellMode, agyMovesTo, agyPromptKey, extractAgyShellOutput, parseAgyPermissionBody, parseAgyShellExitCode, readAgyBackgroundTasks, readAgyInterrupted, readAgyPrompt, readAgyQuotaWarning, readAgyRunningCommand, readAgyScreenSteps, readAgyScreenSwarm, readAgySendNowKey, readAgyStatusBar, readAgyWorkingStatus, screenShowsAgyShellRunning, stripAgyTerminalChrome } from "../../host/providers/antigravity/screen.ts";
 
 const IDLE_AUTO = `
 ────────────────────────────────────────────────────────────────────────
@@ -662,4 +662,127 @@ test("readAgyWorkingStatus and readAgyScreenSteps parse live steps tree with and
 
   // Dialog hides main screen -> atMainScreen is false so background tasks aren't falsely expired.
   assert.deepEqual(readAgyBackgroundTasks(EDIT_DIALOG), { atMainScreen: false, statusTaskCount: null, tasks: [] });
+});
+
+test("readAgyStatusBar, composer detection, readAgyScreenSwarm, and worker approval callout work with Swarm footer boxes", () => {
+  const activeSwarmScreen = [
+    "● Ran (git status)",
+    "⡿  Synthesizing worker findings before final merge... 6s",
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "  ● Swarm(Gateway Rollout) @backend finished API schema · 14 posts",
+    "  ● Agent(worker: Swarm Worker (backend)) Reviewing route handlers",
+    "    and middleware guards... · 3m12s",
+    "  ● Agent(worker: Swarm Worker (verifier)) Waiting for @mentions after",
+    "    #14 · 2m05s",
+    "────────────────────────────────────────────────────────────────────────",
+    "esc to cancel          auto · Gemini 4 Neon · xhigh · 2 subagent(s)",
+  ].join("\n");
+
+  assert.deepEqual(readAgyStatusBar(activeSwarmScreen), {
+    mode: "auto",
+    modelName: "Gemini 4 Neon",
+    effort: "xhigh",
+  });
+  assert.equal(agyAtPrompt(activeSwarmScreen), true);
+  assert.equal(readAgyWorkingStatus(activeSwarmScreen), "Synthesizing worker findings before final merge... 6s");
+  assert.deepEqual(stripAgyTerminalChrome(activeSwarmScreen), [
+    "● Ran (git status)",
+  ]);
+  assert.deepEqual(readAgyScreenSwarm(activeSwarmScreen), {
+    title: "Gateway Rollout",
+    summary: "@backend finished API schema",
+    posts: 14,
+    done: false,
+    agents: [
+      {
+        name: "backend",
+        swarmWorker: true,
+        label: "worker: Swarm Worker (backend)",
+        status: "working",
+        activity: "Reviewing route handlers and middleware guards...",
+        elapsed: "3m12s",
+      },
+      {
+        name: "verifier",
+        swarmWorker: true,
+        label: "worker: Swarm Worker (verifier)",
+        status: "waiting",
+        activity: "Waiting for @mentions after #14",
+        elapsed: "2m05s",
+      },
+    ],
+  });
+
+  // Stacked background tasks box + Swarm footer box below composer.
+  const stackedScreen = [
+    "⣻  2/4 steps · Running command... 5s",
+    "  ⎿  ✓ Build",
+    "     ● Verify",
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "  ● [10:12:00] pnpm test running",
+    "────────────────────────────────────────────────────────────────────────",
+    "  ● Swarm(Gateway Rollout) Done · 18 posts",
+    "────────────────────────────────────────────────────────────────────────",
+    "esc to cancel   auto · Gemini 4 Neon · xhigh · 1 task(s) · /tasks · /swarm",
+  ].join("\n");
+
+  assert.deepEqual(readAgyStatusBar(stackedScreen), {
+    mode: "auto",
+    modelName: "Gemini 4 Neon",
+    effort: "xhigh",
+  });
+  assert.equal(readAgyWorkingStatus(stackedScreen), "2/4 steps · Running command... 5s");
+  assert.deepEqual(readAgyScreenSteps(stackedScreen), [
+    { status: "completed", text: "Build" },
+    { status: "in_progress", text: "Verify" },
+  ]);
+  assert.deepEqual(readAgyBackgroundTasks(stackedScreen), {
+    atMainScreen: true,
+    statusTaskCount: 1,
+    tasks: [{ clock: "10:12:00", title: "pnpm test", state: "running" }],
+  });
+  assert.deepEqual(readAgyScreenSwarm(stackedScreen), {
+    title: "Gateway Rollout",
+    summary: null,
+    posts: 18,
+    done: true,
+    agents: [],
+  });
+
+  // Worker approval callout above composer + blocked worker row in Swarm footer.
+  const workerApprovalScreen = [
+    "┃ worker needs approval for Bash",
+    "┃ ● Bash(pnpm --filter gateway test)",
+    "┃ ctrl+k approve · alt+j manage",
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "  ● Swarm(Gateway Rollout) Running verification · 15 posts",
+    "  ● Agent(worker: Swarm Worker (verifier)) Blocked · Bash · 4m01s",
+    "  ● Agent(worker: Swarm Worker (backend)) Generating · 5m10s",
+    "────────────────────────────────────────────────────────────────────────",
+    "? for shortcuts        auto · Gemini 4 Neon · xhigh · 2 subagent(s)",
+  ].join("\n");
+
+  const prompt = readAgyPrompt(workerApprovalScreen);
+  assert.ok(prompt && prompt.kind === "worker_approval");
+  assert.equal(prompt.worker, "verifier");
+  assert.equal(prompt.toolName, "Bash");
+  assert.equal(prompt.target, "pnpm --filter gateway test");
+  assert.equal(prompt.title, "@verifier needs approval for Bash");
+  assert.equal(prompt.body, "● Bash(pnpm --filter gateway test)");
+  assert.equal(prompt.approveKey, "ctrl+k");
+  assert.equal(prompt.manageKey, "alt+j");
+  assert.equal(agyPromptKey(prompt), "worker_approval\nverifier\nBash\npnpm --filter gateway test");
+
+  const screenSwarm = readAgyScreenSwarm(workerApprovalScreen);
+  assert.equal(screenSwarm?.agents[0]?.name, "verifier");
+  assert.equal(screenSwarm?.agents[0]?.status, "blocked");
+  assert.equal(screenSwarm?.agents[1]?.name, "backend");
+  assert.equal(screenSwarm?.agents[1]?.status, "working");
+  assert.equal(screenSwarm?.agents[1]?.activity, "Generating");
 });

@@ -270,6 +270,8 @@ export type NormalizedEvent = Common &
     | { type: "quota_warning"; warning: QuotaWarning | null }
     /** Live working status/thinking text from the agent's TUI (e.g. Antigravity); null clears it. */
     | { type: "activity_text"; text: string | null }
+    /** Appends an activity log entry (e.g. live swarm worker thinking or board posts) without replacing the coordinator's live ticker. */
+    | { type: "activity_entry"; text: string; kind?: "status" | "tool" }
     /** `once: "run"`: at most one such notice per run. */
     | { type: "notice"; level: NoticeItem["level"]; source: NoticeItem["source"]; text: string; once?: "run" }
     /** A passing message for the person (a mod's `$.ui.toast`): a toast, not a timeline item. */

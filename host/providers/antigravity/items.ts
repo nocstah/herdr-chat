@@ -22,6 +22,8 @@ type Rec = Record<string, any>;
 const USER_REQUEST_RE = /<USER_REQUEST>\r?\n?([\s\S]*?)\r?\n?<\/USER_REQUEST>/;
 const TRAILING_TAG_RE = /\n*<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>[\s\S]*?<\/(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>/g;
 const BG_TASK_RE = /Task id "([^"]+)" (finished|was canceled|failed) with result:/;
+const SWARM_WAKE_MSG_RE = /content=\[swarm\]\s+new board message #(\d+)/i;
+const SWARM_WAKE_BOARD_RE = /\[board\]\s+the latest message is #(\d+)/i;
 const DECLINED_RE = /\b(?:permission denied|user (?:rejected|denied)|denied by (?:user|permission)|rejected by user|blocked by (?:a )?(?:deny )?rule)\b/i;
 
 function tsOf(r: Rec): number | undefined {
@@ -342,6 +344,14 @@ export class AgyTranscriptFollower {
         if (bg) {
           const shortId = bg[1]!.split("/").pop() ?? bg[1]!;
           out.push({ type: "notice", level: "info", source: "notify", text: `Background task ${shortId} ${bg[2]}.`, ...t });
+          return out;
+        }
+        if (!this.history) {
+          const sw = SWARM_WAKE_MSG_RE.exec(text) ?? SWARM_WAKE_BOARD_RE.exec(text);
+          if (sw?.[1]) {
+            this.turn = "running";
+            out.push({ type: "run_cause", text: `Swarm board message #${sw[1]}` });
+          }
         }
         return out;
       }

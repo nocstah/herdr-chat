@@ -164,6 +164,17 @@ test("mergeActivityLog collapses ticking elapsed timers, preserves timer resets,
     { text: "3/5 steps · Working... 2s", ts: 3000, kind: "status" },
     { text: "3/5 steps · Running command... 1s", ts: 4000, kind: "status" },
   ]).map((e) => e.text), ["3/5 steps · Checking type definitions... 6s"]);
+
+  // Swarm worker `@worker · ...` updates collapse generic states & streaming growth in place, keeping distinct workers separate.
+  let swarmLog: ActivityEntry[] = [];
+  swarmLog = mergeActivityLog(swarmLog, "@backend · Generating", "status", 1000) ?? swarmLog;
+  swarmLog = mergeActivityLog(swarmLog, "@backend · Checking schema", "status", 2000) ?? swarmLog;
+  swarmLog = mergeActivityLog(swarmLog, "@backend · Checking schema and routes", "status", 3000) ?? swarmLog;
+  swarmLog = mergeActivityLog(swarmLog, "@verifier · Running tests", "status", 4000) ?? swarmLog;
+  assert.deepEqual(swarmLog.map((e) => e.text), [
+    "@backend · Checking schema and routes",
+    "@verifier · Running tests",
+  ]);
 });
 
 test("readAgyRunningCommand extracts active command above spinner and ignores completed Ran lines", () => {

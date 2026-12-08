@@ -304,21 +304,29 @@ function assistant(it, c, footer, slot) {
 }
 
 // "Thinking… 4s" (pulsing) while it streams; "Thought for 6s" after,
-// collapsed, the text in dim italic when opened.
+// collapsed with a dim one-line preview snippet, the full text in dim italic when opened.
+function thinkingPreview(text, max = 110) {
+  const clean = String(text ?? "").replace(/\*\*/g, "").replace(/\s+/g, " ").trim();
+  if (!clean) return null;
+  return clean.length > max ? `${clean.slice(0, max - 1).trimEnd()}…` : clean;
+}
+
 export function thinking(it, c) {
   const t = c.t;
   const f = flavorPalette(t);
   const open = c.expanded.has(it.id);
   const secs = it.streaming ? secsSince(it.ts, c) : null;
   const label = it.streaming ? "Thinking…" : it.durationMs != null ? `Thought for ${duration(Math.max(1000, it.durationMs)).replace(/\.\d+s$/, "s")}` : "Thought";
+  const preview = !open && !it.streaming ? thinkingPreview(it.text) : null;
   return v_flex()
-    .child(h_flex().id(`think-${it.id}`).h(28).gap(6).items_center().rounded(6).px(4).cursor_pointer().text_size(12.5).text_color(f.thinkingDone)
+    .child(h_flex().id(`think-${it.id}`).w_full().min_w(0).h(28).gap(6).items_center().rounded(6).px(4).cursor_pointer().text_size(12.5).text_color(f.thinkingDone)
       .hover((s) => s.bg(t.hover).text_color(f.thinking)).on_click((_e, cx) => c.toggle(it.id, cx))
       .child(icon(open ? "chevron-down" : "chevron-right", 12).text_color(f.thinkingDone))
       .child(it.streaming
         ? div().flex_none().text_color(f.thinking).child(label).loop("opacity", { from: 0.4, to: 1, period: 1400 })
         : div().flex_none().child(label))
-      .when(secs != null, (e) => e.child(div().flex_none().text_color(t.dim).child(`${secs}s`))))
+      .when(secs != null, (e) => e.child(div().flex_none().text_color(t.dim).child(`${secs}s`)))
+      .when(Boolean(preview), (e) => e.child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(preview))))
     .when(open, (e) => e.child(div().ml(9).mt(2).mb(6).pl(14).border_l_2().border_color(f.thinkingRail).text_size(13).line_height("20px")
       .text_color(t.dim).italic().child(prose(`th-${it.id}`, it.text || " ", undefined, {
         onSelect: c.onSelect ? (vid, sel, src, cx) => c.onSelect(vid, sel, { itemId: it.id, source: src }, cx) : null,

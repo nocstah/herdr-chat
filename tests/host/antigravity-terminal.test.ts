@@ -1361,3 +1361,171 @@ test("Antigravity screen steps act as live fallback before update_steps lands in
     r.done();
   }
 });
+
+test("Antigravity live swarm streams worker thinking, board posts, and worker approval cards without bogus autonomous notices", async () => {
+  const prevWork = process.env.HERDR_CHAT_WORK_STATUS_MS;
+  const prevTail = process.env.HERDR_CHAT_TAIL_MS;
+  const prevSession = process.env.HERDR_CHAT_SESSION_MS;
+  process.env.HERDR_CHAT_WORK_STATUS_MS = "30";
+  process.env.HERDR_CHAT_TAIL_MS = "30";
+  process.env.HERDR_CHAT_SESSION_MS = "100";
+  const r = rig();
+  try {
+    const WORKER_ID = "22222222-2222-4222-8222-222222222222";
+    const swarmDir = join(r.d, "agy-data", "brain", A, ".system_generated", "swarm");
+    mkdirSync(swarmDir, { recursive: true });
+    writeFileSync(
+      join(swarmDir, "members.json"),
+      JSON.stringify({
+        title: "Gateway Swarm",
+        members: {
+          coordinator: { conversation_id: A, model: "gemini-4-neon", role: "coordinator", wake_mode: "mentions", last_read_seq: 1, killed: false },
+          backend: { conversation_id: WORKER_ID, model: "gemini-4-neon", role: "worker", wake_mode: "", last_read_seq: 1, killed: false },
+        },
+      }),
+    );
+    writeFileSync(
+      join(swarmDir, "board.jsonl"),
+      `${JSON.stringify({ seq: 1, agent: "coordinator", text: "@backend start implementation", time: "2026-12-08 10:00:00", channel: "main" })}\n`,
+    );
+    r.write(WORKER_ID, [
+      { step_index: 0, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "read_file", args: { Path: JSON.stringify("/repo/api.ts") } }] },
+    ]);
+    r.write(A, [
+      { step_index: 0, type: "USER_INPUT", status: "DONE", content: "<USER_REQUEST>\nRun /swarm\n</USER_REQUEST>" },
+      { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [{ name: "swarm_wait", args: { mode: JSON.stringify("mentions") } }] },
+    ]);
+    // 1. Coordinator thinking above Swarm footer box must still be parsed cleanly.
+    r.screen([
+      "⡿  Coordinating backend rollout... 4s",
+      "────────────────────────────────────────────────────────────────────────",
+      ">",
+      "────────────────────────────────────────────────────────────────────────",
+      "  ● Swarm(Gateway Swarm) @backend started · 1 posts",
+      "  ● Agent(worker: Swarm Worker (backend)) Auditing gateway routes... · 1m10s",
+      "────────────────────────────────────────────────────────────────────────",
+      "esc to cancel          auto · Gemini 4 Neon · xhigh · 1 subagent(s)",
+    ].join("\n"));
+    r.event({
+      terminals: [{
+        address: "t5",
+        state: "live",
+        foreground: { pid: 4000, name: "fish", argv: ["fish", "-ic", "agy"] },
+        status: { app: "antigravity", state: "working" },
+      }],
+    });
+
+    const chat = new Chat({
+      chat: "c-agy-swarm-live",
+      cwd: r.d,
+      session: null,
+      adapter: r.adapter,
+      terminal: null,
+      attachments: new Attachments(join(r.d, "att")),
+      view: "t5",
+      log: () => {},
+    });
+    chat.sinks.push({ patch: () => {}, snapshot: () => {}, toast: () => {}, bye: () => {} });
+    chat.start(null);
+    await chat.whenReady(5000);
+
+    await until("coordinator thinking surfaced despite Swarm footer", () =>
+      chat.state.activityText === "Coordinating backend rollout... 4s"
+      && chat.state.model?.name === "Gemini 4 Neon"
+      && chat.state.thinking === "xhigh",
+    );
+    await until("worker thinking streamed into activityLog", () =>
+      chat.state.activityLog.some((e) => e.text === "@backend · Auditing gateway routes..."),
+    );
+
+    // 2. Coordinator parks in swarm_wait (no braille spinner) -> activityText falls back to live worker thinking,
+    //    and a new board post streams into activityLog.
+    appendFileSync(
+      join(swarmDir, "board.jsonl"),
+      `${JSON.stringify({ seq: 2, agent: "backend", text: "@coordinator API endpoints ready for review", time: "2026-12-08 10:02:00", channel: "main" })}\n`,
+    );
+    r.screen([
+      "● Waiting for swarm @mentions",
+      "────────────────────────────────────────────────────────────────────────",
+      ">",
+      "────────────────────────────────────────────────────────────────────────",
+      "  ● Swarm(Gateway Swarm) @backend API endpoints ready · 2 posts",
+      "  ● Agent(worker: Swarm Worker (backend)) Writing unit tests for auth... · 2m05s",
+      "────────────────────────────────────────────────────────────────────────",
+      "esc to cancel          auto · Gemini 4 Neon · xhigh · 1 subagent(s)",
+    ].join("\n"));
+
+    await until("live worker activity replaces silent swarm_wait", () =>
+      chat.state.activityText === "@backend · Writing unit tests for auth...",
+    );
+    await until("new board post appears in activityLog", () =>
+      chat.state.activityLog.some((e) => e.text.includes("Board #2 @backend: @coordinator API endpoints ready")),
+    );
+
+    // 3. Worker approval callout surfaces native Chat dialog card and approving sends ctrl+k.
+    r.screen([
+      "┃ worker needs approval for Bash",
+      "┃ ● Bash(pnpm test)",
+      "┃ ctrl+k approve · alt+j manage",
+      "────────────────────────────────────────────────────────────────────────",
+      ">",
+      "────────────────────────────────────────────────────────────────────────",
+      "  ● Swarm(Gateway Swarm) Waiting on verification · 2 posts",
+      "  ● Agent(worker: Swarm Worker (backend)) Blocked · Bash · 2m15s",
+      "────────────────────────────────────────────────────────────────────────",
+      "? for shortcuts        auto · Gemini 4 Neon · xhigh · 1 subagent(s)",
+    ].join("\n"));
+
+    const permDialog = () => {
+      const dlg = chat.state.dialog;
+      return dlg && dlg.method === "permission" ? dlg : null;
+    };
+    await until("worker approval card surfaced", () =>
+      permDialog()?.title === "@backend needs approval for Bash"
+      && chat.state.swarm?.counts.blocked === 1,
+    );
+    assert.deepEqual(
+      permDialog()!.choices.map((c) => c.label),
+      ["Approve (ctrl+k)", "Manage / Deny (alt+j)"],
+    );
+
+    const dialogId = permDialog()!.id;
+    r.adapter.answer(dialogId, { choice: "r0" });
+    await until("ctrl+k sent to approve worker", () =>
+      r.calls().some((c) => c[0] === "keys" && c.includes("ctrl+k")),
+    );
+
+    // 4. Swarm wakeup (idle -> working without user send) keeps activityLog and emits NO autonomous notice.
+    r.screen([
+      "────────────────────────────────────────────────────────────────────────",
+      ">",
+      "────────────────────────────────────────────────────────────────────────",
+      "  ● Swarm(Gateway Swarm) Running · 2 posts",
+      "  ● Agent(worker: Swarm Worker (backend)) Generating · 2m30s",
+      "────────────────────────────────────────────────────────────────────────",
+      "? for shortcuts        auto · Gemini 4 Neon · xhigh · 1 subagent(s)",
+    ].join("\n"));
+    r.status("idle");
+    await until("settled to idle", () => chat.state.phase === "idle");
+    const countBeforeWake = chat.state.activityLog.length;
+    assert.ok(countBeforeWake > 0);
+    r.status("working");
+    await until("resumed working on swarm wakeup", () => chat.state.phase === "working");
+    assert.ok(chat.state.activityLog.length >= countBeforeWake, "swarm wakeup should keep activityLog intact");
+    assert.equal(
+      chat.timeline.items.some((it) => it.kind === "notice" && /started a run on its own/i.test(it.text)),
+      false,
+      "swarm wakeup must not emit bogus autonomous-run notice",
+    );
+
+    await chat.shutdown();
+  } finally {
+    if (prevWork === undefined) delete process.env.HERDR_CHAT_WORK_STATUS_MS;
+    else process.env.HERDR_CHAT_WORK_STATUS_MS = prevWork;
+    if (prevTail === undefined) delete process.env.HERDR_CHAT_TAIL_MS;
+    else process.env.HERDR_CHAT_TAIL_MS = prevTail;
+    if (prevSession === undefined) delete process.env.HERDR_CHAT_SESSION_MS;
+    else process.env.HERDR_CHAT_SESSION_MS = prevSession;
+    r.done();
+  }
+});

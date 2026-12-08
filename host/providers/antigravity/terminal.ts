@@ -27,13 +27,14 @@ import type { AgyBindIO, AgyBinding } from "./bind.ts";
 import { AgyTranscriptFollower, modelInfoOf } from "./items.ts";
 import { commandAnswer, EFFORT_ORDER, findModelGroup, newLines, parseModelLabel, parseModelsOutput, startingState } from "./models.ts";
 import type { AgyModelGroup } from "./models.ts";
-import { agyAtPrompt, agyMovesTo, agyPromptKey, extractAgyShellOutput, parseAgyPermissionBody, readAgyArtifactReview, readAgyBackgroundTasks, readAgyInterrupted, readAgyPrompt, readAgyQuotaWarning, readAgyRunningCommand, readAgyScreenSteps, readAgySendNowKey, readAgyStatusBar, readAgyWorkingStatus } from "./screen.ts";
-import type { AgyMode, AgyPrompt, AgyRow, AgyScreenBackground } from "./screen.ts";
+import { agyAtPrompt, agyMovesTo, agyPromptKey, extractAgyShellOutput, parseAgyPermissionBody, readAgyArtifactReview, readAgyBackgroundTasks, readAgyInterrupted, readAgyPrompt, readAgyQuotaWarning, readAgyRunningCommand, readAgyScreenSteps, readAgyScreenSwarm, readAgySendNowKey, readAgyStatusBar, readAgyWorkingStatus } from "./screen.ts";
+import type { AgyMode, AgyPrompt, AgyRow, AgyScreenBackground, AgyScreenSwarm } from "./screen.ts";
 import { AgyArtifactTracker, formatArtifactReviewSubmission } from "./artifacts.ts";
 import type { ArtifactEntry, ArtifactReviewRequest } from "./artifacts.ts";
 import { AgyBackgroundTracker } from "./background.ts";
 import { sendAgyBang } from "./bang.ts";
 import {
+  applyScreenSwarmOverlay,
   buildSwarmActionPrompt,
   materializeSwarmFrames,
   parseSwarmAction,
@@ -49,7 +50,7 @@ import type { PromptWait } from "../prompt-wait.ts";
 import { AgentError } from "../types.ts";
 import type {
   AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BackgroundDetail, Capabilities, Disposition, ForkToTabPlan, ImageBlock,
-  NormalizedEvent, PermissionMode, PromptMode, ProviderAdapter, QuotaWarning, SessionSource, StartInfo, UsageInfo,
+  NormalizedEvent, PermissionChoice, PermissionMode, PromptMode, ProviderAdapter, QuotaWarning, SessionSource, StartInfo, UsageInfo,
 } from "../types.ts";
 
 type Rec = Record<string, any>;
@@ -263,6 +264,11 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
   private sawTranscriptPlan = false;
   private screenPlanKey = "";
   private swarmEtag: string | null = null;
+  private lastScreenSwarm: AgyScreenSwarm | null = null;
+  private lastWorkerApproval: Extract<AgyPrompt, { kind: "worker_approval" }> | null = null;
+  private lastSwarmId: string | null = null;
+  private lastSwarmBoardSeq = -1;
+  private lastWorkerActivity = new Map<string, string>();
   private catalog: AgyModelGroup[] = [];
   private catalogAt = 0;
   private catalogLoading: Promise<AgyModelGroup[]> | null = null;
@@ -531,6 +537,34 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     this.emit({ type: "plan", steps });
   }
 
+  private syncWorkerApprovalFromScreen(screen: string): Extract<AgyPrompt, { kind: "worker_approval" }> | null {
+    const p = readAgyPrompt(screen);
+    if (p?.kind === "worker_approval") {
+      this.lastWorkerApproval = p;
+      this.artifactOnlyBlock = false;
+      this.showAsk(p);
+      return p;
+    }
+    if (this.lastWorkerApproval !== null || (this.ask?.kind === "prompt" && this.ask.prompt.kind === "worker_approval")) {
+      this.lastWorkerApproval = null;
+      if (this.ask?.kind === "prompt" && this.ask.prompt.kind === "worker_approval") this.closeAsk();
+    }
+    return null;
+  }
+
+  private leadSwarmActivity(snap: SwarmSnapshot | null): string | null {
+    if (!snap || snap.done) return null;
+    const lead = snap.members.find((m) => !m.role_worker && !m.killed && m.name !== "coordinator" && m.status === "blocked")
+      ?? snap.members.find((m) => !m.role_worker && !m.killed && m.name !== "coordinator" && m.status === "working" && m.activity)
+      ?? snap.members.find((m) => !m.role_worker && !m.killed && m.name !== "coordinator" && m.status === "working")
+      ?? null;
+    if (!lead) return null;
+    const detail = lead.status === "blocked"
+      ? (lead.failure?.message || lead.activity || "Needs approval")
+      : (lead.activity || "Working…");
+    return `@${lead.name} · ${detail}`;
+  }
+
   private async pollWorkStatus(): Promise<void> {
     const active = () => !this.disposed && this.running && this.status !== "blocked";
     if (active() && !this.answering && this.agyRuns()) {
@@ -538,28 +572,45 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       if (active() && !this.answering && text !== null) {
         this.lastScreenBg = readAgyBackgroundTasks(text);
         if (this.bgTracker.syncScreen(this.lastScreenBg)) this.publishBackground();
-        const status = readAgyWorkingStatus(text);
-        if (status) {
+        this.lastScreenSwarm = readAgyScreenSwarm(text);
+        const workerAsk = Date.now() >= this.askHold ? this.syncWorkerApprovalFromScreen(text) : null;
+        const swarmSnap = (this.lastScreenSwarm || this.lastWorkerApproval || this.swarmEtag !== null) ? this.syncSwarm() : null;
+        if (workerAsk) {
           this.sawWorkingScreen = true;
           this.interruptedNow = null;
-          this.setActivityText(this.enrichWorkingStatus(status, text));
-          this.syncScreenFallbackSteps(text);
+          const detail = workerAsk.target ? `${workerAsk.toolName}(${firstLine(workerAsk.target, 70)})` : workerAsk.toolName;
+          this.setActivityText(`@${workerAsk.worker.replace(/^@/, "")} · Needs approval: ${detail}`);
         } else {
-          this.setActivityText(null);
-          if (this.handleScreenInterruption(text)) {
-            this.workTimer = null;
-            return;
-          }
-          const warn = readAgyQuotaWarning(text);
-          if (warn) {
-            this.settle();
-            this.setQuotaWarning(warn);
-            this.workTimer = null;
-            return;
-          }
-          if (/\besc to cancel\b/i.test(text)) {
+          const status = readAgyWorkingStatus(text);
+          if (status) {
             this.sawWorkingScreen = true;
             this.interruptedNow = null;
+            this.setActivityText(this.enrichWorkingStatus(status, text));
+            this.syncScreenFallbackSteps(text);
+          } else {
+            const swarmLine = this.leadSwarmActivity(swarmSnap);
+            if (swarmLine) {
+              this.sawWorkingScreen = true;
+              this.interruptedNow = null;
+              this.setActivityText(swarmLine);
+            } else {
+              this.setActivityText(null);
+              if (this.handleScreenInterruption(text)) {
+                this.workTimer = null;
+                return;
+              }
+              const warn = readAgyQuotaWarning(text);
+              if (warn) {
+                this.settle();
+                this.setQuotaWarning(warn);
+                this.workTimer = null;
+                return;
+              }
+              if (/\besc to cancel\b/i.test(text)) {
+                this.sawWorkingScreen = true;
+                this.interruptedNow = null;
+              }
+            }
           }
         }
       }
@@ -695,6 +746,13 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     if (!text || this.disposed) return;
     this.lastScreenBg = readAgyBackgroundTasks(text);
     if (this.bgTracker.syncScreen(this.lastScreenBg)) this.publishBackground();
+    this.lastScreenSwarm = readAgyScreenSwarm(text);
+    if (this.status !== "blocked" && !this.answering && Date.now() >= this.askHold) {
+      this.syncWorkerApprovalFromScreen(text);
+    }
+    if (this.lastScreenSwarm || this.lastWorkerApproval || this.swarmEtag !== null) {
+      this.syncSwarm();
+    }
     if (this.status !== "working" && this.status !== "blocked") {
       const warn = readAgyQuotaWarning(text);
       if (warn && this.running) this.settle();
@@ -773,6 +831,11 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       this.sawTranscriptPlan = false;
       this.screenPlanKey = "";
       this.swarmEtag = null;
+      this.lastScreenSwarm = null;
+      this.lastWorkerApproval = null;
+      this.lastSwarmId = null;
+      this.lastSwarmBoardSeq = -1;
+      this.lastWorkerActivity.clear();
       this.artifactTracker = this.dataDir && b.id ? new AgyArtifactTracker(this.dataDir, b.id) : null;
       this.artifactOnlyBlock = false;
       this.dismissedArtifactKey = null;
@@ -1051,7 +1114,12 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     if (!this.disposed && this.status === "blocked" && !this.answering && Date.now() >= this.askHold) {
       const screen = await this.screenText();
       if (this.status === "blocked" && !this.answering && Date.now() >= this.askHold && screen !== null) {
+        this.lastScreenSwarm = readAgyScreenSwarm(screen);
         const p = readAgyPrompt(screen);
+        this.lastWorkerApproval = p?.kind === "worker_approval" ? p : null;
+        if (this.lastScreenSwarm || this.lastWorkerApproval || this.swarmEtag !== null) {
+          this.syncSwarm();
+        }
         if (p) {
           this.artifactOnlyBlock = false;
           this.showAsk(p);
@@ -1151,6 +1219,30 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
   }
 
   private askOf(id: string, p: AgyPrompt): Ask {
+    if (p.kind === "worker_approval") {
+      const isBash = /^(?:bash|run_command|shell)$/i.test(p.toolName);
+      const isFile = /^(?:edit|edit_file|write|write_file|replace_file_content|read|read_file)$/i.test(p.toolName);
+      const tool = p.target
+        ? isBash
+          ? { name: "run_command", args: { CommandLine: p.target } }
+          : isFile
+            ? { name: p.toolName.toLowerCase(), args: { Path: p.target } }
+            : { name: p.toolName, args: { target: p.target } }
+        : undefined;
+      const choices: PermissionChoice[] = [
+        { id: "r0", label: `Approve (${p.approveKey})`, kind: "allow", description: `Send ${p.approveKey} to approve this worker action` },
+        ...(p.manageKey
+          ? [{ id: "r1", label: `Manage / Deny (${p.manageKey})`, kind: "other" as const, description: `Send ${p.manageKey} to open Antigravity's approval manager` }]
+          : []),
+      ];
+      return {
+        id,
+        kind: "permission",
+        title: p.title,
+        ...(tool ? { tool } : p.body ? { message: p.body } : {}),
+        choices,
+      };
+    }
     if (p.kind === "question") {
       const options = p.rows.map((r) => ({ label: r.label, ...(r.description ? { description: r.description } : {}) }));
       const title = p.progress && !/^Question 1\/1\b/i.test(p.progress)
@@ -1221,6 +1313,18 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
   private async answerAsk(key: string, a: AskAnswer): Promise<void> {
     const p = await this.screenPrompt();
     if (!p || agyPromptKey(p) !== key) throw new Error(CHANGED);
+    if (p.kind === "worker_approval") {
+      if ("cancelled" in a) return;
+      if ("choice" in a && a.choice === "r0") {
+        this.lastWorkerApproval = null;
+        return this.pressKeys([p.approveKey]);
+      }
+      if ("choice" in a && a.choice === "r1" && p.manageKey) {
+        this.lastWorkerApproval = null;
+        return this.pressKeys([p.manageKey]);
+      }
+      return;
+    }
     if ("cancelled" in a) return this.pressKeys(["esc"]);
     if (p.kind === "question") return this.answerQuestion(p, "answers" in a ? a.answers.q : undefined);
     if (!("choice" in a)) return this.pressKeys(["esc"]);
@@ -1703,6 +1807,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       .finally(() => {
         this.answering = false;
         this.askHold = Date.now() + ASK_SETTLE_MS;
+        if (label === "worker_approval" && !this.disposed) this.syncSwarm();
       });
   }
 
@@ -2054,6 +2159,11 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
   // ---------------------------------------------------------------- native /swarm
 
   private clearSwarm(): void {
+    this.lastScreenSwarm = null;
+    this.lastWorkerApproval = null;
+    this.lastSwarmId = null;
+    this.lastSwarmBoardSeq = -1;
+    this.lastWorkerActivity.clear();
     if (this.swarmEtag === null) return;
     this.swarmEtag = null;
     this.emit({ type: "swarm", swarm: null });
@@ -2068,19 +2178,54 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     return out;
   }
 
+  private emitSwarmActivityDelta(snap: SwarmSnapshot): void {
+    if (this.lastSwarmId !== snap.coordinator_id) {
+      this.lastSwarmId = snap.coordinator_id;
+      this.lastSwarmBoardSeq = snap.head_seq;
+      this.lastWorkerActivity.clear();
+    } else if (snap.head_seq > this.lastSwarmBoardSeq) {
+      for (const msg of snap.messages) {
+        if (msg.seq <= this.lastSwarmBoardSeq || msg.control) continue;
+        const snippet = firstLine(msg.text.replace(/\s+/g, " ").trim(), 110);
+        if (snippet) {
+          this.emit({ type: "activity_entry", text: `Board #${msg.seq} @${msg.agent}: ${snippet}`, kind: "status" });
+        }
+      }
+      this.lastSwarmBoardSeq = snap.head_seq;
+    }
+
+    for (const m of snap.members) {
+      if (m.role_worker || m.name === "coordinator") continue;
+      if (!m.killed && (m.status === "working" || m.status === "blocked")) {
+        const detail = m.status === "blocked"
+          ? (m.failure?.message || m.activity || "Needs approval")
+          : m.activity;
+        const line = detail ? `@${m.name} · ${detail}` : null;
+        if (line && line !== this.lastWorkerActivity.get(m.name)) {
+          this.lastWorkerActivity.set(m.name, line);
+          this.emit({ type: "activity_entry", text: line, kind: "status" });
+        }
+      } else {
+        this.lastWorkerActivity.delete(m.name);
+      }
+    }
+  }
+
   private syncSwarm(force = false): SwarmSnapshot | null {
     if (this.disposed || !this.live || !this.dataDir || !this.conversationId) {
       if (!this.live) this.clearSwarm();
       return null;
     }
-    const snap = readSwarmSnapshot(this.dataDir, this.conversationId, Date.now(), this.swarmModelList());
-    if (!snap) {
+    const base = readSwarmSnapshot(this.dataDir, this.conversationId, Date.now(), this.swarmModelList());
+    if (!base) {
       this.clearSwarm();
       return null;
     }
+    const snap = applyScreenSwarmOverlay(base, this.lastScreenSwarm, this.lastWorkerApproval, Date.now());
     if (this.opts.imageDir) {
       materializeSwarmFrames(snap, this.dataDir, this.opts.imageDir);
     }
+    this.emitSwarmActivityDelta(snap);
     if (force || snap.etag !== this.swarmEtag) {
       this.swarmEtag = snap.etag;
       this.emit({ type: "swarm", swarm: snap });

@@ -207,6 +207,43 @@ export const ANTIGRAVITY_TOOLS: ToolMap = {
         const desc = str(a.Description) ?? str(a.ScriptPath);
         return { title: desc ? `Workflow ${firstLine(desc, 80)}` : "Workflow", detail: { type: "generic", tool: "run_workflow" } };
       }
+      case "swarm":
+      case "swarm_manage": {
+        const action = str(a.action) ?? "status";
+        const target = str(a.name);
+        const title = str(a.title);
+        const model = str(a.model);
+        let label = `Swarm ${action}`;
+        if (action === "add" && target) label = `Swarm add @${target}`;
+        else if (action === "kill" && target) label = `Swarm stop @${target}`;
+        else if (action === "model" && target) label = `Swarm model @${target}${model ? ` → ${model}` : ""}`;
+        else if (action === "title" && title) label = `Swarm title: ${firstLine(title, 60)}`;
+        else if (target) label = `Swarm ${action} @${target}`;
+        return { title: label, detail: { type: "generic", tool: name } };
+      }
+      case "swarm_wait": {
+        const mode = str(a.mode) ?? str(a.wake_mode);
+        const label = mode === "anything" ? "Waiting for any swarm board message" : "Waiting for swarm @mentions";
+        return { title: label, detail: { type: "generic", tool: "swarm_wait" } };
+      }
+      case "read_board":
+      case "swarm_read":
+      case "swarm_read_board": {
+        const since = num(a.since);
+        const ch = str(a.channel);
+        const parts = ["Read board"];
+        if (ch && ch !== "main") parts.push(`#${ch}`);
+        if (since !== undefined) parts.push(`after #${since}`);
+        return { title: parts.join(" "), detail: { type: "generic", tool: name } };
+      }
+      case "post_message":
+      case "swarm_post":
+      case "swarm_post_message": {
+        const text = str(a.text) ?? str(a.message) ?? "";
+        const ch = str(a.channel);
+        const prefix = ch && ch !== "main" ? `Post #${ch}` : "Post to board";
+        return { title: text ? `${prefix}: ${firstLine(text, 80)}` : prefix, detail: { type: "generic", tool: name } };
+      }
       default:
         return null;
     }

@@ -29,7 +29,19 @@ export type AgyRow = {
 export type AgyPrompt =
   | { kind: "permission"; title: string; body: string; rows: AgyRow[]; stops: AgyRow[] }
   | { kind: "question"; progress: string | null; question: string; rows: AgyRow[]; other: AgyRow | null; submit: AgyRow | null; multi: boolean; stops: AgyRow[] }
-  | { kind: "confirm"; title: string; body: string; rows: AgyRow[]; stops: AgyRow[] };
+  | { kind: "confirm"; title: string; body: string; rows: AgyRow[]; stops: AgyRow[] }
+  | {
+      kind: "worker_approval";
+      worker: string;
+      toolName: string;
+      target: string;
+      approveKey: string;
+      manageKey: string | null;
+      title: string;
+      body: string;
+      rows: AgyRow[];
+      stops: AgyRow[];
+    };
 
 export type AgyPermissionDetail = {
   /** Shell command extracted from a command permission prompt, or null for non-command approvals. */
@@ -78,12 +90,36 @@ export type AgyScreenBackground = {
   tasks: AgyScreenTask[];
 };
 
+export type AgyScreenSwarmAgent = {
+  /** Parsed swarm worker name (e.g. "verifier") for `Swarm Worker (<name>)`, else raw label. */
+  name: string;
+  /** True when formatted as a Swarm Worker (`Swarm Worker (<name>)`), false for generic subagents. */
+  swarmWorker: boolean;
+  /** Full raw label inside `Agent(...)`. */
+  label: string;
+  status: "working" | "waiting" | "blocked";
+  /** Live thinking, tool, waiting, or blocked summary without the trailing elapsed duration. */
+  activity: string;
+  /** Trailing elapsed timer shown on screen (e.g. "43m49s"), or null. */
+  elapsed: string | null;
+};
+
+export type AgyScreenSwarm = {
+  title: string | null;
+  done: boolean;
+  /** Latest board snippet from the `Swarm(...)` footer row, or null when done/empty. */
+  summary: string | null;
+  posts: number | null;
+  agents: AgyScreenSwarmAgent[];
+};
+
 type AgyComposerLayout = {
   topRule: number;
   bottomRule: number;
   lastRule: number;
   box: string[];
   taskBox: string[];
+  swarmBox: string[];
   below: string[];
 };
 
@@ -92,10 +128,12 @@ const COMPOSER_RE = /^>\s*(?:$|Auto mode:|Plan mode:|Accept-edits mode:|Type a m
 const STATUS_LEFT_RE = /^(?:\?\s+for shortcuts|esc to cancel|Press up to edit queued messages)\b/i;
 const STATUS_MODE_RE = /^(auto|plan|accept-edits)$/i;
 const STATUS_EFFORT_RE = /^(minimal|low|medium|high|xhigh|max)$/i;
-const STATUS_TRAILING_RE = /^(?:\/\s*(?:tasks|artifact(?:\s+to\s+review)?)|\d+\s+(?:tasks?(?:\(s\))?|artifacts?|agents?))$/i;
+const STATUS_TRAILING_RE = /^(?:\/\s*(?:tasks|artifact(?:\s+to\s+review)?|swarm)|\d+\s+(?:tasks?(?:\(s\))?|artifacts?|(?:sub)?agents?(?:\(s\))?))$/i;
 const STATUS_TASK_COUNT_RE = /(?:^|[·•]\s*)(\d+)\s+tasks?(?:\(s\))?(?:\s*[·•]\s*\/tasks)?\b/i;
 const BG_TASK_LOOSE_RE = /^\s{1,6}[●○◐◓◑◒✓✔✗✕✖⊘]\s+\[\d{2}:\d{2}:\d{2}\]\s+\S/;
 const BG_TASK_LINE_RE = /^\s{1,6}([●○◐◓◑◒✓✔✗✕✖⊘])\s+\[(\d{2}:\d{2}:\d{2})\]\s+(.+?)\s+(running|done|finished|failed|canceled|cancelled|stopped)\s*$/i;
+const SWARM_FOOTER_RE = /^\s{1,6}[●○◐◓◑◒✓✔✗✕✖⊘]\s+Swarm\(/;
+const AGENT_FOOTER_RE = /^\s{1,6}[●○◐◓◑◒✓✔✗✕✖⊘]\s+Agent\(/;
 const STEP_PREFIX_RE = /^\d+\/\d+\s+steps?\s*[·•]\s*/i;
 const STEP_TREE_FIRST_RE = /^\s{1,6}[⎿└╰]\s+([✓✔●◐◓◑◒○◌✗✕✖⊘–—-])\s+(\S.*)$/;
 const STEP_TREE_ITEM_RE = /^\s{2,10}([✓✔●◐◓◑◒○◌✗✕✖⊘–—-])\s+(\S.*)$/;
@@ -164,9 +202,10 @@ export function readAgyStatusBar(screen: string): AgyStatusBar | null {
 }
 
 /**
- * Locate Antigravity's bottom composer box (`──── / > ... / ────`), accounting for an
- * optional stacked background-tasks box (`──── / ● [HH:MM:SS] ... running / ────`)
- * drawn directly beneath the composer above the status bar.
+ * Locate Antigravity's bottom composer box (`──── / > ... / ────`), accounting for
+ * optional stacked footer boxes drawn directly beneath the composer above the status bar:
+ * - background tasks (`● [HH:MM:SS] ... running`),
+ * - live `/swarm` status (`● Swarm(...) ...`) and subagent/worker rows (`● Agent(...) ...`).
  */
 function findAgyComposer(
   lines: string[],
@@ -187,44 +226,56 @@ function findAgyComposer(
   if (below.length > maxBelow) return null;
   if (below.some((l) => OVERLAY_HINT_RE.test(l))) return null;
 
-  let prevRule = -1;
-  for (let i = lastRule - 1; i >= Math.max(0, lastRule - 18); i--) {
-    if (ruleRe.test(lines[i]!)) {
-      prevRule = i;
-      break;
+  let curBottom = lastRule;
+  const taskBox: string[] = [];
+  const swarmBox: string[] = [];
+  for (let stack = 0; stack < 3; stack++) {
+    let prevRule = -1;
+    for (let i = curBottom - 1; i >= Math.max(0, curBottom - 26); i--) {
+      if (ruleRe.test(lines[i]!)) {
+        prevRule = i;
+        break;
+      }
     }
-  }
-  if (prevRule >= 0) {
-    const candBox = lines.slice(prevRule + 1, lastRule);
-    const isTaskBox = candBox.some((l) => BG_TASK_LOOSE_RE.test(l))
-      && !candBox.some((l) => COMPOSER_RE.test(l) || /^!(?:\s|$)/.test(l));
-    if (isTaskBox) {
-      let aboveRule = -1;
-      for (let i = prevRule - 1; i >= Math.max(0, prevRule - 14); i--) {
+    if (prevRule < 0) {
+      return {
+        topRule: -1,
+        bottomRule: curBottom,
+        lastRule,
+        box: lines.slice(Math.max(0, curBottom - 4), curBottom),
+        taskBox,
+        swarmBox,
+        below,
+      };
+    }
+    const candBox = lines.slice(prevRule + 1, curBottom);
+    const isComposer = candBox.some((l) => COMPOSER_RE.test(l) || /^!(?:\s|$)/.test(l));
+    const hasTask = candBox.some((l) => BG_TASK_LOOSE_RE.test(l));
+    const hasSwarm = candBox.some((l) => SWARM_FOOTER_RE.test(l) || AGENT_FOOTER_RE.test(l));
+    if (!isComposer && (hasTask || hasSwarm)) {
+      let hasAbove = false;
+      for (let i = prevRule - 1; i >= Math.max(0, prevRule - 26); i--) {
         if (ruleRe.test(lines[i]!)) {
-          aboveRule = i;
+          hasAbove = true;
           break;
         }
       }
-      if (aboveRule >= 0) {
-        return {
-          topRule: aboveRule,
-          bottomRule: prevRule,
-          lastRule,
-          box: lines.slice(aboveRule + 1, prevRule),
-          taskBox: candBox,
-          below,
-        };
+      if (hasAbove) {
+        if (hasTask) taskBox.unshift(...candBox);
+        if (hasSwarm) swarmBox.unshift(...candBox);
+        curBottom = prevRule;
+        continue;
       }
     }
-    return { topRule: prevRule, bottomRule: lastRule, lastRule, box: candBox, taskBox: [], below };
+    return { topRule: prevRule, bottomRule: curBottom, lastRule, box: candBox, taskBox, swarmBox, below };
   }
   return {
     topRule: -1,
-    bottomRule: lastRule,
+    bottomRule: curBottom,
     lastRule,
-    box: lines.slice(Math.max(0, lastRule - 4), lastRule),
-    taskBox: [],
+    box: lines.slice(Math.max(0, curBottom - 4), curBottom),
+    taskBox,
+    swarmBox,
     below,
   };
 }
@@ -487,11 +538,119 @@ export function readAgyPrompt(screen: string): AgyPrompt | null {
     return { kind: "permission", title, body, rows: optRows, stops: num.rows };
   }
 
-  return parseConfirmDialog(lines);
+  return parseConfirmDialog(lines) ?? parseWorkerApproval(screenLines(String(screen ?? "").replace(ANSI_ESCAPE_RE, "")));
+}
+
+/**
+ * Parse Antigravity CLI's inline subagent / swarm-worker approval callout right above the composer:
+ *   ` ┃ worker needs approval for Bash`
+ *   ` ┃ ────────────────────────────────────`
+ *   ` ┃ ● Bash(.tools/bun/bun test ...)`
+ *   ` ┃ ctrl+k approve · alt+j manage`
+ */
+function parseWorkerApproval(fullLines: string[]): Extract<AgyPrompt, { kind: "worker_approval" }> | null {
+  if (fullLines.length < 4) return null;
+  const comp = findAgyComposer(fullLines, { maxBelow: 2, maxScanTail: 8 });
+  if (!comp || comp.topRule < 2) return null;
+  if (!comp.box.some((l) => COMPOSER_RE.test(l) || /^!(?:\s|$)/.test(l))) return null;
+
+  let end = comp.topRule - 1;
+  while (end >= 0 && blank(fullLines[end]!)) end--;
+  if (end < 1 || !/^\s*[┃│](?:\s|$)/.test(fullLines[end]!)) return null;
+
+  const boxLines: string[] = [];
+  for (let i = end; i >= Math.max(0, end - 28); i--) {
+    const raw = fullLines[i]!;
+    if (!/^\s*[┃│](?:\s|$)/.test(raw)) break;
+    boxLines.unshift(raw.replace(/^\s*[┃│]\s?/, "").trimEnd());
+  }
+  while (boxLines.length && blank(boxLines[0]!)) boxLines.shift();
+  while (boxLines.length && blank(boxLines.at(-1)!)) boxLines.pop();
+  if (boxLines.length < 2) return null;
+
+  const headerMatch = /^(.+?)\s+needs\s+approval(?:\s+for\s+(.+?))?\s*$/i.exec(boxLines[0]!.trim());
+  if (!headerMatch) return null;
+  const subject = headerMatch[1]!.trim();
+  const headerTool = headerMatch[2]?.trim() || null;
+
+  // Footer hint line(s) at the bottom of the callout (`ctrl+k approve · alt+j manage`).
+  let hintIdx = -1;
+  for (let i = boxLines.length - 1; i >= Math.max(1, boxLines.length - 3); i--) {
+    if (/\bapprove\b/i.test(boxLines[i]!)) {
+      hintIdx = i;
+      break;
+    }
+  }
+  if (hintIdx < 1) return null;
+  const hintLine = boxLines.slice(hintIdx).map((l) => l.trim()).join(" ");
+  const approveMatch = /([^\s·•]+)\s+approve\b/i.exec(hintLine);
+  if (!approveMatch?.[1]) return null;
+  const approveKey = normalizeHcKey(approveMatch[1]) ?? "ctrl+k";
+  const manageMatch = /([^\s·•]+)\s+manage\b/i.exec(hintLine);
+  const manageKey = manageMatch?.[1] ? normalizeHcKey(manageMatch[1]) : null;
+
+  const inner = boxLines
+    .slice(1, hintIdx)
+    .filter((l) => !blank(l) && !/^\s*[─━═]{6,}\s*$/.test(l));
+
+  let toolName = headerTool || "tool";
+  let target = "";
+  const body = inner.join("\n").trim();
+  if (inner.length > 0) {
+    const first = inner[0]!.trim();
+    const callMatch = /^[●○▸•]\s*([A-Za-z_][A-Za-z0-9_.-]*)\(([\s\S]*)$/.exec(first);
+    if (callMatch) {
+      toolName = callMatch[1]!;
+      const restLines = [callMatch[2]!, ...inner.slice(1)];
+      let combined = /^(?:bash|run_command|shell)$/i.test(toolName)
+        ? unwrapCommand(restLines.join("\n"))
+        : joinWrapped(restLines);
+      if (combined.endsWith(")")) combined = combined.slice(0, -1).trim();
+      target = combined;
+    } else {
+      target = joinWrapped(inner);
+    }
+  }
+
+  // Match the generic "worker" subject against the exact blocked Swarm Worker row below the composer.
+  let worker = subject;
+  const genericSubject = /^(?:a\s+)?(?:worker|subagent|agent)$/i.test(subject);
+  if (genericSubject && comp.swarmBox.length > 0) {
+    const swarm = parseSwarmFooterLines(comp.swarmBox);
+    const blockedAgents = swarm?.agents.filter((a) => a.status === "blocked") ?? [];
+    const exactTool = blockedAgents.find((a) => a.activity.toLowerCase().includes(toolName.toLowerCase()));
+    const chosen = exactTool ?? blockedAgents[0];
+    if (chosen) worker = chosen.name;
+  }
+
+  const title = !genericSubject || worker !== subject
+    ? `@${worker.replace(/^@/, "")} needs approval for ${toolName}`
+    : `${subject} needs approval for ${toolName}`;
+
+  const rows: AgyRow[] = [
+    { n: 1, label: `Approve (${approveKey})`, key: approveKey, selected: true, stop: 0 },
+    ...(manageKey ? [{ n: 2, label: `Manage in terminal (${manageKey})`, key: manageKey, selected: false, stop: 1 }] : []),
+  ];
+
+  return {
+    kind: "worker_approval",
+    worker,
+    toolName,
+    target,
+    approveKey,
+    manageKey,
+    title,
+    body,
+    rows,
+    stops: rows,
+  };
 }
 
 /** Stable identity of a dialog: stays the same as the cursor moves between choices. */
 export function agyPromptKey(p: AgyPrompt): string {
+  if (p.kind === "worker_approval") {
+    return `worker_approval\n${p.worker}\n${p.toolName}\n${p.target}`;
+  }
   const head = p.kind === "question" ? `${p.progress ?? ""}\n${p.question}` : `${p.title}\n${p.body}`;
   return `${p.kind}\n${head}\n${p.stops.map((r) => r.label).join("\n")}`;
 }
@@ -907,6 +1066,117 @@ export function readAgyScreenSteps(screen: string): AgyScreenStep[] | null {
   return block && block.steps.length ? block.steps : null;
 }
 
+/** Extract balanced `Prefix(<inside>) <rest>` from a footer row such as `● Swarm(...) ...` or `● Agent(...) ...`. */
+function extractFooterCall(line: string, kind: "Swarm" | "Agent"): { inside: string; rest: string } | null {
+  const m = new RegExp(`^\\s{1,6}[●○◐◓◑◒✓✔✗✕✖⊘]\\s+${kind}\\(`).exec(line);
+  if (!m) return null;
+  let depth = 1;
+  let i = m[0].length;
+  for (; i < line.length; i++) {
+    const ch = line[i]!;
+    if (ch === "(") depth++;
+    else if (ch === ")") {
+      depth--;
+      if (depth === 0) break;
+    }
+  }
+  if (depth !== 0) return null;
+  return {
+    inside: line.slice(m[0].length, i).trim(),
+    rest: line.slice(i + 1).trim(),
+  };
+}
+
+const SWARM_HINT_SUFFIX_RE = /(?:\s*[·•]\s*(?:alt\+s(?:\s+board)?|alt\+x(?:\s+dismiss)?|ctrl\+\S+[^\n·•]*))+\s*$/i;
+const SWARM_POSTS_SUFFIX_RE = /(?:^|\s*[·•]\s*)(\d+)\s+posts?\s*$/i;
+const AGENT_ELAPSED_SUFFIX_RE = /(?:\s*[·•]\s*)((?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)\s*$/i;
+const SWARM_WORKER_LABEL_RE = /Swarm Worker\s*\(([^()]+)\)/i;
+
+function parseSwarmFooterLines(swarmBox: string[]): AgyScreenSwarm | null {
+  const grouped: string[] = [];
+  for (const raw of swarmBox) {
+    if (blank(raw)) continue;
+    if (SWARM_FOOTER_RE.test(raw) || AGENT_FOOTER_RE.test(raw) || BG_TASK_LOOSE_RE.test(raw)) {
+      grouped.push(raw);
+    } else if (grouped.length > 0) {
+      grouped[grouped.length - 1] = `${grouped[grouped.length - 1]} ${raw.trim()}`;
+    }
+  }
+
+  let title: string | null = null;
+  let done = false;
+  let summary: string | null = null;
+  let posts: number | null = null;
+  let sawSwarm = false;
+  const agents: AgyScreenSwarmAgent[] = [];
+
+  for (const row of grouped) {
+    if (BG_TASK_LOOSE_RE.test(row)) continue;
+    const sw = extractFooterCall(row, "Swarm");
+    if (sw) {
+      sawSwarm = true;
+      title = sw.inside || null;
+      let rest = sw.rest.replace(SWARM_HINT_SUFFIX_RE, "").trim();
+      const postsMatch = SWARM_POSTS_SUFFIX_RE.exec(rest);
+      if (postsMatch?.[1]) {
+        const n = Number.parseInt(postsMatch[1], 10);
+        if (Number.isFinite(n)) posts = n;
+        rest = rest.slice(0, postsMatch.index).trim();
+      }
+      if (/^Done$/i.test(rest)) {
+        done = true;
+        summary = null;
+      } else {
+        done = false;
+        summary = rest || null;
+      }
+      continue;
+    }
+
+    const ag = extractFooterCall(row, "Agent");
+    if (ag) {
+      const label = ag.inside;
+      const wm = SWARM_WORKER_LABEL_RE.exec(label);
+      const swarmWorker = Boolean(wm?.[1]);
+      const name = swarmWorker ? wm![1]!.trim().toLowerCase() : label;
+      let rest = ag.rest;
+      let elapsed: string | null = null;
+      const elMatch = AGENT_ELAPSED_SUFFIX_RE.exec(rest);
+      if (elMatch?.[1]) {
+        elapsed = elMatch[1].replace(/\s+/g, "").trim();
+        rest = rest.slice(0, elMatch.index).trim();
+      }
+      const activity = rest.replace(/\s+/g, " ").trim();
+      const status: AgyScreenSwarmAgent["status"] = /^Blocked(?:\s*[·•:]|$)/i.test(activity)
+        ? "blocked"
+        : /^Waiting\b/i.test(activity)
+          ? "waiting"
+          : "working";
+      agents.push({ name, swarmWorker, label, status, activity, elapsed });
+    }
+  }
+
+  if (!sawSwarm && agents.length === 0) return null;
+  return { title, done, summary, posts, agents };
+}
+
+/**
+ * Reads Antigravity CLI's live `/swarm` and subagent footer rows drawn beneath the composer
+ * (`● Swarm(<title>) ... · N posts` and `● Agent(worker: Swarm Worker (<name>)) <live thinking/status> · 43m49s`).
+ * Works on both active (`esc to cancel`) and idle (`? for shortcuts`) screens, including while a
+ * worker approval callout (`┃ worker needs approval ...`) sits above the composer.
+ */
+export function readAgyScreenSwarm(screen: string): AgyScreenSwarm | null {
+  const plain = String(screen ?? "").replace(ANSI_ESCAPE_RE, "");
+  const lines = screenLines(plain);
+  if (lines.length < 3) return null;
+  if (lines.slice(-6).some((l) => OVERLAY_HINT_RE.test(l))) return null;
+  const comp = findAgyComposer(lines, { maxBelow: 2, maxScanTail: 8 });
+  if (!comp || comp.swarmBox.length === 0) return null;
+  if (!comp.box.some((l) => COMPOSER_RE.test(l) || /^!(?:\s|$)/.test(l))) return null;
+  return parseSwarmFooterLines(comp.swarmBox);
+}
+
 /**
  * Reads Antigravity CLI's background tasks box drawn beneath the composer
  * (`  ● [07:52:01] <cmd> running`) and any `N task(s) · /tasks` suffix on the status bar.
@@ -932,6 +1202,7 @@ export function readAgyBackgroundTasks(screen: string): AgyScreenBackground {
   for (const raw of comp.taskBox) {
     if (blank(raw)) continue;
     if (BG_TASK_LOOSE_RE.test(raw)) grouped.push(raw);
+    else if (SWARM_FOOTER_RE.test(raw) || AGENT_FOOTER_RE.test(raw)) continue;
     else if (grouped.length > 0) grouped[grouped.length - 1] = `${grouped[grouped.length - 1]} ${raw.trim()}`;
   }
   for (const row of grouped) {

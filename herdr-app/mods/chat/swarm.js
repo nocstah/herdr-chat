@@ -814,7 +814,8 @@ export function swarmStrip(v, s, t) {
   const open = sw.open;
   const hasBlocked = sum.blocked > 0;
   const hasWorking = sum.working > 0;
-  const dotColor = hasBlocked ? (t.ansi1 ?? t.blocked) : hasWorking ? (t.ansi2 ?? t.accent) : t.muted;
+  const isDone = sum.done && !hasBlocked && sum.workersWorking === 0;
+  const dotColor = hasBlocked ? (t.ansi1 ?? t.blocked) : (hasWorking || isDone) ? (t.ansi2 ?? t.accent) : t.muted;
 
   const badge = (label, col) => div().flex_none().px(6).py(1).rounded(5)
     .bg(alpha(col, 0.14)).text_size(11).font_medium().text_color(col).child(label);
@@ -826,22 +827,35 @@ export function swarmStrip(v, s, t) {
     .on_click((_e, cx) => { cx.stop_propagation(); v.control(`swarm:open:${id}`, cx); })
     .child(label);
 
-  return h_flex().id("swarm-strip").w_full().min_h(32).px(10).py(4).gap(8).items_center().flex_wrap()
-    .rounded(10).border_1().border_color(hasBlocked ? alpha(t.ansi1, 0.5) : open ? alpha(t.accent, 0.45) : t.border)
-    .bg(hasBlocked ? alpha(t.ansi1, 0.08) : t.surface)
+  const workerRows = !open && !isDone ? sum.activeWorkers.slice(0, 4) : [];
+  const extraWorkers = !open && !isDone ? Math.max(0, sum.activeWorkers.length - workerRows.length) : 0;
+  const latestPostText = sum.latestPost?.text
+    ? `#${sum.latestPost.seq} @${sum.latestPost.agent}: ${sum.latestPost.text}`
+    : null;
+  const headDetail = workerRows.length > 0
+    ? (latestPostText ?? null)
+    : (sum.leadMember && sum.leadActivity
+      ? `@${sum.leadMember} · ${sum.leadActivity}`
+      : (latestPostText ?? (isDone ? sum.doneSummary : null)));
+
+  const head = h_flex().id("swarm-strip-head").w_full().min_h(32).px(10).py(4).gap(8).items_center().flex_wrap()
     .cursor_pointer().hover((st) => st.bg(hasBlocked ? alpha(t.ansi1, 0.12) : t.hover))
     .on_click((_e, cx) => v.control("swarm:toggle", cx))
-    .child(hasWorking && !hasBlocked ? spinner(11, dotColor) : div().flex_none().size(8).rounded(4).bg(dotColor))
-    .child(div().flex_none().max_w(160).truncate().text_size(12).font_semibold().text_color(t.foreground).child(sum.title))
-    .when(sum.working > 0, (e) => e.child(badge(`${sum.working} working`, t.ansi2 ?? t.accent)))
-    .when(sum.blocked > 0, (e) => e.child(badge(`${sum.blocked} blocked`, t.ansi1 ?? t.blocked)))
-    .when(sum.waiting > 0, (e) => e.child(badge(`${sum.waiting} waiting`, t.muted)))
-    .when(sum.attention > 0 && sum.blocked === 0, (e) => e.child(badge(`${sum.attention} alert${sum.attention === 1 ? "" : "s"}`, t.ansi3 ?? t.blocked)))
-    .when(Boolean(sum.leadMember && sum.leadActivity), (e) => e.child(
-      div().flex_1().min_w(60).truncate().text_size(11.5).text_color(t.dim)
-        .child(`@${sum.leadMember} · ${sum.leadActivity}`),
+    .child(isDone
+      ? icon("check", 12).text_color(dotColor)
+      : hasWorking && !hasBlocked
+        ? spinner(11, dotColor)
+        : div().flex_none().size(8).rounded(4).bg(dotColor))
+    .child(div().flex_none().max_w(180).truncate().text_size(12).font_semibold().text_color(t.foreground).child(sum.title))
+    .when(isDone, (e) => e.child(badge("Done", t.ansi2 ?? t.accent)))
+    .when(!isDone && sum.working > 0, (e) => e.child(badge(`${sum.working} working`, t.ansi2 ?? t.accent)))
+    .when(!isDone && sum.blocked > 0, (e) => e.child(badge(`${sum.blocked} blocked`, t.ansi1 ?? t.blocked)))
+    .when(!isDone && sum.waiting > 0, (e) => e.child(badge(`${sum.waiting} waiting`, t.muted)))
+    .when(!isDone && sum.attention > 0 && sum.blocked === 0, (e) => e.child(badge(`${sum.attention} alert${sum.attention === 1 ? "" : "s"}`, t.ansi3 ?? t.blocked)))
+    .when(Boolean(headDetail), (e) => e.child(
+      div().flex_1().min_w(60).truncate().text_size(11.5).text_color(t.dim).child(headDetail),
     ))
-    .when(!(sum.leadMember && sum.leadActivity), (e) => e.child(div().flex_1().min_w(8)))
+    .when(!headDetail, (e) => e.child(div().flex_1().min_w(8)))
     .when(hasBlocked && Boolean(v.view), (e) => e.child(
       smallBtn("swarm-strip-approve", "Approve · Terminal", t, {
         danger: true,
@@ -855,6 +869,40 @@ export function swarmStrip(v, s, t) {
       .child(tabChip("members", `Members (${sum.active})`, open && sw.tab === "members"))
       .child(tabChip("graph", "Graph", open && sw.tab === "graph")))
     .child(icon(open ? "chevron-down" : "chevron-up", 11).text_color(t.dim));
+
+  const mono = monoFont();
+  const liveWorkersBlock = workerRows.length > 0
+    ? v_flex().w_full().border_t_1().border_color(alpha(t.border, 0.55)).px(8).py(4).gap(2)
+      .children(workerRows.map((w) => {
+        const blocked = w.status === "blocked";
+        const wCol = memberToneColor(w.name, t);
+        return h_flex().id(`swarm-strip-worker-${w.name}`).w_full().min_w(0).px(4).py(2).gap(6).items_center().rounded(6)
+          .cursor_pointer().hover((st) => st.bg(blocked ? alpha(t.ansi1, 0.12) : t.hover))
+          .on_click((_e, cx) => { cx.stop_propagation(); v.control(`swarm:inspect:${w.name}`, cx); })
+          .child(blocked
+            ? icon("alert", 11).text_color(t.ansi1 ?? t.blocked)
+            : spinner(10, t.ansi2 ?? t.accent))
+          .child(div().flex_none().text_size(11.5).font_medium().text_color(wCol).child(`@${w.name}`))
+          .child(div().flex_1().min_w(0).truncate().text_size(11.5)
+            .text_color(blocked ? (t.ansi1 ?? t.blocked) : t.muted)
+            .child(w.activity || (blocked ? "Needs approval" : "Working…")))
+          .when(Boolean(w.elapsed), (e) => e.child(
+            div().flex_none().font_family(mono).text_size(10.5).text_color(t.dim).child(w.elapsed),
+          ));
+      }))
+      .when(extraWorkers > 0, (e) => e.child(
+        div().id("swarm-strip-workers-more").px(4).py(1).rounded(5).cursor_pointer()
+          .text_size(11).text_color(t.dim).hover((st) => st.bg(t.hover).text_color(t.foreground))
+          .on_click((_e, cx) => { cx.stop_propagation(); v.control("swarm:open:members", cx); })
+          .child(`+${extraWorkers} more active worker${extraWorkers === 1 ? "" : "s"}`),
+      ))
+    : null;
+
+  return v_flex().id("swarm-strip").w_full().rounded(10).overflow_hidden()
+    .border_1().border_color(hasBlocked ? alpha(t.ansi1, 0.5) : open ? alpha(t.accent, 0.45) : t.border)
+    .bg(hasBlocked ? alpha(t.ansi1, 0.08) : t.surface)
+    .child(head)
+    .when(Boolean(liveWorkersBlock), (e) => e.child(liveWorkersBlock));
 }
 
 // ---------------------------------------------------------------- panel shell (docked or wide modal)
@@ -1229,6 +1277,7 @@ function renderMembersTab(v, swarm, t) {
           .on_click((_e, cx) => v.control(`swarm:inspect:${m.name}`, cx))
           .child(`@${m.name}`))
         .child(statusBadge(m.status, t))
+        .when(Boolean(m.elapsed), (e) => e.child(div().px(5).py(1).rounded(4).bg(t.surface).font_family(monoFont()).text_size(10.5).text_color(t.dim).child(m.elapsed)))
         .when(Boolean(m.model), (e) => e.child(div().px(5).py(1).rounded(4).bg(t.surface).font_family(monoFont()).text_size(10.5).text_color(t.muted).child(m.model)))
         .when(Boolean(m.workspace_mode && m.workspace_mode !== "inherit"), (e) => e.child(div().px(5).py(1).rounded(4).bg(t.surface).text_size(10.5).text_color(t.dim).child(m.workspace_mode)))
         .child(div().flex_1())
@@ -1330,6 +1379,7 @@ function renderMemberInspector(v, swarm, t) {
       .child(smallBtn("swarm-insp-back", "← Roster", t, { onClick: (_e, cx) => v.control("swarm:inspect:close", cx) }))
       .child(div().text_size(13).font_semibold().text_color(col).child(`@${name}`))
       .when(Boolean(liveMember), (e) => e.child(statusBadge(liveMember.status, t)))
+      .when(Boolean(liveMember?.elapsed), (e) => e.child(div().px(5).py(1).rounded(4).bg(t.background).font_family(mono).text_size(10.5).text_color(t.dim).child(liveMember.elapsed)))
       .when(Boolean(liveMember?.model), (e) => e.child(div().px(5).py(1).rounded(4).bg(t.background).font_family(mono).text_size(10.5).text_color(t.muted).child(liveMember.model)))
       .child(div().flex_1())
       .when(Boolean(liveMember && !liveMember.killed), (e) => e.child(smallBtn("insp-msg", "Message", t, { ic: "message", onClick: (_e, cx) => v.control(`swarm:reply:${name}`, cx) })))

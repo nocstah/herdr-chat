@@ -4,7 +4,7 @@
 const SCREENSHOT_LINE_RE = /^\s*(?:[-*]\s*)?Screenshot:\s*`?\/[^\s`|]+\.(?:png|jpe?g|webp|gif)`?(?:\s*\|\s*.*)?$/i;
 const SEQ_REF_RE = /(?:^|[^a-zA-Z0-9_])#(\d{1,5})\b/g;
 
-/** Concise status counts + busiest worker's live activity for the docked swarm strip. */
+/** Concise status counts + active workers' live activity for the docked swarm strip. */
 export function swarmStatusSummary(swarm) {
   if (!swarm) return null;
   const c = swarm.counts ?? {};
@@ -14,6 +14,18 @@ export function swarmStatusSummary(swarm) {
     members.find((m) => !m.role_worker && !m.killed && m.status === "working" && m.activity) ??
     members.find((m) => !m.role_worker && !m.killed && m.status === "working") ??
     null;
+  const activeWorkers = members
+    .filter((m) => !m.role_worker && !m.killed && m.name !== "coordinator" && (m.status === "blocked" || m.status === "working"))
+    .sort((a, b) => (a.status === "blocked" ? 0 : 1) - (b.status === "blocked" ? 0 : 1))
+    .map((m) => ({
+      name: m.name,
+      status: m.status,
+      activity: m.status === "blocked"
+        ? (m.failure?.message ?? m.activity ?? "Needs approval")
+        : (m.activity ?? null),
+      elapsed: m.elapsed ?? null,
+      failure: m.failure ?? null,
+    }));
   return {
     title: swarm.title || "Swarm",
     headSeq: swarm.head_seq ?? 0,
@@ -28,6 +40,10 @@ export function swarmStatusSummary(swarm) {
     leadMember: lead?.name ?? null,
     leadStatus: lead?.status ?? null,
     leadActivity: lead?.activity ?? lead?.failure?.message ?? null,
+    done: Boolean(swarm.done),
+    doneSummary: swarm.done_summary ?? null,
+    latestPost: swarm.latest_post ?? null,
+    activeWorkers,
   };
 }
 

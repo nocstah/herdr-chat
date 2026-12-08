@@ -22,6 +22,7 @@ import {
 } from "node:fs";
 import { basename, extname, join, sep } from "node:path";
 import type { Theme } from "../../mermaid.ts";
+import type { AgyPrompt, AgyScreenSwarm } from "./screen.ts";
 
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const MEMBER_RE = /^[a-z0-9][a-z0-9_-]{0,23}$/;
@@ -42,6 +43,8 @@ const ERROR_SETTLE_MS = 60_000;
 const STUCK_MS = 10 * 60_000;
 const QUOTA_RE = /RESOURCE_EXHAUSTED|quota|\b429\b|exhausted your capacity|rate.?limit/i;
 const ROLE_NAME_RE = /^(?:narrator|monitor)(?:-\d+)?$/;
+const DONE_PREFIX_RE = /^\s*\[done\](?=$|[\s:.,;—–\-])(?:\s*[:—–\-]\s*|\s+)?([\s\S]*)$/i;
+const MAX_DONE_SUMMARY_CHARS = 280;
 const SCREENSHOT_LINE_RE = /^\s*(?:[-*]\s*)?Screenshot:\s*`?(\/[^\s`|]+\.(?:png|jpe?g|webp|gif))`?(?:\s*\|\s*(.+?))?\s*$/i;
 const MAX_POSTED_FRAMES = 24;
 
@@ -90,6 +93,7 @@ export interface SwarmMemberView {
   posts: number;
   unread: number;
   activity: string | null;
+  elapsed?: string | null;
   last_active_at: number | null;
   failure: SwarmMemberFailure | null;
 }
@@ -217,10 +221,21 @@ export interface SwarmCounts {
   coordinator_status: SwarmMemberStatus | null;
 }
 
+export interface SwarmLatestPost {
+  seq: number;
+  agent: string;
+  text: string;
+  ts: number | null;
+  channel: string;
+}
+
 export interface SwarmSnapshot {
   coordinator_id: string;
   me: string;
   title: string;
+  done?: boolean;
+  done_summary?: string | null;
+  latest_post?: SwarmLatestPost | null;
   head_seq: number;
   counts: SwarmCounts;
   members: SwarmMemberView[];
@@ -533,8 +548,8 @@ function unquoteArg(value: unknown, max = 240): string {
 }
 
 function summarizeToolCall(name: string, args: Obj): string {
-  if (name === "post_message" || name === "swarm_post") return "Posting to board";
-  if (name === "read_board" || name === "swarm_read") return "Reading board";
+  if (name === "post_message" || name === "swarm_post" || name === "swarm_post_message") return "Posting to board";
+  if (name === "read_board" || name === "swarm_read" || name === "swarm_read_board") return "Reading board";
   if (name === "swarm_wait") return "Waiting on board";
   const explicit = unquoteArg(args.toolSummary, 100).trim() || unquoteArg(args.toolAction, 100).trim();
   if (explicit) return explicit.replace(/\s+/g, " ");
@@ -558,7 +573,16 @@ function summarizeToolCall(name: string, args: Obj): string {
     const q = unquoteArg(args.Query ?? args.query ?? args.Pattern ?? args.pattern, 60).replace(/\s+/g, " ").trim();
     return q ? `Search ${q}` : "Searching";
   }
-  if (name === "swarm") {
+  if (name === "manage_task") {
+    const action = unquoteArg(args.Action ?? args.action, 24);
+    return action ? `Task ${action}` : "Managing task";
+  }
+  if (name === "schedule") {
+    const dur = unquoteArg(args.DurationSeconds, 16);
+    const cron = unquoteArg(args.CronExpression, 32);
+    return cron ? `Schedule ${cron}` : dur ? `Wait ${dur}s` : "Scheduling";
+  }
+  if (name === "swarm" || name === "swarm_manage") {
     const action = unquoteArg(args.action, 24);
     const target = unquoteArg(args.name, 24);
     return [action ? `swarm ${action}` : "swarm", target].filter(Boolean).join(" ");
@@ -575,6 +599,15 @@ function lastBoldHeading(thinking: string): string | null {
     if (candidate) last = candidate;
   }
   return last;
+}
+
+/** Extracts a concise live thinking summary — bold heading if present, else clean prose snippet. */
+function thinkingSnippet(thinking: string, max = 140): string | null {
+  const heading = lastBoldHeading(thinking);
+  if (heading) return heading;
+  const clean = thinking.replace(/\s+/g, " ").trim();
+  if (!clean) return null;
+  return clean.length > max ? `${clean.slice(0, max - 1).trimEnd()}…` : clean;
 }
 
 const BLOCKED_STATUSES = new Set(["WAITING", "WAITING_FOR_USER", "BLOCKED", "PENDING_APPROVAL", "AWAITING_APPROVAL"]);
@@ -678,6 +711,7 @@ function inspectMemberTranscript(brainDir: string, m: RawMember, nowMs: number):
 
   let activity: string | null = null;
   if (status === "working" || status === "blocked") {
+    let fallbackThinking: string | null = null;
     for (let i = parsed.length - 1; i >= 0; i -= 1) {
       const step = parsed[i]!;
       if (step.type === "USER_INPUT") break;
@@ -694,8 +728,12 @@ function inspectMemberTranscript(brainDir: string, m: RawMember, nowMs: number):
         activity = heading;
         break;
       }
+      if (!fallbackThinking) {
+        fallbackThinking = thinkingSnippet(step.thinking);
+      }
       continue;
     }
+    if (!activity && fallbackThinking) activity = fallbackThinking;
   }
 
   let failure: SwarmMemberFailure | null = null;
@@ -752,6 +790,8 @@ interface ParsedBoard {
   headSeq: number;
   channels: SwarmChannelView[];
   messages: SwarmMessageView[];
+  lastNonRoleMessage: SwarmMessageView | null;
+  lastNonControlMessage: SwarmMessageView | null;
   totalMessages: number;
   truncated: boolean;
   edges: SwarmEdgeView[];
@@ -1013,11 +1053,25 @@ function parseBoard(brainDir: string, swarmDir: string, members: Map<string, Raw
   const totalMessages = messages.length;
   const truncated = totalMessages > MAX_MESSAGES_RETURNED || loaded?.truncated === true;
   const returnedMessages = totalMessages > MAX_MESSAGES_RETURNED ? messages.slice(-MAX_MESSAGES_RETURNED) : messages;
+  let lastNonRoleMessage: SwarmMessageView | null = null;
+  let lastNonControlMessage: SwarmMessageView | null = null;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const msg = messages[i]!;
+    if (msg.control) continue;
+    if (!lastNonControlMessage) lastNonControlMessage = msg;
+    const sender = members.get(msg.agent);
+    if (!isRoleWorker(msg.agent, sender?.role)) {
+      lastNonRoleMessage = msg;
+      break;
+    }
+  }
 
   return {
     headSeq,
     channels,
     messages: returnedMessages,
+    lastNonRoleMessage,
+    lastNonControlMessage,
     totalMessages,
     truncated,
     edges: [...edgeMap.values()].sort((a, b) => b.total - a.total || b.last_seq - a.last_seq),
@@ -1449,13 +1503,41 @@ export function readSwarmSnapshot(root: string, convId: string, nowMs = Date.now
     coordinator_status: coordinatorStatus,
   };
 
+  const latestNonRole = board.lastNonRoleMessage;
+  const latestCoordinatorDone = (() => {
+    if (!latestNonRole || latestNonRole.agent !== "coordinator") return null;
+    if (latestNonRole.mentions.length > 0 || latestNonRole.has_all || latestNonRole.channel_mentions.length > 0) {
+      return null;
+    }
+    const match = DONE_PREFIX_RE.exec(latestNonRole.text);
+    if (!match) return null;
+    const cleaned = (match[1] ?? "").replace(/\s+/g, " ").trim().slice(0, MAX_DONE_SUMMARY_CHARS);
+    return { summary: cleaned || null };
+  })();
+  const workersQuiet = counts.workers_working === 0 && counts.blocked === 0 && counts.attention === 0;
+  const allWorkersKilled = counts.workers_total === 0 && counts.killed > 0;
+  const done = workersQuiet && (allWorkersKilled || latestCoordinatorDone !== null);
+  const doneSummary = done ? (latestCoordinatorDone?.summary ?? null) : null;
+  const latestPostMsg = board.lastNonControlMessage;
+  const latestPost: SwarmLatestPost | null = latestPostMsg
+    ? {
+        seq: latestPostMsg.seq,
+        agent: latestPostMsg.agent,
+        text: latestPostMsg.text.replace(/\s+/g, " ").trim().slice(0, 220),
+        ts: latestPostMsg.ts,
+        channel: latestPostMsg.channel,
+      }
+    : null;
+
   const displayTitle = title || narrator.goal?.title || plan?.goal?.title || "Swarm";
   const digestSource = JSON.stringify({
     coordinatorId: located.coordinatorId,
     title: displayTitle,
+    done,
+    doneSummary,
     headSeq: board.headSeq,
     totalMessages: board.totalMessages,
-    members: members.map((m) => [m.name, m.status, m.model, m.steps, m.posts, m.unread, m.activity, m.failure?.kind, m.killed]),
+    members: members.map((m) => [m.name, m.status, m.model, m.steps, m.posts, m.unread, m.activity, m.elapsed ?? null, m.failure?.kind, m.killed]),
     channels: board.channels.map((c) => [c.name, c.archived, c.message_count, c.last_seq]),
     plan,
     narrator: [narrator.status, narrator.as_of_seq, narrator.updated_at, narrator.headline, narrator.attention.length, narrator.workstreams.length],
@@ -1467,6 +1549,9 @@ export function readSwarmSnapshot(root: string, convId: string, nowMs = Date.now
     coordinator_id: located.coordinatorId,
     me: located.me,
     title: displayTitle,
+    done,
+    done_summary: doneSummary,
+    latest_post: latestPost,
     head_seq: board.headSeq,
     counts,
     members,
@@ -1480,6 +1565,145 @@ export function readSwarmSnapshot(root: string, convId: string, nowMs = Date.now
     system_attention: systemAttention,
     frames,
     models: [...modelSet],
+    etag,
+  };
+}
+
+/**
+ * Merges live CLI screen swarm/worker rows (`● Swarm(...)`, `● Agent(worker: Swarm Worker (<name>)) ...`)
+ * and any active `worker_approval` callout onto a disk-backed `SwarmSnapshot`.
+ * Antigravity CLI streams live worker thinking and pending approval prompts to its terminal footer
+ * before flushing steps to `transcript.jsonl`, so overlaying screen state keeps Chat view 1:1 with CLI.
+ */
+export function applyScreenSwarmOverlay(
+  snapshot: SwarmSnapshot,
+  screenSwarm: AgyScreenSwarm | null,
+  workerApproval: Extract<AgyPrompt, { kind: "worker_approval" }> | null = null,
+  nowMs = Date.now(),
+): SwarmSnapshot {
+  if (!screenSwarm && !workerApproval) return snapshot;
+
+  const statusRank: Record<SwarmMemberStatus, number> = { blocked: 0, working: 1, waiting: 2, killed: 3 };
+  const screenByName = new Map<string, NonNullable<AgyScreenSwarm>["agents"][number]>();
+  for (const agent of screenSwarm?.agents ?? []) {
+    screenByName.set(agent.name.toLowerCase(), agent);
+  }
+
+  const approvalWorker = workerApproval?.worker.replace(/^@/, "").toLowerCase() ?? null;
+  const systemAttention = snapshot.system_attention.filter((a) => a.kind !== "approval");
+  const members = snapshot.members.map((orig) => {
+    const m: SwarmMemberView = { ...orig };
+    if (m.killed) return m;
+    const live = screenByName.get(m.name.toLowerCase());
+    if (live?.elapsed) m.elapsed = live.elapsed;
+
+    const matchedApproval = Boolean(
+      workerApproval
+      && (approvalWorker === m.name.toLowerCase() || (live?.status === "blocked" && approvalWorker === "worker")),
+    );
+    if (matchedApproval || live?.status === "blocked") {
+      m.status = "blocked";
+      const detail = matchedApproval && workerApproval
+        ? (workerApproval.target ? `${workerApproval.toolName}(${workerApproval.target})` : workerApproval.toolName)
+        : (live?.activity || m.activity || "Needs approval");
+      m.activity = detail;
+      const why = matchedApproval && workerApproval
+        ? `Waiting for approval: ${detail}`
+        : `Waiting for approval: ${detail}`;
+      m.failure = { kind: "approval", message: why, at: nowMs };
+      systemAttention.push({
+        id: `sys:${m.name}:approval`,
+        kind: "approval",
+        severity: "high",
+        title: `@${m.name} needs approval`,
+        why,
+        refs: [],
+        member: m.name,
+        source: "system",
+        actions: [
+          { kind: "open_member", label: "Inspect", member: m.name },
+          { kind: "open_terminal", label: "Open terminal", member: m.name },
+        ],
+      });
+    } else if (live?.status === "working") {
+      m.status = "working";
+      if (live.activity) m.activity = live.activity;
+      if (m.failure?.kind === "approval") m.failure = null;
+    } else if (live?.status === "waiting" && m.status === "waiting" && live.activity) {
+      m.activity = live.activity;
+    }
+    return m;
+  });
+
+  members.sort((a, b) => {
+    if (a.role_worker !== b.role_worker) return a.role_worker ? 1 : -1;
+    if (a.name === "coordinator" && b.name !== "coordinator") return -1;
+    if (b.name === "coordinator" && a.name !== "coordinator") return 1;
+    if (statusRank[a.status] !== statusRank[b.status]) return statusRank[a.status] - statusRank[b.status];
+    return a.name.localeCompare(b.name);
+  });
+
+  let working = 0;
+  let waiting = 0;
+  let blocked = 0;
+  let killed = 0;
+  let roleWorkers = 0;
+  let workersWorking = 0;
+  let workersTotal = 0;
+  let coordinatorStatus: SwarmMemberStatus | null = null;
+  for (const m of members) {
+    if (m.role_worker) {
+      if (!m.killed) roleWorkers += 1;
+      continue;
+    }
+    if (m.name === "coordinator") coordinatorStatus = m.status;
+    if (m.killed) {
+      killed += 1;
+      continue;
+    }
+    if (m.name !== "coordinator") {
+      workersTotal += 1;
+      if (m.status === "working" || m.status === "blocked") workersWorking += 1;
+    }
+    if (m.status === "blocked") blocked += 1;
+    else if (m.status === "working") working += 1;
+    else if (m.status === "waiting") waiting += 1;
+  }
+
+  const narratorAttnCount =
+    snapshot.narrator.attention.length + snapshot.narrator.threads.reduce((acc, t) => acc + t.attention.length, 0);
+  const counts: SwarmCounts = {
+    active: working + waiting + blocked,
+    working,
+    waiting,
+    blocked,
+    killed,
+    role_workers: roleWorkers,
+    attention: systemAttention.length + narratorAttnCount,
+    workers_working: workersWorking,
+    workers_total: workersTotal,
+    coordinator_status: coordinatorStatus,
+  };
+
+  const workersQuiet = counts.workers_working === 0 && counts.blocked === 0 && counts.attention === 0;
+  const done = workersQuiet && (Boolean(snapshot.done) || Boolean(screenSwarm?.done));
+  const etag = createHash("sha256")
+    .update(JSON.stringify({
+      base: snapshot.etag,
+      done,
+      counts,
+      members: members.map((m) => [m.name, m.status, m.activity, m.elapsed ?? null, m.failure?.kind ?? null, m.failure?.message ?? null]),
+      attn: systemAttention.map((a) => [a.id, a.why]),
+    }))
+    .digest("base64url")
+    .slice(0, 16);
+
+  return {
+    ...snapshot,
+    done,
+    counts,
+    members,
+    system_attention: systemAttention,
     etag,
   };
 }

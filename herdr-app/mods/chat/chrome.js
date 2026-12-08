@@ -455,6 +455,22 @@ export function activityDrawer(v, s, t) {
       .when(!live, (el) => el.opacity(0.78))
       .child(view);
   };
+  const liveFallback = (() => {
+    if (!working) return "No activity info recorded for this turn.";
+    const liveText = typeof s.activityText === "string" && s.activityText.trim() ? s.activityText.trim() : null;
+    if (liveText) return liveText;
+    if (s.swarm && !s.swarm.done && Array.isArray(s.swarm.members)) {
+      const lead = s.swarm.members.find((m) => !m.role_worker && !m.killed && m.name !== "coordinator" && m.status === "blocked")
+        ?? s.swarm.members.find((m) => !m.role_worker && !m.killed && m.name !== "coordinator" && m.status === "working" && m.activity)
+        ?? s.swarm.members.find((m) => !m.role_worker && !m.killed && m.name !== "coordinator" && m.status === "working")
+        ?? null;
+      if (lead) {
+        const detail = lead.status === "blocked" ? (lead.failure?.message || lead.activity || "Needs approval") : (lead.activity || "Working…");
+        return `@${lead.name} · ${detail}`;
+      }
+    }
+    return "Waiting for activity updates…";
+  })();
   const rows = entries.length
     ? entries.map((e, i) => {
       const newest = i === entries.length - 1;
@@ -480,7 +496,7 @@ export function activityDrawer(v, s, t) {
         .child(mark)
         .child(body);
     })
-    : [div().text_size(12).text_color(t.dim).child(working ? "Waiting for activity updates…" : "No activity info recorded for this turn.")];
+    : [div().text_size(12).text_color(t.dim).child(liveFallback)];
   const copiedAll = Boolean(v.copiedAt?.has?.("activity:all"));
   let lastAssistant = null;
   const items = v.store?.items;

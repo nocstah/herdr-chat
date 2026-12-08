@@ -185,6 +185,8 @@ const LEADING_STEP_PREFIX_RE = /^\d+\/\d+\s+steps?\s*[·•]\s*/i;
 const GENERIC_RUNNING_CMD_RE = /^Running command$/i;
 const GENERIC_WORKING_RE = /^Working$/i;
 const GENERIC_IN_PROGRESS_RE = /^(?:Working|Thinking|Running command)$/i;
+const WORKER_ACTIVITY_RE = /^(@[a-z0-9][a-z0-9_-]{0,23})\s*[·•]\s*(.+)$/i;
+const WORKER_GENERIC_RE = /^(?:Working|Thinking|Generating|Running command)$/i;
 
 const stripStepPrefix = (s: string) => s.replace(LEADING_STEP_PREFIX_RE, "").trim();
 
@@ -257,6 +259,16 @@ export function mergeActivityLog(
       }
       if (lastStem.length >= 8 && text.startsWith(lastStem) && !timerReset) {
         return replaceLast(text, "status");
+      }
+      // Collapse in-place streaming updates from the same `@worker · ...` when generic or growing.
+      const lastW = WORKER_ACTIVITY_RE.exec(lastStem);
+      const nextW = WORKER_ACTIVITY_RE.exec(nextStem);
+      if (lastW && nextW && lastW[1]!.toLowerCase() === nextW[1]!.toLowerCase() && !timerReset) {
+        const lw = lastW[2]!.trim();
+        const nw = nextW[2]!.trim();
+        if (WORKER_GENERIC_RE.test(lw) || (lw.length >= 8 && nw.startsWith(lw))) {
+          return replaceLast(text, "status");
+        }
       }
     } else if (kind === "status" && lastKind === "tool") {
       if (lastStem && (nextBody === lastStem || (lastStem.length >= 4 && nextBody.startsWith(lastStem))) && !timerReset) {
@@ -1054,6 +1066,9 @@ export class Chat {
         this.set({ activityText: ev.text });
         if (ev.text) this.pushActivity(ev.text, "status");
         return;
+      case "activity_entry":
+        this.pushActivity(ev.text, ev.kind ?? "status");
+        return;
       case "session": {
         const patch: Partial<ChatState> = {};
         if (ev.id !== undefined) this.sessionId = ev.id;
@@ -1294,16 +1309,24 @@ export class Chat {
     this.runSeq++;
     this.lastRunError = null;
     this.clearCommandHint();
+    const activeSwarm = Boolean(this.state.swarm && !this.state.swarm.done);
     if (this.expectRun > 0) {
       this.expectRun--;
       this.timeline.autonomous = false;
       this.autonomousNotice = null;
+      this.set({ phase: "working", quotaWarning: null, activityLog: [] });
+    } else if (activeSwarm) {
+      // Swarm wakeups (workers posting to the board) are continuations of the live swarm,
+      // not standalone autonomous runs: keep the live activity feed intact and avoid bogus notices.
+      this.timeline.autonomous = false;
+      this.autonomousNotice = null;
+      this.set({ phase: "working", quotaWarning: null });
     } else {
       this.timeline.autonomous = true;
       this.autonomousCause = null;
       this.autonomousNotice = this.timeline.addNotice("info", "host", `${this.agent} started a run on its own.`).id;
+      this.set({ phase: "working", quotaWarning: null, activityLog: [] });
     }
-    this.set({ phase: "working", quotaWarning: null, activityLog: [] });
     this.terminalState("working");
   }
 
