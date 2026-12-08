@@ -1,6 +1,6 @@
 // The top bar's Chat / Terminal toggle, as in Ovis's LensToggle (its icons: lucide's
 // message-circle and square-terminal): for the agent whose pane has the keyboard, a
-// Claude Code, Codex or Antigravity terminal or its chat view (the terminal view,
+// Claude Code, Codex, Antigravity or Pi terminal or its chat view (the terminal view,
 // mods/chat/faces.js), its compact status mark and a single button showing the other
 // face to flip to. The installer puts it in the layout's top bar row with the tabs
 // block (install/layout.ts); the chat view then leaves out its own pill. Herdr draws a
@@ -19,7 +19,7 @@ import { focused, keys, run, shared, terminals, theme, window as appWindow } fro
 const VIEWS = "herdr-chat.views";
 const GLASS = "herdr.glass";
 // Herdr's names for the agents with a chat view → how the switch names them.
-const AGENTS = { claude: "Claude Code", "claude-code": "Claude Code", codex: "Codex", antigravity: "Antigravity", agy: "Antigravity" };
+const AGENTS = { claude: "Claude Code", "claude-code": "Claude Code", codex: "Codex", antigravity: "Antigravity", agy: "Antigravity", pi: "Pi" };
 const agentName = (t) => [t?.program?.key, t?.app, t?.status?.app, t?.report?.app, t?.agent].map((a) => AGENTS[a]).find(Boolean) ?? null;
 const stop = (_e, cx) => cx.stop_propagation();
 

@@ -1,0 +1,308 @@
+// Pi terminal view (host/providers/pi/terminal.ts): a chat face attached to a
+// live Pi TUI in a Herdr terminal against a fake `hc` + disposable JSONL files.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { PiTerminalAdapter } from "../../host/providers/pi/terminal.ts";
+import { Chat } from "../../host/chat.ts";
+import { Attachments } from "../../host/attachments.ts";
+import { lockPath } from "../../host/registry.ts";
+import type { PiBindIO } from "../../host/providers/pi/bind.ts";
+import type { NormalizedEvent } from "../../host/providers/types.ts";
+
+process.env.HERDR_CHAT_SESSION_MS = "120";
+process.env.HERDR_CHAT_TAIL_MS = "40";
+process.env.HERDR_CHAT_ASK_MS = "40";
+
+type Rec = Record<string, any>;
+const RULE = "─".repeat(80);
+const IDLE_SCREEN = [
+  RULE,
+  "",
+  RULE,
+  "/proj",
+  "0.0%/1.0M (auto)                                  (inapse-local) qwen4-35b-a3b • high",
+].join("\n");
+
+const FAKE_HC = (dir: string) => `#!/usr/bin/env node
+const fs = require("fs");
+const dir = ${JSON.stringify(dir)};
+const [cmd, ...rest] = process.argv.slice(2);
+if (cmd === "events") {
+  let at = 0;
+  const pump = () => {
+    let s = "";
+    try { s = fs.readFileSync(dir + "/events.jsonl", "utf8"); } catch {}
+    if (s.length > at) { process.stdout.write(s.slice(at)); at = s.length; }
+  };
+  pump();
+  setInterval(pump, 15);
+} else if (cmd === "get") {
+  let out = "{}";
+  try { out = fs.readFileSync(dir + "/get.json", "utf8"); } catch {}
+  process.stdout.write(out + "\\n");
+} else if (cmd === "read") {
+  let text = "";
+  try { text = fs.readFileSync(dir + "/screen.txt", "utf8"); } catch {}
+  process.stdout.write(JSON.stringify({ complete: true, how: "screen", text }) + "\\n");
+} else {
+  fs.appendFileSync(dir + "/calls.jsonl", JSON.stringify([cmd, ...rest]) + "\\n");
+  if (cmd === "send") {
+    const msg = rest.at(-1) || "";
+    if (msg.startsWith("/model inapse-local/qwen4-35b-a3b")) {
+      fs.appendFileSync(dir + "/screen.txt", "\\nModel: qwen4-35b-a3b\\n");
+    } else if (msg.startsWith("/model anthropic/claude-sonnet-4-5")) {
+      fs.appendFileSync(dir + "/screen.txt", "\\nModel: claude-sonnet-4-5\\n");
+    } else if (msg.startsWith("/model bogus/nope")) {
+      fs.appendFileSync(dir + "/screen.txt", "\\nOnly showing models from configured providers.\\nNo matching models\\nEnter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel\\n");
+    } else if (msg.startsWith("/thinking low")) {
+      fs.appendFileSync(dir + "/screen.txt", "\\nThinking level: low\\n");
+    } else if (msg.startsWith("/thinking bogus")) {
+      fs.appendFileSync(dir + "/screen.txt", '\\nError: Unknown thinking level "bogus".\\n');
+    }
+  }
+  process.stdout.write("{}\\n");
+}
+`;
+
+function rig() {
+  const d = mkdtempSync(join(tmpdir(), "herdr-chat-pi-tv-"));
+  const cwd = join(d, "proj");
+  const agentDir = join(d, "agent");
+  const sessDir = join(agentDir, "sessions");
+  mkdirSync(cwd, { recursive: true });
+  mkdirSync(sessDir, { recursive: true });
+  const hc = join(d, "hc");
+  writeFileSync(hc, FAKE_HC(d));
+  chmodSync(hc, 0o755);
+  writeFileSync(join(d, "events.jsonl"), "");
+  writeFileSync(join(d, "screen.txt"), IDLE_SCREEN);
+
+  let runningPi = true;
+  const io: PiBindIO = {
+    tree: (pid) => [pid],
+    argv: () => (runningPi ? ["/usr/sbin/pi"] : ["fish"]),
+    cwd: () => cwd,
+    env: (_p, k) => (k === "PI_CODING_AGENT_DIR" ? agentDir : k === "HOME" ? d : null),
+    startTimeMs: () => Date.now() - 5000,
+    exists: existsSync,
+    readDir: () => [],
+    mtime: () => null,
+    readText: (p) => (existsSync(p) ? readFileSync(p, "utf8") : null),
+  };
+
+  const sessionFile = (name: string) => join(sessDir, name);
+  const setLabel = (file: string) => writeFileSync(join(d, "get.json"), JSON.stringify({ address: "t9", labels: { "herdr-chat.session": file } }));
+  const write = (file: string, recs: Rec[]) => appendFileSync(file, recs.map((r) => JSON.stringify(r) + "\n").join(""));
+  const event = (m: Rec) => appendFileSync(join(d, "events.jsonl"), JSON.stringify(m) + "\n");
+  const status = (state: string | null) => event({ method: "event", params: { type: "status", terminal: "t9", data: { status: state ? { app: "pi", state } : null } } });
+  const calls = () => (existsSync(join(d, "calls.jsonl")) ? readFileSync(join(d, "calls.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
+  const events: NormalizedEvent[] = [];
+  const logs: string[] = [];
+  const host = { emit: (ev: NormalizedEvent) => events.push(ev), log: (m: string) => logs.push(m), running: false, working: false };
+  const adapter = new PiTerminalAdapter({
+    cwd, command: "pi", args: [], log: (m) => logs.push(m), terminal: "t9", hc, io, sentDir: join(d, "sent"),
+    loadModels: async () => [
+      { provider: "inapse-local", id: "qwen4-35b-a3b", name: "qwen4-35b-a3b", contextWindow: 1_000_000, maxTokens: 1_000_000, reasoning: true, images: true },
+      { provider: "anthropic", id: "claude-sonnet-4-5", name: "claude-sonnet-4-5", contextWindow: 200_000, maxTokens: 64_000, reasoning: true, images: true },
+    ],
+  });
+  const done = () => {
+    adapter.kill();
+    rmSync(d, { recursive: true, force: true });
+  };
+  return { d, cwd, sessDir, hc, io, setRunning: (v: boolean) => { runningPi = v; }, sessionFile, setLabel, write, event, status, calls, events, logs, host, adapter, done };
+}
+
+const until = async (what: string, f: () => boolean, ms = 3000) => {
+  for (const t0 = Date.now(); !f(); await new Promise((r) => setTimeout(r, 20))) if (Date.now() - t0 > ms) throw new Error(`timed out: ${what}`);
+};
+
+test("PiTerminalAdapter: binds by label, loads history, echoes sends, handles images, !cmd, models, dialogs, /new, /tree, fork, and quit", async () => {
+  const r = rig();
+  try {
+    const s1 = r.sessionFile("2026-12-08T10-00-00Z_11111111-1111-4111-8111-111111111111.jsonl");
+    const s2 = r.sessionFile("2026-12-08T10-10-00Z_22222222-2222-4222-8222-222222222222.jsonl");
+    r.setLabel(s1);
+    r.write(s1, [
+      { type: "session", version: 3, id: "11111111-1111-4111-8111-111111111111", timestamp: "2026-12-08T10:00:00Z", cwd: r.cwd },
+      { type: "model_change", id: "e0", parentId: null, provider: "inapse-local", modelId: "qwen4-35b-a3b", timestamp: "2026-12-08T10:00:00Z" },
+      { type: "thinking_level_change", id: "e1", parentId: "e0", thinkingLevel: "high", timestamp: "2026-12-08T10:00:00Z" },
+      { type: "message", id: "e2", parentId: "e1", timestamp: "2026-12-08T10:00:01Z", message: { role: "user", content: "Hello Pi", timestamp: 1000 } },
+      { type: "message", id: "e3", parentId: "e2", timestamp: "2026-12-08T10:00:02Z", message: { role: "assistant", provider: "inapse-local", model: "qwen4-35b-a3b", content: [{ type: "text", text: "Hi there!" }], stopReason: "stop", usage: { input: 50, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 60, cost: { total: 0 } }, timestamp: 2000 } },
+    ]);
+    r.event({
+      terminals: [{
+        address: "t9", state: "live",
+        labels: { "herdr-chat.session": s1 },
+        foreground: { pid: 9999, name: "pi", argv: ["/usr/sbin/pi"] },
+        status: { app: "pi", state: "idle" },
+      }],
+    });
+
+    const info = await r.adapter.start(null, r.host);
+    assert.deepEqual(info, { streaming: false, hasHistory: true });
+    const hist = await r.adapter.history();
+    assert.deepEqual(hist.filter((e) => e.type === "user_message").map((e: any) => e.text), ["Hello Pi"]);
+    assert.ok(r.events.some((e) => e.type === "model" && (e as any).model.id === "qwen4-35b-a3b"));
+    assert.ok(r.events.some((e) => e.type === "thinking" && (e as any).level === "high"));
+
+    // Send a prompt and verify echo confirmation + settle
+    r.events.length = 0;
+    const d1 = await r.adapter.prompt({ id: "u-1", text: "Check status", images: [], mode: "steer", busy: false });
+    assert.equal(d1.disposition, "started");
+    assert.deepEqual(r.calls().at(-1), ["send", "--json", "t9", "Check status"]);
+    r.status("working");
+    await until("run_started", () => r.events.some((e) => e.type === "run_started"));
+    r.write(s1, [
+      { type: "message", id: "e4", parentId: "e3", timestamp: "2026-12-08T10:00:03Z", message: { role: "user", content: "Check status", timestamp: 3000 } },
+      { type: "message", id: "e5", parentId: "e4", timestamp: "2026-12-08T10:00:04Z", message: { role: "assistant", provider: "inapse-local", model: "qwen4-35b-a3b", content: [{ type: "text", text: "All green." }], stopReason: "stop", usage: { input: 80, output: 15, cacheRead: 0, cacheWrite: 0, totalTokens: 95, cost: { total: 0 } }, timestamp: 4000 } },
+    ]);
+    await until("echo matched", () => r.events.some((e) => e.type === "user_message" && (e as any).clientId === "u-1"));
+    r.status("done");
+    await until("run_settled", () => r.events.some((e) => e.type === "run_settled"));
+
+    // Message typed directly in Pi's TUI appears as external
+    r.events.length = 0;
+    r.write(s1, [
+      { type: "message", id: "e6", parentId: "e5", timestamp: "2026-12-08T10:00:05Z", message: { role: "user", content: "From terminal", timestamp: 5000 } },
+      { type: "message", id: "e7", parentId: "e6", timestamp: "2026-12-08T10:00:06Z", message: { role: "assistant", content: [{ type: "text", text: "Ack." }], stopReason: "stop", timestamp: 6000 } },
+    ]);
+    await until("external user message", () => r.events.some((e) => e.type === "user_message" && (e as any).source === "external"));
+    r.status("idle");
+
+    // Image attachment: saved to sentDir and sent as @<path>, then echoed cleanly
+    const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const dImg = await r.adapter.prompt({ id: "u-img", text: "Inspect this", images: [{ data: PNG, mimeType: "image/png" }], mode: "steer", busy: false });
+    assert.equal(dImg.disposition, "started");
+    const sentImgText = r.calls().at(-1)!.at(-1) as string;
+    assert.match(sentImgText, /^@\S+\/sent\/herdr-chat-[0-9a-f]{16}\.png Inspect this$/);
+
+    // Bang command `!ls` and `!!ls`
+    assert.equal((await r.adapter.prompt({ id: "u-b1", text: "! ls -la", images: [], mode: "steer", busy: false })).disposition, "handled");
+    assert.deepEqual(r.calls().at(-1), ["send", "--json", "t9", "!ls -la"]);
+    assert.equal((await r.adapter.prompt({ id: "u-b2", text: "!! pwd", images: [], mode: "steer", busy: false })).disposition, "handled");
+    assert.deepEqual(r.calls().at(-1), ["send", "--json", "t9", "!!pwd"]);
+
+    // Models & thinking inline commands (including refusal + Esc cleanup when picker opens)
+    const models = await r.adapter.listModels();
+    assert.equal(models.length, 2);
+    assert.equal(models[0]!.enabled, true);
+    await r.adapter.setModel("anthropic", "claude-sonnet-4-5");
+    assert.deepEqual(r.calls().at(-1), ["send", "--json", "t9", "/model anthropic/claude-sonnet-4-5"]);
+    await assert.rejects(r.adapter.setModel("bogus", "nope"), /No matching models/);
+    assert.deepEqual(r.calls().at(-1), ["keys", "--json", "t9", "esc"], "closes unexpectedly opened picker");
+    writeFileSync(join(r.d, "screen.txt"), IDLE_SCREEN);
+    await r.adapter.setThinking("low");
+    assert.deepEqual(r.calls().at(-1), ["send", "--json", "t9", "/thinking low"]);
+    await assert.rejects(r.adapter.setThinking("bogus"), /Unknown thinking level/);
+
+    // Extension confirm dialog while blocked
+    writeFileSync(join(r.d, "screen.txt"), [
+      RULE,
+      " Delete cache?",
+      " This removes /tmp/cache.",
+      " → Yes",
+      "   No",
+      " ↑↓ navigate  enter select  escape/ctrl+c cancel",
+      RULE,
+      "/proj",
+      "0.0%/1.0M (auto)                                  (inapse-local) qwen4-35b-a3b • low",
+    ].join("\n"));
+    r.events.length = 0;
+    r.status("blocked");
+    await until("confirm ask", () => r.events.some((e) => e.type === "ask"));
+    const ask = (r.events.find((e) => e.type === "ask") as any).ask;
+    assert.equal(ask.kind, "confirm");
+    assert.equal(ask.title, "Delete cache?");
+    r.adapter.answer(ask.id, { confirmed: false });
+    await until("down + enter sent", () => r.calls().some((c) => c[0] === "keys" && c.includes("down") && c.includes("enter")));
+    r.status("idle");
+    writeFileSync(join(r.d, "screen.txt"), IDLE_SCREEN);
+
+    // Fork queued message into sibling Pi terminal tab
+    assert.equal(r.adapter.canForkQueued(), true);
+    const plan = await r.adapter.planForkToTab({ text: "Explore idea B", images: [], imagePaths: [] });
+    assert.equal(plan.kind, "terminal");
+    if (plan.kind === "terminal") {
+      assert.equal(plan.name, "pi");
+      assert.equal(plan.nativeFork, true);
+      const sessIdx = plan.argv.indexOf("--session");
+      assert.ok(sessIdx >= 0);
+      const forkedPath = plan.argv[sessIdx + 1]!;
+      assert.ok(existsSync(forkedPath));
+      const header = JSON.parse(readFileSync(forkedPath, "utf8").split("\n")[0]!);
+      assert.equal(header.parentSession, s1);
+      assert.equal(plan.argv.at(-1), "Explore idea B");
+    }
+
+    // /tree branch jump inside the same file triggers reload
+    r.events.length = 0;
+    r.write(s1, [
+      { type: "message", id: "e8", parentId: "e2", timestamp: "2026-12-08T10:00:08Z", message: { role: "user", content: "Branched!", timestamp: 8000 } },
+    ]);
+    await until("branch reload", () => r.events.some((e) => e.type === "session" && (e as any).reload === true));
+    const branchHist = await r.adapter.history();
+    assert.deepEqual(branchHist.filter((e) => e.type === "user_message").map((e: any) => e.text), ["Hello Pi", "Branched!"]);
+
+    // /new or /resume updates herdr-chat.session label -> adapter switches & reloads
+    r.events.length = 0;
+    r.write(s2, [
+      { type: "session", version: 3, id: "22222222-2222-4222-8222-222222222222", timestamp: "2026-12-08T10:10:00Z", cwd: r.cwd },
+      { type: "message", id: "n1", parentId: null, timestamp: "2026-12-08T10:10:01Z", message: { role: "user", content: "Brand new session", timestamp: 9000 } },
+    ]);
+    r.setLabel(s2);
+    await until("switched to s2", () => r.events.some((e) => e.type === "session" && (e as any).file === s2 && (e as any).reload === true));
+    const s2Hist = await r.adapter.history();
+    assert.deepEqual(s2Hist.filter((e) => e.type === "user_message").map((e: any) => e.text), ["Brand new session"]);
+
+    // Abort forwards hc interrupt
+    r.adapter.abort();
+    await until("interrupt called", () => r.calls().some((c) => c[0] === "interrupt"));
+
+    // Pi quits back to shell: notice emitted, sends refused, terminal stays live
+    r.events.length = 0;
+    r.setRunning(false);
+    r.event({ method: "event", params: { type: "foreground", terminal: "t9", data: { pid: 1234, name: "fish", argv: ["fish"] } } });
+    await until("quit notice", () => r.events.some((e) => e.type === "notice" && /Pi quit/.test((e as any).text)));
+    await assert.rejects(r.adapter.prompt({ id: "u-dead", text: "hi", images: [], mode: "steer", busy: false }), /Pi isn't running/);
+    assert.equal(r.adapter.alive, true);
+  } finally {
+    r.done();
+  }
+});
+
+test("Chat in terminal-view mode does not create a .herdr-chat.lock file for Pi's session", async () => {
+  const r = rig();
+  try {
+    const s1 = r.sessionFile("2026-12-08T10-00-00Z_33333333-3333-4333-8333-333333333333.jsonl");
+    r.setLabel(s1);
+    r.write(s1, [
+      { type: "session", version: 3, id: "33333333-3333-4333-8333-333333333333", timestamp: "2026-12-08T10:00:00Z", cwd: r.cwd },
+    ]);
+    r.event({
+      terminals: [{
+        address: "t9", state: "live",
+        labels: { "herdr-chat.session": s1 },
+        foreground: { pid: 9999, name: "pi", argv: ["/usr/sbin/pi"] },
+        status: { app: "pi", state: "idle" },
+      }],
+    });
+    let recordedSession: string | null = null;
+    const chat = new Chat({
+      chat: "tv-pi-1", cwd: r.cwd, session: null, adapter: r.adapter, terminal: "t-host", view: "t9",
+      log: () => {}, imageDir: join(r.d, "images"), attachments: new Attachments(join(r.d, "att")),
+      stateDir: r.d, appHome: r.d, hcCommand: r.hc,
+      onSessionFile: (f) => { recordedSession = f; },
+    });
+    chat.start(null);
+    await chat.whenReady(1500);
+    assert.equal(recordedSession, s1, "registry callback still receives the session file");
+    assert.equal(existsSync(lockPath(s1)), false, "terminal view must never take a writer lock on Pi's session");
+    await chat.stopAgent();
+  } finally {
+    r.done();
+  }
+});

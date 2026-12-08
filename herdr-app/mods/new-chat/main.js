@@ -259,7 +259,7 @@ async function flipFace(addr, cx) {
   const f = focused();
   // A chat view's pane whose keyboard isn't in the chat (its own key didn't take it): its terminal.
   const terminal = addr || f?.terminal || (f?.pane ? await viewTerminal(f.pane) : null);
-  if (!terminal) throw new Error("Ctrl+Shift+J flips a Claude Code, Codex or Antigravity terminal to its chat view: focus one first.");
+  if (!terminal) throw new Error("Ctrl+Shift+J flips a Claude Code, Codex, Antigravity or Pi terminal to its chat view: focus one first.");
   const t = term(terminal);
   if (!t || t.state !== "live") throw new Error(`Terminal ${terminal} isn't running.`);
   const agent = agentOf(t);
@@ -270,7 +270,7 @@ async function flipFace(addr, cx) {
     r = await flip(cx, terminal, "toggle", props);
   } catch (/** @type {any} */ e) {
     if (!viewable && /no chat view yet/.test(String(e?.message))) {
-      throw new Error(agent ? `The chat view is for Claude Code, Codex and Antigravity terminals for now (this one runs ${NAMES[agent] ?? agent}).` : "No agent runs here: the chat view is for a Claude Code, Codex or Antigravity terminal.");
+      throw new Error(agent ? `The chat view is for Claude Code, Codex, Antigravity and Pi terminals for now (this one runs ${NAMES[agent] ?? agent}).` : "No agent runs here: the chat view is for a Claude Code, Codex, Antigravity or Pi terminal.");
     }
     throw e;
   }
@@ -355,7 +355,8 @@ class FirstFace {
     try {
       const list = terminals().filter((t) => t?.address);
       // Not one of herdr-chat's own: a chat's host, or the TUI its /tui opened, which was asked for as a terminal.
-      const runs = (t) => t.state === "live" && VIEW_AGENTS.includes(agentOf(t)) && !Object.keys(t.labels ?? {}).some((k) => k.startsWith("herdr-chat."));
+      // Exclude `herdr-chat.session`, which Pi's herdr-chat-lock extension places on normal interactive Pi terminals.
+      const runs = (t) => t.state === "live" && VIEW_AGENTS.includes(agentOf(t)) && !Object.keys(t.labels ?? {}).some((k) => k.startsWith("herdr-chat.") && k !== "herdr-chat.session");
       const now = Date.now();
       // Another machine's document reaches this app later (its core's event, then a read over its link): longer.
       for (const a of started(this.was, list, runs, now)) this.pending.set(a, now + (machineOf(a) ? 15000 : 8000));

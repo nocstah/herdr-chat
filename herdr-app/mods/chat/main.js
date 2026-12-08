@@ -110,7 +110,7 @@ const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 // The terminal view: commands whose result shows in the chat (its records have it); any other opens a screen in the TUI.
 // Not /usage or /cost (its alias): Claude Code's opens its Settings screen on the Usage tab and writes nothing to the
 // transcript, and Codex's /usage shows in the terminal only.
-const VIEW_IN_PLACE = new Set(["compact", "clear", "context", "init", "review", "memory", "export", "new", "plan", "goal", "grill-me", "learn", "boost", "swarm", "btw"]);
+const VIEW_IN_PLACE = new Set(["compact", "clear", "context", "init", "review", "memory", "export", "new", "plan", "goal", "grill-me", "learn", "boost", "swarm", "btw", "reload", "clone"]);
 
 // A model provider's name for the model picker's scope tabs: its id with the dashes
 // out. The agent names its providers (two Claude Code logins are two providers, so an
@@ -1378,14 +1378,14 @@ export default class HerdrChat extends View {
       const quietNow = quiet(this.store.state, hostTerminal(this.chat)?.address);
       return this.flash(quietNow ? `Restarting on ${this.updater.label()}` : `Restarts on ${this.updater.label()} when ${this.providerName()} is done`, cx);
     }
-    // The terminal view: /model alone opens the chat's picker where the host lists the TUI's models (Codex, Antigravity);
-    // /effort alone opens the chat's thinking picker where the model has adjustable levels.
+    // The terminal view: /model alone opens the chat's picker where the host lists the TUI's models (Codex, Antigravity, Pi);
+    // /effort or /thinking alone opens the chat's thinking picker where the model has adjustable levels.
     if (this.view && m?.[1] === "model" && !m[2].trim() && !hasAttachments) {
       this.pastePreviewId = null;
       this.composer.clear();
       return this.openModelPicker(cx);
     }
-    if (this.view && m?.[1] === "effort" && !m[2].trim() && !hasAttachments && this.hasThinking()) {
+    if (this.view && (m?.[1] === "effort" || m?.[1] === "thinking") && !m[2].trim() && !hasAttachments && this.hasThinking()) {
       this.pastePreviewId = null;
       this.composer.clear();
       return this.openThinkingPicker(cx);
@@ -1461,8 +1461,8 @@ export default class HerdrChat extends View {
         const m = draft.slashMatch;
         // The terminal view: a command typed into the TUI opens its screen there (as Ovis peeks the terminal),
         // and the chat comes back once the TUI is at its prompt again.
-        // `/model <name>` and `/effort <level>` set it in place in the TUI (no picker opens there).
-        if (this.view && m && !draft.hasAttachments && !VIEW_IN_PLACE.has(m[1]) && !((m[1] === "model" || m[1] === "effort") && m[2].trim())) this.visitTerminal(cx);
+        // `/model <name>`, `/effort <level>`, `/thinking <level>`, and `/name <name>` apply in place in the TUI (no picker opens there).
+        if (this.view && m && !draft.hasAttachments && !VIEW_IN_PLACE.has(m[1]) && !((m[1] === "model" || m[1] === "effort" || m[1] === "thinking" || m[1] === "name") && m[2].trim())) this.visitTerminal(cx);
       } catch (e) {
         this.inflightSends.delete(draft.id);
         this.failedSends = retainFailedSend(this.failedSends, draft, message(e));

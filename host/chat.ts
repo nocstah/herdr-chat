@@ -913,8 +913,11 @@ export class Chat {
   private setLock(file: string | null): void {
     if (file === this.lockedFile) return;
     if (this.lockedFile) releaseLock(this.lockedFile);
-    this.lockedFile = file;
-    if (file) {
+    this.lockedFile = null;
+    // A terminal view only observes the attached TUI's session; never take a writer lock
+    // (which would make Pi's herdr-chat-lock extension treat its own viewer as a conflicting writer).
+    if (file && !this.opts.view) {
+      this.lockedFile = file;
       const other = takeLock(file, { pid: process.pid, chat: this.opts.chat, terminal: this.opts.terminal, startedAt: Date.now() });
       if (other) this.notice("warning", `This session is also open in another chat (pid ${other.pid}${other.terminal ? `, terminal ${other.terminal}` : ""}). Two writers can corrupt it.`);
     }
