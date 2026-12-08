@@ -104,14 +104,14 @@ export function deriveChatPetStatus({ working = false, hasDialog = false, hasRun
   return "idle";
 }
 
-/** Extracts the active tool verb & text from live activity log or running tool items. */
+/** Extracts the active tool verb & text from live running tool items (active=true) or recent activity log entries. */
 export function extractLiveTool(activityLog, items) {
   if (Array.isArray(items)) {
     for (let i = items.length - 1; i >= 0; i--) {
       const it = items[i];
       if (it?.kind === "tool" && !it.parent && (it.status === "running" || it.status === "pending")) {
         const sp = toolVerb(it.title || it.name || "", it.display);
-        return { kind: sp?.kind ?? it.display?.type ?? "generic", text: `${it.title || it.name || ""} ${sp?.rest || ""}`.trim() };
+        return { active: true, kind: sp?.kind ?? it.display?.type ?? "generic", text: `${it.title || it.name || ""} ${sp?.rest || ""}`.trim() };
       }
     }
   }
@@ -120,30 +120,33 @@ export function extractLiveTool(activityLog, items) {
       const e = activityLog[i];
       if (e?.kind === "tool" && e.text) {
         const sp = toolVerb(e.text, null);
-        return { kind: sp?.kind ?? "generic", text: e.text };
+        return { active: false, kind: sp?.kind ?? "generic", text: e.text };
       }
     }
   }
   return null;
 }
 
-/** Derives a compact 1-3 word micro speech bubble for the chat pet. */
+/** Derives a compact 1-3 word speech bubble for the chat pet. */
 export function deriveChatBubble({ state, tool, hasRunAsk = false, poked = false, pokeCount = 0 } = {}) {
   if (poked) return { text: POKE_QUIPS[Math.abs(pokeCount) % POKE_QUIPS.length], tone: "accent" };
   if (state === "blocked") return { text: hasRunAsk ? "run this?" : "need you!", tone: "blocked" };
   if (state === "failed") return { text: "uh oh!", tone: "failed" };
-  if (state === "working" && tool) {
-    const k = String(tool.kind ?? "").toLowerCase();
-    const txt = String(tool.text ?? "").toLowerCase();
-    if (k === "bash" && /\b(test|pytest|vitest|jest|mocha|cargo\s+test|bun\s+test|unittest)\b/.test(txt)) return { text: "testing…", tone: "working" };
-    if (k === "bash" && /\b(build|compile|tsc|cargo\s+build|vite|webpack)\b/.test(txt)) return { text: "building…", tone: "working" };
-    if (k === "bash" && /\b(git\s+(commit|push|pull|rebase|merge))\b/.test(txt)) return { text: "shipping…", tone: "working" };
-    if (k === "edit" || k === "write") return { text: "coding!", tone: "working" };
-    if (k === "read") return { text: "reading…", tone: "working" };
-    if (k === "search") return { text: "hunting…", tone: "working" };
-    if (k === "web") return { text: "browsing…", tone: "working" };
-    if (k === "agent") return { text: "teamwork!", tone: "accent" };
-    if (k === "bash" || k === "script") return { text: "running…", tone: "working" };
+  if (state === "working") {
+    if (tool) {
+      const k = String(tool.kind ?? "").toLowerCase();
+      const txt = String(tool.text ?? "").toLowerCase();
+      if (k === "bash" && /\b(test|pytest|vitest|jest|mocha|cargo\s+test|bun\s+test|unittest)\b/.test(txt)) return { text: "testing…", tone: "working" };
+      if (k === "bash" && /\b(build|compile|tsc|cargo\s+build|vite|webpack)\b/.test(txt)) return { text: "building…", tone: "working" };
+      if (k === "bash" && /\b(git\s+(commit|push|pull|rebase|merge))\b/.test(txt)) return { text: "shipping…", tone: "working" };
+      if (k === "edit" || k === "write") return { text: "coding!", tone: "working" };
+      if (k === "read") return { text: "reading…", tone: "working" };
+      if (k === "search") return { text: "hunting…", tone: "working" };
+      if (k === "web") return { text: "browsing…", tone: "working" };
+      if (k === "agent") return { text: "teamwork!", tone: "accent" };
+      if (k === "bash" || k === "script") return { text: "running…", tone: "working" };
+    }
+    return { text: "thinking…", tone: "working" };
   }
   if (state === "done") return { text: "done!", tone: "done" };
   return null;
@@ -430,14 +433,19 @@ function renderBubble(t, id, bubble, scale = 1) {
     .child(bubble.text);
 }
 
-function spriteBox(id, asset, row, frame, height, { preload = true, tip = null, onClick = null, onRightDown = null } = {}) {
+function spriteBox(id, asset, row, frame, height, { preload = true, tip = null, onClick = null, onRightDown = null, gazeIndex = null } = {}) {
   const base = String(asset.cacheBase).replace(/\/+$/, "");
   const cw = Number(asset.cellW) > 0 ? Number(asset.cellW) : CELL_W;
   const ch = Number(asset.cellH) > 0 ? Number(asset.cellH) : CELL_H;
   const width = Math.max(20, Math.round((height * cw) / ch));
-  const src = `${base}/${row}-${frame}.png`;
+  const useGaze = gazeIndex !== null && gazeIndex !== undefined && asset.hasGaze === true;
+  const src = useGaze ? `${base}/gaze-${((gazeIndex % 16) + 16) % 16}.png` : `${base}/${row}-${frame}.png`;
   const meta = ROWS[row] ?? ROWS.idle;
-  const prewarm = preload ? meta.durations.map((_, i) => `${base}/${row}-${i}.png`).filter((p) => p !== src) : [];
+  const prewarm = preload
+    ? (useGaze
+      ? [0, 2, 4, 12, 14].map((i) => `${base}/gaze-${i}.png`).filter((p) => p !== src)
+      : meta.durations.map((_, i) => `${base}/${row}-${i}.png`).filter((p) => p !== src))
+    : [];
   const shadowW = Math.max(16, Math.round(width * 0.62));
   const shadowH = Math.max(3, Math.round(height * 0.08));
   let el = div()
@@ -477,6 +485,9 @@ export class ChatPet {
     this.pokeCount = 0;
     this.lastToolKey = null;
     this.lastToolAt = 0;
+    this.gazeDir = null;
+    this.gazeUntil = 0;
+    this.nextGazeAt = Date.now() + 6_500;
   }
 
   get state() { return this.anim.state; }
@@ -685,7 +696,8 @@ export class ChatPet {
     this._reportVisibility(paneId, true, now);
 
     const themeObj = t ?? (typeof herdr.theme === "function" ? herdr.theme() : {});
-    const showToolBubble = Boolean(liveTool) && now - this.lastToolAt < 3_600;
+    // Keep tool bubbles live for the entire active tool run; fall back to "thinking…" between tools.
+    const showToolBubble = Boolean(liveTool) && (liveTool.active || now - this.lastToolAt < 6_000);
     const bubble = cfg.bubbles !== false
       ? deriveChatBubble({
         state: this.anim.state,
@@ -696,9 +708,27 @@ export class ChatPet {
       })
       : null;
 
+    // Subtle idle look-around glances for Codex V2 / OpenPets spritesheets (`hasGaze`)
+    let idleGaze = null;
+    if (asset.hasGaze && frame.row === "idle" && !this.roamer.walking && now >= this.pokedUntil) {
+      if (now < this.gazeUntil && this.gazeDir !== null) {
+        idleGaze = this.gazeDir;
+      } else if (now >= this.nextGazeAt) {
+        const dirs = [0, 2, 4, 12, 14]; // up, up-right, right, left, up-left (looking up at chat!)
+        this.gazeDir = dirs[Math.floor((now / 97) % dirs.length)];
+        this.gazeUntil = now + 1_900;
+        this.nextGazeAt = now + 7_500;
+        idleGaze = this.gazeDir;
+      }
+    } else {
+      this.gazeDir = null;
+      this.gazeUntil = 0;
+    }
+
     const tip = `${asset.label || asset.id}${provider ? ` · ${provider}` : ""} · ${frame.label}\nClick to play · Right-click for Pet settings`;
     const mainSprite = spriteBox("chat-pet-companion", asset, frame.row, frame.frame, height, {
       preload: true,
+      gazeIndex: idleGaze,
       tip,
       onClick: (_e, cx) => {
         cx.stop_propagation();
