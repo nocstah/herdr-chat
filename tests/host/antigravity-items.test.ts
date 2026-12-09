@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AgyTranscriptFollower, extractUserText, parseAgySteps } from "../../host/providers/antigravity/items.ts";
+import { agyConversationDbPath, decodeAgyDbStep, warningFromDbErrorRecord } from "../../host/providers/antigravity/db.ts";
 import { AGY_BG_LINGER_MS, AgyBackgroundTracker } from "../../host/providers/antigravity/background.ts";
 import { ANTIGRAVITY_TOOLS, cleanToolOutput, decodeToolArgs } from "../../host/providers/antigravity/tools.ts";
 import { applyResult, presentTool } from "../../host/tools.ts";
@@ -383,4 +384,140 @@ test("AgyBackgroundTracker tracks start, live logs, fail/cancel/finish, screen s
   } finally {
     rmSync(d, { recursive: true, force: true });
   }
+});
+
+function pbVarint(n: number): Buffer {
+  const bytes: number[] = [];
+  let v = n;
+  while (v >= 0x80) {
+    bytes.push((v & 0x7f) | 0x80);
+    v = Math.floor(v / 128);
+  }
+  bytes.push(v);
+  return Buffer.from(bytes);
+}
+
+function pbTag(field: number, wire: number): Buffer {
+  return pbVarint(field * 8 + wire);
+}
+
+function pbVarField(field: number, val: number): Buffer {
+  return Buffer.concat([pbTag(field, 0), pbVarint(val)]);
+}
+
+function pbBytesField(field: number, data: Buffer | string): Buffer {
+  const buf = typeof data === "string" ? Buffer.from(data, "utf8") : data;
+  return Buffer.concat([pbTag(field, 2), pbVarint(buf.length), buf]);
+}
+
+test("decodeAgyDbStep and AgyTranscriptFollower surface DB-only fatal errors (with verification links), stopped steps, checkpoints, and bg failures", () => {
+  assert.equal(
+    agyConversationDbPath("/tmp/agy/brain/11111111-2222-3333-4444-555555555555/.system_generated/logs/transcript.jsonl"),
+    "/tmp/agy/conversations/11111111-2222-3333-4444-555555555555.db",
+  );
+
+  // Synthetic protobuf payload for fatal step_type=17 Verification Required (HTTP 403 VALIDATION_REQUIRED).
+  const tsMsg = Buffer.concat([pbVarField(1, 1_760_000_000), pbVarField(2, 250_000_000)]);
+  const metaMsg = pbBytesField(1, tsMsg);
+  const errInfoJson = JSON.stringify({
+    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+    reason: "VALIDATION_REQUIRED",
+    domain: "cloudcode-pa.googleapis.com",
+    metadata: {
+      validation_error_message: "Verify your account to continue.",
+      validation_url_link_text: "Verify your account",
+      validation_url: "https://example.test/verify?flow=1",
+      validation_learn_more_link_text: "Learn more",
+      validation_learn_more_url: "https://example.test/help",
+    },
+  });
+  const errDetails = Buffer.concat([
+    pbBytesField(1, "Verification Required"),
+    pbBytesField(2, "PERMISSION_DENIED (code 403): Verify your account to continue."),
+    pbBytesField(6, "00000000-1111-2222-3333-444444444444-42"),
+    pbVarField(7, 403),
+    pbBytesField(10, errInfoJson),
+  ]);
+  const verifyPayload = Buffer.concat([
+    pbVarField(1, 17),
+    pbVarField(4, 3),
+    pbBytesField(5, metaMsg),
+    pbBytesField(24, Buffer.concat([pbBytesField(3, errDetails), pbVarField(5, 1)])),
+  ]);
+
+  const decodedVerify = decodeAgyDbStep({ idx: 42, stepType: 17, status: 3, payload: new Uint8Array(verifyPayload) });
+  assert.ok(decodedVerify);
+  assert.equal(decodedVerify.type, "ERROR_MESSAGE");
+  assert.equal(decodedVerify.fatal, true);
+  assert.equal(decodedVerify.title, "Verification Required");
+  assert.equal(decodedVerify.error, "PERMISSION_DENIED (code 403): Verify your account to continue.");
+  assert.equal(decodedVerify.error_id, "00000000-1111-2222-3333-444444444444-42");
+  assert.deepEqual(decodedVerify.links, [
+    { label: "Verify your account", url: "https://example.test/verify?flow=1" },
+    { label: "Learn more", url: "https://example.test/help" },
+  ]);
+
+  const warn = warningFromDbErrorRecord(decodedVerify);
+  assert.ok(warn);
+  assert.equal(warn.title, "Verification Required");
+  assert.equal(warn.errorId, "00000000-1111-2222-3333-444444444444-42");
+  assert.equal(warn.links?.length, 2);
+
+  // Feed pending tool call followed by fatal DB error -> settles pending tool and emits assistant error with clickable links.
+  const f = new AgyTranscriptFollower({ history: true });
+  f.feed({ step_index: 40, type: "USER_INPUT", status: "DONE", content: "<USER_REQUEST>\nFix checks\n</USER_REQUEST>" });
+  f.feed({
+    step_index: 41,
+    type: "PLANNER_RESPONSE",
+    status: "DONE",
+    tool_calls: [{ name: "run_command", args: { CommandLine: '"npm test"' } }],
+  });
+  const fatalEvs = f.feed(decodedVerify);
+  assert.equal(fatalEvs[0]?.type, "tool_ended");
+  assert.equal((fatalEvs[0] as any).isError, true);
+  const endEv = fatalEvs.find((e) => e.type === "assistant_end") as any;
+  assert.ok(endEv);
+  assert.equal(endEv.stopReason, "error");
+  assert.match(endEv.error, /Verification Required — PERMISSION_DENIED \(code 403\): Verify your account to continue\./);
+  assert.match(endEv.error, /00000000-1111-2222-3333-444444444444-42/);
+  assert.match(endEv.content[0].text, /\[Verify your account\]\(https:\/\/example\.test\/verify\?flow=1\)/);
+  assert.equal(f.turn, "ended");
+
+  // Stopped DB-only PLANNER_RESPONSE (step_type=15, status=6) and refused GENERIC (step_type=132, status=7).
+  const stoppedPlannerPayload = Buffer.concat([
+    pbVarField(1, 15),
+    pbVarField(4, 6),
+    pbBytesField(5, metaMsg),
+    pbBytesField(20, Buffer.concat([pbBytesField(1, "Partial reply"), pbBytesField(3, "Partial thought")])),
+  ]);
+  const decodedStopped = decodeAgyDbStep({ idx: 50, stepType: 15, status: 6, payload: new Uint8Array(stoppedPlannerPayload) });
+  assert.ok(decodedStopped);
+  const stoppedEvs = f.feed(decodedStopped);
+  const stoppedEnd = stoppedEvs.find((e) => e.type === "assistant_end") as any;
+  assert.equal(stoppedEnd?.stopReason, "aborted");
+
+  const refusedToolPayload = Buffer.concat([
+    pbVarField(1, 132),
+    pbVarField(4, 7),
+    pbBytesField(5, metaMsg),
+  ]);
+  const decodedRefused = decodeAgyDbStep({ idx: 52, stepType: 132, status: 7, payload: new Uint8Array(refusedToolPayload) });
+  assert.ok(decodedRefused);
+  f.feed({
+    step_index: 51,
+    type: "PLANNER_RESPONSE",
+    status: "DONE",
+    tool_calls: [{ name: "run_command", args: { CommandLine: '"rm -rf build"' } }],
+  });
+  const refusedEvs = f.feed(decodedRefused);
+  assert.equal(refusedEvs[0]?.type, "tool_ended");
+  assert.equal((refusedEvs[0] as any).declined, true);
+
+  // CHECKPOINT emits visible compaction notice, and failed background task emits error level.
+  const chkEvs = f.feed({ step_index: 53, type: "CHECKPOINT", status: "DONE", content: "# Resuming from a compaction" });
+  assert.equal(chkEvs[0]?.type, "notice");
+  assert.equal((chkEvs[0] as any).source, "compaction");
+  const bgFail = f.feed({ step_index: 54, type: "SYSTEM_MESSAGE", status: "DONE", content: 'Task id "conv/t99" failed with result:\nboom' });
+  assert.equal((bgFail[0] as any).level, "error");
+  assert.equal((bgFail[0] as any).source, "host");
 });

@@ -33,8 +33,14 @@ export type SkillRef = { name: string; command: string; path?: string; body?: st
 export type ModelInfo = { provider: string; id: string; name: string; reasoning: boolean; contextWindow: number | null; input: string[] };
 
 export type PermissionMode = { id: string; label: string; description?: string };
-/** Non-blocking quota/usage-limit warning read from a TUI screen (e.g. Antigravity's idle screen). */
-export type QuotaWarning = { id: string; title: string; message: string; errorId?: string | null };
+/** Non-blocking quota/usage-limit or fatal CLI error warning surfaced above the composer. */
+export type QuotaWarning = {
+  id: string;
+  title: string;
+  message: string;
+  errorId?: string | null;
+  links?: Array<{ label: string; url: string }>;
+};
 
 /** protocol.md v3 "ChatState additions". */
 export type Capabilities = {
@@ -210,6 +216,12 @@ export type NormalizedEvent = Common &
      * the person wrote after it. Without it the core checks `text` itself.
      */
     | { type: "user_message"; text: string; images: number; imageBlocks?: ImageBlock[]; source?: UserSource; from?: string; clientId?: string; skill?: SkillRef }
+    /**
+     * A message whose `prompt()` returned `"started"`, but which the underlying TUI
+     * never accepted (e.g. swallowed by an inline TUI overlay or dropped paste).
+     * Rolls back the optimistic timeline item, settles `expectRun`, and retains the draft.
+     */
+    | { type: "send_failed"; clientId: string; reason: string }
     /** Custom (extension) message, shown as its own item. */
     | { type: "custom"; customType: string; text: string }
     | { type: "assistant_start" }

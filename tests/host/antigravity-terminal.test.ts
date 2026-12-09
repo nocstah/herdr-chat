@@ -111,6 +111,12 @@ if (cmd === "events") {
     const mode = m.list[m.i];
     const prefix = mode === "default" ? "" : mode + " · ";
     fs.writeFileSync(dir + "/screen.txt", "────────────────────────────────────\\n> \\n────────────────────────────────────\\n? for shortcuts      " + prefix + "Gemini 4 Neon · xhigh\\n");
+  } else if (cmd === "keys" && rest.includes("0") && fs.existsSync(dir + "/survey-dismiss.txt")) {
+    fs.writeFileSync(dir + "/screen.txt", fs.readFileSync(dir + "/survey-dismiss.txt", "utf8"));
+    fs.unlinkSync(dir + "/survey-dismiss.txt");
+  } else if (cmd === "send" && fs.existsSync(dir + "/after-send-screen.txt")) {
+    fs.writeFileSync(dir + "/screen.txt", fs.readFileSync(dir + "/after-send-screen.txt", "utf8"));
+    fs.unlinkSync(dir + "/after-send-screen.txt");
   }
   process.stdout.write("{}\\n");
 }
@@ -1526,6 +1532,283 @@ test("Antigravity live swarm streams worker thinking, board posts, and worker ap
     else process.env.HERDR_CHAT_TAIL_MS = prevTail;
     if (prevSession === undefined) delete process.env.HERDR_CHAT_SESSION_MS;
     else process.env.HERDR_CHAT_SESSION_MS = prevSession;
+    r.done();
+  }
+});
+
+test("Antigravity hardens idle sends against unpolled inline surveys, menus, late-popped surveys, and swallowed pastes", async () => {
+  const prevVerify = process.env.HERDR_CHAT_SEND_VERIFY_MS;
+  const prevTail = process.env.HERDR_CHAT_TAIL_MS;
+  const prevSession = process.env.HERDR_CHAT_SESSION_MS;
+  process.env.HERDR_CHAT_SEND_VERIFY_MS = "240";
+  process.env.HERDR_CHAT_TAIL_MS = "30";
+  process.env.HERDR_CHAT_SESSION_MS = "5000"; // deliberately slow so syncFromScreen() hasn't pre-cached survey state
+
+  const r = rig({ sent: true });
+  try {
+    r.write(A, [
+      { step_index: 0, type: "USER_INPUT", status: "DONE", content: "<USER_REQUEST>\nInitial\n</USER_REQUEST>" },
+      { step_index: 1, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-xhigh", content: "Done." },
+    ]);
+    r.event({
+      terminals: [{
+        address: "t5",
+        state: "live",
+        foreground: { pid: 4000, name: "fish", argv: ["fish", "-ic", "agy"] },
+        status: { app: "antigravity", state: "idle" },
+      }],
+    });
+
+    const rejected: Array<{ clientSendId?: string; text: string; images: string[]; reason: string }> = [];
+    const chat = new Chat({
+      chat: "c-agy-send-harden",
+      cwd: r.d,
+      session: null,
+      adapter: r.adapter,
+      terminal: null,
+      attachments: new Attachments(join(r.d, "att")),
+      view: "t5",
+      log: () => {},
+    });
+    chat.sinks.push({
+      patch: () => {},
+      snapshot: () => {},
+      toast: () => {},
+      sendRejected: (info) => rejected.push(info),
+      bye: () => {},
+    });
+    chat.start(null);
+    await chat.whenReady(5000);
+
+    // 1. Pre-send live check: survey appears AFTER startup (before syncFromScreen polls).
+    //    Sending must read live screen, press `0` to skip the survey, and then deliver the prompt.
+    const surveyScreen = [
+      "  Replaced rectangular masks with 2-pass silhouette union.",
+      "",
+      " How's the CLI experience so far? Help us improve:",
+      " [1] Good  [2] Fine  [3] Bad  [0] Skip",
+      "? for shortcuts        auto · Gemini 4 Neon · xhigh",
+    ].join("\n");
+    r.screen(surveyScreen);
+    writeFileSync(join(r.d, "survey-dismiss.txt"), IDLE_SCREEN);
+
+    const s1 = (await chat.op("send", { text: "Check cartoon bubble clipping", clientSendId: "cs-1" })) as { disposition: string };
+    assert.equal(s1.disposition, "started");
+    const calls1 = r.calls();
+    const keyIdx = calls1.findIndex((c) => c[0] === "keys" && c.includes("0"));
+    const sendIdx = calls1.findIndex((c) => c[0] === "send" && c.at(-1) === "Check cartoon bubble clipping");
+    assert.ok(keyIdx >= 0 && sendIdx > keyIdx, "must dismiss inline survey with `0` BEFORE calling `hc send`");
+    r.status("working");
+    r.write(A, [
+      { step_index: 2, type: "USER_INPUT", status: "DONE", content: "<USER_REQUEST>\nCheck cartoon bubble clipping\n</USER_REQUEST>" },
+      { step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-xhigh", content: "Fixed clipping." },
+    ]);
+    await until("turn 1 answer", () => chat.timeline.items.some((it) => it.kind === "assistant" && it.text.includes("Fixed clipping.")));
+    r.status("idle");
+    await until("turn 1 settled", () => chat.state.phase === "idle");
+
+    // 2. Open slash menu (`/model` / `/config` overlay) in terminal while status is idle -> refuses cleanly before pasting.
+    r.screen([
+      "────────────────────────────────────────────────────────────────────────",
+      ">",
+      "────────────────────────────────────────────────────────────────────────",
+      "Switch Model",
+      "> Gemini 4 Neon (current)",
+      "Keyboard: ↑/↓ Navigate  enter Select  esc Go Back",
+    ].join("\n"));
+    await assert.rejects(
+      () => chat.op("send", { text: "Don't paste into model picker" }),
+      /menu open in its terminal/i,
+    );
+    assert.equal(chat.state.phase, "idle");
+    assert.equal(
+      chat.timeline.items.some((it) => it.kind === "user" && it.text.includes("Don't paste into model picker")),
+      false,
+      "refused send must roll back optimistic user item",
+    );
+
+    // 3. Late-popped survey race: screen is at IDLE_SCREEN during pre-send check, but survey pops up right as `hc send` runs
+    //    and swallows the first paste. `watchSentAcceptance` detects the survey, skips with `0`, and retries `hc send` once!
+    r.screen(IDLE_SCREEN);
+    writeFileSync(join(r.d, "after-send-screen.txt"), surveyScreen);
+    writeFileSync(join(r.d, "survey-dismiss.txt"), IDLE_SCREEN);
+    const sendsBeforeRetry = r.calls().filter((c) => c[0] === "send" && c.at(-1) === "Retry across late survey").length;
+    await chat.op("send", { text: "Retry across late survey", clientSendId: "cs-late" });
+    await until(
+      "auto-retried send after dismissing late survey",
+      () => r.calls().filter((c) => c[0] === "send" && c.at(-1) === "Retry across late survey").length === sendsBeforeRetry + 2,
+    );
+    r.status("working");
+    r.write(A, [
+      { step_index: 4, type: "USER_INPUT", status: "DONE", content: "<USER_REQUEST>\nRetry across late survey\n</USER_REQUEST>" },
+      { step_index: 5, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-xhigh", content: "Received after retry." },
+    ]);
+    await until("late-survey retry turn answered", () =>
+      chat.timeline.items.some((it) => it.kind === "assistant" && it.text.includes("Received after retry.")),
+    );
+    r.status("idle");
+    await until("late-survey retry settled", () => chat.state.phase === "idle");
+    assert.equal(rejected.length, 0);
+
+    // 4. Completely swallowed `hc send` (e.g. TUI ignored paste and stayed idle with zero USER_INPUT):
+    //    rolls back optimistic user item, un-wedges phase from "working" back to "idle", and fires sendRejected!
+    r.screen(IDLE_SCREEN);
+    await chat.op("send", { text: "Swallowed by TUI", clientSendId: "cs-drop" });
+    assert.equal(chat.state.phase, "working");
+    assert.equal(chat.timeline.items.some((it) => it.kind === "user" && it.text === "Swallowed by TUI"), true);
+
+    await until("swallowed send rolled back to idle and reported via sendRejected", () =>
+      chat.state.phase === "idle" && rejected.some((x) => x.clientSendId === "cs-drop"),
+    );
+    assert.equal(
+      chat.timeline.items.some((it) => it.kind === "user" && it.text === "Swallowed by TUI"),
+      false,
+      "rolled-back send must be removed from ChatView timeline so it matches CLI",
+    );
+    assert.equal(rejected[0]!.text, "Swallowed by TUI");
+    assert.match(rejected[0]!.reason, /didn't receive the message/i);
+
+    await chat.shutdown();
+  } finally {
+    if (prevVerify === undefined) delete process.env.HERDR_CHAT_SEND_VERIFY_MS;
+    else process.env.HERDR_CHAT_SEND_VERIFY_MS = prevVerify;
+    if (prevTail === undefined) delete process.env.HERDR_CHAT_TAIL_MS;
+    else process.env.HERDR_CHAT_TAIL_MS = prevTail;
+    if (prevSession === undefined) delete process.env.HERDR_CHAT_SESSION_MS;
+    else process.env.HERDR_CHAT_SESSION_MS = prevSession;
+    r.done();
+  }
+});
+
+test("Antigravity flushes live WAL DB-only fatal errors across step gaps before run_settled and recovers via --force", async () => {
+  const { createRequire } = await import("node:module");
+  const req = createRequire(import.meta.url);
+  let DatabaseSync: any = null;
+  try {
+    DatabaseSync = req(`node:${"sqlite"}`)?.DatabaseSync ?? null;
+  } catch {}
+  if (!DatabaseSync) return;
+
+  const pbVarint = (n: number): Buffer => {
+    const bytes: number[] = [];
+    let v = n;
+    while (v >= 0x80) {
+      bytes.push((v & 0x7f) | 0x80);
+      v = Math.floor(v / 128);
+    }
+    bytes.push(v);
+    return Buffer.from(bytes);
+  };
+  const pbTag = (field: number, wire: number): Buffer => pbVarint(field * 8 + wire);
+  const pbVarField = (field: number, val: number): Buffer => Buffer.concat([pbTag(field, 0), pbVarint(val)]);
+  const pbBytesField = (field: number, data: Buffer | string): Buffer => {
+    const buf = typeof data === "string" ? Buffer.from(data, "utf8") : data;
+    return Buffer.concat([pbTag(field, 2), pbVarint(buf.length), buf]);
+  };
+
+  const r = rig();
+  let writer: any = null;
+  try {
+    r.write(A, [
+      { step_index: 6, type: "USER_INPUT", status: "DONE", content: "<USER_REQUEST>\nRun checks\n</USER_REQUEST>" },
+      {
+        step_index: 7,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-4-neon-xhigh",
+        tool_calls: [{ name: "run_command", args: { CommandLine: '"npm test"' } }],
+      },
+    ]);
+
+    const dbDir = join(r.d, "agy-data", "conversations");
+    mkdirSync(dbDir, { recursive: true });
+    const dbPath = join(dbDir, `${A}.db`);
+    writer = new DatabaseSync(dbPath);
+    writer.exec("PRAGMA journal_mode = WAL; CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB);");
+
+    r.event({
+      terminals: [{
+        address: "t5",
+        state: "live",
+        foreground: { pid: 4000, name: "fish", argv: ["fish", "-ic", "agy"] },
+        status: { app: "antigravity", state: "working" },
+      }],
+    });
+
+    const chat = new Chat({
+      chat: "c-agy-wal-fatal",
+      cwd: r.d,
+      session: null,
+      adapter: r.adapter,
+      terminal: null,
+      attachments: new Attachments(join(r.d, "att")),
+      view: "t5",
+      log: () => {},
+    });
+    chat.sinks.push({ patch: () => {}, snapshot: () => {}, toast: () => {}, bye: () => {} });
+    chat.start(null);
+    await chat.whenReady(5000);
+    await until("chat working with pending tool", () =>
+      chat.state.phase === "working" && chat.timeline.items.some((it) => it.kind === "tool" && it.status === "running"),
+    );
+
+    // Queue a held follow-up while working; on fatal error it must return to editorText instead of draining.
+    await chat.op("send", { text: "Deploy if green", mode: "followUp" });
+    assert.deepEqual(chat.state.queue.followUp, ["Deploy if green"]);
+
+    // Commit fatal step_type=17 at gapped idx=10 into WAL (writer stays open, uncheckpointed!).
+    const errInfoJson = JSON.stringify({
+      "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+      reason: "VALIDATION_REQUIRED",
+      metadata: {
+        validation_error_message: "Verify your account to continue.",
+        validation_url_link_text: "Verify your account",
+        validation_url: "https://example.test/verify?id=10",
+      },
+    });
+    const errDetails = Buffer.concat([
+      pbBytesField(1, "Verification Required"),
+      pbBytesField(2, "PERMISSION_DENIED (code 403): Verify your account to continue."),
+      pbBytesField(6, "5facf3ae-0fe8-4452-800e-7c19eb7652f6-182"),
+      pbVarField(7, 403),
+      pbBytesField(10, errInfoJson),
+    ]);
+    const verifyPayload = Buffer.concat([
+      pbVarField(1, 17),
+      pbVarField(4, 3),
+      pbBytesField(24, Buffer.concat([pbBytesField(3, errDetails), pbVarField(5, 1)])),
+    ]);
+    writer.prepare("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)").run(10, 17, 3, verifyPayload);
+
+    r.screen([
+      "⚠ Verification Required",
+      "Error ID: 5facf3ae-0fe8-4452-800e-7c19eb7652f6-182",
+      "",
+      IDLE_SCREEN,
+    ].join("\n"));
+    r.status("error");
+
+    await until("fatal DB error settled before run_settled", () =>
+      chat.state.phase === "idle" && chat.state.quotaWarning?.title === "Verification Required",
+    );
+    const interruptedTool = chat.timeline.items.find((it) => it.kind === "tool");
+    assert.equal(interruptedTool?.kind === "tool" ? interruptedTool.status : null, "error");
+    const errAssistant = chat.timeline.items.filter((it) => it.kind === "assistant").at(-1);
+    assert.equal(errAssistant?.kind === "assistant" ? errAssistant.stopReason : null, "error");
+    assert.equal(chat.state.quotaWarning?.links?.[0]?.url, "https://example.test/verify?id=10");
+    assert.deepEqual(chat.state.queue.followUp, []);
+    assert.equal(chat.state.editorText, "Deploy if green");
+
+    // Sending recovery prompt across settled `"error"` status uses `--force`.
+    await chat.op("send", { text: "Continue now that account is verified" });
+    assert.ok(
+      r.calls().some((c) => c[0] === "send" && c.includes("--force") && c.at(-1) === "Continue now that account is verified"),
+      "must pass --force to hc send when recovering from settled error status at prompt",
+    );
+
+    await chat.shutdown();
+  } finally {
+    try { writer?.close(); } catch {}
     r.done();
   }
 });

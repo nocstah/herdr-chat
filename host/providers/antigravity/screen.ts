@@ -57,6 +57,12 @@ export type AgyQuotaWarning = {
   title: string;
   message: string;
   errorId: string | null;
+  links?: Array<{ label: string; url: string }>;
+};
+
+export type AgyFeedbackSurvey = {
+  question: string;
+  skipKey: string;
 };
 
 export type AgyArtifactReviewScreen = {
@@ -124,7 +130,9 @@ type AgyComposerLayout = {
 };
 
 const SOLID_RE = /^\s*─{8,}\s*$/;
+const ANSI_ESCAPE_RE = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~])/g;
 const COMPOSER_RE = /^>\s*(?:$|Auto mode:|Plan mode:|Accept-edits mode:|Type a message|Ask anything|[^\d])/i;
+const COMPOSER_PLACEHOLDER_RE = /^(?:$|Auto mode:|Plan mode:|Accept-edits mode:|Type a message\b|Ask anything\b)/i;
 const STATUS_LEFT_RE = /^(?:\?\s+for shortcuts|esc to cancel|Press up to edit queued messages)\b/i;
 const STATUS_MODE_RE = /^(auto|plan|accept-edits)$/i;
 const STATUS_EFFORT_RE = /^(minimal|low|medium|high|xhigh|max)$/i;
@@ -771,12 +779,50 @@ export function agyMovesTo(p: AgyPrompt, to: AgyRow): string[] {
  * BELOW the bottom rule.
  */
 export function agyAtPrompt(screen: string): boolean {
-  if (readAgyPrompt(screen)) return false;
-  const lines = screenLines(screen);
+  const plain = String(screen ?? "").replace(ANSI_ESCAPE_RE, "");
+  if (readAgyPrompt(plain)) return false;
+  const lines = screenLines(plain);
   if (lines.length < 3) return false;
   const comp = findAgyComposer(lines, { maxBelow: 1, maxScanTail: 12 });
   if (!comp) return false;
   return comp.box.some((l) => COMPOSER_RE.test(l));
+}
+
+/** Whether an interactive slash-command menu/overlay (`/config`, `/permissions`, `/diff`, `/resume`, `/help`…) is open. */
+export function agyHasOverlay(screen: string): boolean {
+  const plain = String(screen ?? "").replace(ANSI_ESCAPE_RE, "");
+  if (readAgyPrompt(plain) || agyAtPrompt(plain)) return false;
+  const lines = screenLines(plain);
+  if (!lines.length) return false;
+  return lines.slice(-4).some((l) => OVERLAY_HINT_RE.test(l));
+}
+
+/**
+ * Whether Antigravity's idle `> ...` composer box currently holds unsubmitted draft text
+ * (optionally matching the prefix of `snippet`), rather than an empty prompt or placeholder.
+ */
+export function agyComposerHasDraft(screen: string, snippet?: string): boolean {
+  const plain = String(screen ?? "").replace(ANSI_ESCAPE_RE, "");
+  if (readAgyPrompt(plain)) return false;
+  const lines = screenLines(plain);
+  if (lines.length < 3) return false;
+  const comp = findAgyComposer(lines, { maxBelow: 2, maxScanTail: 12 });
+  if (!comp || comp.topRule < 0) return false;
+  if (comp.below.some((l) => /^esc to cancel\b/i.test(l.trim()))) return false;
+  const boxLines = comp.box.filter((l) => !blank(l));
+  if (!boxLines.length) return false;
+  const first = boxLines[0]!.trim();
+  if (!first.startsWith(">")) return false;
+  const firstRest = first.replace(/^>\s*/, "").trim();
+  if (boxLines.length === 1 && COMPOSER_PLACEHOLDER_RE.test(firstRest)) return false;
+  const draftText = [firstRest, ...boxLines.slice(1).map((l) => l.trim())].filter(Boolean).join(" ").replace(/\s+/g, " ").trim();
+  if (!draftText) return false;
+  if (snippet !== undefined) {
+    const firstLine = snippet.split(/\r?\n/).map((l) => l.trim()).find(Boolean) ?? "";
+    const probe = firstLine.replace(/\s+/g, " ").trim().slice(0, 28);
+    if (probe.length >= 3) return draftText.startsWith(probe) || draftText.includes(probe);
+  }
+  return true;
 }
 
 /**
@@ -799,9 +845,89 @@ export function agyInShellMode(screen: string): boolean {
 const QUOTA_SIGNAL_RE = /\b(?:individual\s+quota|quota\s+(?:reached|exceeded|exhausted|limit)|out\s+of\s+(?:quota|credits)|insufficient\s+(?:quota|credits)|credits?\s+(?:exhausted|depleted|reached)|usage\s+limit(?:\s+(?:reached|exceeded))?|hit\s+your\s+(?:limit|quota|usage\s+limit)|reached\s+(?:your|the)\s+(?:daily|weekly|hourly|monthly|plan|usage|rate|message|request)?\s*(?:quota|limit)|rate\s+limit(?:\s+(?:reached|exceeded))?|too\s+many\s+requests|upgrade\s+your\s+(?:subscription|plan)\s+to\s+increase\s+your\s+limits?)\b/i;
 const QUOTA_EXCLUDE_RE = /\b(?:context\s+(?:window|length)\s+(?:limit|reached|exceeded)|token\s+limit\s+(?:reached|exceeded)|max(?:imum)?\s+(?:output\s+)?tokens?\s+(?:limit|reached|exceeded)|rate[- ]limit\s+retry|retrying\s+in)\b/i;
 const QUOTA_TITLE_RE = /\b(?:rate\s+limit|too\s+many\s+requests)\b/i;
+const FATAL_ERROR_SIGNAL_RE = /\b(?:verification\s+required|verify\s+your\s+account|authentication\s+(?:required|failed|error)|unauthenticated|sign[- ]?in\s+required|permission[_\s]denied)\b/i;
 const ERROR_ID_RE = /^Error\s+ID:\s*(\S*)\s*$/i;
 const ERROR_ID_CONT_RE = /^[A-Za-z0-9._:-]+$/;
 const NEWER_TURN_RE = /^(?:[>›❯]\s+\S|[●•✦◆]\s+\S)/;
+const FEEDBACK_QUESTION_RE = /^\s*How(?:['’]s|\s+is)\s+the\s+CLI\s+experience\s+so\s+far\?/i;
+const FEEDBACK_HELP_CONTINUATION_RE = /^\s*Help\s+us\s+improve:\s*$/i;
+const FEEDBACK_CHOICES_RE = /^\s*\[1\]\s*Good\b.*\[0\]\s*Skip\s*$/i;
+const FEEDBACK_START_CHOICE_RE = /^\s*\[1\]\s*Good\b/i;
+const FEEDBACK_SKIP_CHOICE_RE = /^(?:\s*\[\d\]\s*(?:Good|Fine|Bad)\b\s*)*\s*\[0\]\s*Skip\s*$/i;
+
+function findFeedbackSurveyRange(lines: string[], maxScanTail = 10): { start: number; end: number; question: string } | null {
+  const minIdx = Math.max(0, lines.length - maxScanTail);
+  for (let i = lines.length - 1; i >= minIdx; i--) {
+    let choiceStart = -1;
+    if (FEEDBACK_CHOICES_RE.test(lines[i]!)) {
+      choiceStart = i;
+    } else if (FEEDBACK_SKIP_CHOICE_RE.test(lines[i]!)) {
+      for (let k = i - 1; k >= Math.max(0, i - 2); k--) {
+        if (blank(lines[k]!)) continue;
+        if (FEEDBACK_START_CHOICE_RE.test(lines[k]!)) {
+          choiceStart = k;
+        }
+        break;
+      }
+    }
+    if (choiceStart < 0) continue;
+    let start = choiceStart;
+    for (let j = choiceStart - 1; j >= Math.max(0, choiceStart - 4); j--) {
+      if (blank(lines[j]!)) continue;
+      if (FEEDBACK_HELP_CONTINUATION_RE.test(lines[j]!)) continue;
+      if (FEEDBACK_QUESTION_RE.test(lines[j]!)) {
+        start = j;
+        break;
+      }
+      break;
+    }
+    const question = FEEDBACK_QUESTION_RE.test(lines[start]!)
+      ? lines[start]!.trim()
+      : "How's the CLI experience so far?";
+    return { start, end: i, question };
+  }
+  return null;
+}
+
+/**
+ * Detect Antigravity CLI's inline feedback survey bar (`How's the CLI experience so far? Help us improve:` /
+ * `[1] Good  [2] Fine  [3] Bad  [0] Skip`), which temporarily replaces the `──── / > / ────` composer box.
+ */
+export function readAgyFeedbackSurvey(screen: string): AgyFeedbackSurvey | null {
+  const plain = String(screen ?? "").replace(ANSI_ESCAPE_RE, "");
+  if (readAgyPrompt(plain)) return null;
+  const lines = screenLines(plain);
+  if (lines.length < 2) return null;
+  const tail = lines.slice(-3);
+  if (tail.some((l) => /^esc to cancel\b/i.test(l.trim()) || OVERLAY_HINT_RE.test(l))) return null;
+  const hit = findFeedbackSurveyRange(lines, 8);
+  if (!hit) return null;
+  return { question: hit.question, skipKey: "0" };
+}
+
+/**
+ * Return the last transcript content line index above Antigravity's idle bottom chrome:
+ * either the `──── / > ... / ────` composer box or the inline CLI feedback survey bar.
+ */
+function findIdleContentEnd(lines: string[]): number {
+  const comp = findAgyComposer(lines, { maxBelow: 2, maxScanTail: 5 });
+  if (comp && comp.topRule >= 1 && comp.below.length > 0) {
+    if (comp.below.some((l) => /^esc to cancel\b/i.test(l.trim()))) return -1;
+    if (!comp.below.some((l) => STATUS_LEFT_RE.test(l.trim()) || Boolean(readAgyStatusBar(l)))) return -1;
+    if (!comp.box.some((l) => COMPOSER_RE.test(l))) return -1;
+    const surveyAbove = findFeedbackSurveyRange(lines.slice(0, comp.topRule), 6);
+    return surveyAbove ? surveyAbove.start - 1 : comp.topRule - 1;
+  }
+
+  // Fallback when Antigravity's inline CLI feedback survey replaces the composer box above the status bar.
+  const survey = findFeedbackSurveyRange(lines, 8);
+  if (!survey) return -1;
+  const below = lines.slice(survey.end + 1).filter((l) => !blank(l));
+  if (below.length > 2) return -1;
+  if (below.some((l) => /^esc to cancel\b/i.test(l.trim()) || OVERLAY_HINT_RE.test(l))) return -1;
+  if (below.length > 0 && !below.some((l) => STATUS_LEFT_RE.test(l.trim()) || Boolean(readAgyStatusBar(l)))) return -1;
+  return survey.start - 1;
+}
 
 function stableId(key: string): string {
   let h1 = 0x811c9dc5;
@@ -827,25 +953,18 @@ function joinWrapped(lines: string[]): string {
 }
 
 /**
- * Reads an active quota/usage-limit warning printed directly above Antigravity's idle composer
- * (e.g. `⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h50m10s.`
- * followed by `Error ID: …`). Antigravity prints this on the terminal screen without writing an
- * error step to `transcript.jsonl`, so the terminal view surfaces it from the screen instead.
+ * Reads an active quota/usage-limit or fatal CLI error warning printed directly above Antigravity's
+ * idle composer or inline feedback survey bar (e.g. `⚠ Individual quota reached...` or
+ * `⚠ Verification Required` followed by `Error ID: …`). Antigravity prints these on the terminal
+ * screen without writing an error step to `transcript.jsonl`.
  */
 export function readAgyQuotaWarning(screen: string): AgyQuotaWarning | null {
-  if (readAgyPrompt(screen)) return null;
-  const lines = screenLines(screen);
-  if (lines.length < 4) return null;
+  const plain = String(screen ?? "").replace(ANSI_ESCAPE_RE, "");
+  if (readAgyPrompt(plain)) return null;
+  const lines = screenLines(plain);
+  if (lines.length < 3) return null;
 
-  // Locate Antigravity's idle composer (`────` / `> ...` / `────` / status line(s) without `esc to cancel`).
-  const comp = findAgyComposer(lines, { maxBelow: 2, maxScanTail: 5 });
-  if (!comp || comp.topRule < 1 || comp.below.length === 0) return null;
-  if (comp.below.some((l) => /^esc to cancel\b/i.test(l.trim()))) return null;
-  if (!comp.below.some((l) => STATUS_LEFT_RE.test(l.trim()) || Boolean(readAgyStatusBar(l)))) return null;
-  if (!comp.box.some((l) => COMPOSER_RE.test(l))) return null;
-
-  // Scan up to 16 lines above the composer's top rule for an unindented column-0 `⚠ ` warning.
-  let end = comp.topRule - 1;
+  let end = findIdleContentEnd(lines);
   while (end >= 0 && blank(lines[end]!)) end--;
   if (end < 0) return null;
 
@@ -854,13 +973,19 @@ export function readAgyQuotaWarning(screen: string): AgyQuotaWarning | null {
   for (let i = end; i >= minLine; i--) {
     const raw = lines[i]!;
     if (SOLID_RE.test(raw)) break;
-    if (/^⚠\s+\S/.test(raw)) {
+    if (/^⚠\ufe0f?\s+\S/u.test(raw)) {
       start = i;
       break;
     }
     if (NEWER_TURN_RE.test(raw)) return null;
   }
   if (start < 0) return null;
+
+  // Guard against matching a `⚠` line embedded directly inside normal assistant prose.
+  if (start > 0) {
+    const above = lines[start - 1]!.trim();
+    if (above !== "" && !SOLID_RE.test(above) && !/^[>›❯●○•✦◆▸▾▶▼…│┃└╰├⎿]/.test(above)) return null;
+  }
 
   const block = lines.slice(start, end + 1);
   let errorId: string | null = null;
@@ -885,15 +1010,38 @@ export function readAgyQuotaWarning(screen: string): AgyQuotaWarning | null {
       continue;
     }
     if (errorId !== null) return null; // newer output below Error ID -> warning is stale
-    bodyLines.push(i === 0 ? trimmed.replace(/^⚠\s+/, "") : trimmed);
+    bodyLines.push(i === 0 ? trimmed.replace(/^⚠\ufe0f?\s+/u, "") : trimmed);
   }
 
-  const message = joinWrapped(bodyLines);
-  if (!message || QUOTA_EXCLUDE_RE.test(message) || !QUOTA_SIGNAL_RE.test(message)) return null;
-  const title = QUOTA_TITLE_RE.test(message) && !/\bquota\b/i.test(message) ? "Usage limit reached" : "Quota reached";
-  const key = errorId ? `agy:err:${errorId}` : `agy:msg:${message.toLowerCase().replace(/\s+/g, " ")}`;
+  const rawMessage = joinWrapped(bodyLines);
+  if (!rawMessage || QUOTA_EXCLUDE_RE.test(rawMessage)) return null;
+  const isQuota = QUOTA_SIGNAL_RE.test(rawMessage);
+  const isFatalError = errorId !== null || FATAL_ERROR_SIGNAL_RE.test(rawMessage);
+  if (!isQuota && !isFatalError) return null;
+
+  let title: string;
+  let message = rawMessage;
+  if (isQuota) {
+    title = QUOTA_TITLE_RE.test(rawMessage) && !/\bquota\b/i.test(rawMessage) ? "Usage limit reached" : "Quota reached";
+  } else if (/^Verification\s+Required$/i.test(rawMessage)) {
+    title = "Verification Required";
+    message = "Verify your account in Antigravity's terminal or browser to continue.";
+  } else if (rawMessage.length <= 52 && !/[.!?].+\S/.test(rawMessage)) {
+    title = rawMessage;
+  } else if (/\bverify\s+your\s+account|verification\s+required\b/i.test(rawMessage)) {
+    title = "Verification Required";
+  } else if (/\bauthentication|unauthenticated|sign[- ]?in\b/i.test(rawMessage)) {
+    title = "Authentication required";
+  } else if (/\bpermission[_\s]denied\b/i.test(rawMessage)) {
+    title = "Permission denied";
+  } else {
+    title = "Antigravity error";
+  }
+  const key = errorId ? `agy:err:${errorId}` : `agy:msg:${rawMessage.toLowerCase().replace(/\s+/g, " ")}`;
   return { id: `agy-quota-${stableId(key)}`, title, message, errorId };
 }
+
+export const readAgyScreenWarning = readAgyQuotaWarning;
 
 const SPINNER_LINE_RE = /^\s{0,2}[\u2801-\u28FF]{1,2}\s+(\S.*)$/u;
 const IDLE_STATUS_RE = /^\s*\?\s+for shortcuts\b/i;
@@ -912,17 +1060,12 @@ const INTERRUPT_ABOVE_OK_RE = /^(?:[●○•✦◆▸▾▶▼…│┃└╰�
  * inside a user prompt (`> ...`) or normal assistant prose.
  */
 export function readAgyInterrupted(screen: string): string | null {
-  if (readAgyPrompt(screen)) return null;
-  const lines = screenLines(screen);
-  if (lines.length < 4) return null;
+  const plain = String(screen ?? "").replace(ANSI_ESCAPE_RE, "");
+  if (readAgyPrompt(plain)) return null;
+  const lines = screenLines(plain);
+  if (lines.length < 3) return null;
 
-  const comp = findAgyComposer(lines, { maxBelow: 2, maxScanTail: 5 });
-  if (!comp || comp.topRule < 1 || comp.below.length === 0) return null;
-  if (comp.below.some((l) => /^esc to cancel\b/i.test(l.trim()))) return null;
-  if (!comp.below.some((l) => STATUS_LEFT_RE.test(l.trim()) || Boolean(readAgyStatusBar(l)))) return null;
-  if (!comp.box.some((l) => COMPOSER_RE.test(l))) return null;
-
-  let end = comp.topRule - 1;
+  let end = findIdleContentEnd(lines);
   while (end >= 0) {
     const raw = lines[end]!;
     if (blank(raw) || TIP_START_RE.test(raw) || /^esc to dismiss\s*$/i.test(raw.trim())) {
@@ -1291,7 +1434,6 @@ export function readAgySendNowKey(screen: string): string | null {
   return null;
 }
 
-const ANSI_ESCAPE_RE = /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-9;?]*[ -/]*[@-~])/g;
 const CHROME_RULE_RE = /^\s*[─━═]{8,}\s*$/;
 const CHROME_FOOTER_RE = /^\s*(?:\?\s+for shortcuts\b|esc to cancel\b|ctrl\+c\s+to\s+(?:cancel|interrupt)\b|activated bash mode\b|shift\+tab\b|press up to edit queued messages\b|(?:auto|plan|accept-edits)\s*·|bypass permissions\b|\d+%\s+context\s+left\b|[›❯>!]\s*$)/i;
 const SHELL_RUNNING_HINT_RE = /\b(?:esc to cancel|ctrl\+c\s+to\s+(?:cancel|interrupt)|running\s+command)\b/i;
@@ -1408,6 +1550,9 @@ export function stripAgyTerminalChrome(screen: string): string[] {
     if (looksLikeFooter) {
       cut = comp.topRule >= 0 ? comp.topRule : comp.bottomRule;
     }
+  } else {
+    const survey = findFeedbackSurveyRange(lines, 8);
+    if (survey) cut = survey.start;
   }
 
   const body = lines.slice(0, cut);

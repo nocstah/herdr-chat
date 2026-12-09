@@ -25,9 +25,10 @@ import { homedir } from "node:os";
 import { bindConversation, isAgyTui, LINUX_IO } from "./bind.ts";
 import type { AgyBindIO, AgyBinding } from "./bind.ts";
 import { AgyTranscriptFollower, modelInfoOf } from "./items.ts";
+import { agyConversationDbPath, readAgyDbSpecialSteps, warningFromDbErrorRecord } from "./db.ts";
 import { commandAnswer, EFFORT_ORDER, findModelGroup, newLines, parseModelLabel, parseModelsOutput, startingState } from "./models.ts";
 import type { AgyModelGroup } from "./models.ts";
-import { agyAtPrompt, agyMovesTo, agyPromptKey, extractAgyShellOutput, parseAgyPermissionBody, readAgyArtifactReview, readAgyBackgroundTasks, readAgyInterrupted, readAgyPrompt, readAgyQuotaWarning, readAgyRunningCommand, readAgyScreenSteps, readAgyScreenSwarm, readAgySendNowKey, readAgyStatusBar, readAgyWorkingStatus } from "./screen.ts";
+import { agyAtPrompt, agyComposerHasDraft, agyHasOverlay, agyMovesTo, agyPromptKey, extractAgyShellOutput, parseAgyPermissionBody, readAgyArtifactReview, readAgyBackgroundTasks, readAgyFeedbackSurvey, readAgyInterrupted, readAgyPrompt, readAgyQuotaWarning, readAgyRunningCommand, readAgyScreenSteps, readAgyScreenSwarm, readAgySendNowKey, readAgyStatusBar, readAgyWorkingStatus } from "./screen.ts";
 import type { AgyMode, AgyPrompt, AgyRow, AgyScreenBackground, AgyScreenSwarm } from "./screen.ts";
 import { AgyArtifactTracker, formatArtifactReviewSubmission } from "./artifacts.ts";
 import type { ArtifactEntry, ArtifactReviewRequest } from "./artifacts.ts";
@@ -71,6 +72,7 @@ const BANG_MAX_MS = 120_000;
 const BANG_DEDUP_TTL_MS = 60_000;
 const ASK_SETTLE_MS = 700;
 const SENT_TTL_MS = 10 * 60_000;
+const SEND_VERIFY_MS = () => num(process.env.HERDR_CHAT_SEND_VERIFY_MS, 4500);
 const MODELS_TTL_MS = 60_000;
 const AGENT_APPS = new Set(["antigravity", "agy"]);
 const COMPACT_WS = /\s+/g;
@@ -121,6 +123,8 @@ const NOT_HERE = "Do that in Antigravity's terminal: Ctrl+Shift+J flips to it.";
 const BUSY = "Antigravity is working: run the command when it's done, or in a new tab.";
 const ASKING = "Antigravity is asking something in its terminal: answer it there first (Ctrl+Shift+J shows it), then send.";
 const ASKING_CARD = "Antigravity is asking something: answer its card above the composer first, then send.";
+const MENU_OPEN = "Antigravity has a menu open in its terminal: close it there first (Ctrl+Shift+J shows it), then send.";
+const DROPPED_SEND = "Antigravity didn't receive the message in its terminal — saved above the composer to retry.";
 const CHANGED = "Antigravity's dialog changed in the terminal: answer the new one.";
 const NO_IMAGES = "Images can't be sent from here: paste them in Antigravity's terminal (Ctrl+Shift+J shows it).";
 
@@ -228,7 +232,8 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
   private awaitingHistory = false;
   private running = false;
   private settling = false;
-  private sent: { id: string; text: string; at: number }[] = [];
+  private sent: { id: string; text: string; at: number; file?: string | null; stepBefore?: number }[] = [];
+  private sendVerifyControllers = new Set<AbortController>();
   /** Messages held in the chat's steering lane while Antigravity works — editable/removable until sent now or drained at turn end. */
   private queued: { id: string; text: string; raw: string; sendText: string }[] = [];
   private drainingQueue = false;
@@ -252,6 +257,10 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
   private effortNow: string | null = null;
   private modeNow: AgyMode | null = null;
   private quotaWarningNow: QuotaWarning | null = null;
+  private activeDbWarning: QuotaWarning | null = null;
+  private lastStepSeen = -1;
+  private dbGapWait: { step: number; since: number } | null = null;
+  private feedbackSurveyOnScreen = false;
   private activityTextNow: string | null = null;
   private interruptedNow: string | null = null;
   private abortRequested = false;
@@ -402,12 +411,20 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     const matched = Boolean(s && (!app || AGENT_APPS.has(app)));
     const state = matched && typeof s!.state === "string" ? s!.state : null;
     const kind = matched && typeof s!.kind === "string" ? s!.kind : null;
-    const msg = matched && typeof s!.message === "string" ? s!.message : null;
+    const msg = matched
+      ? (typeof s!.message === "string" ? s!.message : typeof s!.msg === "string" ? s!.msg : null)
+      : null;
     const metaChanged = kind !== this.statusKind || msg !== this.statusMessage;
     this.statusKind = kind;
     this.statusMessage = msg;
     if (state === this.status) {
-      if (metaChanged && this.host && state === "blocked" && !this.answering) this.watchAsk();
+      if (metaChanged && this.host) {
+        if (state === "blocked" && !this.answering) this.watchAsk();
+        else if (state === "error") {
+          this.tail();
+          void this.syncFromScreen();
+        }
+      }
       return;
     }
     const prev = this.status;
@@ -418,11 +435,13 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     }
     if (!this.host) return;
     if (state === "working" || state === "blocked") {
+      this.activeDbWarning = null;
       this.setQuotaWarning(null);
       this.runOn();
     } else {
       this.stopWorkStatus();
       this.settle();
+      if (state === "error") this.tail();
       void this.syncFromScreen();
     }
     if (state === "blocked") {
@@ -435,9 +454,30 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     if (this.queued.length && (prev === "blocked" || state === "blocked")) this.publishQueue();
   }
 
+  private resolveActiveWarning(screenWarn: QuotaWarning | null): QuotaWarning | null {
+    if (this.status === "working" || this.status === "blocked") return null;
+    if (this.activeDbWarning) {
+      if (!screenWarn || !screenWarn.errorId || screenWarn.errorId === this.activeDbWarning.errorId) {
+        return this.activeDbWarning;
+      }
+      return screenWarn;
+    }
+    if (screenWarn) return screenWarn;
+    if (this.status === "error" && this.statusMessage?.trim()) {
+      const title = this.statusMessage.trim();
+      const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "error";
+      return {
+        id: `agy-status-err-${slug}`,
+        title,
+        message: "Antigravity stopped with an error in its terminal.",
+        errorId: null,
+      };
+    }
+    return null;
+  }
+
   private setQuotaWarning(next: QuotaWarning | null): void {
-    if ((this.quotaWarningNow?.id ?? null) === (next?.id ?? null)
-      && (this.quotaWarningNow?.message ?? null) === (next?.message ?? null)) return;
+    if (JSON.stringify(this.quotaWarningNow) === JSON.stringify(next)) return;
     this.quotaWarningNow = next;
     this.emit({ type: "quota_warning", warning: next });
   }
@@ -601,8 +641,9 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
               }
               const warn = readAgyQuotaWarning(text);
               if (warn) {
+                this.tail();
                 this.settle();
-                this.setQuotaWarning(warn);
+                this.setQuotaWarning(this.resolveActiveWarning(warn));
                 this.workTimer = null;
                 return;
               }
@@ -694,14 +735,28 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     this.drainingQueue = true;
     const next = this.queued.shift()!;
     this.publishQueue();
-    const sent = { id: next.id, text: next.raw, at: Date.now() };
+    let forceSend = false;
+    try {
+      forceSend = await this.ensureReadyAfterErrorOrSurvey();
+    } catch (e) {
+      this.drainingQueue = false;
+      this.emit({ type: "editor_text", text: next.raw });
+      this.emit({ type: "notice", level: "error", source: "host", text: `Couldn't send the queued message: ${(e as Error).message}` });
+      return;
+    }
+    const sent = { id: next.id, text: next.raw, at: Date.now(), file: this.file, stepBefore: this.lastStepSeen };
     this.sent.push(sent);
     try {
-      const r = await this.hc(["send", "--json", this.opts.terminal, next.sendText], 70_000);
+      const sendArgs = forceSend
+        ? ["send", "--json", "--force", this.opts.terminal, next.sendText]
+        : ["send", "--json", this.opts.terminal, next.sendText];
+      const r = await this.hc(sendArgs, 70_000);
       if (r.code !== 0) {
         this.sent = this.sent.filter((x) => x !== sent);
         this.emit({ type: "editor_text", text: next.raw });
         this.emit({ type: "notice", level: "error", source: "host", text: `Couldn't send the queued message: ${sendError(r.stdout || r.stderr) || `hc exit ${r.code}`}` });
+      } else {
+        this.watchSentAcceptance(sent, next.sendText, { restoreQueuedText: next.raw });
       }
     } finally {
       this.drainingQueue = false;
@@ -747,6 +802,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     this.lastScreenBg = readAgyBackgroundTasks(text);
     if (this.bgTracker.syncScreen(this.lastScreenBg)) this.publishBackground();
     this.lastScreenSwarm = readAgyScreenSwarm(text);
+    this.feedbackSurveyOnScreen = readAgyFeedbackSurvey(text) !== null;
     if (this.status !== "blocked" && !this.answering && Date.now() >= this.askHold) {
       this.syncWorkerApprovalFromScreen(text);
     }
@@ -754,7 +810,8 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       this.syncSwarm();
     }
     if (this.status !== "working" && this.status !== "blocked") {
-      const warn = readAgyQuotaWarning(text);
+      this.tail();
+      const warn = this.resolveActiveWarning(readAgyQuotaWarning(text));
       if (warn && this.running) this.settle();
       this.setQuotaWarning(warn);
       this.handleScreenInterruption(text);
@@ -819,6 +876,10 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       this.fullOffset = 0;
       this.fullCache.clear();
       this.fullWait = null;
+      this.lastStepSeen = -1;
+      this.dbGapWait = null;
+      this.activeDbWarning = null;
+      this.feedbackSurveyOnScreen = false;
       this.setQuotaWarning(null);
       this.setActivityText(null);
       this.interruptedNow = null;
@@ -916,6 +977,9 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       this.fullOffset = 0;
       this.fullCache.clear();
       this.fullWait = null;
+      this.lastStepSeen = -1;
+      this.dbGapWait = null;
+      this.activeDbWarning = null;
     }
     try {
       if (statSync(this.file).size < this.offset) {
@@ -923,16 +987,49 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
         this.fullOffset = 0;
         this.fullCache.clear();
         this.fullWait = null;
+        this.lastStepSeen = -1;
+        this.dbGapWait = null;
+        this.activeDbWarning = null;
       }
     } catch {
       return;
     }
     const { lines } = this.readLines(this.file, this.offset);
     const fullFile = fullTranscriptPath(this.file);
+    const dbInfo = readAgyDbSpecialSteps(agyConversationDbPath(this.file));
     let ended = false;
     let artifactsChanged = false;
     let bgChanged = false;
     const tracker = this.ensureArtifactTracker();
+    const follower = this.follower;
+
+    const processRecord = (rec: Rec) => {
+      if (typeof rec.step_index === "number" && rec.step_index > this.lastStepSeen) {
+        this.lastStepSeen = rec.step_index;
+      }
+      if (rec.type === "ERROR_MESSAGE" && rec.fatal) {
+        this.activeDbWarning = warningFromDbErrorRecord(rec);
+      } else if (rec.type === "USER_INPUT" || rec.type === "PLANNER_RESPONSE" || rec.type === "SHELL_EXEC") {
+        this.activeDbWarning = null;
+      }
+      if (tracker?.feed(rec)) artifactsChanged = true;
+      const pendingCall = rec.type === "GENERIC" ? follower.peekPending() : null;
+      if (this.bgTracker.observeRecord(rec, pendingCall)) bgChanged = true;
+      const before = follower.turn;
+      const fed = follower.feed(rec);
+      if (rec.type === "USER_INPUT" && this.bangWatchers.size > 0) {
+        this.settleAllBangRuns();
+      }
+      if (rec.type === "SHELL_EXEC" && this.consumeNativeShellExec(rec, fed)) {
+        return;
+      }
+      for (const ev of fed) {
+        if (ev.type === "plan") this.sawTranscriptPlan = true;
+        this.emit(this.matchEcho(withImages(ev)));
+      }
+      if (follower.turn !== before) ended = follower.turn === "ended";
+    };
+
     for (const { text, end } of lines) {
       if (!text.trim()) {
         this.offset = end;
@@ -965,35 +1062,51 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
         }
       }
       this.offset = end;
-      if (r && typeof r === "object" && !Array.isArray(r) && typeof (r as Rec).step_index === "number") {
-        const step = (r as Rec).step_index as number;
+      if (!r || typeof r !== "object" || Array.isArray(r)) continue;
+      const rec = r as Rec;
+      if (typeof rec.step_index === "number") {
+        const step = rec.step_index;
         for (const k of this.fullCache.keys()) if (k <= step) this.fullCache.delete(k);
+        // Flush any DB-only settled steps (e.g. mid-turn CANCELED tools or fatal errors) that preceded `step`.
+        if (dbInfo.steps.size > 0) {
+          for (const [dbIdx, dbRec] of dbInfo.steps) {
+            if (dbIdx >= step) break;
+            if (!follower.hasSeen(dbIdx)) processRecord(dbRec);
+          }
+        }
       }
-      if (tracker?.feed(r)) artifactsChanged = true;
-      const pendingCall = r && typeof r === "object" && !Array.isArray(r) && (r as Rec).type === "GENERIC"
-        ? this.follower.peekPending()
-        : null;
-      if (this.bgTracker.observeRecord(r, pendingCall)) bgChanged = true;
-      const before = this.follower.turn;
-      const fed = this.follower.feed(r);
-      if (r && typeof r === "object" && !Array.isArray(r) && (r as Rec).type === "USER_INPUT" && this.bangWatchers.size > 0) {
-        this.settleAllBangRuns();
-      }
-      if (r && typeof r === "object" && !Array.isArray(r) && (r as Rec).type === "SHELL_EXEC" && this.consumeNativeShellExec(r as Rec, fed)) {
-        continue;
-      }
-      for (const ev of fed) {
-        if (ev.type === "plan") this.sawTranscriptPlan = true;
-        this.emit(this.matchEcho(withImages(ev)));
-      }
-      if (this.follower.turn !== before) ended = this.follower.turn === "ended";
+      processRecord(rec);
     }
+
+    // Flush trailing DB-only settled steps (e.g. step_type=17 `Verification Required` or `Quota reached`
+    // that Antigravity never writes to `transcript.jsonl`).
+    if (this.fullWait === null && dbInfo.steps.size > 0) {
+      for (const [dbIdx, dbRec] of dbInfo.steps) {
+        if (dbIdx <= this.lastStepSeen || follower.hasSeen(dbIdx)) continue;
+        // Non-fatal retryable ERROR_MESSAGE rows are exported to transcript.jsonl by Antigravity itself.
+        if (dbRec.type === "ERROR_MESSAGE" && !dbRec.fatal) continue;
+        if (dbRec.type !== "ERROR_MESSAGE" && this.status === "working") continue;
+        if (this.status === "working" && dbIdx > this.lastStepSeen + 1) {
+          if (!this.dbGapWait || this.dbGapWait.step !== dbIdx) {
+            this.dbGapWait = { step: dbIdx, since: Date.now() };
+            break;
+          }
+          if (Date.now() - this.dbGapWait.since < 400) break;
+        }
+        this.dbGapWait = null;
+        processRecord(dbRec);
+      }
+    }
+
     if (bgChanged) this.publishBackground();
     if (artifactsChanged && tracker) {
       tracker.scanDisk();
       this.publishArtifacts();
     }
-    this.usageNow = this.follower.usage();
+    this.usageNow = follower.usage();
+    if (this.activeDbWarning && this.status !== "working" && this.status !== "blocked") {
+      this.setQuotaWarning(this.activeDbWarning);
+    }
     if (ended && this.running && this.status !== "working" && (this.status !== "blocked" || (this.artifactOnlyBlock && Boolean(this.dismissedArtifactKey)))) {
       this.settle();
     }
@@ -1491,12 +1604,193 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     }
   }
 
+  /** Dismiss Antigravity CLI's inline feedback survey (`[0] Skip`, falling back to `Esc`) and wait for the `>` composer. */
+  private async dismissSurveyOnScreen(initialScreen: string): Promise<string> {
+    let screen = initialScreen;
+    const survey = readAgyFeedbackSurvey(screen);
+    if (!survey) return screen;
+    this.log(`dismissing inline CLI feedback survey (${survey.skipKey})`);
+    await this.pressKeys([survey.skipKey]);
+    this.feedbackSurveyOnScreen = false;
+    for (let wait = 0; wait < 15; wait++) {
+      await new Promise((r) => setTimeout(r, 80));
+      const next = await this.screenText();
+      if (next !== null) {
+        screen = next;
+        if (!readAgyFeedbackSurvey(next) && agyAtPrompt(next)) return screen;
+        if (wait === 7 && readAgyFeedbackSurvey(next)) {
+          await this.pressKeys(["esc"]).catch(() => {});
+        }
+      }
+    }
+    return screen;
+  }
+
+  /**
+   * Unconditionally inspect the live TUI screen before an idle/error send so any unpolled
+   * dialog card is surfaced immediately, any inline CLI feedback survey (`[1]..[0] Skip`) or
+   * open `/artifact` reader is closed back to the `>` composer, any interactive slash menu
+   * (`/config`, `/permissions`, `/diff`…) refuses cleanly instead of swallowing the paste,
+   * and `--force` is returned when sending across a settled `"error"` status at the prompt.
+   */
+  private async ensureReadyAfterErrorOrSurvey(): Promise<boolean> {
+    if (this.status === "working") return false;
+    let screen = await this.screenText();
+    if (screen === null) return false;
+    const prompt = readAgyPrompt(screen);
+    if (prompt) {
+      if (prompt.kind === "worker_approval") this.syncWorkerApprovalFromScreen(screen);
+      else this.showAsk(prompt);
+      throw new Error(ASKING_CARD);
+    }
+    if (readAgyFeedbackSurvey(screen)) {
+      screen = await this.dismissSurveyOnScreen(screen);
+    }
+    const art = readAgyArtifactReview(screen);
+    if (art && art.surface !== "banner") {
+      await this.pressKeys(["esc"]);
+      for (let wait = 0; wait < 10; wait++) {
+        await new Promise((r) => setTimeout(r, 100));
+        const next = await this.screenText();
+        if (next !== null) {
+          screen = next;
+          if (agyAtPrompt(next)) break;
+        }
+      }
+    }
+    if (readAgyPrompt(screen)) {
+      const p2 = readAgyPrompt(screen)!;
+      if (p2.kind === "worker_approval") this.syncWorkerApprovalFromScreen(screen);
+      else this.showAsk(p2);
+      throw new Error(ASKING_CARD);
+    }
+    if (agyHasOverlay(screen)) {
+      throw new Error(MENU_OPEN);
+    }
+    return this.status === "error" && agyAtPrompt(screen) && !readAgyPrompt(screen);
+  }
+
+  /**
+   * Verify after `hc send` exits 0 that Antigravity actually accepted the prompt (either a
+   * `USER_INPUT` step landed in `transcript.jsonl`, or the TUI entered `working`/`blocked`).
+   * Self-heals once if a late inline feedback survey swallowed the paste or if bracketed paste
+   * left the draft unsubmitted in `> ...`; otherwise emits `send_failed` so ChatView rolls back
+   * the optimistic bubble, settles `"Working"` back to `"idle"`, and retains the draft to retry.
+   */
+  private watchSentAcceptance(
+    sent: { id: string; text: string; at: number; file?: string | null; stepBefore?: number },
+    sendText: string,
+    opts: { restoreQueuedText?: string } = {},
+  ): void {
+    const controller = new AbortController();
+    this.sendVerifyControllers.add(controller);
+    const signal = controller.signal;
+    void (async () => {
+      try {
+        const timeoutMs = SEND_VERIFY_MS();
+        const stepMs = Math.min(350, Math.max(40, Math.round(timeoutMs / 5)));
+        let startAt = Date.now();
+        let retriedSurvey = false;
+        let retriedEnter = false;
+
+        const accepted = (): boolean => {
+          this.tail();
+          if (!this.sent.includes(sent)) return true;
+          if (typeof sent.stepBefore === "number" && this.lastStepSeen > sent.stepBefore) return true;
+          if (this.running || this.status === "working" || this.status === "blocked") return true;
+          return false;
+        };
+
+        const failSend = (reason: string): void => {
+          if (!this.sent.includes(sent)) return;
+          this.sent = this.sent.filter((x) => x !== sent);
+          if (opts.restoreQueuedText !== undefined) {
+            this.emit({ type: "editor_text", text: opts.restoreQueuedText });
+            this.emit({ type: "notice", level: "error", source: "host", text: `Couldn't send the queued message: ${reason}` });
+          } else {
+            this.emit({ type: "send_failed", clientId: sent.id, reason });
+          }
+        };
+
+        while (!signal.aborted && !this.disposed) {
+          if (!(await this.sleepAbortable(stepMs, signal))) return;
+          if (!this.live || !this.agyRuns() || (sent.file !== undefined && sent.file !== this.file)) return;
+          if (accepted()) return;
+
+          const screen = await this.screenText();
+          if (signal.aborted || this.disposed) return;
+          if (!this.live || !this.agyRuns() || (sent.file !== undefined && sent.file !== this.file)) return;
+          if (accepted()) return;
+          if (screen === null) continue;
+
+          // Active spinner or `esc to cancel` footer means the TUI accepted the turn even before status/JSONL flushed.
+          if (readAgyWorkingStatus(screen) !== null || /\besc to cancel\b/i.test(screen)) return;
+
+          const prompt = readAgyPrompt(screen);
+          if (prompt) {
+            if (prompt.kind === "worker_approval") this.syncWorkerApprovalFromScreen(screen);
+            else this.showAsk(prompt);
+            failSend(ASKING_CARD);
+            return;
+          }
+
+          if (!retriedSurvey && readAgyFeedbackSurvey(screen)) {
+            retriedSurvey = true;
+            const after = await this.dismissSurveyOnScreen(screen);
+            if (signal.aborted || this.disposed || accepted()) return;
+            if (!readAgyFeedbackSurvey(after) && !readAgyPrompt(after) && !agyHasOverlay(after)) {
+              const force = this.status === "error" && agyAtPrompt(after);
+              const sendArgs = force
+                ? ["send", "--json", "--force", this.opts.terminal, sendText]
+                : ["send", "--json", this.opts.terminal, sendText];
+              this.log("retrying send after late inline CLI feedback survey dismissal");
+              const rr = await this.hc(sendArgs, 70_000);
+              if (signal.aborted || this.disposed || accepted()) return;
+              if (rr.code !== 0) {
+                failSend(sendError(rr.stdout || rr.stderr) || `hc exit ${rr.code}`);
+                return;
+              }
+              startAt = Date.now();
+              continue;
+            }
+          }
+
+          if (!retriedEnter && agyComposerHasDraft(screen, sent.text)) {
+            retriedEnter = true;
+            this.log("submitting unsubmitted draft in composer with enter");
+            await this.pressKeys(["enter"]).catch(() => {});
+            startAt = Date.now();
+            continue;
+          }
+
+          if (Date.now() - startAt >= timeoutMs) {
+            if (accepted()) return;
+            const warn = this.resolveActiveWarning(readAgyQuotaWarning(screen));
+            if (warn) this.setQuotaWarning(warn);
+            const reason = agyHasOverlay(screen)
+              ? MENU_OPEN
+              : warn
+                ? `${warn.title}: ${warn.message}`
+                : DROPPED_SEND;
+            this.log(`send not accepted by TUI after ${Date.now() - sent.at}ms: ${reason}`);
+            failSend(reason);
+            return;
+          }
+        }
+      } finally {
+        this.sendVerifyControllers.delete(controller);
+      }
+    })();
+  }
+
   private async typeInlineCommand(line: string, check: (bar: ReturnType<typeof readAgyStatusBar>) => boolean): Promise<void> {
     if (!this.live) throw new AgentError("Antigravity's terminal has ended.", true);
     if (!this.agyRuns()) throw new Error("Antigravity isn't running in its terminal. Start it there (Ctrl+Shift+J flips to it).");
-    const force = this.canBypassArtifactBlock();
-    if (this.status === "blocked" && !force) throw new Error(this.ask ? ASKING_CARD : ASKING);
-    if (force) await this.ensurePromptFromArtifactOverlay();
+    const artifactBypass = this.canBypassArtifactBlock();
+    if (this.status === "blocked" && !artifactBypass) throw new Error(this.ask ? ASKING_CARD : ASKING);
+    if (artifactBypass) await this.ensurePromptFromArtifactOverlay();
+    const errorBypass = await this.ensureReadyAfterErrorOrSurvey();
+    const force = artifactBypass || errorBypass;
     const before = await this.screenText();
     let sent: { code: number | null; out: string } | null = null;
     let sentAt = 0;
@@ -1605,10 +1899,46 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     this.bgTracker.clear();
     this.sawTranscriptPlan = false;
     this.screenPlanKey = "";
+    this.lastStepSeen = -1;
+    this.dbGapWait = null;
+    this.activeDbWarning = null;
+
+    const transcriptSteps = new Set<number>();
+    let maxTranscriptStep = -1;
+    for (const rec of parsed) {
+      if (typeof rec.step_index === "number") {
+        transcriptSteps.add(rec.step_index);
+        if (rec.step_index > maxTranscriptStep) maxTranscriptStep = rec.step_index;
+      }
+    }
+    const dbInfo = readAgyDbSpecialSteps(agyConversationDbPath(file));
+    const merged: Rec[] = [...parsed];
+    if (dbInfo.steps.size > 0) {
+      for (const [dbIdx, dbRec] of dbInfo.steps) {
+        if (transcriptSteps.has(dbIdx)) continue;
+        if (dbRec.type === "ERROR_MESSAGE" && !dbRec.fatal && dbIdx > maxTranscriptStep) continue;
+        if (dbRec.type !== "ERROR_MESSAGE" && dbIdx > maxTranscriptStep && this.status === "working") continue;
+        merged.push(dbRec);
+      }
+      merged.sort((a, b) => {
+        const sa = typeof a.step_index === "number" ? a.step_index : Number.MAX_SAFE_INTEGER;
+        const sb = typeof b.step_index === "number" ? b.step_index : Number.MAX_SAFE_INTEGER;
+        return sa - sb;
+      });
+    }
+
     const out: NormalizedEvent[] = [];
     const now = new Map<string, NormalizedEvent>();
-    for (const rec of parsed) {
+    for (const rec of merged) {
       const full = typeof rec.step_index === "number" ? this.fullCache.get(rec.step_index) ?? rec : rec;
+      if (typeof full.step_index === "number" && full.step_index > this.lastStepSeen) {
+        this.lastStepSeen = full.step_index;
+      }
+      if (full.type === "ERROR_MESSAGE" && full.fatal) {
+        this.activeDbWarning = warningFromDbErrorRecord(full);
+      } else if (full.type === "USER_INPUT" || full.type === "PLANNER_RESPONSE" || full.type === "SHELL_EXEC") {
+        this.activeDbWarning = null;
+      }
       tracker?.feed(full);
       const pendingCall = full.type === "GENERIC" ? past.peekPending() : null;
       this.bgTracker.observeRecord(full, pendingCall);
@@ -1620,6 +1950,9 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     }
     this.fullCache.clear();
     for (const ev of now.values()) this.emit(ev);
+    if (this.activeDbWarning && this.status !== "working" && this.status !== "blocked") {
+      this.setQuotaWarning(this.activeDbWarning);
+    }
     if (tracker) {
       tracker.scanDisk(this.isArtifactBlockedStatus() ? 1 : 0);
       this.publishArtifacts(true);
@@ -1647,6 +1980,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       await this.ensurePromptFromArtifactOverlay();
     }
     if (bang) {
+      await this.ensureReadyAfterErrorOrSurvey();
       // `hc send` bracketed-pastes `!cmd`, which `agy` treats as a literal LLM prompt instead of
       // opening bash mode; type raw `!` over `hc connect` (`terminal.attach`), verify bash mode,
       // then paste the command and press Enter. Antigravity CLI keeps `!` shell output on its TUI
@@ -1669,9 +2003,11 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       this.publishQueue();
       return { disposition: "queued" };
     }
-    const sent = { id: p.id, text: p.text, at: Date.now() };
+    const errorBypass = await this.ensureReadyAfterErrorOrSurvey();
+    const forceSend = artifactBypass || errorBypass;
+    const sent = { id: p.id, text: p.text, at: Date.now(), file: this.file, stepBefore: this.lastStepSeen };
     if (!command) this.sent.push(sent);
-    const sendArgs = artifactBypass
+    const sendArgs = forceSend
       ? ["send", "--json", "--force", this.opts.terminal, text]
       : ["send", "--json", this.opts.terminal, text];
     const r = await this.hc(sendArgs, 70_000);
@@ -1683,6 +2019,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       this.closeAsk();
     }
     if (command) return { disposition: "handled" };
+    this.watchSentAcceptance(sent, text);
     return { disposition: "started" };
   }
 
@@ -2044,6 +2381,8 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
   kill(): void {
     this.disposed = true;
     this.abortAllBangRuns();
+    for (const c of [...this.sendVerifyControllers]) c.abort();
+    this.sendVerifyControllers.clear();
     for (const t of [this.tailTimer, this.sessionTimer, this.eventsRetry, this.askTimer, this.workTimer, this.bgTimer]) if (t) clearTimeout(t);
     this.bgTimer = null;
     this.events?.kill();

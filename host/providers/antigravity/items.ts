@@ -156,6 +156,11 @@ export class AgyTranscriptFollower {
     return null;
   }
 
+  /** Whether `step_index` has already been processed by this follower. */
+  hasSeen(step: number): boolean {
+    return this.seen.has(step);
+  }
+
   /** Switch from history replay to live tailing while keeping seen steps and pending tool calls. */
   setLive(): void {
     this.history = false;
@@ -217,9 +222,14 @@ export class AgyTranscriptFollower {
 
         const thinking = typeof r.thinking === "string" ? r.thinking.trim() : "";
         const text = typeof r.content === "string" ? r.content : "";
-        const calls: Rec[] = Array.isArray(r.tool_calls) ? r.tool_calls.filter((x: unknown) => x && typeof x === "object") : [];
+        const isCanceled = r.status === "CANCELED";
+        const isErrored = r.status === "ERROR";
+        const errText = typeof r.error === "string" && r.error.trim() ? r.error.trim() : undefined;
+        const calls: Rec[] = !isCanceled && !isErrored && Array.isArray(r.tool_calls)
+          ? r.tool_calls.filter((x: unknown) => x && typeof x === "object")
+          : [];
 
-        if (!thinking && !text && !calls.length) return out;
+        if (!thinking && !text && !calls.length && !isCanceled && !isErrored) return out;
 
         const content: (AssistantBlock | null)[] = [];
         out.push({ type: "assistant_start", ...t });
@@ -267,12 +277,13 @@ export class AgyTranscriptFollower {
           );
         }
 
-        const stopReason: StopReason = calls.length ? "toolUse" : "stop";
+        const stopReason: StopReason = isCanceled ? "aborted" : isErrored ? "error" : calls.length ? "toolUse" : "stop";
         const modelTag = this.modelBase ? `${modelInfoOf(this.modelRaw ?? this.modelBase, this.catalog()).info.provider}/${this.modelBase}` : undefined;
         out.push({
           type: "assistant_end",
           content,
           stopReason,
+          ...(isErrored && errText ? { error: errText } : {}),
           ...(modelTag ? { model: modelTag } : {}),
           ...(usage ? { usage } : {}),
           ...t,
@@ -289,9 +300,9 @@ export class AgyTranscriptFollower {
         if (call.skipTool) return out;
         const rawContent = typeof r.content === "string" ? cleanToolOutput(r.content) : "";
         const err = typeof r.error === "string" && r.error.trim() ? r.error.trim() : "";
-        const isError = r.status === "ERROR" || r.status === "CANCELED" || Boolean(err);
+        const isError = r.status === "ERROR" || r.status === "CANCELED" || Boolean(r.declined) || Boolean(err);
         const output = rawContent || err;
-        const declined = isError && DECLINED_RE.test(`${err}\n${rawContent}`);
+        const declined = Boolean(r.declined) || (isError && DECLINED_RE.test(`${err}\n${rawContent}`));
         out.push({
           type: "tool_ended",
           callId: call.callId,
@@ -334,7 +345,56 @@ export class AgyTranscriptFollower {
 
       case "ERROR_MESSAGE": {
         const err = typeof r.error === "string" ? r.error.trim() : "";
-        if (err) out.push({ type: "notice", level: "warning", source: "retry", text: err, ...t });
+        if (!err) return out;
+        if (r.fatal) {
+          while (this.pending.length > 0) {
+            const call = this.pending.shift()!;
+            if (call.skipTool) continue;
+            out.push({
+              type: "tool_ended",
+              callId: call.callId,
+              name: call.name,
+              args: call.args,
+              isError: true,
+              output: "Interrupted",
+              ...t,
+            });
+          }
+          const title = typeof r.title === "string" && r.title.trim() ? r.title.trim() : "";
+          const errorId = typeof r.error_id === "string" && r.error_id.trim() ? r.error_id.trim() : "";
+          const head = title && !err.toLowerCase().startsWith(title.toLowerCase()) ? `${title} — ${err}` : err;
+          const summary = errorId ? `${head} (Error ID: ${errorId})` : head;
+          const links: Array<{ label: string; url: string }> = Array.isArray(r.links)
+            ? r.links.filter((l: any) => l && typeof l.label === "string" && typeof l.url === "string")
+            : [];
+          const linkLine = links.map((l) => `[${l.label}](${l.url})`).join(" · ");
+          const content: (AssistantBlock | null)[] = [];
+          out.push({ type: "assistant_start", ...t });
+          if (linkLine) {
+            content.push({ type: "text", text: linkLine });
+            out.push(
+              { type: "assistant_block_start", index: 0, kind: "text", ...t },
+              { type: "assistant_block_end", index: 0, kind: "text", text: linkLine, ...t },
+            );
+          }
+          out.push({
+            type: "assistant_end",
+            content,
+            stopReason: "error",
+            error: summary,
+            ...t,
+          });
+          this.turn = "ended";
+          return out;
+        }
+        out.push({ type: "notice", level: "warning", source: "retry", text: err, ...t });
+        return out;
+      }
+
+      case "CHECKPOINT": {
+        if (r.status === "DONE") {
+          out.push({ type: "notice", level: "info", source: "compaction", text: "Compacted the conversation.", ...t });
+        }
         return out;
       }
 
@@ -343,7 +403,9 @@ export class AgyTranscriptFollower {
         const bg = BG_TASK_RE.exec(text);
         if (bg) {
           const shortId = bg[1]!.split("/").pop() ?? bg[1]!;
-          out.push({ type: "notice", level: "info", source: "notify", text: `Background task ${shortId} ${bg[2]}.`, ...t });
+          const state = bg[2]!;
+          const level = state === "failed" ? "error" : state === "was canceled" ? "warning" : "info";
+          out.push({ type: "notice", level, source: "host", text: `Background task ${shortId} ${state}.`, ...t });
           return out;
         }
         if (!this.history) {

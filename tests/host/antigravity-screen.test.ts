@@ -1,7 +1,7 @@
 // Antigravity CLI's TUI screen reader (host/providers/antigravity/screen.ts).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { agyAtPrompt, agyInShellMode, agyMovesTo, agyPromptKey, extractAgyShellOutput, parseAgyPermissionBody, parseAgyShellExitCode, readAgyBackgroundTasks, readAgyInterrupted, readAgyPrompt, readAgyQuotaWarning, readAgyRunningCommand, readAgyScreenSteps, readAgyScreenSwarm, readAgySendNowKey, readAgyStatusBar, readAgyWorkingStatus, screenShowsAgyShellRunning, stripAgyTerminalChrome } from "../../host/providers/antigravity/screen.ts";
+import { agyAtPrompt, agyComposerHasDraft, agyHasOverlay, agyInShellMode, agyMovesTo, agyPromptKey, extractAgyShellOutput, parseAgyPermissionBody, parseAgyShellExitCode, readAgyBackgroundTasks, readAgyFeedbackSurvey, readAgyInterrupted, readAgyPrompt, readAgyQuotaWarning, readAgyRunningCommand, readAgyScreenSteps, readAgyScreenSwarm, readAgySendNowKey, readAgyStatusBar, readAgyWorkingStatus, screenShowsAgyShellRunning, stripAgyTerminalChrome } from "../../host/providers/antigravity/screen.ts";
 
 const IDLE_AUTO = `
 ────────────────────────────────────────────────────────────────────────
@@ -785,4 +785,61 @@ test("readAgyStatusBar, composer detection, readAgyScreenSwarm, and worker appro
   assert.equal(screenSwarm?.agents[1]?.name, "backend");
   assert.equal(screenSwarm?.agents[1]?.status, "working");
   assert.equal(screenSwarm?.agents[1]?.activity, "Generating");
+});
+
+test("readAgyFeedbackSurvey, agyHasOverlay, agyComposerHasDraft, and verification warnings above inline survey bars", () => {
+  const verifyWithSurvey = [
+    "● Explored 1 file (test_installer.py)",
+    "● Edited 1 file (test_installer.py) (ctrl+o to expand)",
+    "",
+    "\x1b[38;5;1m⚠ Verification Required\x1b[0m",
+    "\x1b[38;5;8mError ID: 11111111-2222-3333-4444-555555555555-513\x1b[0m",
+    "",
+    " \x1b[1mHow's the CLI experience so far? Help us improve:\x1b[0m",
+    " [1] Good  [2] Fine  [3] Bad  [0] Skip",
+    "",
+    "? for shortcuts        auto · Gemini 4 Neon · xhigh",
+  ].join("\n");
+
+  const survey = readAgyFeedbackSurvey(verifyWithSurvey);
+  assert.deepEqual(survey, {
+    question: "How's the CLI experience so far? Help us improve:",
+    skipKey: "0",
+  });
+  const warn = readAgyQuotaWarning(verifyWithSurvey);
+  assert.equal(warn?.title, "Verification Required");
+  assert.equal(warn?.errorId, "11111111-2222-3333-4444-555555555555-513");
+
+  // Narrow split-pane terminal where the survey wraps across lines.
+  const wrappedSurvey = [
+    "  Replaced the broken rectangular masks with a clean 2-pass silhouette.",
+    "",
+    " How's the CLI experience so far?",
+    " Help us improve:",
+    " [1] Good  [2] Fine  [3] Bad",
+    " [0] Skip",
+    "? for shortcuts   auto · Gemini 4 Neon · xhigh",
+  ].join("\n");
+  assert.deepEqual(readAgyFeedbackSurvey(wrappedSurvey), {
+    question: "How's the CLI experience so far?",
+    skipKey: "0",
+  });
+  assert.equal(agyAtPrompt(wrappedSurvey), false);
+  assert.equal(agyHasOverlay(wrappedSurvey), false);
+
+  // Slash overlay vs idle composer vs draft inside composer.
+  assert.equal(agyHasOverlay(MODEL_OVERLAY), true);
+  assert.equal(agyHasOverlay(IDLE_AUTO), false);
+  assert.equal(agyComposerHasDraft(IDLE_AUTO), false);
+  assert.equal(agyComposerHasDraft(IDLE_DEFAULT), false);
+
+  const draftScreen = [
+    "────────────────────────────────────────────────────────────────────────",
+    "> Still some issues with pet bubbles when floating high up",
+    "────────────────────────────────────────────────────────────────────────",
+    "? for shortcuts                               auto · Gemini 4 Neon · xhigh",
+  ].join("\n");
+  assert.equal(agyComposerHasDraft(draftScreen), true);
+  assert.equal(agyComposerHasDraft(draftScreen, "Still some issues with pet bubbles\n\n[Image available at: /tmp/x.png]"), true);
+  assert.equal(agyComposerHasDraft(draftScreen, "Completely different message"), false);
 });

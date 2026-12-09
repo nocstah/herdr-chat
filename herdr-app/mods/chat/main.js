@@ -3492,7 +3492,7 @@ export default class HerdrChat extends View {
         .child(btn("run-ask-copy", "Copy", false, (cx) => { this.copy("run-ask", line ?? ask.commands.join("\n"), cx); this.runAsk = null; })));
   }
 
-  // Non-blocking quota/usage-limit warning card above the composer (e.g. Antigravity's idle screen warning).
+  // Non-blocking quota/usage-limit or fatal CLI error card above the composer (e.g. Antigravity's Verification Required or quota warning).
   /** @param {any} t */
   quotaCard(t) {
     const w = this.store.state.quotaWarning;
@@ -3508,20 +3508,33 @@ export default class HerdrChat extends View {
         .hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.control(what, cx))
         .when(ghost, (e) => e.child(icon("terminal", 12.5).text_color(t.muted)))
         .child(label);
+    const linkBtn = (/** @type {string} */ id, /** @type {string} */ label, /** @type {string} */ url, /** @type {boolean} */ primary) =>
+      h_flex().id(id).h(28).px(10).gap(6).items_center().rounded(7).cursor_pointer()
+        .border_1().border_color(primary ? t.solid : t.border)
+        .bg(primary ? t.solid : t.surface)
+        .text_color(primary ? t.solid_foreground : t.foreground).text_size(12).font_medium()
+        .hover((s) => (primary ? s.opacity(0.88) : s.bg(t.hover)))
+        .on_click((_e, cx) => this.onLink(url, cx))
+        .child(icon("globe", 12.5).text_color(primary ? t.solid_foreground : t.muted))
+        .child(label);
+    const links = Array.isArray(w.links) ? w.links.filter((/** @type {any} */ l) => l && typeof l.label === "string" && typeof l.url === "string") : [];
+    const title = w.title || "Quota reached";
+    const showMessage = Boolean(w.message && w.message.trim() && w.message.trim().toLowerCase() !== title.trim().toLowerCase());
     return v_flex().id("quota-warning-card").gap(6).p(12).rounded(10).border_1()
       .border_color(alpha(t.ansi1, 0.45)).bg(alpha(t.ansi1, 0.08))
       .child(h_flex().gap(8).items_center()
         .child(icon("alert", 14).text_color(t.ansi1))
-        .child(div().flex_1().min_w(0).text_size(13).font_semibold().text_color(t.ansi1).child(w.title || "Quota reached"))
+        .child(div().flex_1().min_w(0).text_size(13).font_semibold().text_color(t.ansi1).child(title))
         .child(div().id("quota-dismiss-x").p(3).rounded(5).cursor_pointer().text_color(t.dim)
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => this.control("quota:dismiss", cx))
           .child(icon("x", 12.5))))
-      .child(div().min_w(0).whitespace_normal().text_size(12.5).line_height("19px").text_color(t.foreground).child(w.message))
+      .when(showMessage, (e) => e.child(div().min_w(0).whitespace_normal().text_size(12.5).line_height("19px").text_color(t.foreground).child(w.message)))
       .when(Boolean(w.errorId), (e) => e.child(h_flex().gap(6).items_center().text_size(11.5).text_color(t.muted)
         .child("Error ID:")
         .child(div().font_family(monoFont()).child(w.errorId))))
-      .child(h_flex().gap(8).pt(2).items_center()
+      .child(h_flex().gap(8).pt(2).items_center().flex_wrap()
+        .children(links.map((/** @type {{ label: string, url: string }} */ l, /** @type {number} */ idx) => linkBtn(`quota-link-${idx}`, l.label, l.url, idx === 0)))
         .when(Boolean(this.view), (e) => e.child(btn("quota-open-terminal", "Open terminal", true, "view:terminal")))
         .child(div().flex_1())
         .child(btn("quota-dismiss", "Dismiss", false, "quota:dismiss")));

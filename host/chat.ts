@@ -391,7 +391,7 @@ export type ChatOptions = {
  * item, shown at send time (a queued one shows in the queue until delivered).
  * `text` and `images` (paths) are what was sent, for taking a queued one back.
  */
-type Sent = { source: UserSource; from?: string; item?: string; text: string; images: string[]; echo?: boolean; noBang?: boolean };
+type Sent = { source: UserSource; from?: string; item?: string; text: string; images: string[]; echo?: boolean; noBang?: boolean; counted?: boolean; clientSendId?: string };
 /** A follow-up (message, `!command`, or new-tab run) the host holds until the run settles. */
 type Held = {
   id: string;
@@ -1019,6 +1019,9 @@ export class Chat {
           this.schedule();
         } else this.onUserEcho(ev);
         return;
+      case "send_failed":
+        this.onSendFailed(ev.clientId, ev.reason);
+        return;
       case "compaction":
         this.onCompaction(ev);
         return;
@@ -1358,6 +1361,26 @@ export class Chat {
     this.schedule();
   }
 
+  /** Roll back an unconfirmed optimistic send that the TUI silently dropped after `prompt()` returned `"started"`. */
+  private onSendFailed(clientId: string, reason: string): void {
+    const p = this.unconfirmed.get(clientId);
+    if (!p) return;
+    this.unconfirmed.delete(clientId);
+    if (p.item && this.timeline.remove(p.item)) this.schedule();
+    if (p.counted && this.expectRun > 0 && !this.runActive) {
+      this.expectRun--;
+      if (this.expectRun === 0 && this.state.phase === "working") {
+        this.set({ phase: "idle" });
+        this.terminalState("idle");
+      }
+    }
+    this.toast("error", reason);
+    this.notice("error", `${this.agent} rejected the message: ${reason}`);
+    for (const s of this.sinks) {
+      s.sendRejected?.({ ...(p.clientSendId ? { clientSendId: p.clientSendId } : {}), text: p.text, images: p.images, reason });
+    }
+  }
+
   private settle(aborted: boolean): void {
     const wasRun = this.runActive || this.state.phase === "working";
     // A dialog opened inside this run can't outlive it (an aborted hook); cancel it.
@@ -1606,8 +1629,16 @@ export class Chat {
     const source: UserSource = working ? "queued" : args.source ?? "composer";
     // The message is on the timeline at once (the agent may echo it seconds later, when its turn starts); the echo confirms it.
     const id = randomUUID();
-    const sent: Sent = { source, text, images: imagePaths, ...(args.from ? { from: args.from } : {}) };
     const shows = args.echo !== false;
+    const counted = !working && shows;
+    const sent: Sent = {
+      source,
+      text,
+      images: imagePaths,
+      counted,
+      ...(args.from ? { from: args.from } : {}),
+      ...(args.clientSendId ? { clientSendId: args.clientSendId } : {}),
+    };
     if (!working && shows) {
       const shown = this.withSkill(message);
       sent.item = this.timeline.addUser(shown.text, images.length, source, args.from, Date.now(), images, shown.skill).id;
@@ -1615,7 +1646,6 @@ export class Chat {
     }
     this.unconfirmed.set(id, sent);
     if (this.unconfirmed.size > MAX_UNCONFIRMED) this.unconfirmed.delete(this.unconfirmed.keys().next().value!);
-    const counted = !working && shows;
     if (counted) {
       this.expectRun++;
       this.set({ phase: "working", quotaWarning: null, activityLog: [] });
