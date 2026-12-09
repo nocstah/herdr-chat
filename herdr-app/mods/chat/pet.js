@@ -5,7 +5,7 @@
 //   - Tool-aware micro speech bubbles ("testing…", "coding!", "hunting…", "need you!", "done!")
 //   - Swarm & sub-agent Companion Party (up to 4 smaller crew pets working alongside the main pet)
 // Completely inert and zero-overhead when no pet is enabled.
-import { div, image } from "gpui-kit";
+import { div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import * as herdr from "herdr";
 import { toolVerb } from "./flavor.js";
@@ -127,28 +127,28 @@ export function extractLiveTool(activityLog, items) {
   return null;
 }
 
-/** Derives a compact 1-3 word speech bubble for the chat pet. */
+/** Derives a compact 1-3 word cartoon speech or thinking bubble for the chat pet. */
 export function deriveChatBubble({ state, tool, hasRunAsk = false, poked = false, pokeCount = 0 } = {}) {
-  if (poked) return { text: POKE_QUIPS[Math.abs(pokeCount) % POKE_QUIPS.length], tone: "accent" };
-  if (state === "blocked") return { text: hasRunAsk ? "run this?" : "need you!", tone: "blocked" };
-  if (state === "failed") return { text: "uh oh!", tone: "failed" };
+  if (poked) return { text: POKE_QUIPS[Math.abs(pokeCount) % POKE_QUIPS.length], tone: "accent", kind: "speech" };
+  if (state === "blocked") return { text: hasRunAsk ? "run this?" : "need you!", tone: "blocked", kind: "speech" };
+  if (state === "failed") return { text: "uh oh!", tone: "failed", kind: "speech" };
   if (state === "working") {
     if (tool) {
       const k = String(tool.kind ?? "").toLowerCase();
       const txt = String(tool.text ?? "").toLowerCase();
-      if (k === "bash" && /\b(test|pytest|vitest|jest|mocha|cargo\s+test|bun\s+test|unittest)\b/.test(txt)) return { text: "testing…", tone: "working" };
-      if (k === "bash" && /\b(build|compile|tsc|cargo\s+build|vite|webpack)\b/.test(txt)) return { text: "building…", tone: "working" };
-      if (k === "bash" && /\b(git\s+(commit|push|pull|rebase|merge))\b/.test(txt)) return { text: "shipping…", tone: "working" };
-      if (k === "edit" || k === "write") return { text: "coding!", tone: "working" };
-      if (k === "read") return { text: "reading…", tone: "working" };
-      if (k === "search") return { text: "hunting…", tone: "working" };
-      if (k === "web") return { text: "browsing…", tone: "working" };
-      if (k === "agent") return { text: "teamwork!", tone: "accent" };
-      if (k === "bash" || k === "script") return { text: "running…", tone: "working" };
+      if (k === "bash" && /\b(test|pytest|vitest|jest|mocha|cargo\s+test|bun\s+test|unittest)\b/.test(txt)) return { text: "testing…", tone: "working", kind: "thought" };
+      if (k === "bash" && /\b(build|compile|tsc|cargo\s+build|vite|webpack)\b/.test(txt)) return { text: "building…", tone: "working", kind: "thought" };
+      if (k === "bash" && /\b(git\s+(commit|push|pull|rebase|merge))\b/.test(txt)) return { text: "shipping…", tone: "working", kind: "thought" };
+      if (k === "edit" || k === "write") return { text: "coding!", tone: "working", kind: "speech" };
+      if (k === "read") return { text: "reading…", tone: "working", kind: "thought" };
+      if (k === "search") return { text: "hunting…", tone: "working", kind: "thought" };
+      if (k === "web") return { text: "browsing…", tone: "working", kind: "thought" };
+      if (k === "agent") return { text: "teamwork!", tone: "accent", kind: "speech" };
+      if (k === "bash" || k === "script") return { text: "running…", tone: "working", kind: "thought" };
     }
-    return { text: "thinking…", tone: "working" };
+    return { text: "thinking…", tone: "working", kind: "thought" };
   }
-  if (state === "done") return { text: "done!", tone: "done" };
+  if (state === "done") return { text: "done!", tone: "done", kind: "speech" };
   return null;
 }
 
@@ -401,36 +401,203 @@ class ChatRoamer {
   }
 }
 
-function renderBubble(t, id, bubble, scale = 1) {
+function cartoonPalette(bubble, kind) {
+  if (kind === "thought") {
+    return { paper: "#f5f8ff", ink: "#22283e", text: "#1a2034" };
+  }
+  switch (bubble?.tone) {
+    case "blocked":
+      return { paper: "#fff2df", ink: "#b83714", text: "#962409" };
+    case "failed":
+      return { paper: "#ffecef", ink: "#b91c3a", text: "#981131" };
+    case "done":
+      return { paper: "#eefdf3", ink: "#176937", text: "#14532d" };
+    case "working":
+      return { paper: "#fffbeb", ink: "#8a3610", text: "#6f290a" };
+    default:
+      return { paper: "#fffdf5", ink: "#241f2d", text: "#1a1624" };
+  }
+}
+
+function estimateTextWidth(text, fontSize = 11) {
+  const s = String(text ?? "");
+  const fs = Number(fontSize) > 0 ? Number(fontSize) : 11;
+  let units = 0;
+  for (const ch of s) {
+    if ("ilI1!.,:'|· ".includes(ch)) units += 0.36;
+    else if ("fjrt()[]-".includes(ch)) units += 0.44;
+    else if ("mwMW@…".includes(ch)) units += 0.88;
+    else if (ch.charCodeAt(0) > 0x2ff) units += 1.04;
+    else if (ch >= "A" && ch <= "Z") units += 0.72;
+    else units += 0.60;
+  }
+  return Math.ceil(units * fs * 1.12);
+}
+
+function thoughtDot(id, d, border, pal, shX = 1, shY = 2) {
+  const inner = Math.max(2, d - border * 2);
+  return div()
+    .id(id)
+    .relative()
+    .w(d + shX)
+    .h(d + shY)
+    .child(div().absolute().top(shY).left(shX).w(d).h(d).rounded_full().bg("#08050f6e"))
+    .child(div().absolute().top(0).left(0).w(d).h(d).rounded_full().bg(pal.ink))
+    .child(div().absolute().top(border).left(border).w(inner).h(inner).rounded_full().bg(pal.paper));
+}
+
+function renderBubble(_t, id, bubble, scale = 1, anchorX = null) {
   if (!bubble?.text) return null;
   const s = clamp(scale, 0.8, 3.5, 1.0);
-  const col = {
-    working: t.working,
-    blocked: t.blocked,
-    failed: t.ansi1 ?? t.blocked,
-    done: t.done ?? t.accent,
-    accent: t.accent,
-  }[bubble.tone] ?? t.accent;
+  const txt = String(bubble.text);
+  const kind = bubble.kind === "thought" || bubble.kind === "speech"
+    ? bubble.kind
+    : (txt.endsWith("…") || txt.endsWith("...") ? "thought" : "speech");
+  const pal = cartoonPalette(bubble, kind);
   const fs = Math.max(9.5, Math.round(10.5 * s * 10) / 10);
-  const px = Math.max(5, Math.round(7 * s));
-  const py = Math.max(1.5, Math.round(2 * s * 2) / 2);
-  const big = s >= 1.8;
-  return h_flex()
-    .id(id)
+  const borderW = Math.max(2, Math.round(2.5 * s));
+  const shX = Math.max(2, Math.round(2.5 * s));
+  const shY = Math.max(3, Math.round(3.5 * s));
+  const urgent = bubble.tone === "blocked" || bubble.tone === "failed";
+
+  if (kind === "thought") {
+    const cloudH = Math.max(48, Math.round(54 * s));
+    const capW = Math.round((cloudH * 66) / 120);
+    const midW = Math.round((cloudH * 74) / 120);
+    const estTextW = estimateTextWidth(txt, fs);
+    const usableCaps = Math.round(capW * 1.08);
+    const midCount = Math.max(1, Math.min(8, Math.ceil(Math.max(1, estTextW + Math.round(14 * s) - usableCaps) / midW)));
+    const cloudW = capW * 2 + midW * midCount;
+    const midIndices = Array.from({ length: midCount }, (_, i) => i);
+
+    const tileRow = (suffix, color, ox = 0, oy = 0) => h_flex()
+      .absolute()
+      .top(oy)
+      .left(ox)
+      .w(cloudW)
+      .h(cloudH)
+      .items_center()
+      .child(svg(`mods/chat/icons/pet-cloud-left-${suffix}.svg`).flex_none().w(capW).h(cloudH).text_color(color))
+      .children(midIndices.map(() => svg(`mods/chat/icons/pet-cloud-mid-${suffix}.svg`).flex_none().w(midW).h(cloudH).text_color(color)))
+      .child(svg(`mods/chat/icons/pet-cloud-right-${suffix}.svg`).flex_none().w(capW).h(cloudH).text_color(color));
+
+    const cloudBody = div()
+      .id(`${id}-body`)
+      .relative()
+      .flex_none()
+      .w(cloudW + shX)
+      .h(cloudH + shY)
+      .child(tileRow("fill", "#08050f6b", shX, shY))
+      .child(tileRow("fill", pal.paper, 0, 0))
+      .child(
+        div()
+          .absolute()
+          .top(Math.round(cloudH * 0.20))
+          .left(Math.max(2, capW - 2))
+          .w(Math.max(4, cloudW - capW * 2 + 4))
+          .h(Math.round(cloudH * 0.60))
+          .bg(pal.paper),
+      )
+      .child(tileRow("stroke", pal.ink, 0, 0))
+      .child(
+        h_flex()
+          .absolute()
+          .top(0)
+          .left(0)
+          .w(cloudW)
+          .h(cloudH)
+          .items_center()
+          .justify_center()
+          .child(div().whitespace_nowrap().text_size(fs).font_semibold().text_color(pal.text).child(txt)),
+      );
+
+    const d1 = Math.max(10, Math.round(12.5 * s));
+    const d2 = Math.max(7, Math.round(8.5 * s));
+    const d3 = Math.max(5, Math.round(5.8 * s));
+    const dotGap = Math.max(2, Math.round(3.2 * s));
+    const bw1 = Math.max(2, Math.round(2.1 * s));
+    const bw2 = Math.max(1, Math.round(1.6 * s));
+    const bw3 = Math.max(1, Math.round(1.2 * s));
+    const dShX = Math.max(1, Math.round(shX * 0.5));
+    const dShY = Math.max(1, Math.round(shY * 0.5));
+    const tailDrop = d1 + dotGap + d2 + dotGap + d3 + Math.max(3, Math.round(3 * s));
+    const defaultDotLeft = Math.max(14, Math.round(22 * s));
+    const maxDotLeft = Math.max(10, cloudW - d1 - Math.round(18 * s));
+    const dotBaseLeft = anchorX !== null && Number.isFinite(Number(anchorX))
+      ? Math.max(8, Math.min(maxDotLeft, Math.round(Number(anchorX) - d3 / 2)))
+      : Math.min(maxDotLeft, defaultDotLeft);
+
+    return v_flex()
+      .id(id)
+      .relative()
+      .flex_none()
+      .pb(tailDrop)
+      .child(cloudBody)
+      .child(thoughtDot(`${id}-dot-1`, d1, bw1, pal, dShX, dShY).absolute().bottom(d2 + dotGap + d3 + dotGap).left(dotBaseLeft + Math.round(12 * s)))
+      .child(thoughtDot(`${id}-dot-2`, d2, bw2, pal, dShX, dShY).absolute().bottom(d3 + dotGap).left(dotBaseLeft + Math.round(5 * s)))
+      .child(thoughtDot(`${id}-dot-3`, d3, bw3, pal, dShX, dShY).absolute().bottom(0).left(dotBaseLeft));
+  }
+
+  const px = Math.max(12, Math.round(15 * s));
+  const py = Math.max(6, Math.round(7.5 * s));
+  const rad = Math.max(14, Math.round(19 * s));
+  const innerRad = Math.max(6, rad - borderW);
+  const tailH = Math.max(15, Math.round(18 * s));
+  const tailW = Math.round((tailH * 28) / 20);
+  const overlap = Math.max(borderW + 2, Math.round(tailH * 0.24));
+  const tailDrop = Math.max(8, tailH - overlap);
+  const defaultTailLeft = Math.max(16, Math.round(22 * s));
+  const tailLeft = anchorX !== null && Number.isFinite(Number(anchorX))
+    ? Math.max(10, Math.min(defaultTailLeft, Math.round(Number(anchorX) - tailW * 0.15)))
+    : defaultTailLeft;
+  const body = h_flex()
+    .id(`${id}-body`)
+    .relative()
     .flex_none()
     .px(px)
     .py(py)
     .items_center()
-    .rounded(Math.max(8, Math.round(10 * s)))
-    .when(big, (el) => el.border_2().shadow_md())
-    .when(!big, (el) => el.border_1().shadow_sm())
-    .border_color(tint(col, big ? "b8" : "88"))
-    .bg(tint(t.popover ?? t.surface ?? "#161b1c", big ? "f4" : "eb"))
-    .whitespace_nowrap()
-    .text_size(fs)
-    .font_semibold()
-    .text_color(bubble.tone === "blocked" || bubble.tone === "failed" ? col : t.foreground)
-    .child(bubble.text);
+    .justify_center()
+    .rounded(innerRad)
+    .bg(pal.paper)
+    .child(
+      div()
+        .whitespace_nowrap()
+        .text_size(fs)
+        .when(urgent, (el) => el.font_bold())
+        .when(!urgent, (el) => el.font_semibold())
+        .text_color(pal.text)
+        .child(txt),
+    );
+  const tailShadow = div()
+    .absolute()
+    .bottom(0)
+    .left(tailLeft + shX)
+    .w(tailW)
+    .h(tailH)
+    .child(svg("mods/chat/icons/pet-tail-fill.svg").absolute().top(0).left(0).w(tailW).h(tailH).text_color("#08050f6e"));
+  const tailBox = div()
+    .id(`${id}-tail`)
+    .absolute()
+    .bottom(shY)
+    .left(tailLeft)
+    .w(tailW)
+    .h(tailH)
+    .child(svg("mods/chat/icons/pet-tail-fill.svg").absolute().top(0).left(0).w(tailW).h(tailH).text_color(pal.paper))
+    .child(svg("mods/chat/icons/pet-tail-stroke.svg").absolute().top(0).left(0).w(tailW).h(tailH).text_color(pal.ink));
+  return v_flex()
+    .id(id)
+    .relative()
+    .flex_none()
+    .pt(borderW)
+    .pb(tailDrop + borderW + shY)
+    .pl(borderW)
+    .pr(borderW + shX)
+    .child(div().absolute().top(shY).bottom(tailDrop).left(shX).right(0).rounded(rad).bg("#08050f6e"))
+    .child(tailShadow)
+    .child(div().absolute().top(0).bottom(tailDrop + shY).left(0).right(shX).rounded(rad).bg(pal.ink))
+    .child(body)
+    .child(tailBox);
 }
 
 function spriteBox(id, asset, row, frame, height, { preload = true, tip = null, onClick = null, onRightDown = null, gazeIndex = null } = {}) {
@@ -634,7 +801,7 @@ export class ChatPet {
     const roamOn = cfg.roam !== false;
     if (roamOn) {
       const partyReserve = partyWorkers.length > 0 ? partyWorkers.length * Math.round(width * 0.72) + 8 : 0;
-      const bubbleReserve = cfg.bubbles !== false ? Math.max(width, Math.round(74 * bubbleScale)) : width;
+      const bubbleReserve = cfg.bubbles !== false ? Math.max(width, Math.round(92 * bubbleScale)) : width;
       this.roamer.setBounds(14, Math.max(14, (Number(colW) || 720) - bubbleReserve - partyReserve - 14));
       const busyTool = Boolean(liveTool) && now - this.lastToolAt < 6_000;
       const step = this.roamer.step({ state: this.anim.state, busyTool, now });
@@ -741,7 +908,7 @@ export class ChatPet {
       },
     });
 
-    const bubbleEl = renderBubble(themeObj, "chat-pet-bubble", bubble, bubbleScale);
+    const bubbleEl = renderBubble(themeObj, "chat-pet-bubble", bubble, bubbleScale, Math.round(width * 0.48));
     const groupEl = h_flex()
       .id("chat-pet-group")
       .items_end()
@@ -755,7 +922,7 @@ export class ChatPet {
       )
       .when(partyEls.length > 0, (n) => n.children(partyEls));
 
-    const bubbleH = bubbleEl ? Math.max(22, Math.ceil(22 * bubbleScale) + 4) : 0;
+    const bubbleH = bubbleEl ? Math.max(82, Math.ceil(92 * bubbleScale) + 6) : 0;
     const totalH = height + bubbleH;
     return {
       el: groupEl,

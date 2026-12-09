@@ -21,6 +21,13 @@ test("herdr-chat pet.js defines ChatPet, crew resolution, bubbles, roaming, and 
   assert.match(src, /export class ChatPet/);
   assert.match(src, /cfg\.bubbleScale/);
   assert.match(src, /thinking…/);
+  assert.match(src, /kind: "thought"/);
+  assert.match(src, /kind: "speech"/);
+  assert.match(src, /pet-tail-fill\.svg/);
+  assert.match(src, /pet-tail-stroke\.svg/);
+  assert.match(src, /pet-cloud-left-/);
+  assert.match(src, /pet-cloud-mid-/);
+  assert.match(src, /pet-cloud-right-/);
   assert.match(src, /hasGaze/);
   assert.match(src, /inapse-spaces\.pet-settings/);
 });
