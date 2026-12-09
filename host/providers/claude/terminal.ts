@@ -565,7 +565,8 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     if (!p.multi) {
       const row = options.find((r) => r.label === picks[0]);
       if (row) return this.pressKeys([...movesTo(p, row), "enter"]);
-      return this.moveThenType(p, p.other!, typed);
+      const clear = /^Type something(?: else)?\.?$/i.test(p.other!.label) ? [] : ["ctrl+k", "ctrl+u"];
+      return this.moveThenType(p, p.other!, typed, clear);
     }
     // A multiple choice: each box as the answer has it, what was typed in its own row, then Submit.
     const keys: string[] = [];
@@ -581,9 +582,10 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     if (typed) {
       const other = p.other!;
       const moved = await this.screenShows((now) => now.stops.find((r) => r.selected)?.stop === at);
-      await this.moveThenType(moved, other, typed);
-      // Enter after the text can leave its box empty: tick it.
-      const now = await this.screenShows((x) => x.kind === "question" && x.stops[other.stop]?.label !== "Type something");
+      const clear = /^Type something(?: else)?\.?$/i.test(other.label) ? [] : ["ctrl+k", "ctrl+u"];
+      await this.moveThenType(moved, other, typed, clear);
+      // Enter after the text can leave its box empty (<= 2.1.332), or tick it and move to Submit (2.1.339+).
+      const now = await this.screenShows((x) => x.kind === "question" && !/^Type something(?: else)?\.?$/i.test(x.stops[other.stop]?.label ?? ""));
       const box = now.stops[other.stop]!;
       if (!box.checked) await this.pressKeys([...movesTo(now, box), "enter"]);
     }

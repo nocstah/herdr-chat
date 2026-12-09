@@ -521,3 +521,128 @@ test("a question with previews: the cursor won't move, so the card shows the one
     r.done();
   }
 });
+
+test("Claude Code 2.1.340 AskUserQuestion dialogs: multi-select Next tab with custom text, single-select tab, and auto-submitted Submit review tab", async () => {
+  const r = rig();
+  const screen = (s: string) => writeFileSync(join(r.d, "screen.txt"), s);
+  const asks = () => r.events.filter((e) => e.type === "ask").map((e: any) => e.ask);
+  const keys = () => r.calls().filter((c) => c[0] === "keys" || (c[0] === "send" && c.includes("--force")));
+  process.env.HERDR_CHAT_ASK_MS = "40";
+  const RULE = "─".repeat(78);
+  const tab1 = (lines: string[], hint = "  ↑/↓ to navigate · ←/→ to switch · Space to toggle · Esc to cancel") => [
+    RULE,
+    "  Ask  Features   Theme   Submit",
+    "",
+    "  Which features?",
+    "",
+    ...lines,
+    "",
+    hint,
+  ].join("\n");
+  try {
+    const S1 = "11111111-1111-4111-8111-111111111111";
+    r.register(S1);
+    r.write(S1, [prompt("Configure it")]);
+    r.event({ terminals: [{ address: "t9", state: "live", foreground: { pid: r.pid, name: "claude", argv: ["claude"] }, status: { app: "claude", state: "working" } }] });
+    await r.adapter.start(null, r.host);
+    await r.adapter.history();
+
+    screen(tab1([
+      "  ❯ 1. [ ] Logs",
+      "           Structured logs",
+      "    2. [ ] Caching",
+      "           Response cache",
+      "    3. [ ] Type something else",
+      "       Next",
+    ]));
+    r.status("blocked");
+    await until("the 2.1.340 multi-select card", () => asks().length === 1);
+    const m = asks()[0];
+    assert.equal(m.title, "Claude Code has 2 questions (1 of 2)");
+    assert.deepEqual(m.questions, [{
+      id: "q",
+      question: "Which features?",
+      options: [
+        { label: "Logs", description: "Structured logs" },
+        { label: "Caching", description: "Response cache" },
+      ],
+      multiSelect: true,
+      allowOther: true,
+    }]);
+
+    r.adapter.answer(m.id, { answers: { q: ["Logs", "Metrics"] } });
+    await until("Logs ticked", () => keys().length === 1);
+    assert.deepEqual(keys()[0], ["keys", "--json", "t9", "enter"]);
+    screen(tab1([
+      "  ❯ 1. [✔] Logs",
+      "           Structured logs",
+      "    2. [ ] Caching",
+      "           Response cache",
+      "    3. [ ] Type something else",
+      "       Next",
+    ]));
+    await until("moved to Type something else", () => keys().length === 2);
+    assert.deepEqual(keys()[1], ["keys", "--json", "t9", "down", "down"]);
+    screen(tab1([
+      "    1. [✔] Logs",
+      "           Structured logs",
+      "    2. [ ] Caching",
+      "           Response cache",
+      "  ❯ 3. [ ] Type something else",
+      "       Next",
+    ], "  ↑/↓ to navigate · Enter to confirm · ctrl+g to edit in Vim · Esc to cancel"));
+    await until("Metrics sent", () => keys().length === 3);
+    assert.deepEqual(keys()[2], ["send", "--json", "--force", "t9", "Metrics"]);
+    // In Claude Code 2.1.340, Enter on custom text ticks [✔] Metrics and moves ❯ down onto Next.
+    screen(tab1([
+      "    1. [✔] Logs",
+      "           Structured logs",
+      "    2. [ ] Caching",
+      "           Response cache",
+      "    3. [✔] Metrics",
+      "  ❯    Next",
+    ], "  ↑/↓ to navigate · Enter to confirm · Esc to cancel"));
+    await until("Next pressed", () => keys().length === 4);
+    assert.deepEqual(keys()[3], ["keys", "--json", "t9", "enter"]);
+
+    // Tab 2 (last open question): answering it sets autoSubmit so 2.1.340's Submit tab auto-submits.
+    screen([
+      RULE,
+      "  Ask  Features ✔   Theme   Submit",
+      "",
+      "  Which theme?",
+      "",
+      "  ❯ 1. Light",
+      "       Bright palette",
+      "    2. Dark",
+      "       Low-glare palette",
+      "    3. Type something else",
+      "",
+      "  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel",
+    ].join("\n"));
+    await until("the second tab card", () => asks().length === 2);
+    assert.equal(asks()[1].title, "Claude Code has 2 questions (2 of 2)");
+    r.adapter.answer(asks()[1].id, { answers: { q: "Dark" } });
+    await until("Dark picked", () => keys().length === 5);
+    assert.deepEqual(keys()[4], ["keys", "--json", "t9", "down", "enter"]);
+
+    screen([
+      RULE,
+      "  Ask  Features ✔   Theme ✔   Submit",
+      "",
+      "  Features:  Logs, Metrics",
+      "  Theme:     Dark",
+      "",
+      "  ❯ 1. Submit answers",
+      "    2. Cancel",
+      "",
+      "  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel",
+    ].join("\n"));
+    await until("the 2.1.340 Submit review auto-submitted", () => keys().length === 6);
+    assert.deepEqual(keys()[5], ["keys", "--json", "t9", "enter"]);
+    assert.equal(asks().length, 2, "no extra card shown for the Submit review tab");
+  } finally {
+    delete process.env.HERDR_CHAT_ASK_MS;
+    r.done();
+  }
+});

@@ -44,11 +44,14 @@ const SUBMIT_RE = /^\s*(❯\s*)?(?:Submit|Next)$/;
 const SOLID_RE = /^\s*─{8,}/;
 const DASHED_RE = /^\s*╌{8,}\s*$/;
 const BOX_RE = /^\[([ ✔✓xX])\]\s+(.*)$/;
-const QUESTION_HINT_RE = /enter to select.*to navigate.*esc to cancel/i;
+const QUESTION_HINT_RE = /(?:enter to select.*to navigate.*|(?:(?:↑\/↓ to navigate|←\/→ to switch)\s*·\s*)*(?:enter to (?:select|submit|confirm)|space to toggle)(?:\s*·\s*ctrl\+g to edit in vim)?\s*·\s*)esc to cancel/i;
+const DRAFT_HINT_RE = /enter to (?:submit|confirm)|ctrl\+g to edit in vim/i;
 const CONFIRM_HINT_RE = /enter to confirm.*esc to (?:cancel|exit|go back)/i;
 const CHIP_RE = /^\s*[☐☒☑✔]\s+(\S.*)$/;
+const MODERN_CHIP_RE = /^\s*Ask(?:\s*·\s*(\S.*))?$/;
 const TABS_RE = /^\s*←\s+[☐☒☑✔]/;
-const TYPE_RE = /^Type something\.?$/i;
+const MODERN_TABS_RE = /^\s*Ask {2,}(?!·)\S/;
+const TYPE_RE = /^Type something(?: else)?\.?$/i;
 const INPUT_RE = /^(?:Tell Claude what to change|No, and tell Claude what to do differently)\b/i;
 const NOTE_RE = /^(?:shift\+tab|tab|ctrl\+\S+) to /i;
 
@@ -195,7 +198,7 @@ function cutPreview(lines: string[], from: number): { lines: string[]; text: str
   return { lines: out, text: text.join("\n") };
 }
 
-function parseQuestion(screen: string[]): ScreenPrompt | null {
+function parseQuestion(screen: string[], hint = ""): ScreenPrompt | null {
   let lines = screen;
   let found = numberedRows(lines, true);
   if (!found) return null;
@@ -208,7 +211,8 @@ function parseQuestion(screen: string[]): ScreenPrompt | null {
     if (on && preview.text) on.preview = preview.text;
   }
   const { stops } = found;
-  // "Chat about this" (after a divider) isn't an answer.
+  if (!stops.some((r) => r.selected)) return null;
+  // "Chat about this" (after a divider) isn't an answer; Claude Code 2.1.339+ omits it.
   const chat = stops.find((r) => /^Chat about this$/i.test(r.label));
   const answers = chat ? stops.filter((r) => r.stop < chat.stop) : stops;
   const submit = answers.find((r) => r.n === null && r.label === "Submit") ?? null;
@@ -218,20 +222,48 @@ function parseQuestion(screen: string[]): ScreenPrompt | null {
     const b = BOX_RE.exec(r.label);
     return b ? Object.assign(r, { label: b[2]!, checked: b[1] !== " " }) : r;
   });
-  // Type something: the last row (a multiple choice's is the one above Submit, and shows what was typed).
-  const last = rows.at(-1);
-  const other = last && (TYPE_RE.test(last.label) || (multi && submit && last.stop === submit.stop - 1)) ? last : null;
-  if (other) other.input = true;
   // The header: a single question's chip, or the tab bar over several (and a multiple choice).
   let head = found.first - 1;
-  while (head >= 0 && !CHIP_RE.test(lines[head]!) && !TABS_RE.test(lines[head]!) && !SOLID_RE.test(lines[head]!)) head--;
+  while (
+    head >= 0
+    && !CHIP_RE.test(lines[head]!)
+    && !MODERN_CHIP_RE.test(lines[head]!)
+    && !TABS_RE.test(lines[head]!)
+    && !MODERN_TABS_RE.test(lines[head]!)
+    && !SOLID_RE.test(lines[head]!)
+  ) head--;
   const headLine = head >= 0 ? lines[head]! : "";
   let header: string | null = null;
   let tabs: { label: string; answered: boolean }[] | null = null;
+  let modernAsk = false;
   if (TABS_RE.test(headLine)) {
     tabs = [...headLine.replace(/^\s*←/, "").replace(/→\s*$/, "").matchAll(/([☐☒☑✔])\s+(.+?)(?=\s{2,}|\s*$)/g)]
       .filter((m) => m[1] !== "✔").map((m) => ({ label: m[2]!.trim(), answered: m[1] !== "☐" }));
-  } else if (CHIP_RE.test(headLine)) header = CHIP_RE.exec(headLine)![1]!.trim();
+  } else if (MODERN_TABS_RE.test(headLine)) {
+    const parts = headLine.trim().replace(/^Ask\s{2,}/, "").split(/\s{2,}/).filter(Boolean);
+    const whole = parts.length >= 2 && parts.at(-1) === "Submit";
+    const items = whole ? parts.slice(0, -1) : parts;
+    if (items.length > 0 && (whole || parts.length >= 2)) {
+      tabs = items.map((item) => ({ label: item.replace(/\s+[✔✓]$/, "").trim(), answered: /\s+[✔✓]$/.test(item) }));
+      modernAsk = true;
+    }
+  } else if (CHIP_RE.test(headLine)) {
+    header = CHIP_RE.exec(headLine)![1]!.trim();
+  } else if (MODERN_CHIP_RE.test(headLine)) {
+    header = MODERN_CHIP_RE.exec(headLine)![1]?.trim() || null;
+    modernAsk = true;
+  }
+  if (!chat && !preview && !modernAsk) return null;
+  // Type something / Type something else: the last row (or the drafted custom row on 2.1.339+).
+  const last = rows.at(-1);
+  const modernDrafted = Boolean(
+    modernAsk && last && !preview && !chat && (
+      DRAFT_HINT_RE.test(hint)
+      || (rows.length >= 3 && rows.slice(0, -1).every((r) => Boolean(r.description)) && !last.description)
+    ),
+  );
+  const other = last && (TYPE_RE.test(last.label) || (multi && submit && last.stop === submit.stop - 1) || modernDrafted) ? last : null;
+  if (other) other.input = true;
   const asked = lines.slice(head + 1, found.first).map((l) => l.trim()).filter(Boolean);
   // A bar before each of its lines (beside a preview): not part of it.
   const barred = asked.length > 0 && asked.every((l) => /^│(?:\s|$)/.test(l));
@@ -240,12 +272,35 @@ function parseQuestion(screen: string[]): ScreenPrompt | null {
   return { kind: "question", header, tabs, question, rows, other, submit, multi, stops };
 }
 
-function parseReview(lines: string[], found: Found): ScreenPrompt | null {
+function parseReview(lines: string[], found: Found, hasQuestionHint: boolean): ScreenPrompt | null {
   if (found.stops.map((r) => r.label).join("\n") !== "Submit answers\nCancel") return null;
+  if (!found.stops.some((r) => r.selected)) return null;
   let i = found.first - 1;
-  while (i >= 0 && !/^\s*Review your answers\s*$/.test(lines[i]!)) i--;
-  if (i < 0) return null;
+  while (i >= 0 && !/^\s*Review your answers\s*$/.test(lines[i]!) && !MODERN_TABS_RE.test(lines[i]!) && !SOLID_RE.test(lines[i]!)) i--;
+  if (i < 0 || SOLID_RE.test(lines[i]!)) return null;
   const answers: { question: string; answer: string }[] = [];
+  if (MODERN_TABS_RE.test(lines[i]!)) {
+    if (!hasQuestionHint) return null;
+    const parts = lines[i]!.trim().replace(/^Ask\s{2,}/, "").split(/\s{2,}/).filter(Boolean);
+    const items = parts.at(-1) === "Submit" ? parts.slice(0, -1) : parts;
+    const tabs = items.map((item) => item.replace(/\s+[✔✓]$/, "").trim()).filter(Boolean);
+    for (const l of lines.slice(i + 1, found.first)) {
+      if (blank(l)) continue;
+      const trimmed = l.trim();
+      const known = tabs.find((tab) => trimmed === `${tab}:` || /^:\s+/.test(trimmed.slice(tab.length)));
+      if (known) {
+        answers.push({ question: known, answer: trimmed.slice(known.length + 1).trim() });
+        continue;
+      }
+      const pair = /^([^:]+):\s{2,}(\S.*)$/.exec(trimmed);
+      if (pair) {
+        answers.push({ question: pair[1]!.trim(), answer: pair[2]!.trim() });
+        continue;
+      }
+      if (answers.length) answers.at(-1)!.answer = `${answers.at(-1)!.answer} ${trimmed}`.trim();
+    }
+    return { kind: "review", answers, rows: found.stops, stops: found.stops };
+  }
   for (const l of lines.slice(i + 1, found.first)) {
     const q = /^\s*●\s+(.*)$/.exec(l);
     const a = /^\s*→\s+(.*)$/.exec(l);
@@ -294,11 +349,17 @@ export function readPrompt(screen: string): ScreenPrompt | null {
   if (!lines.length) return null;
   const last = tailLines(lines);
   const hint = last.join(" ");
-  if (QUESTION_HINT_RE.test(hint)) return parseQuestion(lines);
+  const hasQuestionHint = QUESTION_HINT_RE.test(hint);
   const found = numberedRows(lines, false);
   if (found) {
-    const review = parseReview(lines, found);
+    const review = parseReview(lines, found, hasQuestionHint);
     if (review) return review;
+  }
+  if (hasQuestionHint) {
+    const question = parseQuestion(lines, hint);
+    if (question) return question;
+  }
+  if (found) {
     const block = above(lines, found.first);
     const { question, rest } = questionAbove(block);
     if (/Would you like to proceed\?$/.test(question) && /plan/i.test(question)) {

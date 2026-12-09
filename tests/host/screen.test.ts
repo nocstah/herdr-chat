@@ -237,3 +237,98 @@ test("readClaudeSendNowKeys parses keyboard hints and ignores mouse-only hints",
   assert.equal(readClaudeSendNowKeys(screen("click to send now")), null);
   assert.equal(readClaudeSendNowKeys(SCREENS.idle), null);
 });
+
+test("Claude Code 2.1.340 AskUserQuestion: Ask · Header, Space to toggle, 40-col hints, Next/Submit, drafted rows, and Submit review", () => {
+  const single = [
+    "● Two ways to fix it.",
+    "",
+    RULE,
+    "  Ask · Fix",
+    "",
+    "  Which fix do you want?",
+    "",
+    "  ❯ 1. Patch",
+    "       Add the missing trailing newline",
+    "    2. Rewrite",
+    "       Regenerate the file from scratch",
+    "    3. Type something else",
+    "",
+    "  ↑/↓ to navigate · Enter to select · Esc to cancel",
+    FOOT,
+  ].join("\n");
+  const p1 = readPrompt(single)!;
+  assert.equal(p1.kind, "question");
+  if (p1.kind === "question") {
+    assert.equal(p1.header, "Fix");
+    assert.equal(p1.question, "Which fix do you want?");
+    assert.equal(p1.multi, false);
+    assert.equal(p1.other, p1.rows[2]);
+    assert.equal(p1.other?.input, true);
+    assert.deepEqual(p1.rows.map((r) => [r.label, r.description ?? null]), [
+      ["Patch", "Add the missing trailing newline"],
+      ["Rewrite", "Regenerate the file from scratch"],
+      ["Type something else", null],
+    ]);
+  }
+  // 40-column hint drops "↑/↓ to navigate", and a drafted custom row keeps the same promptKey.
+  const narrow = single.replace("↑/↓ to navigate · Enter to select · Esc to cancel", "Enter to select · Esc to cancel");
+  assert.equal(promptKey(readPrompt(narrow)!), promptKey(p1));
+  const drafted = single
+    .replace("  ❯ 1. Patch", "    1. Patch")
+    .replace("    3. Type something else", "  ❯ 3. Keep as is")
+    .replace("Enter to select", "Enter to submit · ctrl+g to edit in Vim");
+  const pDraft = readPrompt(drafted)!;
+  assert.equal(promptKey(pDraft), promptKey(p1));
+  if (pDraft.kind === "question") assert.equal(pDraft.other?.label, "Keep as is");
+
+  // Multi-select tab with Next button and Space-to-toggle hint.
+  const multiTab = [
+    RULE,
+    "  Ask  Features ✔   Theme   Submit",
+    "",
+    "  Which features?",
+    "",
+    "    1. [✔] Logs",
+    "           Structured logs",
+    "  ❯ 2. [ ] Caching",
+    "           Response cache",
+    "    3. [ ] Type something else",
+    "       Next",
+    "",
+    "  ↑/↓ to navigate · ←/→ to switch · Space to toggle · Esc to cancel",
+    FOOT,
+  ].join("\n");
+  const pm = readPrompt(multiTab)!;
+  assert.equal(pm.kind, "question");
+  if (pm.kind === "question") {
+    assert.deepEqual(pm.tabs, [{ label: "Features", answered: true }, { label: "Theme", answered: false }]);
+    assert.equal(pm.multi, true);
+    assert.equal(pm.other?.label, "Type something else");
+    assert.equal(pm.submit?.stop, 3);
+    assert.deepEqual(movesTo(pm, pm.submit!), ["down", "down"]);
+  }
+
+  // 2.1.340 Submit review tab (shares the question hint, so it must parse as review rather than question).
+  const review21340 = [
+    RULE,
+    "  Ask  Features ✔   Theme ✔   Submit",
+    "",
+    "  Features:  Logs, Metrics",
+    "  Theme:     Light",
+    "",
+    "  ❯ 1. Submit answers",
+    "    2. Cancel",
+    "",
+    "  ↑/↓ to navigate · ←/→ to switch · Enter to select · Esc to cancel",
+    FOOT,
+  ].join("\n");
+  const pr = readPrompt(review21340)!;
+  assert.equal(pr.kind, "review");
+  if (pr.kind === "review") {
+    assert.deepEqual(pr.answers, [
+      { question: "Features", answer: "Logs, Metrics" },
+      { question: "Theme", answer: "Light" },
+    ]);
+    assert.deepEqual(pr.rows.map((r) => r.label), ["Submit answers", "Cancel"]);
+  }
+});
