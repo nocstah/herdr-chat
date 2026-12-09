@@ -26,10 +26,10 @@ const ROWS = {
   "running-left": { loop: true, label: "Walking", durations: [120, 120, 120, 120, 120, 120, 120, 220] },
   waving: { loop: false, label: "Waving", durations: [140, 140, 140, 280] },
   jumping: { loop: false, label: "Celebrating!", durations: [140, 140, 140, 140, 280] },
-  failed: { loop: true, label: "Ran into trouble", durations: [140, 140, 140, 140, 140, 140, 140, 240] },
-  waiting: { loop: true, label: "Waiting for you", durations: [150, 150, 150, 150, 150, 260] },
-  running: { loop: true, label: "Working", durations: [120, 120, 120, 120, 120, 220] },
-  review: { loop: true, label: "Ready to review", durations: [150, 150, 150, 150, 150, 280] },
+  failed: { loop: true, label: "Ran into trouble", durations: [200, 180, 200, 260, 340, 240, 220, 380] },
+  waiting: { loop: true, label: "Waiting for you", durations: [240, 220, 220, 220, 240, 380] },
+  running: { loop: true, label: "Working", durations: [320, 280, 280, 320, 320, 440] },
+  review: { loop: true, label: "Ready to review", durations: [340, 280, 280, 300, 300, 480] },
 };
 
 function clamp(v, lo, hi, fb) {
