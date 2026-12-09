@@ -1540,7 +1540,7 @@ test("Antigravity hardens idle sends against unpolled inline surveys, menus, lat
   const prevVerify = process.env.HERDR_CHAT_SEND_VERIFY_MS;
   const prevTail = process.env.HERDR_CHAT_TAIL_MS;
   const prevSession = process.env.HERDR_CHAT_SESSION_MS;
-  process.env.HERDR_CHAT_SEND_VERIFY_MS = "240";
+  process.env.HERDR_CHAT_SEND_VERIFY_MS = "320";
   process.env.HERDR_CHAT_TAIL_MS = "30";
   process.env.HERDR_CHAT_SESSION_MS = "5000"; // deliberately slow so syncFromScreen() hasn't pre-cached survey state
 
@@ -1599,13 +1599,14 @@ test("Antigravity hardens idle sends against unpolled inline surveys, menus, lat
     const sendIdx = calls1.findIndex((c) => c[0] === "send" && c.at(-1) === "Check cartoon bubble clipping");
     assert.ok(keyIdx >= 0 && sendIdx > keyIdx, "must dismiss inline survey with `0` BEFORE calling `hc send`");
     r.status("working");
+    await until("turn 1 status working", () => (r.adapter as any).status === "working");
     r.write(A, [
       { step_index: 2, type: "USER_INPUT", status: "DONE", content: "<USER_REQUEST>\nCheck cartoon bubble clipping\n</USER_REQUEST>" },
       { step_index: 3, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-xhigh", content: "Fixed clipping." },
     ]);
     await until("turn 1 answer", () => chat.timeline.items.some((it) => it.kind === "assistant" && it.text.includes("Fixed clipping.")));
     r.status("idle");
-    await until("turn 1 settled", () => chat.state.phase === "idle");
+    await until("turn 1 settled", () => chat.state.phase === "idle" && (r.adapter as any).status === "idle");
 
     // 2. Open slash menu (`/model` / `/config` overlay) in terminal while status is idle -> refuses cleanly before pasting.
     r.screen([
@@ -1639,6 +1640,7 @@ test("Antigravity hardens idle sends against unpolled inline surveys, menus, lat
       () => r.calls().filter((c) => c[0] === "send" && c.at(-1) === "Retry across late survey").length === sendsBeforeRetry + 2,
     );
     r.status("working");
+    await until("late-survey retry status working", () => (r.adapter as any).status === "working");
     r.write(A, [
       { step_index: 4, type: "USER_INPUT", status: "DONE", content: "<USER_REQUEST>\nRetry across late survey\n</USER_REQUEST>" },
       { step_index: 5, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-xhigh", content: "Received after retry." },
@@ -1647,7 +1649,7 @@ test("Antigravity hardens idle sends against unpolled inline surveys, menus, lat
       chat.timeline.items.some((it) => it.kind === "assistant" && it.text.includes("Received after retry.")),
     );
     r.status("idle");
-    await until("late-survey retry settled", () => chat.state.phase === "idle");
+    await until("late-survey retry settled", () => chat.state.phase === "idle" && (r.adapter as any).status === "idle");
     assert.equal(rejected.length, 0);
 
     // 4. Completely swallowed `hc send` (e.g. TUI ignored paste and stayed idle with zero USER_INPUT):
