@@ -15,8 +15,10 @@ export const EMPTY_STATE = {
 // new items for good, so a working chat grew without end (tool output, diffs and code as styled spans) until the
 // window's shared mod heap (256 MB) was full and every mod in the window stopped rendering. Older items come back
 // through `history` when scrolled to (main.js fetchOlder), as after a snapshot.
-export const KEEP_ITEMS = 300;
-export const TRIM_AT = 400; // trims in batches: the index is rebuilt about once per 100 new items
+// No more than a snapshot's 200: drawn, an item costs ~22 KB of the shared heap (measured 2026-12-10, 7 chats of 200
+// items = 31 MB), so 400 a chat let a window's chats reach ~80 MB before any trim.
+export const KEEP_ITEMS = 150;
+export const TRIM_AT = 200; // trims in batches: the index is rebuilt about once per 50 new items
 const TRIM_ANYWAY_AT = 2000; // past this, an item still changing doesn't hold the trim back
 
 /** Still changing: its later patches would land at the end if it were dropped. */
