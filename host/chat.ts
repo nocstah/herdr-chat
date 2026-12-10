@@ -189,6 +189,38 @@ const WORKER_ACTIVITY_RE = /^(@[a-z0-9][a-z0-9_-]{0,23})\s*[·•]\s*(.+)$/i;
 const WORKER_GENERIC_RE = /^(?:Working|Thinking|Generating|Running command)$/i;
 
 const stripStepPrefix = (s: string) => s.replace(LEADING_STEP_PREFIX_RE, "").trim();
+const normActivityMatch = (s: string) => s.replace(/\*\*/g, "").replace(/`/g, "").replace(/\s+/g, " ").trim().toLowerCase();
+
+function stripTrailingElapsed(text: string): string {
+  let out = text.trim();
+  for (let i = 0; i < 3; i++) {
+    const next = out.replace(TRAILING_ELAPSED_RE, "").trim();
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+
+/** Whether `shortBody` is a truncated/shorter form of `fullText` (prefix, substring, or middle-ellipsized match). */
+function matchesThinkingSegment(shortBody: string, fullText: string, hasEllipsis: boolean): boolean {
+  const normShort = normActivityMatch(shortBody);
+  const normFull = normActivityMatch(fullText);
+  if (!normShort || !normFull || normFull.length <= normShort.length) return false;
+  if (normShort.length >= (hasEllipsis ? 12 : 16) && normFull.startsWith(normShort)) return true;
+  if (normShort.length >= 16 && normFull.includes(normShort)) return true;
+  if (/(?:\.{3}|…)/.test(normShort)) {
+    const parts = normShort.split(/(?:\.{3}|…)+/).map((p) => p.trim()).filter(Boolean);
+    if (parts.length >= 2) {
+      const head = parts[0]!;
+      const tail = parts[parts.length - 1]!;
+      if (head.length >= 12 && tail.length >= 6) {
+        const hi = normFull.indexOf(head);
+        if (hi >= 0 && normFull.indexOf(tail, hi + head.length) >= 0) return true;
+      }
+    }
+  }
+  return false;
+}
 
 /** Parse trailing elapsed seconds (e.g. `"Running command... 12s"` -> 12, `"1m 5s"` -> 65), or null. */
 export function activityElapsed(text: string): { label: string; seconds: number } | null {
@@ -260,6 +292,16 @@ export function mergeActivityLog(
       if (lastStem.length >= 8 && text.startsWith(lastStem) && !timerReset) {
         return replaceLast(text, "status");
       }
+      // Don't downgrade or duplicate an already-backfilled (fuller) status entry when a
+      // lagging TUI screen poll still shows its truncated prefix (`... 13s`).
+      const nextHasEllipsis = TRAILING_DOTS_RE.test(stripTrailingElapsed(text));
+      if (lastBody && nextBody && !timerReset && matchesThinkingSegment(nextBody, lastBody, nextHasEllipsis)) {
+        if (nextElapsed && (!prevElapsed || nextElapsed.seconds >= prevElapsed.seconds)) {
+          const prefix = LEADING_STEP_PREFIX_RE.exec(last.text.trim())?.[0] ?? "";
+          return replaceLast(`${prefix}${lastBody} · ${nextElapsed.label}`, "status");
+        }
+        return null;
+      }
       // Collapse in-place streaming updates from the same `@worker · ...` when generic or growing.
       const lastW = WORKER_ACTIVITY_RE.exec(lastStem);
       const nextW = WORKER_ACTIVITY_RE.exec(nextStem);
@@ -292,6 +334,86 @@ export function mergeActivityLog(
   return log.length >= max
     ? [...log.slice(-(max - 1)), { text, ts: now, kind }]
     : [...log, { text, ts: now, kind }];
+}
+
+/**
+ * Replaces truncated live status entries in `log` (scraped from a capped TUI spinner like
+ * `"... Examining bundle ... 12s"`) with the completed thinking text once the step lands in
+ * the transcript, preserving step prefixes, elapsed timers, and original timestamps.
+ */
+export function backfillActivityThinking(
+  log: ActivityEntry[],
+  rawThinking: string | null | undefined,
+): ActivityEntry[] | null {
+  if (!log.length || !rawThinking?.trim()) return null;
+  const paragraphs = rawThinking
+    .split(/\n\s*\n+/)
+    .map((p) => p.replace(/\*\*/g, "").replace(/\s+/g, " ").trim())
+    .filter(Boolean);
+  if (!paragraphs.length) return null;
+  const flatFull = paragraphs.join(" ");
+
+  type Match = { index: number; stepPrefix: string; elapsed: string | null; paraIdx: number | null };
+  const matches: Match[] = [];
+  const matchedParas = new Set<number>();
+
+  for (let i = 0; i < log.length; i++) {
+    const e = log[i]!;
+    if ((e.kind ?? "status") !== "status") continue;
+    const raw = e.text.trim();
+    const stepPrefix = LEADING_STEP_PREFIX_RE.exec(raw)?.[0] ?? "";
+    const elapsed = activityElapsed(raw)?.label ?? null;
+    const hasEllipsis = TRAILING_DOTS_RE.test(stripTrailingElapsed(raw));
+    const body = stripStepPrefix(activityStem(raw));
+    if (!body || GENERIC_IN_PROGRESS_RE.test(body) || WORKER_ACTIVITY_RE.test(body)) continue;
+
+    let paraIdx: number | null = null;
+    for (let p = 0; p < paragraphs.length; p++) {
+      if (matchesThinkingSegment(body, paragraphs[p]!, hasEllipsis)) {
+        paraIdx = p;
+        break;
+      }
+    }
+    if (paraIdx !== null) {
+      matchedParas.add(paraIdx);
+      matches.push({ index: i, stepPrefix, elapsed, paraIdx });
+    } else if (matchesThinkingSegment(body, flatFull, hasEllipsis)) {
+      matches.push({ index: i, stepPrefix, elapsed, paraIdx: null });
+    }
+  }
+
+  if (!matches.length) return null;
+
+  const perParagraph = matchedParas.size > 1;
+  const byIndex = new Map<number, Match>(matches.map((m) => [m.index, m]));
+  const next: ActivityEntry[] = [];
+  let changed = false;
+
+  for (let i = 0; i < log.length; i++) {
+    const e = log[i]!;
+    const m = byIndex.get(i);
+    if (!m) {
+      next.push(e);
+      continue;
+    }
+    const bodyText = perParagraph && m.paraIdx !== null ? paragraphs[m.paraIdx]! : flatFull;
+    const upgraded = `${m.stepPrefix}${bodyText}${m.elapsed ? ` · ${m.elapsed}` : ""}`;
+    if (upgraded !== e.text) changed = true;
+    const prev = next.length ? next[next.length - 1]! : null;
+    if (
+      prev &&
+      (prev.kind ?? "status") === "status" &&
+      byIndex.has(i - 1) &&
+      stripStepPrefix(activityStem(prev.text)) === bodyText
+    ) {
+      next[next.length - 1] = { text: upgraded, ts: prev.ts, kind: prev.kind };
+      changed = true;
+    } else {
+      next.push({ text: upgraded, ts: e.ts, kind: e.kind });
+    }
+  }
+
+  return changed ? next : null;
 }
 
 /** Removes trailing generic in-progress placeholders (`Working...`, `Thinking...`, `Running command...`) once a run settles. */
@@ -1068,10 +1190,29 @@ export class Chat {
       case "quota_warning":
         this.set({ quotaWarning: ev.warning });
         return;
-      case "activity_text":
-        this.set({ activityText: ev.text });
-        if (ev.text) this.pushActivity(ev.text, "status");
+      case "activity_text": {
+        let shown = ev.text;
+        if (ev.text) {
+          this.pushActivity(ev.text, "status");
+          if (this.state.activityText) {
+            const cur = this.state.activityText.trim();
+            const curBody = stripStepPrefix(activityStem(cur));
+            const nextBody = stripStepPrefix(activityStem(ev.text));
+            const nextHasEllipsis = TRAILING_DOTS_RE.test(stripTrailingElapsed(ev.text));
+            const curEl = activityElapsed(cur);
+            const nextEl = activityElapsed(ev.text);
+            const timerReset = Boolean(curEl && nextEl && curEl.seconds - nextEl.seconds >= 2);
+            if (!timerReset && curBody && nextBody && matchesThinkingSegment(nextBody, curBody, nextHasEllipsis)) {
+              const prefix = LEADING_STEP_PREFIX_RE.exec(cur)?.[0] ?? "";
+              shown = nextEl && (!curEl || nextEl.seconds >= curEl.seconds)
+                ? `${prefix}${curBody} · ${nextEl.label}`
+                : this.state.activityText;
+            }
+          }
+        }
+        this.set({ activityText: shown });
         return;
+      }
       case "activity_entry":
         this.pushActivity(ev.text, ev.kind ?? "status");
         return;
@@ -1132,6 +1273,19 @@ export class Chat {
           if (it.kind === "user" && !it.parent) break;
         }
       }
+      if (ev.type === "assistant_block_end" && ev.kind === "thinking" && !ev.parent) {
+        let thought = typeof ev.text === "string" ? ev.text : "";
+        if (!thought.trim()) {
+          for (let i = this.timeline.items.length - 1; i >= 0; i--) {
+            const it = this.timeline.items[i]!;
+            if (it.kind === "thinking" && !it.parent) {
+              thought = it.text;
+              break;
+            }
+          }
+        }
+        if (thought.trim()) this.backfillActivityThinking(thought);
+      }
       if (ev.type === "tool_started") {
         for (let i = this.timeline.items.length - 1; i >= 0; i--) {
           const it = this.timeline.items[i]!;
@@ -1154,6 +1308,18 @@ export class Chat {
     if (this.adapter.id === "claude" || this.adapter.id === "codex") return;
     const next = mergeActivityLog(this.state.activityLog, raw, kind);
     if (next) this.set({ activityLog: next });
+  }
+
+  /** Upgrades truncated live thinking entries in `activityLog` (and `activityText`) once the full thought lands. */
+  private backfillActivityThinking(text: string): void {
+    if (this.adapter.id === "claude" || this.adapter.id === "codex") return;
+    const nextLog = backfillActivityThinking(this.state.activityLog, text);
+    const curText = this.state.activityText;
+    const nextTextEntry = curText ? backfillActivityThinking([{ text: curText, ts: 0, kind: "status" }], text) : null;
+    const patch: Partial<ChatState> = {};
+    if (nextLog) patch.activityLog = nextLog;
+    if (nextTextEntry?.[0]) patch.activityText = nextTextEntry[0].text;
+    if (patch.activityLog || patch.activityText !== undefined) this.set(patch);
   }
 
   /** The lanes: the agent's queue, then the follow-ups the host holds, with each one's id, sender and whether it can be taken back. */

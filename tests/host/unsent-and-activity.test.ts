@@ -4,16 +4,21 @@
 //    antigravity/screen.ts readAgyRunningCommand, and live AntigravityTerminalAdapter polling).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { Chat, activityElapsed, activityStem, mergeActivityLog, settleActivityLog } from "../../host/chat.ts";
+import { Chat, activityElapsed, activityStem, backfillActivityThinking, mergeActivityLog, settleActivityLog } from "../../host/chat.ts";
 import type { ActivityEntry } from "../../host/chat.ts";
 import { Attachments } from "../../host/attachments.ts";
 import { AntigravityTerminalAdapter } from "../../host/providers/antigravity/terminal.ts";
 import { transcriptPath } from "../../host/providers/antigravity/bind.ts";
 import type { AgyBindIO } from "../../host/providers/antigravity/bind.ts";
 import { readAgyRunningCommand } from "../../host/providers/antigravity/screen.ts";
+import {
+  thinkingOpen,
+  thinkingPreview,
+  // @ts-expect-error plain JS module of the mod
+} from "../../herdr-app/mods/chat/rows.js";
 import {
   cleanRejectionReason,
   failedSendSummary,
@@ -316,4 +321,219 @@ if (cmd === "events") {
     adapter.kill();
     rmSync(d, { recursive: true, force: true });
   }
+});
+
+test("backfillActivityThinking upgrades truncated thinking entries and resists lagging screen polls", () => {
+  const fullSingle =
+    "Hypothesis shifts to frontend input component behavior where the 6-digit string construction might suffer corruption or retention issues during rapid typing sequences. Examining bundle chunks to isolate the OTP input handler.";
+
+  // Single-paragraph truncated spinner line with elapsed timer.
+  const upgradedSingle = backfillActivityThinking(
+    [
+      {
+        text: "Hypothesis shifts to frontend input component behavior where the 6-digit string construction might suffer corruption or retention issues during rapid typing sequences. Examining bundle ... 12s",
+        ts: 1000,
+        kind: "status",
+      },
+    ],
+    fullSingle,
+  );
+  assert.ok(upgradedSingle);
+  assert.equal(upgradedSingle.length, 1);
+  assert.equal(upgradedSingle[0]!.ts, 1000);
+  assert.equal(upgradedSingle[0]!.text, `${fullSingle} · 12s`);
+
+  // A lagging TUI screen poll showing the old truncated prefix must NOT downgrade or duplicate the upgraded row.
+  const ticked = mergeActivityLog(
+    upgradedSingle,
+    "Hypothesis shifts to frontend input component behavior where the 6-digit string construction might suffer corruption or retention issues during rapid typing sequences. Examining bundle ... 13s",
+    "status",
+    14000,
+  );
+  assert.ok(ticked);
+  assert.equal(ticked.length, 1);
+  assert.equal(ticked[0]!.text, `${fullSingle} · 13s`);
+  assert.equal(ticked[0]!.ts, 1000);
+
+  // Step prefix + trailing tool/status race: earlier thinking row upgrades in place while later rows stay intact.
+  const raceLog = backfillActivityThinking(
+    [
+      { text: "3/5 steps · Hypothesis shifts to frontend input component behavior where the 6-digit string ... 9s", ts: 2000, kind: "status" },
+      { text: "$ rg -n otp src/", ts: 11000, kind: "tool" },
+      { text: "@backend · Checking OTP input... 4s", ts: 12000, kind: "status" },
+    ],
+    `**Analysis** ${fullSingle}`,
+  );
+  assert.ok(raceLog);
+  assert.equal(raceLog.length, 3);
+  assert.equal(raceLog[0]!.text, `3/5 steps · Analysis ${fullSingle} · 9s`);
+  assert.equal(raceLog[1]!.text, "$ rg -n otp src/");
+  assert.equal(raceLog[2]!.text, "@backend · Checking OTP input... 4s");
+
+  // Multi-paragraph thinking captured as two distinct spinner rows expands each row to its own paragraph.
+  const multi = backfillActivityThinking(
+    [
+      { text: "First paragraph investigates keyboard event batching ... 4s", ts: 1000, kind: "status" },
+      { text: "Second paragraph checks React controlled state updates ... 11s", ts: 5000, kind: "status" },
+    ],
+    "First paragraph investigates keyboard event batching under rapid bursts.\n\nSecond paragraph checks React controlled state updates during paste and typing.",
+  );
+  assert.ok(multi);
+  assert.equal(multi.length, 2);
+  assert.equal(multi[0]!.text, "First paragraph investigates keyboard event batching under rapid bursts. · 4s");
+  assert.equal(multi[1]!.text, "Second paragraph checks React controlled state updates during paste and typing. · 11s");
+
+  // Middle-ellipsized status line also resolves to the full thought.
+  const mid = backfillActivityThinking(
+    [{ text: "Visual inspection ... types, an... 7s", ts: 3000, kind: "status" }],
+    "Visual inspection of the compiled bundle confirms input types, and event handlers reset state.",
+  );
+  assert.ok(mid);
+  assert.equal(mid[0]!.text, "Visual inspection of the compiled bundle confirms input types, and event handlers reset state. · 7s");
+});
+
+test("Antigravity backfills truncated live thinking status in activityLog and activityText when transcript step lands", async () => {
+  const prevPoll = process.env.HERDR_CHAT_WORK_STATUS_MS;
+  const prevTail = process.env.HERDR_CHAT_TAIL_MS;
+  process.env.HERDR_CHAT_WORK_STATUS_MS = "35";
+  process.env.HERDR_CHAT_TAIL_MS = "35";
+  const d = mkdtempSync(join(tmpdir(), "herdr-chat-think-backfill-"));
+  const dataDir = join(d, "agy-data");
+  const hc = join(d, "hc");
+  const fakeHc = `#!/usr/bin/env node
+const fs = require("fs");
+const dir = ${JSON.stringify(d)};
+const [cmd] = process.argv.slice(2);
+if (cmd === "events") {
+  let at = 0;
+  const pump = () => {
+    let s = "";
+    try { s = fs.readFileSync(dir + "/events.jsonl", "utf8"); } catch {}
+    if (s.length > at) { process.stdout.write(s.slice(at)); at = s.length; }
+  };
+  pump();
+  setInterval(pump, 15);
+} else if (cmd === "read") {
+  let text = "";
+  try { text = fs.readFileSync(dir + "/screen.txt", "utf8"); } catch {}
+  process.stdout.write(JSON.stringify({ complete: true, how: "screen", text }) + "\\n");
+} else {
+  process.stdout.write("{}\\n");
+}
+`;
+  writeFileSync(hc, fakeHc);
+  chmodSync(hc, 0o755);
+
+  const truncatedPrefix =
+    "Hypothesis shifts to frontend input component behavior where the 6-digit string construction might suffer corruption or retention issues during rapid typing sequences. Examining bundle";
+  const fullThought = `${truncatedPrefix} chunks to isolate the controlled OTP input handler.`;
+  const thinkScreen = (sec: number) => [
+    `⠋ ${truncatedPrefix} ... ${sec}s`,
+    "────────────────────────────────────",
+    ">",
+    "────────────────────────────────────",
+    "esc to cancel        auto · Gemini 4 Neon · xhigh",
+  ].join("\n");
+
+  const trFile = transcriptPath(dataDir, CONV_ID);
+  mkdirSync(dirname(trFile), { recursive: true });
+  const initialLines = [
+    { step_index: 0, type: "USER_INPUT", status: "DONE", content: "<USER_REQUEST>\nDebug OTP input\n</USER_REQUEST>" },
+  ];
+  writeFileSync(trFile, initialLines.map((x) => JSON.stringify(x)).join("\n") + "\n");
+  writeFileSync(join(d, "screen.txt"), thinkScreen(12));
+  writeFileSync(
+    join(d, "events.jsonl"),
+    JSON.stringify({
+      terminals: [{ address: "t5", state: "live", foreground: { pid: 4000, name: "fish", argv: ["fish", "-ic", "agy"] }, status: { app: "antigravity", state: "working" } }],
+    }) + "\n",
+  );
+
+  const io: AgyBindIO = {
+    tree: (pid) => (pid === 4000 ? [4000, 4001] : [pid]),
+    argv: (pid) => (pid === 4000 ? ["fish", "-ic", "agy"] : ["agy"]),
+    cwd: () => d,
+    env: (_p, n) => (n === "ANTIGRAVITY_CLI_DATA_DIR" ? dataDir : null),
+    openFiles: (pids) => (pids.includes(4001) ? [join(dataDir, "presence", `${CONV_ID}.lock`)] : []),
+    exists: existsSync,
+    mtime: () => Date.now(),
+  };
+
+  const adapter = new AntigravityTerminalAdapter({ cwd: d, command: "agy", args: [], log: () => {}, terminal: "t5", hc, io, fetchModels: async () => [] });
+  const chat = new Chat({
+    chat: "c-think-bf",
+    cwd: d,
+    session: null,
+    adapter,
+    terminal: null,
+    attachments: new Attachments(join(d, "att")),
+    view: "t5",
+    log: () => {},
+  });
+
+  try {
+    chat.start(null);
+    await chat.whenReady(5000);
+
+    await until("truncated live thought recorded", () =>
+      chat.state.activityLog.some((e) => e.text === `${truncatedPrefix} ... 12s`),
+    );
+
+    // Step completes and writes the full thinking summary to transcript.jsonl.
+    writeFileSync(
+      trFile,
+      [
+        ...initialLines,
+        {
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          thinking: `${fullThought}\n\n`,
+          content: "Found the root cause in the OTP handler.",
+        },
+      ].map((x) => JSON.stringify(x)).join("\n") + "\n",
+    );
+
+    await until("activityLog backfilled with full thought", () =>
+      chat.state.activityLog.some((e) => e.text === `${fullThought} · 12s`),
+    );
+    assert.equal(chat.state.activityLog.length, 1);
+    assert.equal(chat.state.activityText, `${fullThought} · 12s`);
+
+    // Lagging screen poll ticks 12s -> 13s while keeping the full text intact.
+    writeFileSync(join(d, "screen.txt"), thinkScreen(13));
+    await until("elapsed ticked without downgrading", () =>
+      chat.state.activityLog.some((e) => e.text === `${fullThought} · 13s`),
+    );
+    assert.equal(chat.state.activityLog.length, 1);
+    assert.equal(chat.state.activityText, `${fullThought} · 13s`);
+
+    await chat.shutdown();
+  } finally {
+    if (prevPoll === undefined) delete process.env.HERDR_CHAT_WORK_STATUS_MS;
+    else process.env.HERDR_CHAT_WORK_STATUS_MS = prevPoll;
+    if (prevTail === undefined) delete process.env.HERDR_CHAT_TAIL_MS;
+    else process.env.HERDR_CHAT_TAIL_MS = prevTail;
+    adapter.kill();
+    rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test("thinking cards default open once populated, collapse on toggle, and activity row wraps without truncate", () => {
+  const expanded = new Set<string>();
+  assert.equal(thinkingOpen({ id: "t1", text: "" }, expanded), false);
+  assert.equal(thinkingOpen({ id: "t1", text: "Full reasoning text." }, expanded), true);
+
+  // Clicking toggles the item into `expanded` (meaning folded for default-open thinking cards).
+  expanded.add("t1");
+  assert.equal(thinkingOpen({ id: "t1", text: "Full reasoning text." }, expanded), false);
+  // Active Find match forces a manually collapsed thinking card back open.
+  assert.equal(thinkingOpen({ id: "t1", text: "Full reasoning text." }, expanded, "t1", "reasoning"), true);
+
+  const preview = thinkingPreview("**Hypothesis** " + "a".repeat(260));
+  assert.ok(preview && preview.startsWith("Hypothesis ") && preview.endsWith("…") && preview.length <= 240);
+
+  const cardsSrc = readFileSync(new URL("../../herdr-app/mods/chat/cards.js", import.meta.url), "utf8");
+  const actSection = cardsSrc.slice(cardsSrc.indexOf("function activity(c)"), cardsSrc.indexOf("function notice(it, c)"));
+  assert.equal(actSection.includes(".truncate()"), false, "bottom live activity row must wrap instead of truncating");
 });

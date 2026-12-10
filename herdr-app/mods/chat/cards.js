@@ -13,7 +13,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, TextView } from "gpui-base";
 import { absTime, alpha, count, duration, fileChip, icon, money, plural, relTime, shortPath, spinner, thumbnail, typedText, unwrapHc, unwrapTeammate } from "./util.js";
 import { blocks, copyButton, diffView, outputBox, prose, textDiff } from "./rich.js";
-import { cardLive, defaultOpen, groupCards, groupSummary } from "./rows.js";
+import { cardLive, defaultOpen, groupCards, groupSummary, thinkingOpen, thinkingPreview } from "./rows.js";
 import { SPACE } from "./space.js";
 import { keepBreaks } from "./lines.js";
 import { verbatimUserMarkdown } from "./paste.js";
@@ -320,17 +320,11 @@ function assistant(it, c, footer, slot) {
 }
 
 // "Thinking… 4s" (pulsing) while it streams; "Thought for 6s" after,
-// collapsed with a dim one-line preview snippet, the full text in dim italic when opened.
-function thinkingPreview(text, max = 110) {
-  const clean = String(text ?? "").replace(/\*\*/g, "").replace(/\s+/g, " ").trim();
-  if (!clean) return null;
-  return clean.length > max ? `${clean.slice(0, max - 1).trimEnd()}…` : clean;
-}
-
+// expanded by default once it has text, collapsible to a dim one-line preview snippet.
 export function thinking(it, c) {
   const t = c.t;
   const f = flavorPalette(t);
-  const open = c.expanded.has(it.id);
+  const open = thinkingOpen(it, c.expanded, c.findItem, c.findQuery);
   const secs = it.streaming ? secsSince(it.ts, c) : null;
   const label = it.streaming ? "Thinking…" : it.durationMs != null ? `Thought for ${duration(Math.max(1000, it.durationMs)).replace(/\.\d+s$/, "s")}` : "Thought";
   const preview = !open && !it.streaming ? thinkingPreview(it.text) : null;
@@ -619,8 +613,8 @@ function activity(c) {
       .child(icon("chevron-up", 11))
     : null;
   const body = a.since != null
-    ? h_flex().flex_1().min_w(0).gap(8).items_center()
-      .child(div().min_w(0).truncate().child(a.text))
+    ? h_flex().flex_1().min_w(0).gap(8).items_start()
+      .child(div().flex_1().min_w(0).child(a.text))
       .child(div().flex_none().text_color(f.lineRange).child(`· ${secsSince(a.since, c)}s`))
     : div().flex_1().min_w(0).child(a.text);
   return h_flex().id("activity-row").min_h(30).py(6).px(4).gap(8).items_start().rounded(6).text_size(12.5).line_height("18px")

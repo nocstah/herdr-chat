@@ -42,6 +42,25 @@ export function defaultOpen(_r) {
   return false;
 }
 
+/** One-line collapsed preview for a thinking card once manually folded. */
+export function thinkingPreview(text, max = 240) {
+  const clean = String(text ?? "").replace(/\*\*/g, "").replace(/\s+/g, " ").trim();
+  if (!clean) return null;
+  return clean.length > max ? `${clean.slice(0, max - 1).trimEnd()}…` : clean;
+}
+
+/**
+ * Whether a thinking card's body is expanded: open by default once it has text
+ * (so opening a work group shows full thoughts without another click), toggled
+ * closed/open via `expanded`, and forced open when matched by Find.
+ */
+export function thinkingOpen(it, expanded, findItem = null, findQuery = null) {
+  const hasText = Boolean(it?.text && String(it.text).trim());
+  if (!hasText) return false;
+  if (findQuery && findItem === it.id) return true;
+  return !expanded?.has(it.id);
+}
+
 const atWork = (it) => (it.kind === "thinking" ? Boolean(it.streaming) : it.kind === "tool" && (it.status === "running" || it.status === "pending"));
 
 // The steps at work in `it`: the deepest among the steps its run produced,
