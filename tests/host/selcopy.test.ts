@@ -364,13 +364,18 @@ test("CodeView reports settled code selections (drag, double-click, clear) to th
     });
 
     // 2. Dragging suppresses reporting mid-drag (clears stale pill on press) and reports on mouse-up.
+    //    CodeView only attaches on_window_mouse_move while actively dragging (zero idle mouse-move overhead).
+    assert.equal(content._winMouseMove.length, 0, "idle CodeView should not attach window mouse_move listener");
     events.length = 0;
     content._mouseDown.get("left")({ click_count: 1, local_position: { x: 12, y: 12 }, position: { x: 300, y: 220 }, modifiers: {} }, cx);
     assert.equal(events.length, 1);
     assert.equal(events[0].sel, null);
-    content._winMouseMove[0]({ local_position: { x: 12 + 5 * 7.5, y: 12 }, position: { x: 340, y: 220 } }, cx);
+    const dragTree = cv.render();
+    const dragContent = walk(dragTree, (n) => n._mouseDown?.has("left") && n._winMouseMove?.length > 0);
+    assert.ok(dragContent, "expected CodeView to attach window mouse_move listener while dragging");
+    dragContent._winMouseMove[0]({ local_position: { x: 12 + 5 * 7.5, y: 12 }, position: { x: 340, y: 220 } }, cx);
     assert.equal(events.length, 1, "must not report mid-drag");
-    content._winMouseUp.get("left")({ position: { x: 340, y: 220 } }, cx);
+    dragContent._winMouseUp.get("left")({ position: { x: 340, y: 220 } }, cx);
     assert.equal(events.length, 2);
     assert.deepEqual(events[1], {
       key: "a1:0",

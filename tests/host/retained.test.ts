@@ -193,8 +193,8 @@ test("rich.js mounts a live view where the block goes, and draws a released one 
 
 test("the chat makes code views only in a timer its own render starts", () => {
   const main = readFileSync(new URL("../../herdr-app/mods/chat/main.js", import.meta.url), "utf8");
-  // one cx.new in the chat, handed to RetainedViews, which calls it only from make()
-  assert.deepEqual(main.match(/cx\.new\(/g), ["cx.new("]);
+  // one cx.new(CodeView, ...) in the chat, handed to RetainedViews, which calls it only from make()
+  assert.deepEqual(main.match(/cx\.new\(\s*CodeView\b/g), ["cx.new(CodeView"]);
   assert.match(main, /new RetainedViews\(\(props, cx\) => cx\.new\(CodeView, props\)/);
   assert.equal([...main.matchAll(/this\.code\.make\(/g)].length, 1);
   const at = main.indexOf("  makeCodeSoon(cx) {");
