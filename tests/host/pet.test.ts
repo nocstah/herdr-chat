@@ -84,6 +84,8 @@ test("herdr-chat main.js wires ChatPet with provider, pane bounds, swarm, activi
   assert.match(mainSrc, /paneH: petPaneH/);
   assert.match(mainSrc, /isEmpty: empty/);
   assert.match(mainSrc, /swarm: s\.swarm/);
+  assert.match(mainSrc, /const petCfg = shared\("herdr\.pet"\)/);
+  assert.match(mainSrc, /this\.chatPet\?\.disable\?\./);
   assert.match(mainSrc, /const bottomWithPet = chatPet/);
 });
 
@@ -488,6 +490,17 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
         }
       }
     }
+
+    // 13. Disabling pets completely via ChatPet.disable() clears transient state and marks pane visibility false
+    const cpOff = new petMod.ChatPet();
+    assert.ok(cpOff.render(baseOpts));
+    assert.equal(mockMod.store.get(petMod.PET_CHAT_VISIBLE_SHARED)?.panes?.["p-chat"]?.visible, true);
+    cpOff.disable("p-chat");
+    assert.equal(mockMod.store.get(petMod.PET_CHAT_VISIBLE_SHARED)?.panes?.["p-chat"]?.visible, false);
+    assert.equal(cpOff.dragging, false);
+    assert.equal(cpOff.isFalling, false);
+    mockMod.store.set(petMod.PET_SHARED, { ...mockMod.store.get(petMod.PET_SHARED), enabled: false });
+    assert.equal(cpOff.render(baseOpts), null);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

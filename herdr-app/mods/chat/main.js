@@ -4994,87 +4994,96 @@ export default class HerdrChat extends View {
       .on_mouse_down_out(() => { this.keysElsewhere = true; });
     if (this.rootFocus) root = root.track_focus(this.rootFocus);
 
-    let lastAssistantStop = null;
-    const chatItems = this.store.items;
-    if (Array.isArray(chatItems)) {
-      for (let i = chatItems.length - 1; i >= 0; i--) {
-        if (chatItems[i]?.kind === "assistant") { lastAssistantStop = chatItems[i]?.stopReason ?? null; break; }
-      }
-    }
-    const petZoom = appZoom();
-    const petPaneW = this.timeline.viewW || (this.width ? this.width / petZoom : 0) || COL_MAX;
-    const petColOuterW = Math.min(COL_MAX, petPaneW);
-    const petBottomH = this.bottomH ? this.bottomH / petZoom : 110;
-    const petPaneH = (this.height ? this.height / petZoom : 0) || ((this.timeline.viewH || 480) + petBottomH);
-    const petInput = {
-      working: this.isWorking(),
-      hasDialog: Boolean(s.dialog) || pendingArtifactsOf(s.artifacts).length > 0,
-      hasRunAsk: Boolean(this.runAsk),
-      viewStatus: this.viewStatus ?? null,
-      phase: s.phase ?? null,
-      lastStopReason: lastAssistantStop,
-      providerId: this.providerId(),
-      provider: this.providerName(),
-      chatKey: this.view || this.viewAttach || this.chat,
-      colW: this.colW(),
-      colOuterW: petColOuterW,
-      paneW: petPaneW,
-      paneH: petPaneH,
-      bottomH: petBottomH,
-      isEmpty: empty,
-      zoom: petZoom,
-      activityLog: s.activityLog,
-      items: this.store.items,
-      swarm: s.swarm,
-      t,
-      paneId: this.place?.pane ?? null,
-      isClosed: () => Boolean(this.closed),
-    };
-    this.lastPetInput = petInput;
-    const actLogArr = Array.isArray(s.activityLog) ? s.activityLog : null;
-    const actTail = actLogArr && actLogArr.length ? actLogArr[actLogArr.length - 1] : null;
-    const itemTail = Array.isArray(chatItems) && chatItems.length ? chatItems[chatItems.length - 1] : null;
-    const swarmSig = Array.isArray(s.swarm?.workers)
-      ? s.swarm.workers.map((w) => `${w.id ?? ""}:${w.status ?? ""}:${w.activity ?? ""}`).join(",")
-      : "";
-    const petSig = [
-      petInput.working ? 1 : 0,
-      petInput.hasDialog ? 1 : 0,
-      petInput.hasRunAsk ? 1 : 0,
-      this.viewStatus ?? "",
-      s.phase ?? "",
-      lastAssistantStop ?? "",
-      petInput.providerId ?? "",
-      petInput.chatKey ?? "",
-      Math.round(petInput.colW),
-      Math.round(petPaneW),
-      Math.round(petPaneH),
-      Math.round(petBottomH),
-      empty ? 1 : 0,
-      petZoom,
-      actLogArr ? actLogArr.length : 0,
-      actTail ? `${actTail.id ?? ""}:${actTail.tool ?? ""}:${actTail.status ?? ""}:${actTail.text ?? ""}` : "",
-      Array.isArray(chatItems) ? chatItems.length : 0,
-      itemTail ? `${itemTail.id ?? ""}:${itemTail.kind ?? ""}:${itemTail.tool ?? ""}:${itemTail.status ?? ""}:${itemTail.streaming ? 1 : 0}` : "",
-      swarmSig,
-      petInput.paneId ?? "",
-      appWindow()?.active !== false ? 1 : 0,
-      t.background ?? "",
-      t.accent ?? "",
-    ].join("|");
-    let petOverlayEl = null;
-    if (this.petView) {
-      try {
-        if (petSig !== this.lastPetSig) {
-          this.lastPetSig = petSig;
-          this.petView.set_props({ ownerId: this.uid, rev: ++this.petRev });
+    const petCfg = shared("herdr.pet");
+    const petActiveCfg = Boolean(petCfg && typeof petCfg === "object" && petCfg.enabled !== false && petCfg.chatView !== "off");
+    let chatPet = null;
+    if (!petActiveCfg) {
+      this.lastPetInput = null;
+      this.lastPetSig = "";
+      this.chatPet?.disable?.(this.place?.pane ?? null);
+    } else {
+      let lastAssistantStop = null;
+      const chatItems = this.store.items;
+      if (Array.isArray(chatItems)) {
+        for (let i = chatItems.length - 1; i >= 0; i--) {
+          if (chatItems[i]?.kind === "assistant") { lastAssistantStop = chatItems[i]?.stopReason ?? null; break; }
         }
-        petOverlayEl = div().absolute().top(0).left(0).right(0).h(0).child(this.petView);
-      } catch {
-        this.petView = null;
       }
+      const petZoom = appZoom();
+      const petPaneW = this.timeline.viewW || (this.width ? this.width / petZoom : 0) || COL_MAX;
+      const petColOuterW = Math.min(COL_MAX, petPaneW);
+      const petBottomH = this.bottomH ? this.bottomH / petZoom : 110;
+      const petPaneH = (this.height ? this.height / petZoom : 0) || ((this.timeline.viewH || 480) + petBottomH);
+      const petInput = {
+        working: this.isWorking(),
+        hasDialog: Boolean(s.dialog) || pendingArtifactsOf(s.artifacts).length > 0,
+        hasRunAsk: Boolean(this.runAsk),
+        viewStatus: this.viewStatus ?? null,
+        phase: s.phase ?? null,
+        lastStopReason: lastAssistantStop,
+        providerId: this.providerId(),
+        provider: this.providerName(),
+        chatKey: this.view || this.viewAttach || this.chat,
+        colW: this.colW(),
+        colOuterW: petColOuterW,
+        paneW: petPaneW,
+        paneH: petPaneH,
+        bottomH: petBottomH,
+        isEmpty: empty,
+        zoom: petZoom,
+        activityLog: s.activityLog,
+        items: this.store.items,
+        swarm: s.swarm,
+        t,
+        paneId: this.place?.pane ?? null,
+        isClosed: () => Boolean(this.closed),
+      };
+      this.lastPetInput = petInput;
+      const actLogArr = Array.isArray(s.activityLog) ? s.activityLog : null;
+      const actTail = actLogArr && actLogArr.length ? actLogArr[actLogArr.length - 1] : null;
+      const itemTail = Array.isArray(chatItems) && chatItems.length ? chatItems[chatItems.length - 1] : null;
+      const swarmSig = Array.isArray(s.swarm?.workers)
+        ? s.swarm.workers.map((w) => `${w.id ?? ""}:${w.status ?? ""}:${w.activity ?? ""}`).join(",")
+        : "";
+      const petSig = [
+        petInput.working ? 1 : 0,
+        petInput.hasDialog ? 1 : 0,
+        petInput.hasRunAsk ? 1 : 0,
+        this.viewStatus ?? "",
+        s.phase ?? "",
+        lastAssistantStop ?? "",
+        petInput.providerId ?? "",
+        petInput.chatKey ?? "",
+        Math.round(petInput.colW),
+        Math.round(petPaneW),
+        Math.round(petPaneH),
+        Math.round(petBottomH),
+        empty ? 1 : 0,
+        petZoom,
+        actLogArr ? actLogArr.length : 0,
+        actTail ? `${actTail.id ?? ""}:${actTail.tool ?? ""}:${actTail.status ?? ""}:${actTail.text ?? ""}` : "",
+        Array.isArray(chatItems) ? chatItems.length : 0,
+        itemTail ? `${itemTail.id ?? ""}:${itemTail.kind ?? ""}:${itemTail.tool ?? ""}:${itemTail.status ?? ""}:${itemTail.streaming ? 1 : 0}` : "",
+        swarmSig,
+        petInput.paneId ?? "",
+        appWindow()?.active !== false ? 1 : 0,
+        t.background ?? "",
+        t.accent ?? "",
+      ].join("|");
+      let petOverlayEl = null;
+      if (this.petView) {
+        try {
+          if (petSig !== this.lastPetSig) {
+            this.lastPetSig = petSig;
+            this.petView.set_props({ ownerId: this.uid, rev: ++this.petRev });
+          }
+          petOverlayEl = div().absolute().top(0).left(0).right(0).h(0).child(this.petView);
+        } catch {
+          this.petView = null;
+        }
+      }
+      chatPet = petOverlayEl ? { overlay: petOverlayEl } : (this.chatPet?.render({ ...petInput, cx }) ?? null);
     }
-    const chatPet = petOverlayEl ? { overlay: petOverlayEl } : (this.chatPet?.render({ ...petInput, cx }) ?? null);
     const petOffsetTop = chatPet && !chatPet.overlay ? (chatPet.top ?? -(chatPet.height - 6)) : 0;
     const bottomWithPet = chatPet
       ? v_flex().relative().w_full().child(bottom)

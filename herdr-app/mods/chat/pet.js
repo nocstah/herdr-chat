@@ -1253,6 +1253,14 @@ export class ChatPet {
     }
   }
 
+  disable(paneId = null, now = Date.now()) {
+    this._clearTransientState(now);
+    this.tuckedForTurn = false;
+    if (paneId && this.lastReportedVisible === true) {
+      this._reportVisibility(paneId, false, now);
+    }
+  }
+
   poke(now = Date.now()) {
     this.pokeCount += 1;
     this.pokedUntil = now + 2_400;
