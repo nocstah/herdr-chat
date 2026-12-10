@@ -448,3 +448,79 @@ export function readClaudeSendNowKeys(screen: string): string[] | null {
   }
   return null;
 }
+
+// ---- /rewind (its message list, then what to restore), read for the terminal view's fork (terminal.ts)
+//
+//   Rewind
+//   Restore the code and/or conversation to the point before…
+//     Reply with just: one
+//     ⚠ No code restore
+//   ❯ Reply with just: two
+//     No code changes
+//     (current)
+//   ↑/↓ to navigate · enter to continue · esc to cancel
+//
+// then, Enter on a message:
+//
+//   Rewind
+//   Restore to the point before you sent this message:
+//   │ Reply with just: two
+//   │ (1h ago)
+//   ❯ 1. Restore conversation
+//     2. Summarize from here
+//   enter to confirm · esc to go back
+//
+// (Claude Code 2.1.341; with code changes since, "Restore code and conversation" and "Restore code" come first.)
+
+const REWIND_RE = /^\s*Rewind\s*$/;
+const REWIND_LIST_HINT_RE = /to navigate.*enter to continue/i;
+const REWIND_CHOICE_HINT_RE = /enter to confirm.*esc to go back/i;
+
+/** The lines from the screen's last "Rewind" title to the hint that ends its step, or null. */
+function rewindBlock(screen: string, hint: RegExp): string[] | null {
+  const lines = screenLines(screen);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!REWIND_RE.test(lines[i]!)) continue;
+    const end = lines.findIndex((l, j) => j > i && hint.test(l));
+    return end < 0 ? null : lines.slice(i, end + 1);
+  }
+  return null;
+}
+
+/**
+ * /rewind's list of messages: the row the cursor is on (its text as drawn, a long or many-line message's
+ * first line ending in "…"), where it is, and the list as drawn (a move changes one or the other). Null: not shown.
+ */
+export function readRewindList(screen: string): { selected: string; at: number; drawn: string } | null {
+  const block = rewindBlock(screen, REWIND_LIST_HINT_RE);
+  if (!block) return null;
+  const at = block.findIndex((l) => /^\s*❯\s+\S/.test(l));
+  if (at < 0) return null;
+  return { selected: block[at]!.replace(/^\s*❯\s+/, "").trim(), at, drawn: block.join("\n") };
+}
+
+/** /rewind's second step: the message it quotes (its lines, without its age) and the numbered choices. Null: not shown. */
+export function readRewindChoices(screen: string): { quote: string; rows: { n: number; label: string; selected: boolean }[] } | null {
+  const block = rewindBlock(screen, REWIND_CHOICE_HINT_RE);
+  if (!block) return null;
+  const quoted = block.filter((l) => /^\s*│/.test(l)).map((l) => l.replace(/^\s*│\s?/, ""));
+  if (quoted.length && /^\(.*\)$/.test(quoted.at(-1)!.trim())) quoted.pop();
+  const rows: { n: number; label: string; selected: boolean }[] = [];
+  for (const l of block) {
+    const m = ROW_RE.exec(l);
+    if (m) rows.push({ n: Number(m[3]), label: m[4]!.trim(), selected: Boolean(m[2]) });
+  }
+  return rows.length ? { quote: quoted.join("\n"), rows } : null;
+}
+
+/** What Claude Code's input holds (its lines from `❯` under the last rule to the rule under them), or null when it isn't shown. */
+export function promptInput(screen: string): string | null {
+  const lines = screenLines(screen);
+  for (let i = lines.length - 1; i >= 1; i--) {
+    if (!SOLID_RE.test(lines[i - 1]!) || !/^\s*❯(?:\s|$)/.test(lines[i]!) || /^\s*❯\s*\d+\.\s/.test(lines[i]!)) continue;
+    const out = [lines[i]!.replace(/^\s*❯\s?/, "")];
+    for (let j = i + 1; j < lines.length && !SOLID_RE.test(lines[j]!); j++) out.push(lines[j]!.trim());
+    return out.join("\n").trim();
+  }
+  return null;
+}

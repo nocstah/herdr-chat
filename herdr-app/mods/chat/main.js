@@ -1817,7 +1817,11 @@ export default class HerdrChat extends View {
       return this.openThinkingPicker(cx);
     }
     if (name === "resume") return this.openSessionsPicker(cx);
-    if (name === "fork") return this.openForkPicker(cx);
+    if (name === "fork") {
+      // `/fork <task>` where the agent has its own (its /fork takes `[task]`: Claude Code's background copy) goes to it.
+      if (rest && this.commandList().find((c) => c.name === "fork")?.args) return this.fire("send", { text: `/fork ${rest}`, mode: "auto" }, cx);
+      return this.openForkPicker(cx);
+    }
     if (name === "transcript") return this.showTranscript(cx);
     if (name === "plain") return this.setReplyStyle("plain", cx);
     if (name === "full") return this.setReplyStyle("full", cx);
@@ -2677,7 +2681,10 @@ export default class HerdrChat extends View {
         if (!items.length) return this.flash("Nothing to fork from yet", cx);
         this.openPicker(new Picker("fork", "Fork from a message", items, (it, cx) => {
           this.closePicker(cx);
+          // A terminal's agent forks in its own screens (/branch, /rewind): a moment, longer on a long session.
+          if (this.view) this.flash("Forking in the terminal…", cx);
           this.fire("fork", { point: it.value }, cx, (r, cx) => {
+            if (this.view) this.flash(null, cx);
             this.composer.set(r?.text ?? "");
             this.composer.focus();
           });

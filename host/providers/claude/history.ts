@@ -21,7 +21,7 @@ function tsOf(r: Rec): number | undefined {
 }
 
 /** The records of the active branch, oldest first: back from the last record, or from `upTo`. */
-function activeBranch(records: Rec[], upTo?: string): Rec[] {
+export function activeBranch(records: Rec[], upTo?: string): Rec[] {
   const byUuid = new Map<string, Rec>();
   let leaf: Rec | null = null;
   for (const r of records) {
@@ -231,11 +231,17 @@ export function historyOf(records: Rec[], path: string, upTo?: string): Normaliz
  * The person's prompts on the active branch, oldest first, each with `at`:
  * the last assistant message before it, where a fork resumes
  * (`--resume-session-at`); null for the first prompt (nothing before it).
+ * `upTo`: the branch ends there (the terminal view's fork, until its next prompt).
  */
-export function forkPoints(path: string): { id: string; text: string; at: string | null }[] {
+export function forkPoints(path: string, upTo?: string): { id: string; text: string; at: string | null }[] {
+  return forkPointsOf(readTranscript(path), upTo);
+}
+
+/** The same, from records already read. */
+export function forkPointsOf(records: Rec[], upTo?: string): { id: string; text: string; at: string | null }[] {
   const out: { id: string; text: string; at: string | null }[] = [];
   let at: string | null = null;
-  for (const r of activeBranch(readTranscript(path))) {
+  for (const r of activeBranch(records, upTo)) {
     if (r.type === "assistant") at = r.uuid;
     const text = promptText(r);
     if (text !== null && r.type === "user") out.push({ id: r.uuid, text, at });

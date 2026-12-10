@@ -26,6 +26,8 @@ export type BuiltinContext = {
   tuiCommands: { name: string; description: string }[];
   /** What to type into the agent's terminal for a command that opens one, or null. */
   tuiInput?: (name: string) => string | null;
+  /** `/fork <task>` is the agent's own (adapter `agentForkTask`). */
+  forkTask?: boolean;
 };
 
 const B = (name: string, description: string, handler: "host" | "client", args?: string): Command => ({ name, description, source: "builtin", handler, ...(args ? { args } : {}) });
@@ -59,7 +61,11 @@ export function builtins(ctx: BuiltinContext): Command[] {
   utility("login", "Sign in (in a terminal)");
   utility("settings", `Open ${n}'s settings (in a terminal)`);
   utility("scoped-models", "Choose the models for cycling (in a terminal)");
-  if (caps.fork) out.push(B("fork", "Fork from an earlier message: a new session up to it", "client"));
+  if (caps.fork) {
+    out.push(ctx.forkTask
+      ? B("fork", `Fork from an earlier message: a new session up to it. With a task: ${n} works on it in a copy, in the background`, "client", "[task]")
+      : B("fork", "Fork from an earlier message: a new session up to it", "client"));
+  }
   if (caps.tui) {
     for (const c of ctx.tuiCommands) {
       if (out.some((o) => o.name === c.name)) continue;

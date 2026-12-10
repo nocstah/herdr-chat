@@ -520,6 +520,11 @@ export interface ProviderAdapter {
    * text for the composer. Emits the `session` events, like `switchSession`.
    */
   fork?(point: string): Promise<{ text: string }>;
+  /**
+   * Optional: `/fork <task>` is the agent's own command, typed to it as it is (Claude Code's: a copy of the
+   * conversation works on the task in the background); `/fork` with nothing after it is still the chat's.
+   */
+  readonly agentForkTask?: boolean;
 
   // ---- fork queued message into a sibling tab (leaves the live run undisturbed)
   /** Optional: true when a queued message can be forked into a new sibling tab right now. */

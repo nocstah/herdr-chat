@@ -623,8 +623,10 @@ export class Chat {
       name: a.name, capabilities: this.state.capabilities, tuiCommands: a.tuiCommands?.() ?? [],
       utility: (n) => a.utilityCommand?.(n) ?? null,
       tuiInput: (n) => a.tuiInput?.(n) ?? null,
+      forkTask: Boolean(a.agentForkTask),
     });
-    return mergeCommands(this.opts.view ? builtin.filter((c) => c.name === "copy" || c.name === "plain" || c.name === "full") : builtin, this.agentCommands);
+    const kept = new Set(["copy", "plain", "full", "fork"]);
+    return mergeCommands(this.opts.view ? builtin.filter((c) => kept.has(c.name)) : builtin, this.agentCommands);
   }
 
   /** The agent's display name, for messages ("Pi", "Claude Code"). */
@@ -1771,7 +1773,9 @@ export class Chat {
       this.publishQueue();
       return { disposition: "queued" };
     }
-    const builtin = imagePaths.length ? null : parseBuiltin(text, this.state.commands.filter((c) => c.source === "builtin"));
+    const parsed = imagePaths.length ? null : parseBuiltin(text, this.state.commands.filter((c) => c.source === "builtin"));
+    // `/fork <task>` where it's the agent's own command goes to the agent as typed.
+    const builtin = parsed && !(parsed.name === "fork" && parsed.rest && this.adapter.agentForkTask) ? parsed : null;
     if (builtin) {
       await this.runBuiltin(builtin.name, builtin.rest);
       // No run, so no settle sends the next follow-up (a compaction's end does).
@@ -2213,7 +2217,8 @@ export class Chat {
     if (!point) throw new Error("fork needs `point`: an id from fork_points");
     const agent = this.requireAgent();
     if (!agent.fork) throw new Error(`${this.agent} can't fork from the chat`);
-    if (this.runActive) await this.abort();
+    // A terminal's agent is the person's own: it says when it's busy rather than have its run stopped.
+    if (this.runActive && !this.opts.view) await this.abort();
     const { text } = await agent.fork(point);
     await this.afterSessionChange();
     this.notice("info", "Forked: a new session up to that message. The original is unchanged (/resume).");

@@ -24,14 +24,14 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rea
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import { claudeAtPrompt, movesTo, promptKey, readClaudeSendNowKeys, readPrompt } from "./screen.ts";
+import { claudeAtPrompt, movesTo, promptInput, promptKey, readClaudeSendNowKeys, readPrompt, readRewindChoices, readRewindList } from "./screen.ts";
 import { waitForPrompt } from "../prompt-wait.ts";
 import type { PromptWait } from "../prompt-wait.ts";
 import type { Row, ScreenPrompt } from "./screen.ts";
 import { TranscriptFollower } from "./follow.ts";
 import { TuiQueue } from "./tui-queue.ts";
 import { BackgroundPoller } from "./background.ts";
-import { historyOf } from "./history.ts";
+import { activeBranch, forkPointsOf, historyOf } from "./history.ts";
 import { ClaudePlans } from "./plans.ts";
 import { configDir, describeSession, promptText, queuedPrompt, sessionFiles, sessionIdOf, sessionPath } from "./sessions.ts";
 import { imageLines } from "../sent-images.ts";
@@ -39,11 +39,12 @@ import { processTree } from "../tui.ts";
 import { CLAUDE_TOOLS } from "./tools.ts";
 import { AgentError } from "../types.ts";
 import type {
-  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BackgroundDetail, Capabilities, Disposition, ForkToTabPlan, ImageBlock,
+  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BackgroundDetail, Capabilities, Disposition, ForkPoint, ForkToTabPlan, ImageBlock,
   NormalizedEvent, PromptMode, ProviderAdapter, SessionSource, StartInfo, UsageInfo,
 } from "../types.ts";
 
 type Rec = Record<string, any>;
+type RewindList = NonNullable<ReturnType<typeof readRewindList>>;
 type Fg = { pid: number; name: string | null; argv: string[] };
 
 const num = (v: string | undefined, d: number) => (v && Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : d);
@@ -62,6 +63,9 @@ const NOT_HERE = "Do that in Claude Code's terminal: Ctrl+Shift+J flips to it.";
 const BUSY = "Claude Code is working: run the command when it's done, or in a new tab.";
 const ASKING = "Claude Code is asking something in its terminal: answer it there first (Ctrl+Shift+J shows it), then send.";
 const ASKING_CARD = "Claude Code is asking something: answer its card above the composer first, then send.";
+const FORKING = "Claude Code is forking in its terminal: send when it's done.";
+/** At most this many rows of /rewind's list are stepped over looking for a message. */
+const REWIND_MAX = 2000;
 const CHANGED = "Claude Code's dialog changed in the terminal: answer the new one.";
 
 /** A row's words and what's in brackets or after a dot: "Yes, and switch to accept edits (auto-approve file edits…)". */
@@ -133,6 +137,26 @@ function envOf(pid: number, name: string): string | null {
 /** The text a prompt record and a sent message are compared by. */
 const norm = (s: string) => s.replace(/\s+/g, " ").trim();
 
+/** A message as /rewind's list shows it: its first line, spaces as one. */
+export function rewindLabel(text: string): string {
+  return norm(text.split("\n").find((l) => l.trim()) ?? "");
+}
+
+/** A row of /rewind's list (or another message's label) shows that label: the same, or its start cut off with "…". */
+export function sameRow(row: string, label: string): boolean {
+  const cut = /…$/.test(row.trim());
+  const r = norm(row.trim().replace(/…$/, ""));
+  if (!r || !label) return false;
+  return r === label || (cut && label.startsWith(r));
+}
+
+/** The message /rewind quotes is this one: the same words (its lines may wrap anywhere), or their start cut off with "…". */
+export function sameText(quote: string, text: string): boolean {
+  const bare = (s: string) => s.replace(/[…\s]+/g, "");
+  const q = bare(quote);
+  return q.length > 0 && (bare(text) === q || (/…$/.test(quote.trim()) && bare(text).startsWith(q)));
+}
+
 /** A model's name as the TUI shows it ("claude-opus-5-5" → "Opus 5.5"); another id as it is. */
 export function modelName(id: string): string {
   const m = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(\[1m\])?$/.exec(id);
@@ -146,8 +170,10 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
   readonly tools = CLAUDE_TOOLS;
   readonly capabilities: Capabilities = {
     steer: true, followUp: true, thinkingLevels: [], permissions: true, permissionModes: [], extensionUi: false,
-    compact: false, compactInstructions: false, rename: false, fork: false, images: true, cost: false, tui: false,
+    compact: false, compactInstructions: false, rename: false, fork: true, images: true, cost: false, tui: false,
   };
+  /** `/fork <task>` is Claude Code's own command (a copy of the conversation works on the task in the background): typed into the TUI. */
+  readonly agentForkTask = true;
   readonly sessions: SessionSource = { kind: "files", files: (_current, scope) => sessionFiles(this.opts.cwd, scope), describe: describeSession };
 
   private opts: TerminalAdapterOptions;
@@ -195,6 +221,14 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
   private submitNext = false;
   private snapshot: Promise<void>;
   private gotSnapshot: () => void = () => {};
+  /** A fork under way (fork()): the TUI's session moves at its pace, not the registry poll's, and nothing else is typed. */
+  private forking = false;
+  /**
+   * After a fork, the copy's history ends at `at` (the answer before the message forked from): Claude Code's
+   * rewind isn't written to the transcript until the next prompt, and then the branch shows itself. `dropped`:
+   * the copy's records after `at` (its /branch command among them), which that branch leaves out.
+   */
+  private forkCut: { file: string; at: string; dropped: Set<string> } | null = null;
 
   constructor(opts: TerminalAdapterOptions) {
     this.opts = opts;
@@ -639,7 +673,8 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     return null;
   }
 
-  private checkSession(): void {
+  private checkSession(force = false): void {
+    if (this.forking && !force) return;
     const r = this.registry();
     if (!r) {
       this.background.stop(); // its background work ended with it
@@ -838,12 +873,27 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
       this.noteSettings(r);
     }
     this.plans = new ClaudePlans();
-    return this.plans.replay(historyOf(records, file));
+    return this.plans.replay(historyOf(records, file, this.cutOf(file, records)));
+  }
+
+  /** Where this session's history ends after a fork (forkCut), or undefined: at its last record. */
+  private cutOf(file: string, records: Rec[]): string | undefined {
+    const cut = this.forkCut;
+    if (!cut || cut.file !== file) return undefined;
+    // The last record goes back through `at` and none of what the fork left behind: the transcript has the branch now.
+    const chain = activeBranch(records);
+    const last = chain.at(-1)?.uuid;
+    if (last && last !== cut.at && !cut.dropped.has(last) && chain.some((r) => r.uuid === cut.at) && !chain.some((r) => cut.dropped.has(r.uuid))) {
+      this.forkCut = null;
+      return undefined;
+    }
+    return cut.at;
   }
 
   /** Typed into the terminal, as the person would; Claude Code takes a message mid-run and queues it itself. */
   async prompt(p: { id: string; text: string; images: ImageBlock[]; mode: PromptMode; busy: boolean; noBang?: boolean }): Promise<{ disposition: Disposition }> {
     if (!this.live) throw new AgentError("Claude Code's terminal has ended.", true);
+    if (this.forking) throw new Error(FORKING);
     if (!this.registry()) throw new Error("Claude Code isn't running in its terminal. Start it there (Ctrl+Shift+J flips to it).");
     // Typing would answer its question (hc send refuses too).
     if (this.status === "blocked") throw new Error(this.ask ? ASKING_CARD : ASKING);
@@ -897,6 +947,191 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     if (this.mode && modes.has(this.mode)) argv.push("--permission-mode", this.mode);
     if (prompt) argv.push(prompt);
     return { kind: "terminal", argv, folder: this.opts.cwd, name: "claude", nativeFork: true };
+  }
+
+  // ---------------------------------------------------------------- /fork (from an earlier message)
+  //
+  // The TUI forks on its own terms: --resume-session-at, the stream adapter's fork, works only in print mode.
+  // So the chat does what a person would there: /branch (a copy of the conversation, written at once; the
+  // TUI moves to it, the original stays as it was), then /rewind in the copy to before that message
+  // (Restore conversation: the code is left as it is). Each step is read back from the screen, and the
+  // message picked is checked against the one /rewind quotes before anything is restored. Before the first
+  // message there is nothing to keep: /clear.
+
+  /** The person's messages in the session, oldest first (its commands left out: /rewind doesn't list them). */
+  async forkPoints(): Promise<ForkPoint[]> {
+    return this.points().map(({ id, text }) => ({ id, text }));
+  }
+
+  private points(): { id: string; text: string; at: string | null }[] {
+    const file = this.file;
+    if (!file || !existsSync(file)) return [];
+    const records = this.parse(this.read(0).lines);
+    return forkPointsOf(records, this.cutOf(file, records)).filter((p) => !/^\/\S/.test(p.text));
+  }
+
+  async fork(point: string): Promise<{ text: string }> {
+    if (!this.live) throw new AgentError("Claude Code's terminal has ended.", true);
+    if (this.forking) throw new Error("Claude Code is already forking in its terminal.");
+    const reg = this.registry();
+    if (!reg || !this.file) throw new Error("Claude Code isn't running in its terminal. Start it there (Ctrl+Shift+J flips to it).");
+    if (this.status === "working") throw new Error("Claude Code is working: fork once it's done (or stop it first).");
+    if (this.status === "blocked") throw new Error(this.ask ? ASKING_CARD : ASKING);
+    const points = this.points();
+    const i = points.findIndex((p) => p.id === point);
+    if (i < 0) throw new Error("That message isn't in this session any more");
+    const p = points[i]!;
+    const original = reg.id;
+    this.forking = true;
+    try {
+      this.log(`fork: before ${p.id} (${p.at ? `at ${p.at}` : "the first message"})`);
+      if (!p.at) {
+        await this.typeCommand("/clear");
+        await this.movedFrom(original);
+        this.checkSession(true);
+        return { text: p.text };
+      }
+      await this.typeCommand("/branch");
+      const copy = await this.movedFrom(original);
+      const file = sessionPath(reg.cwd, copy, reg.dir);
+      const records = await this.settledRecords(file);
+      // The copy's id for the answer before that message (Claude Code 2.1.341 keeps the ids and notes `forkedFrom`).
+      const at = records.find((r) => r.uuid === p.at && !r.isSidechain)?.uuid ?? records.find((r) => r.forkedFrom?.messageUuid === p.at)?.uuid;
+      try {
+        if (!at) throw new Error("the copy doesn't have that point");
+        const after = activeBranch(records);
+        this.forkCut = { file, at, dropped: new Set(after.slice(after.findIndex((r) => r.uuid === at) + 1).map((r) => r.uuid)) };
+        this.checkSession(true); // the chat moves to the copy, its history up to that point
+        const label = rewindLabel(p.text);
+        await this.rewindTo(p.text, points.slice(i + 1).filter((q) => sameRow(rewindLabel(q.text), label)).length);
+      } catch (e) {
+        this.forkCut = null;
+        await this.backTo(original, copy);
+        throw new Error(`Couldn't fork in Claude Code's terminal: ${(e as Error).message}. It's on this session as before (/rewind there forks by hand).`);
+      }
+      await this.clearInput(p.text);
+      return { text: p.text };
+    } finally {
+      this.forking = false;
+    }
+  }
+
+  /** Typed into the terminal as a command (at Claude Code's prompt). */
+  private async typeCommand(text: string): Promise<void> {
+    this.log(`fork: typed ${text.split(" ")[0]}`);
+    const r = await this.hc(["send", "--json", this.opts.terminal, text], 30_000);
+    if (r.code !== 0) throw new Error(sendError(r.stdout || r.stderr) || `hc send: exit ${r.code}`);
+  }
+
+  /** Until the TUI's registry entry names another session than `id`: that one's id. */
+  private async movedFrom(id: string, ms = 10_000): Promise<string> {
+    for (const t0 = Date.now(); ; await new Promise((r) => setTimeout(r, 100))) {
+      const r = this.registry();
+      if (r && r.id !== id) return r.id;
+      if (Date.now() - t0 > ms) throw new Error("Claude Code didn't move to a new session");
+    }
+  }
+
+  /** A transcript's records once it stops growing for a moment (the copy is written as the TUI moves to it). */
+  private async settledRecords(file: string, ms = 3000): Promise<Rec[]> {
+    let last = -1;
+    for (const t0 = Date.now(); ; await new Promise((r) => setTimeout(r, 150))) {
+      let size = -1;
+      try {
+        size = statSync(file).size;
+      } catch {}
+      if ((size > 0 && size === last) || Date.now() - t0 > ms) break;
+      last = size;
+    }
+    return existsSync(file) ? this.parse(readFileSync(file, "utf8").split("\n")) : [];
+  }
+
+  /** The screen once `f` finds what it looks for there, or null after `ms`. */
+  private async screenUntil<T>(f: (screen: string) => T | null, ms: number): Promise<T | null> {
+    for (const t0 = Date.now(); ; await new Promise((r) => setTimeout(r, 60))) {
+      const s = await this.screenText();
+      const v = s === null ? null : f(s);
+      if (v !== null) return v;
+      if (Date.now() - t0 > ms) return null;
+    }
+  }
+
+  /**
+   * /rewind (Esc Esc, else typed), its cursor stepped up from "(current)" to that message (`later`: the rows after it that show
+   * the same, to step over), Enter, the message it quotes checked, then Restore conversation.
+   */
+  private async rewindTo(text: string, later: number): Promise<void> {
+    // Esc twice at an empty prompt opens it at once (`hc send` of /rewind waits seconds for a turn that never starts).
+    await this.pressKeys(["esc", "esc"]);
+    let list: RewindList | null = await this.screenUntil(readRewindList, 1500);
+    if (!list) {
+      await this.typeCommand("/rewind");
+      list = await this.screenUntil(readRewindList, 4000);
+    }
+    if (!list) throw new Error("its /rewind list didn't open");
+    const label = rewindLabel(text);
+    for (let step = 0; step < REWIND_MAX; step++) {
+      const was: RewindList = list!;
+      await this.pressKeys(["up"]);
+      list = await this.screenUntil((s): RewindList | null => {
+        const l = readRewindList(s);
+        return l && (l.at !== was.at || l.drawn !== was.drawn) ? l : null;
+      }, 1500);
+      if (!list) throw new Error("that message isn't in its /rewind list");
+      if (!sameRow(list.selected, label) || later-- > 0) continue;
+      await this.pressKeys(["enter"]);
+      const step2 = await this.screenUntil(readRewindChoices, 2500);
+      if (!step2) throw new Error("its /rewind didn't ask what to restore");
+      if (!sameText(step2.quote, text)) {
+        // Another message that starts the same: back to the list, and on up.
+        await this.pressKeys(["esc"]);
+        list = await this.screenUntil(readRewindList, 2500);
+        if (!list) throw new Error("its /rewind list didn't come back");
+        continue;
+      }
+      const row = step2.rows.findIndex((r) => /^Restore conversation$/i.test(r.label));
+      if (row < 0) throw new Error("its /rewind has no Restore conversation");
+      const from = step2.rows.findIndex((r) => r.selected);
+      const d = row - Math.max(from, 0);
+      await this.pressKeys(Array.from({ length: Math.abs(d) }, () => (d > 0 ? "down" : "up")));
+      const on = await this.screenUntil((s) => (readRewindChoices(s)?.rows.find((r) => r.selected)?.label === step2.rows[row]!.label ? true : null), 1500);
+      if (!on) throw new Error("its cursor didn't reach Restore conversation");
+      await this.pressKeys(["enter"]);
+      if (!(await this.screenUntil((s) => (!readRewindList(s) && !readRewindChoices(s) && promptInput(s) !== null ? true : null), 4000))) {
+        throw new Error("its /rewind didn't close");
+      }
+      return;
+    }
+    throw new Error("its /rewind list is longer than it looks through");
+  }
+
+  /** The message /rewind put back in the TUI's input goes (it's the chat composer's now): Ctrl+U takes a line, and the line break before it. */
+  private async clearInput(text: string): Promise<void> {
+    const keys = Math.min(2 * text.split("\n").length + 2, 400);
+    for (let tries = 0; tries < 3; tries++) {
+      await this.pressKeys(Array.from({ length: keys }, () => "ctrl+u"));
+      if ((await this.screenUntil((s) => (promptInput(s) === "" ? true : null), 1000)) !== null) return;
+    }
+    this.log("fork: Claude Code's input still has the message");
+  }
+
+  /** After a fork that went wrong: its screens closed, and the TUI on the session it was on (the copy stays, unused). */
+  private async backTo(original: string, copy: string): Promise<void> {
+    try {
+      for (let i = 0; i < 4; i++) {
+        const s = await this.screenText();
+        if (s === null || (!readRewindList(s) && !readRewindChoices(s))) break;
+        await this.pressKeys(["esc"]);
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      if (this.registry()?.id === copy) {
+        await this.typeCommand(`/resume ${original}`);
+        await this.movedFrom(copy);
+      }
+    } catch (e) {
+      this.log(`fork: back to ${original}: ${(e as Error).message}`);
+    }
+    this.checkSession(true);
   }
 
   /** Press Claude Code's `chat:sendNow` chord (from its screen hint, else `ctrl+x ctrl+s`) to deliver queued inputs now. */
