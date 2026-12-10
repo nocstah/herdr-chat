@@ -1245,7 +1245,11 @@ export default class HerdrChat extends View {
         return;
       }
       if (rec.state) this.afterState(cx);
-      if (rec.upsert?.some((it) => (it.kind === "assistant" && (it.blocks || it.plain)) || (it.kind === "tool" && this.expanded.has(it.id)))) this.syncCode(cx);
+      // Bounded while following the newest (store.js trim): not scrolled up, where dropping rows above would move
+      // what's being read, nor while older items are paged in or a find is open.
+      const dropped = this.timeline.sticky && !this.loadingOlder && !this.find ? this.store.trim() : [];
+      for (const it of dropped) this.full.delete(it.id);
+      if (dropped.length || rec.upsert?.some((it) => (it.kind === "assistant" && (it.blocks || it.plain)) || (it.kind === "tool" && this.expanded.has(it.id)))) this.syncCode(cx);
     } else if (rec.t === "toast") {
       notify({ title: this.providerName(), body: rec.text, level: rec.level === "warning" ? "warning" : rec.level === "error" ? "error" : "info" });
       this.log(`toast ${rec.level}: ${rec.text}`);

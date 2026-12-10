@@ -11,6 +11,17 @@ export const EMPTY_STATE = {
   activityText: null, activityLog: [], swarm: null, artifacts: [], modUi: null, shared: null,
 };
 
+// A chat's copy keeps only its newest items. The host's snapshot holds the newest 200, but every patch added its
+// new items for good, so a working chat grew without end (tool output, diffs and code as styled spans) until the
+// window's shared mod heap (256 MB) was full and every mod in the window stopped rendering. Older items come back
+// through `history` when scrolled to (main.js fetchOlder), as after a snapshot.
+export const KEEP_ITEMS = 300;
+export const TRIM_AT = 400; // trims in batches: the index is rebuilt about once per 100 new items
+const TRIM_ANYWAY_AT = 2000; // past this, an item still changing doesn't hold the trim back
+
+/** Still changing: its later patches would land at the end if it were dropped. */
+const unfinished = (it) => it?.streaming === true || (it?.kind === "tool" && (it.status === "pending" || it.status === "running"));
+
 export class Store {
   constructor() {
     this.state = { ...EMPTY_STATE };
@@ -74,6 +85,26 @@ export class Store {
     this.hasOlder = Boolean(hasOlder);
     this.reindex();
     this.version++;
+  }
+
+  /**
+   * Drops the oldest items past `keep` once there are more than `at`, stopping before the oldest item still
+   * changing (up to TRIM_ANYWAY_AT items). Returns the dropped items.
+   */
+  trim(keep = KEEP_ITEMS, at = TRIM_AT) {
+    if (this.items.length <= at) return [];
+    let cut = this.items.length - keep;
+    if (this.items.length <= TRIM_ANYWAY_AT) {
+      const open = this.items.findIndex((it, i) => i < cut && unfinished(it));
+      if (open >= 0) cut = open;
+    }
+    if (cut <= 0) return [];
+    const dropped = this.items.slice(0, cut);
+    this.items = this.items.slice(cut);
+    this.hasOlder = true;
+    this.reindex();
+    this.version++;
+    return dropped;
   }
 
   get(id) {
