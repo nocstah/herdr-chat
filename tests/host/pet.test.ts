@@ -76,6 +76,7 @@ test("herdr-chat main.js wires ChatPet with provider, pane bounds, swarm, activi
   assert.match(mainSrc, /providerId: this\.providerId\(\)/);
   assert.match(mainSrc, /paneW: petPaneW/);
   assert.match(mainSrc, /paneH: petPaneH/);
+  assert.match(mainSrc, /isEmpty: empty/);
   assert.match(mainSrc, /swarm: s\.swarm/);
   assert.match(mainSrc, /const bottomWithPet = chatPet/);
 });
@@ -230,6 +231,141 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     cp.render({ ...baseOpts, working: false });
     const rNextTurn = cp.render({ ...baseOpts, working: true });
     assert.ok(rNextTurn);
+
+    // --- Audit regression coverage ---
+
+    // 1. Outside-window mouse release (modifiers present, pressed_button undefined or omitted) finishes drag cleanly
+    const rPreOut = cp.render(baseOpts);
+    const downOut = rPreOut.el.calls.find((c: any) => c[0] === "on_mouse_down" && c[1] === "left")[2];
+    const moveOut = rPreOut.el.calls.find((c: any) => c[0] === "on_window_mouse_move")[1];
+    downOut({ position: { x: 400, y: 600 } }, cx);
+    moveOut({ position: { x: 260, y: 500 }, modifiers: {}, pressed_button: "left" }, cx);
+    assert.equal(cp.dragging, true);
+    assert.equal(cp.isParked, true);
+    // Pointer re-enters with no button pressed -> finishes drag cleanly without getting stuck
+    moveOut({ position: { x: 280, y: 500 }, modifiers: {}, pressed_button: undefined }, cx);
+    assert.equal(cp.dragging, false);
+    assert.equal(cp.dragDir, null);
+
+    // 2. Press without drag (<4px) followed by outside-window release cancels silently (does NOT poke or reset)
+    const pokeBefore = cp.pokeCount;
+    const rPreCancel = cp.render(baseOpts);
+    rPreCancel.el.calls.find((c: any) => c[0] === "on_mouse_down" && c[1] === "left")[2]({ position: { x: 260, y: 500 } }, cx);
+    rPreCancel.el.calls.find((c: any) => c[0] === "on_window_mouse_move")[1]({ position: { x: 261, y: 500 }, modifiers: {} }, cx);
+    assert.equal(cp.dragging, false);
+    assert.equal(cp.pokeCount, pokeBefore);
+    assert.equal(cp.isParked, true);
+
+    // 3. Cross-platform double-tap reset works even when GPUI reports click_count: 1 on mouse_up
+    const rTap1 = cp.render(baseOpts);
+    rTap1.el.calls.find((c: any) => c[0] === "on_mouse_down" && c[1] === "left")[2]({ position: { x: 260, y: 500 }, click_count: 1 }, cx);
+    rTap1.el.calls.find((c: any) => c[0] === "on_window_mouse_up" && c[1] === "left")[2]({ position: { x: 260, y: 500 }, click_count: 1 }, cx);
+    assert.equal(cp.isParked, true);
+    const rTap2 = cp.render(baseOpts);
+    rTap2.el.calls.find((c: any) => c[0] === "on_mouse_down" && c[1] === "left")[2]({ position: { x: 262, y: 501 }, click_count: 1 }, cx);
+    rTap2.el.calls.find((c: any) => c[0] === "on_window_mouse_up" && c[1] === "left")[2]({ position: { x: 262, y: 501 }, click_count: 1 }, cx);
+    assert.equal(cp.isParked, false);
+
+    // 4. Mid-drag lingering-done expiry keeps the pet mounted until release, then unmounts cleanly
+    const cpLinger = new petMod.ChatPet();
+    cpLinger.render({ ...baseOpts, working: true });
+    cpLinger.render({ ...baseOpts, working: false });
+    const rLingerStart = cpLinger.render({ ...baseOpts, working: false });
+    assert.ok(rLingerStart);
+    rLingerStart.el.calls.find((c: any) => c[0] === "on_mouse_down" && c[1] === "left")[2]({ position: { x: 400, y: 600 } }, cx);
+    cpLinger.anim.doneAt = Date.now() - 20_000;
+    const rDuringDrag = cpLinger.render({ ...baseOpts, working: false });
+    assert.ok(rDuringDrag, "pet must not unmount mid-drag when done linger expires");
+    rDuringDrag.el.calls.find((c: any) => c[0] === "on_window_mouse_up" && c[1] === "left")[2]({ position: { x: 400, y: 600 } }, cx);
+    assert.equal(cpLinger.render({ ...baseOpts, working: false }), null);
+    assert.equal(cpLinger.dragging, false);
+
+    // 5. Narrow split pane (460px, 3x bubbleScale) adapts bubble scale and never clips left edge
+    mockMod.store.set(petMod.PET_SHARED, { ...mockMod.store.get(petMod.PET_SHARED), bubbleScale: 3.0 });
+    const cpNarrow = new petMod.ChatPet();
+    cpNarrow.parkedPos = { x: 380, y: -700 }; // top-right corner of 460px pane
+    const narrowOpts = { ...baseOpts, chatKey: "chat-narrow", colW: 420, colOuterW: 460, paneW: 460, paneH: 800 };
+    const rNarrowTop = cpNarrow.render(narrowOpts);
+    assert.ok(rNarrowTop);
+    assert.equal(rNarrowTop.bubbleSide, "left");
+    assert.ok(rNarrowTop.bubbleScale < 3.0, `expected adaptive scale < 3.0 on narrow pane, got ${rNarrowTop.bubbleScale}`);
+    assert.ok(rNarrowTop.left >= 0, `expected narrow top-right bubble left >= 0, got ${rNarrowTop.left}`);
+
+    // Mid-right above bubble on narrow pane clamps shiftLeft so bubble never clips left
+    cpNarrow.parkedPos = { x: 220, y: 0 };
+    const rNarrowMid = cpNarrow.render(narrowOpts);
+    assert.ok(rNarrowMid);
+    assert.equal(rNarrowMid.bubbleSide, "above");
+    assert.ok(rNarrowMid.left >= 6, `expected narrow above bubble left >= 6, got ${rNarrowMid.left}`);
+
+    // 6. Right-half hoverBar anchors right(0) and stays visible when pointer moves from group to overhanging bar
+    cpNarrow.parkedPos = { x: 380, y: 0 };
+    const rRightHover0 = cpNarrow.render(narrowOpts);
+    rRightHover0.el.calls.find((c: any) => c[0] === "on_hover")[1](true, cx);
+    const rRightHover1 = cpNarrow.render(narrowOpts);
+    const barRight = findById(rRightHover1.el, "chat-pet-bar");
+    assert.ok(barRight);
+    assert.ok(barRight.calls.some((c: any) => c[0] === "right" && c[1] === 0));
+    barRight.calls.find((c: any) => c[0] === "on_hover")[1](true, cx);
+    rRightHover1.el.calls.find((c: any) => c[0] === "on_hover")[1](false, cx);
+    const rHoverOnBarOnly = cpNarrow.render(narrowOpts);
+    assert.ok(findById(rHoverOnBarOnly.el, "chat-pet-bar"), "hoverBar must stay visible while hovered directly");
+
+    // 7. Swarm party aligns to top (items_start) with mainSprite when bubbleSide !== "above"
+    cpNarrow.parkedPos = { x: 320, y: -700 };
+    const rPartyTop = cpNarrow.render({
+      ...narrowOpts,
+      swarm: { members: [{ name: "worker-1", status: "working", activity: "tests" }] },
+    });
+    assert.ok(rPartyTop);
+    assert.equal(rPartyTop.partyCount, 1);
+    assert.ok(rPartyTop.el.calls.some((c: any) => c[0] === "items_start"));
+
+    // 8. Empty-state pane (`isEmpty: true`) allows dragging both above and below the vertically centered composer
+    const cpEmpty = new petMod.ChatPet();
+    cpEmpty.parkedPos = { x: 100, y: 240 };
+    const rEmpty = cpEmpty.render({ ...baseOpts, chatKey: "chat-empty", isEmpty: true });
+    assert.ok(rEmpty);
+    assert.ok(rEmpty.offsetY >= 200, `expected empty pane to allow downward drag, got ${rEmpty.offsetY}`);
+
+    // 9. Config change wakes a tucked pet automatically
+    const cpTuckWake = new petMod.ChatPet();
+    assert.ok(cpTuckWake.render(baseOpts));
+    cpTuckWake.tuckedForTurn = true;
+    assert.equal(cpTuckWake.render(baseOpts), null);
+    mockMod.store.set(petMod.PET_SHARED, { ...mockMod.store.get(petMod.PET_SHARED), chatView: "always" });
+    assert.ok(cpTuckWake.render(baseOpts), "changing chatView config should wake tucked pet");
+
+    // 10. Prototype-safe spotKey sanitization and true LRU eviction (>32 spots)
+    const seeded: Record<string, { x: number; y: number; at: number }> = {};
+    for (let i = 0; i < 32; i++) {
+      // Give numeric key "100" a newer timestamp and string key "oldest-chat" the oldest timestamp
+      const key = i === 0 ? "100" : i === 5 ? "oldest-chat" : `chat-seed-${i}`;
+      seeded[key] = { x: i * 10, y: 0, at: i === 5 ? 1000 : 5000 + i * 100 };
+    }
+    mockMod.store.set(petMod.PET_CHAT_SPOTS_SHARED, seeded);
+
+    // Forbidden key "__proto__" is rejected and cannot pollute Object.prototype or saved map
+    const cpProto = new petMod.ChatPet();
+    const rProto = cpProto.render({ ...baseOpts, chatKey: "__proto__", paneId: "__proto__" });
+    assert.ok(rProto);
+    rProto.el.calls.find((c: any) => c[0] === "on_mouse_down" && c[1] === "left")[2]({ position: { x: 200, y: 500 } }, cx);
+    rProto.el.calls.find((c: any) => c[0] === "on_window_mouse_move")[1]({ position: { x: 250, y: 500 }, pressed_button: "left" }, cx);
+    rProto.el.calls.find((c: any) => c[0] === "on_window_mouse_up" && c[1] === "left")[2]({ position: { x: 250, y: 500 } }, cx);
+    assert.equal(({} as any).x, undefined);
+
+    // Saving a 33rd valid spot evicts "oldest-chat" (lowest `at`), NOT numeric key "100"
+    const cpLru = new petMod.ChatPet();
+    const rLru = cpLru.render({ ...baseOpts, chatKey: "chat-newest" });
+    assert.ok(rLru);
+    rLru.el.calls.find((c: any) => c[0] === "on_mouse_down" && c[1] === "left")[2]({ position: { x: 200, y: 500 } }, cx);
+    rLru.el.calls.find((c: any) => c[0] === "on_window_mouse_move")[1]({ position: { x: 260, y: 480 }, pressed_button: "left" }, cx);
+    rLru.el.calls.find((c: any) => c[0] === "on_window_mouse_up" && c[1] === "left")[2]({ position: { x: 260, y: 480 } }, cx);
+    const afterLru = mockMod.store.get(petMod.PET_CHAT_SPOTS_SHARED);
+    assert.equal(Object.keys(afterLru).length, 32);
+    assert.equal(afterLru["oldest-chat"], undefined, "oldest entry by `at` must be evicted");
+    assert.ok(afterLru["100"], "newer numeric key must NOT be evicted early");
+    assert.ok(afterLru["chat-newest"]);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

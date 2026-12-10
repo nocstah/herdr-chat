@@ -4959,6 +4959,7 @@ export default class HerdrChat extends View {
       paneW: petPaneW,
       paneH: petPaneH,
       bottomH: petBottomH,
+      isEmpty: empty,
       zoom: petZoom,
       activityLog: s.activityLog,
       items: this.store.items,

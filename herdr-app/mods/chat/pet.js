@@ -22,7 +22,10 @@ const DONE_LINGER_MS = 10_000;
 const REVIEW_SETTLE_MS = 90_000;
 const HEARTBEAT_MS = 1_500;
 const DRAG_THRESHOLD_PX = 4;
+const DOUBLE_TAP_MS = 380;
+const DOUBLE_TAP_PX = 12;
 const MAX_SAVED_SPOTS = 32;
+const FORBIDDEN_SPOT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const POKE_QUIPS = ["hey!", "let's go!", "on it!", "hi!", "ready!", "boop!"];
 
 const ROWS = {
@@ -59,28 +62,66 @@ function unzoomDelta(px, explicitZoom = null) {
   return Number.isFinite(z) && z > 0 ? px / z : px;
 }
 
-function readSavedChatSpot(spotKey) {
+function isLeftDragReleased(e) {
+  if (!e || typeof e !== "object") return false;
+  if ("pressed_button" in e) return e.pressed_button !== "left";
+  if (e.modifiers && typeof e.modifiers === "object") return e.pressed_button !== "left";
+  return false;
+}
+
+function sanitizeSpotKey(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s || s.length > 128 || FORBIDDEN_SPOT_KEYS.has(s)) return "";
+  return s;
+}
+
+function readSavedChatSpot(rawKey) {
+  const spotKey = sanitizeSpotKey(rawKey);
   if (!spotKey || typeof herdr.shared !== "function") return null;
   const map = herdr.shared(PET_CHAT_SPOTS_SHARED);
-  const raw = map && typeof map === "object" ? map[spotKey] : null;
+  if (!map || typeof map !== "object" || Array.isArray(map) || !Object.prototype.hasOwnProperty.call(map, spotKey)) {
+    return null;
+  }
+  const raw = map[spotKey];
   if (!raw || typeof raw !== "object") return null;
   const x = Number(raw.x);
   const y = Number(raw.y);
   if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-  return { x: Math.round(x), y: Math.round(y) };
+  return { x: Math.round(clamp(x, -4000, 8000, 0)), y: Math.round(clamp(y, -4000, 4000, 0)) };
 }
 
-function writeSavedChatSpot(spotKey, pos) {
+function writeSavedChatSpot(rawKey, pos) {
+  const spotKey = sanitizeSpotKey(rawKey);
   if (!spotKey || isChecking() || typeof herdr.setShared !== "function") return;
   try {
     const cur = typeof herdr.shared === "function" ? herdr.shared(PET_CHAT_SPOTS_SHARED) : null;
     const entries = cur && typeof cur === "object" && !Array.isArray(cur)
-      ? Object.entries(cur).filter(([k, v]) => k !== spotKey && v && typeof v === "object")
+      ? Object.entries(cur).filter(([k, v]) => {
+        const cleanK = sanitizeSpotKey(k);
+        return Boolean(cleanK) && cleanK !== spotKey && v && typeof v === "object"
+          && Number.isFinite(Number(v.x)) && Number.isFinite(Number(v.y));
+      })
       : [];
-    while (entries.length >= MAX_SAVED_SPOTS) entries.shift();
-    const next = Object.fromEntries(entries);
-    if (pos && Number.isFinite(Number(pos.x)) && Number.isFinite(Number(pos.y))) {
-      next[spotKey] = { x: Math.round(pos.x), y: Math.round(pos.y), at: Date.now() };
+    const adding = Boolean(pos && Number.isFinite(Number(pos.x)) && Number.isFinite(Number(pos.y)));
+    const cap = adding ? MAX_SAVED_SPOTS - 1 : MAX_SAVED_SPOTS;
+    if (entries.length > cap) {
+      entries.sort((a, b) => (Number(a[1]?.at) || 0) - (Number(b[1]?.at) || 0));
+      entries.splice(0, entries.length - cap);
+    }
+    const next = {};
+    for (const [k, v] of entries) {
+      next[k] = {
+        x: Math.round(clamp(v.x, -4000, 8000, 0)),
+        y: Math.round(clamp(v.y, -4000, 4000, 0)),
+        at: Number.isFinite(Number(v.at)) ? Number(v.at) : 0,
+      };
+    }
+    if (adding) {
+      next[spotKey] = {
+        x: Math.round(clamp(pos.x, -4000, 8000, 0)),
+        y: Math.round(clamp(pos.y, -4000, 4000, 0)),
+        at: Date.now(),
+      };
     }
     herdr.setShared(PET_CHAT_SPOTS_SHARED, next);
   } catch {}
@@ -488,6 +529,55 @@ function thoughtDot(id, d, border, pal, shX = 1, shY = 2) {
     .child(div().absolute().top(border).left(border).w(inner).h(inner).rounded_full().bg(pal.paper));
 }
 
+function estimateBubbleDims(bubble, scale = 1, { tail = "bottom" } = {}) {
+  if (!bubble?.text) return { width: 0, height: 0 };
+  const s = clamp(scale, 0.8, 3.5, 1.0);
+  const txt = String(bubble.text);
+  const kind = bubble.kind === "thought" || bubble.kind === "speech"
+    ? bubble.kind
+    : (txt.endsWith("…") || txt.endsWith("...") ? "thought" : "speech");
+  const fs = Math.max(9.5, Math.round(10.5 * s * 10) / 10);
+  const borderW = Math.max(2, Math.round(2.5 * s));
+  const shX = Math.max(2, Math.round(2.5 * s));
+  const shY = Math.max(3, Math.round(3.5 * s));
+  const estTextW = estimateTextWidth(txt, fs);
+  const sideMode = tail === "left" || tail === "right";
+
+  if (kind === "thought") {
+    const cloudH = Math.max(48, Math.round(54 * s));
+    const capW = Math.round((cloudH * 66) / 120);
+    const midW = Math.round((cloudH * 74) / 120);
+    const usableCaps = Math.round(capW * 1.08);
+    const midCount = Math.max(1, Math.min(8, Math.ceil(Math.max(1, estTextW + Math.round(14 * s) - usableCaps) / midW)));
+    const cloudW = capW * 2 + midW * midCount;
+    const d1 = Math.max(10, Math.round(12.5 * s));
+    const d2 = Math.max(7, Math.round(8.5 * s));
+    const d3 = Math.max(5, Math.round(5.8 * s));
+    const dotGap = Math.max(2, Math.round(3.2 * s));
+    if (sideMode) {
+      const sidePad = d1 + dotGap + d2 + dotGap + d3 + dotGap + Math.max(2, Math.round(2 * s));
+      return { width: cloudW + shX + sidePad, height: cloudH + shY };
+    }
+    const tailDrop = d1 + dotGap + d2 + dotGap + d3 + Math.max(3, Math.round(3 * s));
+    return { width: cloudW + shX, height: cloudH + shY + tailDrop };
+  }
+
+  const px = Math.max(12, Math.round(15 * s));
+  const bodyH = Math.max(24, Math.round(27 * s));
+  const estBodyW = estTextW + px * 2;
+  if (sideMode) {
+    const tailH = Math.max(16, Math.round(20 * s));
+    const tailW = Math.round((tailH * 20) / 26);
+    const overlap = Math.max(borderW + 3, Math.round(tailW * 0.30));
+    const tailPad = Math.max(6, tailW - overlap);
+    return { width: estBodyW + tailPad + borderW * 2 + shX, height: bodyH + borderW * 2 + shY };
+  }
+  const tailH = Math.max(15, Math.round(18 * s));
+  const overlap = Math.max(borderW + 2, Math.round(tailH * 0.24));
+  const tailDrop = Math.max(8, tailH - overlap);
+  return { width: estBodyW + borderW * 2 + shX, height: bodyH + borderW * 2 + tailDrop + shY };
+}
+
 function renderBubble(_t, id, bubble, scale = 1, { tail = "bottom", align = "start", anchorX = null, anchorRight = null } = {}) {
   if (!bubble?.text) return null;
   const s = clamp(scale, 0.8, 3.5, 1.0);
@@ -602,9 +692,9 @@ function renderBubble(_t, id, bubble, scale = 1, { tail = "bottom", align = "sta
 
     const tailDrop = d1 + dotGap + d2 + dotGap + d3 + Math.max(3, Math.round(3 * s));
     if (alignEnd) {
-      const rightAnchor = Number.isFinite(Number(anchorRight)) ? Math.max(10, Math.round(Number(anchorRight) - d3 / 2)) : Math.max(14, Math.round(22 * s));
-      const maxRight = Math.max(10, cloudW - d1 - Math.round(18 * s));
-      const dotBaseRight = Math.min(maxRight, rightAnchor);
+      const rightAnchor = Number.isFinite(Number(anchorRight)) ? Math.max(8, Math.round(Number(anchorRight) - d3 / 2)) : Math.max(14, Math.round(22 * s));
+      const maxRight = Math.max(8, cloudW - d1 - Math.round(14 * s) - dShX);
+      const dotBaseRight = Math.max(8, Math.min(maxRight, rightAnchor));
       return {
         width: cloudW + shX,
         height: cloudH + shY + tailDrop,
@@ -621,7 +711,7 @@ function renderBubble(_t, id, bubble, scale = 1, { tail = "bottom", align = "sta
     }
 
     const defaultDotLeft = Math.max(14, Math.round(22 * s));
-    const maxDotLeft = Math.max(10, cloudW - d1 - Math.round(18 * s));
+    const maxDotLeft = Math.max(8, cloudW - d1 - Math.round(14 * s) - dShX);
     const dotBaseLeft = anchorX !== null && Number.isFinite(Number(anchorX))
       ? Math.max(8, Math.min(maxDotLeft, Math.round(Number(anchorX) - d3 / 2)))
       : Math.min(maxDotLeft, defaultDotLeft);
@@ -763,10 +853,11 @@ function renderBubble(_t, id, bubble, scale = 1, { tail = "bottom", align = "sta
   const tailW = Math.round((tailH * 28) / 20);
   const overlap = Math.max(borderW + 2, Math.round(tailH * 0.24));
   const tailDrop = Math.max(8, tailH - overlap);
+  const maxTailEdge = Math.max(10, estBodyW + borderW * 2 - tailW - Math.round(14 * s));
   if (alignEnd) {
-    const defaultTailRight = Math.max(14, Math.round(20 * s));
+    const defaultTailRight = Math.min(maxTailEdge, Math.max(14, Math.round(20 * s)));
     const tailRight = anchorRight !== null && Number.isFinite(Number(anchorRight))
-      ? Math.max(10, Math.min(defaultTailRight, Math.round(Number(anchorRight) - tailW * 0.35)))
+      ? Math.max(10, Math.min(maxTailEdge, Math.round(Number(anchorRight) - tailW * 0.35)))
       : defaultTailRight;
     const tailShadow = div()
       .absolute()
@@ -803,9 +894,9 @@ function renderBubble(_t, id, bubble, scale = 1, { tail = "bottom", align = "sta
     };
   }
 
-  const defaultTailLeft = Math.max(16, Math.round(22 * s));
+  const defaultTailLeft = Math.min(maxTailEdge, Math.max(16, Math.round(22 * s)));
   const tailLeft = anchorX !== null && Number.isFinite(Number(anchorX))
-    ? Math.max(10, Math.min(defaultTailLeft, Math.round(Number(anchorX) - tailW * 0.15)))
+    ? Math.max(10, Math.min(maxTailEdge, Math.round(Number(anchorX) - tailW * 0.15)))
     : defaultTailLeft;
   const tailShadow = div()
     .absolute()
@@ -897,7 +988,8 @@ export class ChatPet {
     this.nextGazeAt = Date.now() + 6_500;
 
     // 2D drag, per-chat parked spot, hover bar, and temporary tuck state
-    this.hovered = false;
+    this.hoverOnGroup = false;
+    this.hoverOnBar = false;
     this.dragging = false;
     this.dragMoved = false;
     this.dragDir = null;
@@ -906,16 +998,44 @@ export class ChatPet {
     this.dragLastWinX = 0;
     this.dragOriginX = 0;
     this.dragOriginY = 0;
+    this.dragDownClickCount = 0;
     this.pressedPartyId = null;
+    this.partyPressAt = 0;
+    this.lastTapAt = 0;
+    this.lastTapX = 0;
+    this.lastTapY = 0;
     this.parkedPos = null; // { x, y } relative to bottomWithPet top-left (`y = 0` is composer perch)
     this.loadedSpotKey = null;
     this.tuckedForTurn = false;
     this.wasActiveTurn = false;
+    this.lastCfgWakeSig = null;
   }
 
   get state() { return this.anim.state; }
   get doneAt() { return this.anim.doneAt; }
   get isParked() { return this.parkedPos !== null; }
+  get hovered() { return this.hoverOnGroup || this.hoverOnBar; }
+  set hovered(v) {
+    const on = Boolean(v);
+    this.hoverOnGroup = on;
+    if (!on) this.hoverOnBar = false;
+  }
+
+  _clearTransientState(now = Date.now()) {
+    const wasDragging = this.dragging || this.dragMoved || this.dragDir !== null;
+    this.dragging = false;
+    this.dragMoved = false;
+    this.dragDir = null;
+    this.dragDownClickCount = 0;
+    this.pressedPartyId = null;
+    this.partyPressAt = 0;
+    this.hoverOnGroup = false;
+    this.hoverOnBar = false;
+    if (wasDragging) {
+      this.anim.setWalk(null, now);
+      for (const pa of this.partyAnims.values()) pa.setWalk(null, now);
+    }
+  }
 
   poke(now = Date.now()) {
     this.pokeCount += 1;
@@ -929,8 +1049,13 @@ export class ChatPet {
     this.dragging = false;
     this.dragMoved = false;
     this.dragDir = null;
+    this.dragDownClickCount = 0;
+    this.pressedPartyId = null;
+    this.partyPressAt = 0;
     this.tuckedForTurn = false;
+    this.lastTapAt = 0;
     this.anim.setWalk(null, now);
+    for (const pa of this.partyAnims.values()) pa.setWalk(null, now);
     if (spotKey) writeSavedChatSpot(spotKey, null);
   }
 
@@ -1013,6 +1138,7 @@ export class ChatPet {
     paneW = null,
     paneH = null,
     bottomH = 110,
+    isEmpty = false,
     zoom = null,
     activityLog = null,
     items = null,
@@ -1025,22 +1151,32 @@ export class ChatPet {
     const now = Date.now();
     const cfg = typeof herdr.shared === "function" ? herdr.shared(PET_SHARED) : null;
     if (!cfg || typeof cfg !== "object" || cfg.enabled === false) {
+      this._clearTransientState(now);
+      this.tuckedForTurn = false;
       this._reportVisibility(paneId, false, now);
       return null;
     }
     const mode = cfg.chatView ?? "working";
+    const cfgWakeSig = `${cfg.enabled !== false}:${mode}:${cfg.pet ?? ""}`;
+    if (this.lastCfgWakeSig !== null && this.lastCfgWakeSig !== cfgWakeSig) {
+      this.tuckedForTurn = false;
+    }
+    this.lastCfgWakeSig = cfgWakeSig;
     if (mode === "off") {
+      this._clearTransientState(now);
+      this.tuckedForTurn = false;
       this._reportVisibility(paneId, false, now);
       return null;
     }
 
     const asset = resolveChatPetAsset(cfg, { providerId: providerId || provider, chatKey });
     if (!asset?.ready || !asset?.cacheBase) {
+      this._clearTransientState(now);
       this._reportVisibility(paneId, false, now);
       return null;
     }
 
-    const spotKey = String(chatKey || paneId || "");
+    const spotKey = sanitizeSpotKey(chatKey || paneId || "");
     this._ensureSavedSpotLoaded(spotKey);
 
     const transitions = cfg.transitions !== false;
@@ -1059,8 +1195,9 @@ export class ChatPet {
 
     if (mode === "working") {
       const lingeringDone = this.anim.state === "done" && this.anim.doneAt !== null && now - this.anim.doneAt < DONE_LINGER_MS;
-      const activeNow = this.anim.state === "working" || this.anim.state === "blocked" || this.anim.state === "failed" || lingeringDone || partyWorkers.length > 0;
+      const activeNow = this.dragging || this.anim.state === "working" || this.anim.state === "blocked" || this.anim.state === "failed" || lingeringDone || partyWorkers.length > 0;
       if (!activeNow) {
+        this._clearTransientState(now);
         this.tuckedForTurn = false;
         this._reportVisibility(paneId, false, now);
         return null;
@@ -1069,6 +1206,7 @@ export class ChatPet {
 
     if (this.tuckedForTurn) {
       // Keep Floating Pet yielded while user explicitly tucked this Chat pane's pet away
+      this._clearTransientState(now);
       this._reportVisibility(paneId, true, now);
       return null;
     }
@@ -1102,8 +1240,11 @@ export class ChatPet {
     // Full 2D drag bounds across the entire Chat pane (including left/right margins outside the 800px column)
     const minPaneX = -marginLeft + 6;
     const maxPaneX = Math.max(minPaneX, Math.round(effColOuterW + marginLeft - width - partyReserve - 6));
-    const minPaneY = -Math.max(64, Math.round(effPaneH - effBottomH - height - 10));
-    const maxPaneY = Math.max(12, Math.round(effBottomH - height + 4));
+    const anchorBaseY = isEmpty ? Math.round(effPaneH * 0.50) : (effPaneH - effBottomH);
+    const minPaneY = -Math.max(48, Math.round(anchorBaseY - height - 10));
+    const maxPaneY = isEmpty
+      ? Math.max(24, Math.round(effPaneH - anchorBaseY - height + 4))
+      : Math.max(12, Math.round(effBottomH - height + 4));
 
     const bubbleScale = clamp(cfg.bubbleScale, 0.8, 3.5, 1.0);
     let spriteLeft;
@@ -1172,7 +1313,10 @@ export class ChatPet {
       const mini = spriteBox(`chat-pet-party-${i}`, companionAsset, pf.row, pf.frame, miniH, {
         preload: false,
         tip: miniTip,
-        onPress: () => { this.pressedPartyId = w.id; },
+        onPress: () => {
+          this.pressedPartyId = w.id;
+          this.partyPressAt = Date.now();
+        },
       });
       partyEls.push(mini.el);
     }
@@ -1214,31 +1358,61 @@ export class ChatPet {
       this.gazeUntil = 0;
     }
 
-    // Decide edge-aware bubble placement so bubbles never clip off the top or right edges of split panes
+    // Decide edge-aware bubble placement & adaptive scale so bubbles never clip off narrow split panes
+    const sideGap = 4;
     const spriteLeftInPane = spriteLeft + marginLeft;
-    const spriteTopInPane = (effPaneH - effBottomH) + (6 - height) + offsetY;
-    const estBubbleH = Math.max(76, Math.round(88 * bubbleScale));
-    const estBubbleW = Math.max(110, Math.round(145 * bubbleScale));
-    const nearTop = spriteTopInPane < estBubbleH + 8;
+    const spriteTopInPane = anchorBaseY + (6 - height) + offsetY;
     const onRightHalf = spriteLeftInPane + width / 2 > effPaneW * 0.54;
-    const overflowsRight = spriteLeftInPane + estBubbleW > effPaneW - 10 && spriteLeftInPane + width >= Math.min(effPaneW * 0.45, estBubbleW * 0.55);
+    const partyFootprint = partyEls.length > 0 ? partyReserve + 4 : 0;
 
     let bubbleSide = "above"; // "above" | "left" | "right"
     let bubbleAlign = "start";
+    let effBubbleScale = bubbleScale;
+    let clampedShift = 0;
+
     if (bubble) {
+      const aboveFull = estimateBubbleDims(bubble, bubbleScale, { tail: "bottom" });
+      const nearTop = spriteTopInPane < aboveFull.height + 8;
       if (nearTop) {
-        bubbleSide = onRightHalf ? "left" : "right";
-      } else if (overflowsRight) {
-        bubbleAlign = "end";
+        const availLeftW = Math.max(40, spriteLeftInPane - sideGap - 8);
+        const availRightW = Math.max(40, effPaneW - (spriteLeftInPane + width + partyFootprint) - sideGap - 8);
+        bubbleSide = availLeftW >= availRightW ? "left" : "right";
+        const availSideW = bubbleSide === "left" ? availLeftW : availRightW;
+        const sideFull = estimateBubbleDims(bubble, bubbleScale, { tail: bubbleSide === "left" ? "right" : "left" });
+        if (sideFull.width > availSideW) {
+          effBubbleScale = clamp(bubbleScale * (availSideW / sideFull.width), 0.8, bubbleScale, bubbleScale);
+        }
+      } else {
+        const maxAboveW = Math.max(96, effPaneW - 16);
+        if (aboveFull.width > maxAboveW) {
+          effBubbleScale = clamp(bubbleScale * (maxAboveW / aboveFull.width), 0.8, bubbleScale, bubbleScale);
+        }
+        const effAbove = estimateBubbleDims(bubble, effBubbleScale, { tail: "bottom" });
+        const rightOverflow = (spriteLeftInPane + effAbove.width) - (effPaneW - 8);
+        if (rightOverflow > 0) {
+          bubbleAlign = "end";
+          const idealShift = Math.max(0, effAbove.width - width);
+          const maxShiftLeft = Math.max(0, spriteLeft - minPaneX);
+          clampedShift = Math.round(Math.min(idealShift, maxShiftLeft));
+        }
       }
     }
 
+    const effBubbleDims = bubble
+      ? estimateBubbleDims(bubble, effBubbleScale, {
+        tail: bubbleSide === "left" ? "right" : bubbleSide === "right" ? "left" : "bottom",
+      })
+      : null;
+    const anchorRightAbove = bubbleAlign === "end" && effBubbleDims
+      ? Math.max(12, Math.round(effBubbleDims.width - clampedShift - width * 0.52))
+      : Math.round(width * 0.48);
+
     const bubbleInfo = bubble
-      ? renderBubble(themeObj, "chat-pet-bubble", bubble, bubbleScale, {
+      ? renderBubble(themeObj, "chat-pet-bubble", bubble, effBubbleScale, {
         tail: bubbleSide === "left" ? "right" : bubbleSide === "right" ? "left" : "bottom",
         align: bubbleAlign,
         anchorX: Math.round(width * 0.48),
-        anchorRight: Math.round(width * 0.48),
+        anchorRight: anchorRightAbove,
       })
       : null;
 
@@ -1263,12 +1437,13 @@ export class ChatPet {
       .on_click(onClick)
       .child(glyph);
 
-    const hoverBar = this.hovered && !this.dragging
+    const hoverBar = (this.hoverOnGroup || this.hoverOnBar) && !this.dragging
       ? h_flex()
         .id("chat-pet-bar")
         .absolute()
         .bottom(0)
-        .left(0)
+        .when(onRightHalf, (bar) => bar.right(0))
+        .when(!onRightHalf, (bar) => bar.left(0))
         .h(18)
         .px(3)
         .gap(1)
@@ -1278,6 +1453,12 @@ export class ChatPet {
         .border_color(themeObj.border ?? "#ffffff24")
         .bg(tint(themeObj.popover ?? themeObj.surface ?? "#161b22", "eb"))
         .shadow_sm()
+        .on_hover((h, cx) => {
+          if (this.hoverOnBar !== h) {
+            this.hoverOnBar = h;
+            cx.notify();
+          }
+        })
         .on_mouse_down("left", stopDown)
         .child(miniPillBtn("chat-pet-nudge", "⇄", "Move pet to the other side", (_e, cx) => {
           cx.stop_propagation();
@@ -1298,7 +1479,7 @@ export class ChatPet {
         .child(miniPillBtn("chat-pet-hide", "✕", "Tuck pet away for this run", (_e, cx) => {
           cx.stop_propagation();
           this.tuckedForTurn = true;
-          this.hovered = false;
+          this._clearTransientState(Date.now());
           cx.notify();
         }))
       : null;
@@ -1312,37 +1493,66 @@ export class ChatPet {
       overlayChild: hoverBar,
     });
 
-    const finishDrag = (e, cx) => {
+    const finishDrag = (e, cx, { cancelled = false } = {}) => {
       if (!this.dragging) return;
       const wasDrag = this.dragMoved;
       const partyId = this.pressedPartyId;
+      const downClicks = this.dragDownClickCount;
       this.dragging = false;
       this.dragMoved = false;
       this.dragDir = null;
+      this.dragDownClickCount = 0;
       this.pressedPartyId = null;
+      this.partyPressAt = 0;
       const ts = Date.now();
       if (wasDrag) {
+        this.lastTapAt = 0;
         this.anim.setWalk(null, ts);
         for (const pa of this.partyAnims.values()) pa.setWalk(null, ts);
         if (this.parkedPos) {
           this.roamer.x = clamp(this.parkedPos.x, this.roamer.minX, this.roamer.maxX, this.roamer.x);
           writeSavedChatSpot(spotKey, this.parkedPos);
         }
-      } else if ((Number(e?.click_count) || 0) >= 2 && this.parkedPos !== null) {
-        this.resetSpot(spotKey, ts);
-      } else if (partyId && this.partyAnims.has(partyId)) {
-        this.partyAnims.get(partyId).poke(ts);
+      } else if (cancelled) {
+        this.lastTapAt = 0;
       } else {
-        this.poke(ts);
+        const upX = Number(e?.position?.x);
+        const upY = Number(e?.position?.y);
+        const tapX = Number.isFinite(upX) ? upX : this.dragStartWinX;
+        const tapY = Number.isFinite(upY) ? upY : this.dragStartWinY;
+        const clickCount = Math.max(Number(e?.click_count) || 0, downClicks);
+        const rapidDoubleTap = this.lastTapAt > 0
+          && ts - this.lastTapAt <= DOUBLE_TAP_MS
+          && Math.hypot(tapX - this.lastTapX, tapY - this.lastTapY) <= DOUBLE_TAP_PX;
+        if ((clickCount >= 2 || rapidDoubleTap) && this.parkedPos !== null) {
+          this.lastTapAt = 0;
+          this.resetSpot(spotKey, ts);
+        } else {
+          this.lastTapAt = ts;
+          this.lastTapX = tapX;
+          this.lastTapY = tapY;
+          if (partyId && this.partyAnims.has(partyId)) {
+            this.partyAnims.get(partyId).poke(ts);
+          } else {
+            this.poke(ts);
+          }
+        }
       }
       cx.notify();
     };
 
     const onDown = (e, cx) => {
       cx.stop_propagation();
+      const ts = Date.now();
       this.dragging = true;
       this.dragMoved = false;
       this.dragDir = null;
+      this.hoverOnBar = false;
+      this.dragDownClickCount = Number(e?.click_count) || 0;
+      if (!this.pressedPartyId || ts - this.partyPressAt > 50) {
+        this.pressedPartyId = null;
+        this.partyPressAt = 0;
+      }
       this.dragStartWinX = Number(e?.position?.x) || 0;
       this.dragStartWinY = Number(e?.position?.y) || 0;
       this.dragLastWinX = this.dragStartWinX;
@@ -1353,8 +1563,8 @@ export class ChatPet {
 
     const onMove = (e, cx) => {
       if (!this.dragging) return;
-      if (e && "pressed_button" in e && e.pressed_button !== undefined && e.pressed_button !== "left") {
-        finishDrag(e, cx);
+      if (isLeftDragReleased(e)) {
+        finishDrag(e, cx, { cancelled: true });
         return;
       }
       const winX = Number(e?.position?.x) || 0;
@@ -1380,7 +1590,10 @@ export class ChatPet {
       try { herdr.run?.("inapse-spaces.pet-settings"); } catch {}
     };
 
-    const sideGap = 4;
+    const partyWrap = partyEls.length > 0
+      ? h_flex().items_end().gap(4).h(height).children(partyEls)
+      : null;
+
     let coreGroup;
     let anchorTopOffset;
     let groupLeft = spriteLeft;
@@ -1391,7 +1604,8 @@ export class ChatPet {
         .items_start()
         .gap(sideGap)
         .child(div().pt(Math.max(0, Math.round(height * 0.04))).child(bubbleInfo.el))
-        .child(mainSprite.el);
+        .child(mainSprite.el)
+        .when(Boolean(partyWrap), (n) => n.child(partyWrap));
       anchorTopOffset = height - 6;
       groupLeft = spriteLeft - (bubbleInfo.width + sideGap);
       totalH = Math.max(height, bubbleInfo.height);
@@ -1400,37 +1614,48 @@ export class ChatPet {
         .items_start()
         .gap(sideGap)
         .child(mainSprite.el)
+        .when(Boolean(partyWrap), (n) => n.child(partyWrap))
         .child(div().pt(Math.max(0, Math.round(height * 0.04))).child(bubbleInfo.el));
       anchorTopOffset = height - 6;
       totalH = Math.max(height, bubbleInfo.height);
     } else if (bubbleInfo && bubbleAlign === "end") {
-      const shiftLeft = Math.max(0, bubbleInfo.width - width);
-      coreGroup = v_flex()
+      const spriteRow = h_flex()
         .items_end()
+        .gap(4)
+        .child(mainSprite.el)
+        .when(partyEls.length > 0, (n) => n.children(partyEls));
+      coreGroup = v_flex()
+        .items_start()
         .gap(2)
         .child(bubbleInfo.el)
-        .child(mainSprite.el);
+        .child(clampedShift > 0 ? div().pl(clampedShift).child(spriteRow) : spriteRow);
       anchorTopOffset = bubbleInfo.height + 2 + height - 6;
-      groupLeft = spriteLeft - shiftLeft;
+      groupLeft = spriteLeft - clampedShift;
       totalH = height + 2 + bubbleInfo.height;
     } else {
+      const spriteRow = h_flex()
+        .items_end()
+        .gap(4)
+        .child(mainSprite.el)
+        .when(partyEls.length > 0, (n) => n.children(partyEls));
       coreGroup = v_flex()
         .items_start()
         .gap(2)
         .when(Boolean(bubbleInfo), (n) => n.child(bubbleInfo.el))
-        .child(mainSprite.el);
+        .child(spriteRow);
       anchorTopOffset = (bubbleInfo ? bubbleInfo.height + 2 : 0) + height - 6;
       totalH = height + (bubbleInfo ? 2 + bubbleInfo.height : 0);
     }
 
     const groupEl = h_flex()
       .id("chat-pet-group")
-      .items_end()
-      .gap(4)
-      .cursor_grab()
+      .when(bubbleSide === "above", (n) => n.items_end())
+      .when(bubbleSide !== "above", (n) => n.items_start())
+      .when(this.dragging, (n) => n.cursor_grabbing())
+      .when(!this.dragging, (n) => n.cursor_grab())
       .on_hover((h, cx) => {
-        if (this.hovered !== h) {
-          this.hovered = h;
+        if (this.hoverOnGroup !== h) {
+          this.hoverOnGroup = h;
           cx.notify();
         }
       })
@@ -1438,8 +1663,7 @@ export class ChatPet {
       .on_mouse_down("right", onRightDown)
       .on_window_mouse_move(onMove)
       .on_window_mouse_up("left", finishDrag)
-      .child(coreGroup)
-      .when(partyEls.length > 0, (n) => n.children(partyEls));
+      .child(coreGroup);
 
     const topPx = -anchorTopOffset + offsetY;
     return {
@@ -1452,6 +1676,7 @@ export class ChatPet {
       offsetY,
       parked: this.parkedPos !== null,
       bubbleSide,
+      bubbleScale: effBubbleScale,
       row: frame.row,
       frame: frame.frame,
       state: this.anim.state,
