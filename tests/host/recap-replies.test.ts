@@ -316,6 +316,8 @@ test("herdr-chat main.js and recap-replies.js wire RecapReplies above the compos
   const viewSrc = readFileSync(viewSrcPath, "utf8");
   const mainSrc = readFileSync(mainSrcPath, "utf8");
   assert.match(viewSrc, /recap-reply-bar/);
+  assert.match(viewSrc, /\.rounded\(9\)\s*\n\s*\.border_l_3\(\)\s*\n\s*\.border_color\(t\.blocked\)/);
+  assert.doesNotMatch(viewSrc, /div\(\)\.w\(3\)\.flex_none\(\)\.bg\(t\.blocked\)/);
   assert.match(viewSrc, /recap-reply-send-/);
   assert.match(viewSrc, /recap-reply-edit-/);
   assert.match(viewSrc, /recap-reply-dismiss/);

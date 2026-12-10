@@ -363,9 +363,14 @@ export class RecapReplies {
         );
     });
 
+    // Concentric rounded(9) + border_l_3 inside the outer rounded(10).border_1() bar curves the accent bar around the
+    // left corners (GPUI's overflow_hidden does not clip child divs to a parent's corner radius).
     const body = v_flex()
       .flex_1()
       .min_w(0)
+      .rounded(9)
+      .border_l_3()
+      .border_color(t.blocked)
       .px(11)
       .py(8)
       .gap(6)
@@ -417,7 +422,6 @@ export class RecapReplies {
       .border_color(alpha(t.blocked, 0.48))
       .bg(t.popover)
       .overflow_hidden()
-      .child(div().w(3).flex_none().bg(t.blocked))
       .child(body);
   }
 }
