@@ -9,6 +9,7 @@ import { v_flex, h_flex, Popover, Scrollbar, TextView } from "gpui-base";
 import { MOD, alpha, count, icon, money, monoFont, plural, providerIcon, spans, spansText, spinner, unwrapHc } from "./util.js";
 import { keyHint, withKey } from "./shortcuts.js";
 import { planProgress, planSteps } from "./cards.js";
+import { planStripState } from "./plan-logic.js";
 import { MAC } from "./platform.js";
 import { bgDetailEmpty, bgDetailLines, bgRows, bgSummary } from "./background.js";
 import { flavorPalette, toolVerb } from "./flavor.js";
@@ -401,27 +402,37 @@ export function queueChips(v, s, t) {
 export function planStrip(v, s, t) {
   const plan = s.plan;
   if (!plan?.steps?.length) return null;
-  const { done, total, current, completed, skipped, failed, finished } = planProgress(plan);
+  const progress = planProgress(plan);
+  const { done, total, current, skipped, failed, finished } = progress;
+  const working = typeof v.isWorking === "function" ? v.isWorking() : Boolean(v.store?.working?.());
+  const blocked = Boolean(s.dialog || v.viewStatus === "blocked");
+  const { idle, waiting, countLabel, barTone } = planStripState(progress, { working, blocked });
   const open = v.planOpen;
   const BAR = 56;
-  const countLabel = finished
-    ? (skipped > 0 ? `${completed}/${total} done` : `${total}/${total} done`)
-    : `${done}/${total}`;
-  const barColor = finished ? t.ansi2 : failed > 0 ? t.ansi1 : t.accent;
+  const barColor = barTone === "done" ? t.ansi2
+    : barTone === "failed" ? t.ansi1
+      : barTone === "waiting" ? (t.ansi3 ?? t.blocked)
+        : barTone === "idle" ? t.dim
+          : t.accent;
+  const headIcon = finished ? "circle-check" : failed > 0 ? "alert" : waiting ? "clock" : "list-checks";
+  const headIconColor = finished ? t.ansi2 : failed > 0 ? t.ansi1 : waiting ? (t.ansi3 ?? t.blocked) : t.dim;
+  const tip = idle
+    ? (open ? "Agent is idle — hide steps" : "Agent is idle — show every step")
+    : (open ? "Hide the steps" : "Show every step");
   const head = h_flex().id("plan-strip").h(28).px(10).gap(8).items_center().text_size(12).cursor_pointer()
-    .hover((st) => st.bg(t.hover)).tooltip(open ? "Hide the steps" : "Show every step")
+    .hover((st) => st.bg(t.hover)).tooltip(tip)
     .on_click((_e, cx) => v.control("plan", cx))
-    .child(icon(finished ? "circle-check" : failed > 0 ? "alert" : "list-checks", 12).text_color(finished ? t.ansi2 : failed > 0 ? t.ansi1 : t.dim))
-    .child(div().flex_none().text_color(t.muted).child(countLabel))
+    .child(icon(headIcon, 12).text_color(headIconColor))
+    .child(div().flex_none().text_color(waiting ? (t.ansi3 ?? t.blocked) : idle ? t.dim : t.muted).child(countLabel))
     .child(div().flex_none().w(BAR).h(4).rounded(2).bg(alpha(t.muted, 0.2))
       .child(div().h_full().rounded(2).w(Math.round((BAR * done) / total)).bg(barColor)))
     .when(failed > 0, (e) => e.child(div().flex_none().text_color(t.ansi1).child(`· ${failed} failed`)))
     .when(skipped > 0, (e) => e.child(div().flex_none().text_color(t.dim).child(`· ${skipped} skipped`)))
-    .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(finished ? "" : current ?? ""))
+    .child(div().flex_1().min_w(0).truncate().text_color(idle ? t.muted : t.foreground).child(finished ? "" : current ?? ""))
     .child(icon(open ? "chevron-down" : "chevron-up", 11).text_color(t.dim));
   return v_flex().w_full().rounded(10).border_1().border_color(t.border).bg(t.surface).overflow_hidden()
     .when(open, (e) => e.child(div().id("plan-steps").max_h(240).overflow_y_scroll().px(12).py(10).border_b_1().border_color(alpha(t.border, 0.6))
-      .child(planSteps(plan, t))))
+      .child(planSteps(plan, t, { idle }))))
     .child(head);
 }
 

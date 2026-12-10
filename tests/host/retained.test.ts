@@ -207,3 +207,12 @@ test("the chat makes code views only in a timer its own render starts", () => {
   assert.equal((retained.match(/this\.create\(/g) ?? []).length, 1);
   assert.match(retained.slice(retained.indexOf("  make(cx) {")), /^  make\(cx\) \{[\s\S]*?this\.create\(/);
 });
+
+test("retained markdown CodeView clicks wake HerdrChat so flashes and run cards render", () => {
+  const codeview = readFileSync(new URL("../../herdr-app/mods/chat/codeview.js", import.meta.url), "utf8");
+  assert.match(codeview, /owner\.onLink\(url,\s*cx,\s*\{\s*nested:\s*true\s*\}\)/);
+  const main = readFileSync(new URL("../../herdr-app/mods/chat/main.js", import.meta.url), "utf8");
+  assert.match(main, /onLink\(url,\s*cx,\s*\{\s*nested\s*=\s*false\s*\}\s*=\s*\{\}\)/);
+  assert.match(main, /askRun\(commands,\s*cx,\s*nested\s*=\s*false\)[\s\S]*?this\.notifyChat\(cx,\s*nested\)/);
+  assert.match(main, /openFile\(path,\s*line,\s*cx,\s*\{[^}]*nested\s*=\s*false[^}]*\}\s*=\s*\{\}\)/);
+});

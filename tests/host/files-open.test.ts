@@ -3,7 +3,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 // @ts-expect-error a plain JS module of the mod's
-import { findFilesMod, hasFilesPanel, openInFilesMod, pageOpener, revealFolderInFilesPanel, rootFor } from "../../herdr-app/mods/chat/files-mod.js";
+import {
+  findFilesMod,
+  hasFilesPanel,
+  isDirectMedia,
+  isMacPackage,
+  matchUniqueSuffix,
+  openInFilesMod,
+  pageOpener,
+  pickOpenExternalFolderCommand,
+  pickOpenMediaCommand,
+  relativeSearchSpecs,
+  revealFolderInFilesPanel,
+  rootFor,
+} from "../../herdr-app/mods/chat/files-mod.js";
 
 function makeApi({
   spaces = [{ id: "s1", active: true, tabs: [{ id: "t1" }] }],
@@ -181,4 +194,62 @@ test("pageOpener: a page of this computer goes to the opener another mod shares 
   // nothing shared, or an entry without a whole command: none
   assert.equal(pageOpener({ path: "/tmp/a/page.html", machine: null }, makeApi().api), null);
   assert.equal(pageOpener({ path: "/tmp/a/page.html", machine: null }, makeApi({ shared: { "my-files.open-with": { b: { name: "b", command: ["x", ""], clicks: ["html"] } } } }).api), null);
+});
+
+test("isDirectMedia and pickOpenMediaCommand route local audio/video directly to the default desktop app", () => {
+  assert.equal(isDirectMedia({ path: "/tmp/demo.mp4", line: null, machine: null }), true);
+  assert.equal(isDirectMedia({ path: "/tmp/clip.WEBM", line: null, machine: null }), true);
+  assert.equal(isDirectMedia({ path: "/tmp/audio.wav", line: null, machine: null }), true);
+  assert.equal(isDirectMedia({ path: "/tmp/demo.mp4", line: 10, machine: null }), false);
+  assert.equal(isDirectMedia({ path: "/tmp/demo.mp4", line: null, machine: "box" }), false);
+  assert.equal(isDirectMedia({ path: "/tmp/sheet.png", line: null, machine: null }), false);
+
+  const linux = pickOpenMediaCommand("/tmp/demo.mp4", "linux");
+  assert.equal(linux.program, "/bin/sh");
+  assert.equal(linux.args.at(-1), "/tmp/demo.mp4");
+  const mac = pickOpenMediaCommand("/tmp/demo.mp4", "darwin");
+  assert.deepEqual(mac, { program: "open", args: ["/tmp/demo.mp4"] });
+  const win = pickOpenMediaCommand("C:/demo.mp4", "win32");
+  assert.equal(win.program, "powershell.exe");
+});
+
+test("pickOpenExternalFolderCommand uses shared file manager, platform defaults, and blocks macOS bundles", () => {
+  assert.equal(isMacPackage("/Applications/Safari.app"), true);
+  assert.equal(isMacPackage("/Applications/Safari.app/"), true);
+  assert.equal(isMacPackage("/Users/noc/.codex/pets"), false);
+
+  assert.deepEqual(
+    pickOpenExternalFolderCommand("/home/noc/.codex/pets", "linux", { command: ["nautilus", "--new-window"] }),
+    { program: "nautilus", args: ["--new-window", "/home/noc/.codex/pets"] },
+  );
+  const linux = pickOpenExternalFolderCommand("/home/noc/.codex/pets", "linux", null);
+  assert.equal(linux?.program, "/bin/sh");
+  assert.equal(linux?.args.at(-1), "/home/noc/.codex/pets");
+  assert.deepEqual(pickOpenExternalFolderCommand("/Users/noc/.codex/pets", "darwin", null), { program: "open", args: ["/Users/noc/.codex/pets"] });
+  assert.equal(pickOpenExternalFolderCommand("/Applications/Foo.app", "darwin", null), null);
+  assert.deepEqual(pickOpenExternalFolderCommand("C:/Users/noc/pets", "win32", null), { program: "explorer.exe", args: ["C:\\Users\\noc\\pets"] });
+});
+
+test("relativeSearchSpecs and matchUniqueSuffix resolve sibling repos and unique suffixes safely", () => {
+  const specs = relativeSearchSpecs("herdr-chat/pet.js", "/home/noc/code/inapse-spaces", [
+    { id: "s1", folder: "/home/noc/code/inapse-spaces" },
+    { id: "s2", folder: "/srv/other/herdr-chat" },
+  ]);
+  assert.deepEqual(specs, [
+    { root: "/srv/other/herdr-chat", subPath: "pet.js", isDir: false },
+    { root: "/home/noc/code/herdr-chat", subPath: "pet.js", isDir: false },
+    { root: "/home/noc/code/inapse-spaces", subPath: "herdr-chat/pet.js", isDir: false },
+  ]);
+  assert.deepEqual(relativeSearchSpecs("../secret.txt", "/home/noc/code/inapse-spaces", []), []);
+  assert.deepEqual(relativeSearchSpecs("/abs/file.js", "/home/noc/code/inapse-spaces", []), []);
+
+  const repoFiles = [
+    "integrations/claude-spaces/skills/omarchy-make-pet/scripts/pet_craft.py",
+    "integrations/a/util.js",
+    "integrations/b/util.js",
+  ];
+  assert.equal(matchUniqueSuffix(repoFiles, "scripts/pet_craft.py", false), "integrations/claude-spaces/skills/omarchy-make-pet/scripts/pet_craft.py");
+  assert.equal(matchUniqueSuffix(repoFiles, "util.js", false), null, "ambiguous suffix returns null");
+  assert.equal(matchUniqueSuffix(repoFiles, "scripts", true), "integrations/claude-spaces/skills/omarchy-make-pet/scripts");
+  assert.equal(matchUniqueSuffix(repoFiles, "missing.py", false), null);
 });

@@ -338,7 +338,7 @@ export class CodeView extends View {
       return markdown(
         p.id,
         p.markdown,
-        (/** @type {string} */ url, /** @type {import("gpui-kit").Context} */ cx) => (owner ? owner.onLink(url, cx) : cx.open_url(url)),
+        (/** @type {string} */ url, /** @type {import("gpui-kit").Context} */ cx) => (owner ? owner.onLink(url, cx, { nested: true }) : cx.open_url(url)),
         t,
         {
           onSelect: owner ? (vid, sel, src, cx) => owner.onTextSelection(vid, sel, { itemId, source: src, nested: true }, cx) : null,

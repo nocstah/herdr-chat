@@ -29,6 +29,22 @@ test("fences, indented code, links and URLs stay as written", () => {
   assert.equal(linkPaths(md), md);
 });
 
+test("inline code URLs and directory paths are linked, while domains, commands and placeholders are not", () => {
+  assert.equal(
+    linkPaths("Visit `https://openpets.dev/docs` and `http://127.0.0.1:4173/a_(b)`."),
+    "Visit [`https://openpets.dev/docs`](https://openpets.dev/docs) and [`http://127.0.0.1:4173/a_(b)`](http://127.0.0.1:4173/a_%28b%29).",
+  );
+  assert.equal(
+    linkPaths("Saved in `~/.codex/pets`, `~/.codex/pets/`, `/home/noc/code/herdr-chat/herdr-app/mods/chat`, and `scripts/`."),
+    `Saved in [\`~/.codex/pets\`](${href("~/.codex/pets")}), [\`~/.codex/pets/\`](${href("~/.codex/pets/")}), [\`/home/noc/code/herdr-chat/herdr-app/mods/chat\`](${href("/home/noc/code/herdr-chat/herdr-app/mods/chat")}), and [\`scripts/\`](${href("scripts/")}).`,
+  );
+  // Domain-like strings, slash commands, ratios, placeholders, dot-dirs stay unlinked
+  assert.equal(
+    linkPaths("Use `/swarm`, branch `origin/main`, score `13/13`, template `~/.codex/pets/<id>/`, url `https://example.com/...`, and `openpets.dev/pets/catalog.v3.json` or bare openpets.dev/pets/catalog.v3.json or `../`."),
+    "Use `/swarm`, branch `origin/main`, score `13/13`, template `~/.codex/pets/<id>/`, url `https://example.com/...`, and `openpets.dev/pets/catalog.v3.json` or bare openpets.dev/pets/catalog.v3.json or `../`.",
+  );
+});
+
 test("fileLink reads herdr-chat-file:, file://, and markdown path links, and leaves web/other schemes alone", () => {
   assert.deepEqual(fileLink(href("src/upload.ts:14")), { path: "src/upload.ts", line: 14, anchor: null });
   assert.deepEqual(fileLink(href("src/upload.ts:14-20")), { path: "src/upload.ts", line: 14, anchor: null });

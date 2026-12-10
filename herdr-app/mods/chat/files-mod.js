@@ -111,6 +111,7 @@ export function openInFilesMod(modName, o, api) {
     const [id, entry] = preview;
     const updated = { ...entry, file };
     delete updated.markdown;
+    delete updated.svg;
     api.setShared(viewersKey, { ...entries, [id]: updated });
     if (entry.tab) {
       api.run("tab.rename", { id: entry.tab, name });
@@ -176,4 +177,141 @@ export function pageOpener(o, api) {
       return { name: typeof entry.name === "string" && entry.name ? entry.name : "the browser", command };
   }
   return null;
+}
+
+/** Video/audio extensions GPUI cannot render inline — opened directly in the desktop's default media app. */
+export const DIRECT_MEDIA_EXTS = new Set([
+  "mp4", "webm", "mov", "mkv", "avi", "m4v", "ogv",
+  "mp3", "wav", "ogg", "flac", "m4a", "opus", "aac",
+]);
+
+const MAC_PACKAGE_EXTS = [
+  ".app", ".pkg", ".mpkg", ".workflow", ".action", ".prefpane", ".saver", ".bundle",
+  ".plugin", ".framework", ".kext", ".appex", ".xpc", ".qlgenerator", ".mdimporter",
+  ".component", ".service", ".wdgt", ".scptd", ".osax",
+];
+
+/** Whether `o` is a local video/audio file clicked without a line number. */
+export function isDirectMedia(o) {
+  if (!o || o.machine || (o.line ?? 0) > 0) return false;
+  const base = String(o.path ?? "").split("/").pop() ?? "";
+  const dot = base.lastIndexOf(".");
+  const ext = dot > 0 ? base.slice(dot + 1).toLowerCase() : "";
+  return Boolean(ext && DIRECT_MEDIA_EXTS.has(ext));
+}
+
+/** Whether a folder path looks like a macOS executable package bundle (`open` would run it). */
+export function isMacPackage(path) {
+  const lower = String(path ?? "").replace(/\/+$/, "").toLowerCase();
+  return MAC_PACKAGE_EXTS.some((ext) => lower.endsWith(ext));
+}
+
+const psQuote = (s) => "'" + String(s).replace(/'/g, "''") + "'";
+const OPEN_LINUX_SH = `[ -e "$1" ] || { echo 'It is no longer there.' >&2; exit 1; }
+if command -v gio >/dev/null 2>&1; then exec gio open "$1"; fi
+command -v xdg-open >/dev/null 2>&1 || { echo 'Neither gio nor xdg-open is installed.' >&2; exit 1; }
+setsid -f xdg-open "$1" >/dev/null 2>&1`;
+
+const OPEN_FOLDER_LINUX_SH = `[ -d "$1" ] || { echo 'That folder is no longer there.' >&2; exit 1; }
+if command -v strata >/dev/null 2>&1; then setsid -f strata "$1" >/dev/null 2>&1; exit 0; fi
+if command -v gio >/dev/null 2>&1; then exec gio open "$1"; fi
+command -v xdg-open >/dev/null 2>&1 || { echo 'No file manager opener is installed.' >&2; exit 1; }
+setsid -f xdg-open "$1" >/dev/null 2>&1`;
+
+/** Builds the platform command to open a safe media file in its default desktop app. */
+export function pickOpenMediaCommand(path, platform) {
+  if (platform === "windows" || platform === "win32") {
+    return { program: "powershell.exe", args: ["-NoProfile", "-NoLogo", "-Command", `& { Invoke-Item -LiteralPath $args[0] } ${psQuote(path)}`] };
+  }
+  if (platform === "macos" || platform === "darwin") {
+    return { program: "open", args: [path] };
+  }
+  return { program: "/bin/sh", args: ["-c", OPEN_LINUX_SH, "open-media", path] };
+}
+
+/** Builds the platform command to open an external local folder in the user's file manager. */
+export function pickOpenExternalFolderCommand(path, platform, fileManager = null) {
+  const ownCmd = Array.isArray(fileManager?.command) ? fileManager.command : [];
+  if (ownCmd.length && ownCmd.every((p) => typeof p === "string" && p)) {
+    return { program: ownCmd[0], args: [...ownCmd.slice(1), path] };
+  }
+  if (platform === "windows" || platform === "win32") {
+    return { program: "explorer.exe", args: [String(path).replace(/\//g, "\\")] };
+  }
+  if (platform === "macos" || platform === "darwin") {
+    if (isMacPackage(path)) return null;
+    return { program: "open", args: [path] };
+  }
+  return { program: "/bin/sh", args: ["-c", OPEN_FOLDER_LINUX_SH, "open-folder", path] };
+}
+
+/**
+ * Given a relative path that missed directly under `cwd` (e.g. `herdr-chat/pet.js` or `scripts/pet_craft.py`),
+ * returns ordered `{ root, subPath, isDir }` search specs across matching sibling spaces/checkouts and `cwd`.
+ */
+export function relativeSearchSpecs(rawPath, cwd, spaceList = []) {
+  const s = String(rawPath ?? "").trim();
+  if (!s || s.startsWith("/") || s.startsWith("~") || /(^|\/)\.\.(\/|$)/.test(s)) return [];
+  const isDir = s.endsWith("/");
+  const clean = s.replace(/^\.\//, "").replace(/\/+$/, "");
+  if (!clean) return [];
+  const specs = [];
+  const seen = new Set();
+  const push = (root, subPath) => {
+    const normRoot = String(root ?? "").replace(/\/+$/, "");
+    if (!normRoot || !normRoot.startsWith("/") || !subPath) return;
+    const key = `${normRoot}\0${subPath}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    specs.push({ root: normRoot, subPath, isDir });
+  };
+  const slash = clean.indexOf("/");
+  if (slash > 0) {
+    const head = clean.slice(0, slash);
+    const rest = clean.slice(slash + 1);
+    if (rest) {
+      for (const sp of spaceList ?? []) {
+        if (!sp || sp.machine || typeof sp.folder !== "string") continue;
+        const folder = sp.folder.replace(/\/+$/, "");
+        if (baseName(folder) === head) push(folder, rest);
+      }
+      if (cwd && cwd.startsWith("/")) {
+        const parent = parentOf(cwd);
+        if (parent && parent !== "/") push(`${parent}/${head}`, rest);
+      }
+    }
+  }
+  if (cwd && cwd.startsWith("/")) push(cwd, clean);
+  return specs;
+}
+
+/** Returns the single unambiguous suffix match in `files` for `suffix`, or null if 0 or >1 match. */
+export function matchUniqueSuffix(files, suffix, isDir = false) {
+  const tail = String(suffix ?? "").replace(/^\/+|\/+$/g, "");
+  if (!tail || !Array.isArray(files)) return null;
+  if (isDir) {
+    const dirs = new Set();
+    const prefix = `${tail}/`;
+    const mid = `/${tail}/`;
+    for (const f of files) {
+      const p = String(f ?? "");
+      if (p.startsWith(prefix)) dirs.add(tail);
+      else {
+        const idx = p.indexOf(mid);
+        if (idx >= 0) dirs.add(p.slice(0, idx + tail.length + 1));
+      }
+      if (dirs.size > 1) return null;
+    }
+    return dirs.size === 1 ? [...dirs][0] : null;
+  }
+  let found = null;
+  const end = `/${tail}`;
+  for (const f of files) {
+    const p = String(f ?? "");
+    if (p === tail || p.endsWith(end)) {
+      if (found && found !== p) return null;
+      found = p;
+    }
+  }
+  return found;
 }

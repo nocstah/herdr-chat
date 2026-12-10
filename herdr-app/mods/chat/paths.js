@@ -15,10 +15,17 @@ export const FILE_LINK = "herdr-chat-file:";
 const EXT = String.raw`\.[A-Za-z][A-Za-z0-9]{0,9}`;
 const LINE = String.raw`(?::\d+(?:[:-]\d+)?)?`;
 const NAME = String.raw`[\w@+-][\w.@+-]*`;
+const DIR_SEG = String.raw`(?:\.(?!\.?(?:/|$))|[\w@+-])[\w.@+-]*`;
 const CODE_PATH = new RegExp(String.raw`^(?:~/|\.{1,2}/|/)?(?:[\w.@+-]+/)*${NAME}${EXT}${LINE}$`);
+const CODE_DIR = new RegExp(String.raw`^(?:~/(?:${DIR_SEG}/)*${DIR_SEG}/?|/(?:${DIR_SEG}/)+${DIR_SEG}?|(?:\.{1,2}/)?(?:${DIR_SEG}/)+)$`);
+const CODE_URL = /^https?:\/\/[^\s<>]+$/i;
 const BARE_PATH = new RegExp(String.raw`(?<![\w/.:~@-])((?:~/|\.{1,2}/|/)?(?:[\w.@+-]+/)+${NAME}${EXT}${LINE})(?![\w/])`, "g");
+const DOMAIN_HEAD = /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+(?:com|org|net|io|dev|app|ai|co|edu|gov|gg|me|xyz|top|pm|tv|sh|so|to|uk|de|fr|jp|cn)\//i;
 const SKIP = /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)|!?\[[^\]]*\]\([^)]*\)|<[^>\s]+>|\b[a-zA-Z][\w+.-]*:\/\/[^\s)>\]]+/g;
 const fileHref = (/** @type {string} */ p) => FILE_LINK + encodeURIComponent(p);
+const urlHref = (/** @type {string} */ u) => u.replace(/\(/g, "%28").replace(/\)/g, "%29");
+const isDomainLike = (/** @type {string} */ p) => !/^(?:\/|~\/|\.{1,2}\/)/.test(p) && DOMAIN_HEAD.test(p);
+const isCodeUrl = (/** @type {string} */ s) => CODE_URL.test(s) && !/(?:\.\.\.|…)$/.test(s);
 
 const LINE_FRAG = /^L?(\d+)(?:C\d+)?(?:[-–]L?\d+(?:C\d+)?)?$/i;
 const TRAILING_LINE = /^(.*?):(\d+)(?:[:-]\d+)?$/;
@@ -55,13 +62,15 @@ export function linkPaths(text) {
     if (f) { fence = f[1]; return line; }
     if (/^( {4}|\t)/.test(line)) return line; // an indented code block's line (or a nested list's: left as written)
     let out = "", at = 0;
-    const bare = (/** @type {string} */ s) => s.replace(BARE_PATH, (/** @type {string} */ _m, /** @type {string} */ p) => `[${p}](${fileHref(p)})`);
+    const bare = (/** @type {string} */ s) => s.replace(BARE_PATH, (/** @type {string} */ _m, /** @type {string} */ p) => (isDomainLike(p) ? p : `[${p}](${fileHref(p)})`));
     for (const m of line.matchAll(SKIP)) {
       out += bare(line.slice(at, m.index));
       const code = m[1] ? m[2].trim() : null;
       const bang = code ? bangOf(code) : null;
       out += bang ? `[${m[0]}](${runHref(bang)})`
-        : code && CODE_PATH.test(code) && (code.includes("/") || /:\d+/.test(code)) ? `[${m[0]}](${fileHref(code)})` : m[0];
+        : code && isCodeUrl(code) ? `[${m[0]}](${urlHref(code)})`
+        : code && !isDomainLike(code) && ((CODE_PATH.test(code) && (code.includes("/") || /:\d+/.test(code))) || CODE_DIR.test(code)) ? `[${m[0]}](${fileHref(code)})`
+        : m[0];
       at = m.index + m[0].length;
     }
     return out + bare(line.slice(at));

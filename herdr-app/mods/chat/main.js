@@ -80,7 +80,7 @@ import { SwarmPanel, swarmDrawer, swarmModal, swarmStrip } from "./swarm.js";
 import { ArtifactReviewPanel, artifactDialogCard, artifactModal, artifactStrip } from "./artifacts.js";
 import { pendingArtifactsOf } from "./artifact-logic.js";
 import { bgDetailLines, bgTicking } from "./background.js";
-import { openFile, openFolder } from "./files.js";
+import { openExternalFolder, openFile, openFolder, resolveRelativeFallback } from "./files.js";
 import { Composer } from "./composer.js";
 import { Picker, menuView, slashItems, wheel as wheelMenu } from "./menus.js";
 import { DialogCard } from "./dialogs.js";
@@ -3250,12 +3250,12 @@ export default class HerdrChat extends View {
   // A link in an answer: a file link (rich.js linkPaths, `file://…`, or a
   // relative/absolute path) opens in Herdr's files viewer (else an editor), as
   // a tool's path does, once it's there; HTTP(S) links go to the system.
-  /** @param {string} url @param {import("gpui-kit").Context} cx */
-  onLink(url, cx) {
+  /** @param {string} url @param {import("gpui-kit").Context} cx @param {{ nested?: boolean }} [opts] */
+  onLink(url, cx, { nested = false } = {}) {
     const bang = runLink(url);
-    if (bang) return this.askRun([bang], cx);
+    if (bang) return this.askRun([bang], cx, nested);
     const f = fileLink(url);
-    if (f) return this.openFile(f.path, f.line, cx, { mustExist: true, anchor: f.anchor });
+    if (f) return this.openFile(f.path, f.line, cx, { mustExist: true, anchor: f.anchor, nested });
     if (/^https?:\/\//i.test(url)) {
       const opener = /** @type {{ command?: string[] } | null} */ (shared("inapse-spaces.open-url"));
       if (Array.isArray(opener?.command) && opener.command.length > 0) {
@@ -3274,7 +3274,7 @@ export default class HerdrChat extends View {
       }
       return cx.open_url(url);
     }
-    this.flash(`Can't open link: ${url}`, cx);
+    this.flash(`Can't open link: ${url}`, cx, nested);
   }
 
   // ---- `!` commands in answers (bang.js) -------------------------------------------
@@ -3345,11 +3345,11 @@ export default class HerdrChat extends View {
   }
 
   // An inline `! command` was clicked: the card above the composer asks where to run it.
-  /** @param {string[]} commands @param {any} cx */
-  askRun(commands, cx) {
+  /** @param {string[]} commands @param {any} cx @param {boolean} [nested] */
+  askRun(commands, cx, nested = false) {
     this.runAsk = { commands, at: Date.now() };
     this.debug.mark();
-    cx.notify();
+    this.notifyChat(cx, nested);
   }
 
   /** Opens a new terminal tab in `space`/`folder` (defaulting to this chat's) to run `commands`. */
@@ -3607,7 +3607,7 @@ export default class HerdrChat extends View {
   // A file a tool touched or an answer linked, in Herdr's files viewer or an
   // editor (files.js). `mustExist`: a path an answer named, checked first (in
   // the chat's folder, on the space's machine).
-  openFile(path, line, cx, { mustExist = false, anchor = null } = {}) {
+  openFile(path, line, cx, { mustExist = false, anchor = null, nested = false } = {}) {
     const me = this.myPane();
     const machine = this.remoteMachine();
     const cwd = this.cwd ?? this.store.state.cwd;
@@ -3619,49 +3619,64 @@ export default class HerdrChat extends View {
           const check = 'case "$1" in "~/"*) p="$HOME/${1#~/}" ;; "~") p="$HOME" ;; *) p="$1" ;; esac; '
             + 'if [ -f "$p" ]; then printf "f\\n%s" "$p"; elif [ -d "$p" ]; then printf "d\\n%s" "$p"; else exit 1; fi';
           const r = await exec("/bin/sh", ["-c", check, "sh", abs], machine ? { on: machine, timeout: 15000 } : { timeout: 15000 });
+          let kind = null;
           if (r.code !== 0) {
-            if (mustExist) {
+            const fb = mustExist && !/^(?:\/|~)/.test(String(path ?? ""))
+              ? await resolveRelativeFallback(path, cwd, machine)
+              : null;
+            if (fb) {
+              kind = fb.kind;
+              abs = fb.path;
+              this.lastOpen.path = abs;
+            } else if (mustExist) {
               this.lastOpen.how = "missing";
-              this.flash(`No file ${tildePath(abs)}`, cx);
+              this.flash(`No file ${tildePath(abs)}`, cx, nested);
               this.debug.mark();
               return;
             }
           } else {
-            const [kind, resolved] = r.stdout.split("\n");
+            const [k, resolved] = r.stdout.split("\n");
+            kind = k;
             if (resolved) {
               abs = resolved;
               this.lastOpen.path = abs;
             }
-            if (kind === "d") {
-              const shown = openFolder({ path: abs, cwd, machine });
-              if (shown) {
-                this.lastOpen.how = shown.how;
+          }
+          if (kind === "d") {
+            const shown = openFolder({ path: abs, cwd, machine });
+            if (shown) {
+              this.lastOpen.how = shown.how;
+              if (this.peekMode) this.closePeek();
+            } else {
+              const ext = machine ? null : await openExternalFolder({ path: abs });
+              if (ext?.how) {
+                this.lastOpen.how = ext.how;
                 if (this.peekMode) this.closePeek();
               } else {
                 this.lastOpen.how = "dir";
-                this.flash(`Folder ${tildePath(abs)}`, cx);
+                this.flash(ext?.refused || `Folder ${tildePath(abs)}`, cx, nested);
               }
-              this.debug.mark();
-              cx.notify();
-              return;
             }
+            this.debug.mark();
+            this.notifyChat(cx, nested);
+            return;
           }
         }
         const r = await openFile({ path: abs, line, anchor, cwd, pane: me?.pane, tab: me?.tab, space: this.place?.space, machine });
         this.lastOpen.how = r.how;
-        if (r.refused) this.flash(`Not in the browser: ${r.refused}`, cx);
+        if (r.refused) this.flash(`Not in the browser: ${r.refused}`, cx, nested);
         if (r.terminal) {
           this.editorTerm = { address: r.terminal, at: Date.now(), seen: false };
         }
-        if (this.peekMode && (r.how === "browser" || r.how === "my-files" || r.how === "better-files")) {
+        if (this.peekMode && (r.how === "browser" || r.how === "default-app" || r.how === "my-files" || r.how === "better-files")) {
           this.closePeek();
         }
       } catch (e) {
         this.lastOpen.how = "failed";
-        this.flash(`open ${path}: ${message(e)}`, cx);
+        this.flash(`open ${path}: ${message(e)}`, cx, nested);
       }
       this.debug.mark();
-      cx.notify();
+      this.notifyChat(cx, nested);
     });
   }
 

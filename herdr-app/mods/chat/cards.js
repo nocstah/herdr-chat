@@ -726,22 +726,23 @@ export function samePlan(prev, next) {
   return Boolean(prev && next) && next.steps.some((x) => prev.steps.some((y) => y.text === x.text));
 }
 
-export function planSteps(p, t) {
+export function planSteps(p, t, { idle = false } = {}) {
   return v_flex().gap(6)
     .when(Boolean(p.explanation), (e) => e.child(div().text_size(12.5).text_color(t.muted).child(p.explanation)))
     .child(v_flex().gap(3).children((p.steps ?? []).map((x) => {
       const st = x.status;
+      const activeInProgress = st === "in_progress" && !idle;
       const mark = st === "completed" ? icon("circle-check", 13).text_color(t.ansi2)
-        : st === "in_progress" ? icon("circle-half", 13).text_color(t.accent)
+        : st === "in_progress" ? icon("circle-half", 13).text_color(activeInProgress ? t.accent : t.dim)
           : st === "failed" ? icon("x", 13).text_color(t.ansi1)
             : st === "skipped" ? icon("ban", 12).text_color(t.dim)
               : icon("circle", 13).text_color(t.dim);
       return h_flex().gap(8).items_start().text_size(13)
         .child(div().pt(3).child(mark))
         .child(div().flex_1().min_w(0).line_height("20px")
-          .text_color(st === "completed" || st === "skipped" ? t.dim : st === "failed" ? t.ansi1 : st === "in_progress" ? t.foreground : t.muted)
+          .text_color(st === "completed" || st === "skipped" ? t.dim : st === "failed" ? t.ansi1 : activeInProgress ? t.foreground : t.muted)
           .when(st === "completed" || st === "skipped", (e) => e.line_through())
-          .when(st === "in_progress" || st === "failed", (e) => e.font_medium())
+          .when(activeInProgress || st === "failed", (e) => e.font_medium())
           .child(x.text));
     })));
 }

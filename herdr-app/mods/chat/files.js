@@ -12,9 +12,20 @@
 // files viewer reads them with `{on: machine}` and the editor fallback runs there
 // (`hc run --on`); herdr-nvim is this computer's.
 
+import os from "os";
 import { appHome, exec, hc, layout, panes, readTextFile, run, setShared, shared, spaces } from "herdr";
 import { bare } from "./machines.js";
-import { findFilesMod, openInFilesMod, pageOpener, revealFolderInFilesPanel } from "./files-mod.js";
+import {
+  findFilesMod,
+  isDirectMedia,
+  matchUniqueSuffix,
+  openInFilesMod,
+  pageOpener,
+  pickOpenExternalFolderCommand,
+  pickOpenMediaCommand,
+  relativeSearchSpecs,
+  revealFolderInFilesPanel,
+} from "./files-mod.js";
 
 const editorCache = new Map(); // machine ("" for this computer) → argv
 
@@ -46,16 +57,76 @@ export function openFolder(o) {
   return revealFolderInFilesPanel(o, herdrApi);
 }
 
+// Opens an external local folder (outside `cwd`) in the user's file manager.
+export async function openExternalFolder(o) {
+  if (!o || o.machine || !o.path) return null;
+  const cmd = pickOpenExternalFolderCommand(o.path, os.platform(), shared("my-files.file-manager"));
+  if (!cmd) return { refused: "Refused to open a package bundle as a folder" };
+  const r = await exec(cmd.program, cmd.args, { timeout: 15000 }).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
+  if (r.code === 0) return { how: "file-manager" };
+  const refused = String(r.stderr || r.stdout || "").trim().split("\n").pop() || "Could not open folder";
+  return { refused };
+}
+
+const CHECK_SPEC_SH = 'if [ -f "$1" ]; then printf "f\\n%s" "$1"; elif [ -d "$1" ]; then printf "d\\n%s" "$1"; elif [ -d "$2" ]; then printf "r"; else exit 1; fi';
+const CHECK_HIT_SH = 'if [ -f "$1" ]; then printf "f\\n%s" "$1"; elif [ -d "$1" ]; then printf "d\\n%s" "$1"; else exit 1; fi';
+
+// Safely resolves an auto-linked relative path that missed directly under `cwd`,
+// checking matching sibling spaces/checkouts and unambiguous `git ls-files` suffix matches.
+export async function resolveRelativeFallback(rawPath, cwd, machine = null) {
+  const specs = relativeSearchSpecs(rawPath, cwd, machine ? [] : (spaces() ?? []));
+  const execOpts = machine ? { on: machine, timeout: 5000 } : { timeout: 5000 };
+  for (const spec of specs) {
+    const direct = `${spec.root}/${spec.subPath}`;
+    let rootExists = false;
+    try {
+      const r = await exec("/bin/sh", ["-c", CHECK_SPEC_SH, "sh", direct, spec.root], execOpts);
+      if (r.code === 0) {
+        if (r.stdout === "r") {
+          rootExists = true;
+        } else {
+          const [kind, resolved] = r.stdout.split("\n");
+          if (kind && resolved && (!spec.isDir || kind === "d")) return { kind, path: resolved };
+        }
+      }
+    } catch {}
+    if (!rootExists) continue;
+    try {
+      const listed = await exec("git", ["-C", spec.root, "ls-files", "-z", "--cached", "--others", "--exclude-standard"], { ...execOpts, timeout: 3000 });
+      if (listed.code === 0 && listed.stdout) {
+        const files = listed.stdout.split("\0").filter(Boolean);
+        const hit = matchUniqueSuffix(files, spec.subPath, spec.isDir);
+        if (hit) {
+          const cand = `${spec.root}/${hit}`;
+          const r = await exec("/bin/sh", ["-c", CHECK_HIT_SH, "sh", cand], execOpts);
+          if (r.code === 0) {
+            const [kind, resolved] = r.stdout.split("\n");
+            if (kind && resolved && (!spec.isDir || kind === "d")) return { kind, path: resolved };
+          }
+        }
+      }
+    } catch {}
+  }
+  return null;
+}
+
 // {path (absolute), line, anchor, cwd, tab, space, machine (the space's, null for this computer)}
-//   → {how: "browser" | "my-files" | "better-files" | "herdr-nvim" | "editor", terminal?, refused?}
+//   → {how: "browser" | "default-app" | "my-files" | "better-files" | "herdr-nvim" | "editor", terminal?, refused?}
 // refused: why the page's opener didn't take it (its last line of complaint), when it was tried.
 export async function openFile(o) {
   const page = pageOpener(o, herdrApi);
-  if (!page) return openInViewer(o);
-  const r = await exec(page.command[0], [...page.command.slice(1), o.path], { timeout: 60000 }).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
-  if (r.code === 0) return { how: "browser" };
-  const refused = String(r.stderr || r.stdout || "").trim().split("\n").pop() || `${page.name} could not open it`;
-  return { ...(await openInViewer(o)), refused };
+  if (page) {
+    const r = await exec(page.command[0], [...page.command.slice(1), o.path], { timeout: 60000 }).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
+    if (r.code === 0) return { how: "browser" };
+    const refused = String(r.stderr || r.stdout || "").trim().split("\n").pop() || `${page.name} could not open it`;
+    return { ...(await openInViewer(o)), refused };
+  }
+  if (isDirectMedia(o)) {
+    const cmd = pickOpenMediaCommand(o.path, os.platform());
+    const r = await exec(cmd.program, cmd.args, { timeout: 15000 }).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
+    if (r.code === 0) return { how: "default-app" };
+  }
+  return openInViewer(o);
 }
 
 async function openInViewer(o) {
