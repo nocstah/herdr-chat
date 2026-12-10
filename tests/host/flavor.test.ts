@@ -70,6 +70,36 @@ test("isDarkBg and flavorPalette adapt cleanly to dark and light themes", () => 
   assert.notEqual(themeSig(DARK), themeSig(LIGHT));
 });
 
+test("a theme's own prose colours replace the ANSI ones in prose only, and change the theme fingerprint", () => {
+  const INK = { ...LIGHT, background: "#f7f7f6", foreground: "#111111", accent: "#1e3a44",
+    prose_heading: "#111111", prose_subheading: "#1e3a44", prose_mark: "#1e3a44",
+    prose_code: "#1111110f", prose_table: "#e6e6e2", prose_thinking: "#5f5f5d" };
+  const f = flavorPalette(INK);
+  assert.equal(f.heading(1), "#111111");
+  assert.equal(f.heading(2), "#111111");
+  for (const level of [3, 4, 5]) assert.equal(f.heading(level), "#1e3a44");
+  assert.equal(f.heading(6), INK.muted);
+  assert.equal(f.tableHead, "#111111");
+  assert.equal(f.tableHeadBg, "#e6e6e2");
+  assert.equal(f.codeBg, "#1111110f");
+  for (const k of ["bullet", "bulletSub", "bulletDeep", "ordered", "quoteBar", "langTag"]) assert.equal(f[k], "#1e3a44", k);
+  assert.match(f.hr, /^#1e3a44[0-9a-f]{2}$/);
+  assert.match(f.codeBorder, /^#1e3a44[0-9a-f]{2}$/);
+  assert.equal(f.thinking, "#5f5f5d");
+  assert.match(f.thinkingRail, /^#5f5f5d[0-9a-f]{2}$/);
+  // Tool rows, modes and callouts keep the terminal's colours.
+  assert.equal(f.tool("read"), INK.ansi4);
+  assert.equal(f.tool("edit"), INK.ansi5);
+  assert.equal(f.callout("warning").color, INK.ansi3);
+  // One name alone changes only its own roles; a value that isn't a colour is ignored.
+  const one = flavorPalette({ ...LIGHT, prose_heading: "#111111", prose_mark: "blue" });
+  assert.equal(one.heading(1), "#111111");
+  assert.equal(one.heading(3), LIGHT.ansi5);
+  assert.equal(one.bullet, LIGHT.ansi4);
+  assert.notEqual(themeSig(INK), themeSig({ ...INK, prose_heading: "#000000" }));
+  assert.equal(themeSig(LIGHT), themeSig({ ...LIGHT }));
+});
+
 test("decorateInlineCode wraps standalone inline code spans without breaking links, fences or marks", () => {
   const c = "#cea65538";
   assert.equal(decorateInlineCode("Run `npm test` now.", c), `Run <mark color="${c}">\`npm test\`</mark> now.`);

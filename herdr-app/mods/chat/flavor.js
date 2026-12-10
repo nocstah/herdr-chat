@@ -22,10 +22,25 @@ export function isDarkBg(color) {
   return 0.299 * r + 0.587 * g + 0.114 * b < 128;
 }
 
+/**
+ * A theme's own prose colours, optional names in its Herdr theme's `colors` (Herdr hands every name there on to
+ * theme()). A theme whose identity is ink on paper sets them so headings, lists and tables stop taking the
+ * terminal's blue, magenta and yellow (2026-12-10, Inapse Signal Delta). A name left out keeps the ANSI colour;
+ * terminals, diffs, tool rows, callouts and modes always keep theirs.
+ *   prose_heading     H1 and H2, table heads (and the H1 rule, faded)
+ *   prose_subheading  H3 to H5
+ *   prose_mark        bullets, numerals, quote bars, rules, code blocks' borders and language tags
+ *   prose_code        inline code pills' background (#rrggbbaa)
+ *   prose_table       table heads' background
+ *   prose_thinking    the thinking label and its rail
+ */
+export const PROSE_KEYS = ["prose_heading", "prose_subheading", "prose_mark", "prose_code", "prose_table", "prose_thinking"];
+
 /** Compact theme fingerprint so retained CodeView markdown blocks refresh on theme changes. */
 export function themeSig(t) {
   if (!t) return "";
-  return [t.background, t.foreground, t.accent, t.ansi1, t.ansi2, t.ansi3, t.ansi4, t.ansi5, t.ansi6].join("|");
+  return [t.background, t.foreground, t.accent, t.ansi1, t.ansi2, t.ansi3, t.ansi4, t.ansi5, t.ansi6,
+    ...PROSE_KEYS.map((k) => t[k] ?? "")].join("|");
 }
 
 /** Semantic chat colors derived from Herdr's active theme palette. */
@@ -40,15 +55,23 @@ export function flavorPalette(t) {
   const cyan = th.ansi6 ?? th.ansi4 ?? th.accent ?? th.foreground;
   const accent = th.accent ?? blue;
 
-  const h1 = blue;
-  const h2 = dark ? cyan : blue;
-  const h3 = magenta;
-  const h4 = dark ? yellow : magenta;
-  const h5 = dark ? green : blue;
+  const own = (k) => (typeof th[k] === "string" && /^#[0-9a-fA-F]{6}/.test(th[k]) ? th[k] : null);
+  const proseHeading = own("prose_heading");
+  const proseSub = own("prose_subheading");
+  const proseMark = own("prose_mark");
+  const proseThinking = own("prose_thinking");
+
+  const h1 = proseHeading ?? blue;
+  const h2 = proseHeading ?? (dark ? cyan : blue);
+  const h3 = proseSub ?? magenta;
+  const h4 = proseSub ?? (dark ? yellow : magenta);
+  const h5 = proseSub ?? (dark ? green : blue);
   const h6 = th.muted ?? th.foreground;
 
-  const quoteBar = dark ? cyan : blue;
+  const quoteBar = proseMark ?? (dark ? cyan : blue);
   const codeBase = yellow ?? cyan ?? accent;
+  const rule = proseMark ?? blue;
+  const thinking = proseThinking ?? magenta;
 
   return {
     dark,
@@ -61,23 +84,23 @@ export function flavorPalette(t) {
       return h6;
     },
     h1Rule: withAlpha(h1, dark ? 0.30 : 0.24),
-    codeBg: withAlpha(codeBase, dark ? 0.26 : 0.14),
+    codeBg: own("prose_code") ?? withAlpha(codeBase, dark ? 0.26 : 0.14),
     quoteBar,
     quoteBg: withAlpha(quoteBar, dark ? 0.08 : 0.06),
-    bullet: dark ? cyan : blue,
-    bulletSub: dark ? blue : magenta,
-    bulletDeep: magenta,
-    ordered: blue,
+    bullet: proseMark ?? (dark ? cyan : blue),
+    bulletSub: proseMark ?? (dark ? blue : magenta),
+    bulletDeep: proseMark ?? magenta,
+    ordered: proseMark ?? blue,
     check: green,
-    hr: withAlpha(blue, dark ? 0.32 : 0.25),
-    tableHead: blue,
-    tableHeadBg: withAlpha(blue, dark ? 0.12 : 0.09),
+    hr: withAlpha(rule, dark ? 0.32 : 0.25),
+    tableHead: proseHeading ?? blue,
+    tableHeadBg: own("prose_table") ?? withAlpha(blue, dark ? 0.12 : 0.09),
     tableStripe: withAlpha(th.foreground ?? "#888888", dark ? 0.03 : 0.025),
-    langTag: dark ? cyan : blue,
-    codeBorder: withAlpha(blue, dark ? 0.26 : 0.22),
-    thinking: magenta,
-    thinkingDone: withAlpha(magenta, dark ? 0.82 : 0.85),
-    thinkingRail: withAlpha(magenta, dark ? 0.45 : 0.35),
+    langTag: proseMark ?? (dark ? cyan : blue),
+    codeBorder: withAlpha(rule, dark ? 0.26 : 0.22),
+    thinking,
+    thinkingDone: withAlpha(thinking, dark ? 0.82 : 0.85),
+    thinkingRail: withAlpha(thinking, dark ? 0.45 : 0.35),
     userBorder: withAlpha(accent, dark ? 0.26 : 0.22),
     branch: withAlpha(magenta, dark ? 0.88 : 0.9),
     lineRange: withAlpha(dark ? cyan : blue, 0.85),
