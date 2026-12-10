@@ -33,6 +33,12 @@ export const DEFAULT_REPLY_STYLE = "full";
 /** Shared state key broadcasting the live global reply style across open chat panes. */
 export const REPLY_STYLE_SHARED = "herdr-chat.reply-style";
 
+/** Default whether Recap predefined-answer buttons show above the Chat composer. Other mods read this line as it is: keep it one line. */
+export const DEFAULT_RECAP_REPLIES = false;
+
+/** Shared state key broadcasting live whether Recap predefined-answer buttons show above the Chat composer. */
+export const RECAP_REPLIES_SHARED = "herdr-chat.recap-replies";
+
 /** @param {any} settings data/herdr-chat/settings.json, null when it can't be read @returns {"full" | "plain"} */
 export function replyStyleOf(settings) {
   const style = settings?.display?.replyStyle;
@@ -44,6 +50,19 @@ export function withReplyStyle(settings, style) {
   const s = settings && typeof settings === "object" && !Array.isArray(settings) ? settings : {};
   const display = s.display && typeof s.display === "object" && !Array.isArray(s.display) ? s.display : {};
   return { ...s, display: { ...display, replyStyle: style } };
+}
+
+/** @param {any} settings data/herdr-chat/settings.json, null when it can't be read @returns {boolean} */
+export function recapRepliesOf(settings) {
+  const on = settings?.display?.recapReplies;
+  return typeof on === "boolean" ? on : DEFAULT_RECAP_REPLIES;
+}
+
+/** settings.json with `display.recapReplies` set, the rest as it was. @param {any} settings @param {boolean} on */
+export function withRecapReplies(settings, on) {
+  const s = settings && typeof settings === "object" && !Array.isArray(settings) ? settings : {};
+  const display = s.display && typeof s.display === "object" && !Array.isArray(s.display) ? s.display : {};
+  return { ...s, display: { ...display, recapReplies: Boolean(on) } };
 }
 
 /** @param {any} settings data/herdr-chat/settings.json, null when it can't be read @param {string} [agent] @returns {"chat" | "terminal"} */

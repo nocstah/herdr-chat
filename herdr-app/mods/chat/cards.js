@@ -11,7 +11,7 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, TextView } from "gpui-base";
-import { absTime, alpha, count, duration, fileChip, icon, money, plural, relTime, shortPath, spinner, thumbnail, typedText, unwrapHc } from "./util.js";
+import { absTime, alpha, count, duration, fileChip, icon, money, plural, relTime, shortPath, spinner, thumbnail, typedText, unwrapHc, unwrapTeammate } from "./util.js";
 import { blocks, copyButton, diffView, outputBox, prose, textDiff } from "./rich.js";
 import { cardLive, defaultOpen, groupCards, groupSummary } from "./rows.js";
 import { SPACE } from "./space.js";
@@ -123,8 +123,8 @@ function actions(it, footer, c, { align = "start", text, display = null, chatCop
         label: "Chat",
         tip: "Copy for chat (Telegram, WhatsApp…)",
       })))
-      .when(it.kind === "user", (x) => x.child(btn(`edit-${it.id}`, "pencil", "Edit and resend", (_e, cx) => c.editResend(it, cx))))
-      .when(it.kind === "assistant", (x) => x.child(btn(`quote-${it.id}`, "quote", "Quote in your reply: your selection, else all of it",
+      .when(it.kind === "user" && !c.readOnly, (x) => x.child(btn(`edit-${it.id}`, "pencil", "Edit and resend", (_e, cx) => c.editResend(it, cx))))
+      .when(it.kind === "assistant" && !c.readOnly, (x) => x.child(btn(`quote-${it.id}`, "quote", "Quote in your reply: your selection, else all of it",
         (/** @type {any} */ _e, /** @type {import("gpui-kit").Context} */ cx) => c.quote(it, cx, rawText)))))
     : null;
   let foot = null;
@@ -166,13 +166,22 @@ function hoverable(el, it, c, text = it.text, original = null) {
 const USER_LINES = 12;
 function user(it, c) {
   const t = c.t;
-  const env = unwrapHc(it.text);
-  const from = it.from ?? env.from;
-  const text = env.from ? env.text : it.text;
+  const tm = unwrapTeammate(it.text);
+  const teammate = it.source === "teammate" ? (it.from || tm.author) : tm.author;
+  const env = teammate ? { from: null, text: tm.author ? tm.text : it.text } : unwrapHc(it.text);
+  const from = teammate ? null : (it.from ?? env.from);
+  const text = teammate ? env.text : (env.from ? env.text : it.text);
   if (from) return report(it, from, text, c); // an `hc send` report (external, or queued first)
   const tags = [];
-  if (from) tags.push(h_flex().gap(4).items_center().child(icon("message", 11)).child(`from ${from}`));
-  else if (it.source === "external") tags.push(div().child("from outside"));
+  if (teammate) {
+    const isMe = Boolean(c.viewerName && teammate === c.viewerName);
+    tags.push(
+      h_flex().gap(5).items_center()
+        .child(div().px(6).py(1).rounded(5).bg(alpha(t.accent, 0.16)).text_size(10.5).font_semibold().text_color(t.accent)
+          .child(isMe ? `${teammate} (you)` : teammate))
+        .child(div().text_size(10.5).text_color(t.dim).child("teammate")),
+    );
+  } else if (it.source === "external") tags.push(div().child("from outside"));
   else if (it.source === "extension") tags.push(div().child("from an extension"));
   else if (it.source === "queued") tags.push(div().child("queued"));
   if (it.images) tags.push(h_flex().gap(4).items_center().child(icon("image", 11)).child(plural(it.images, "image")));
@@ -220,7 +229,7 @@ function user(it, c) {
   else if (!text.includes("\n") && text.length <= 80) content = [h_flex().gap(8).items_center().child(skillPill(it, c)).child(body("-i").flex_1().min_w(0)), ...skillBody];
   else content = [h_flex().child(skillPill(it, c)), ...skillBody, body("-s")];
   return hoverable(v_flex().items_end(), it, c, typedText(it, text))
-    .child(v_flex().relative().max_w(Math.round(c.colW * 0.85)).gap(6).px(b.x).py(b.y).rounded(b.r).bg(t.raised).border_1().border_color(f.userBorder)
+    .child(v_flex().relative().max_w(Math.round(c.colW * 0.85)).gap(6).px(b.x).py(b.y).rounded(b.r).bg(t.raised).border_1().border_color(teammate ? alpha(t.accent, 0.42) : f.userBorder)
       .child(div().absolute().right_full().bottom(2).pr(6).child(actions(it, null, c, { align: "end", text: typedText(it, text) })))
       .when(tags.length > 0, (e) => e.child(h_flex().gap(8).text_size(11).text_color(t.dim).children(tags)))
       .children(content)
@@ -721,10 +730,7 @@ export function planProgress(plan) {
   return { done, total: steps.length, current: current?.text ?? null, completed, skipped, failed, finished };
 }
 
-// Whether `next` carries on `prev` (a step's text kept), as the host's markers count it.
-export function samePlan(prev, next) {
-  return Boolean(prev && next) && next.steps.some((x) => prev.steps.some((y) => y.text === x.text));
-}
+export { samePlan } from "./plan-logic.js";
 
 export function planSteps(p, t, { idle = false } = {}) {
   return v_flex().gap(6)

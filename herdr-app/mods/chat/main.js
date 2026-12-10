@@ -69,7 +69,8 @@ import { keepKeys } from "./keymap.js";
 import { Connection, hostSide, hostTerminal, readConfig, runsHost } from "./connection.js";
 import { Store } from "./store.js";
 import { Timeline, appZoom } from "./timeline.js";
-import { TOOL_PREVIEW, asLines, findMark, lineOf, planProgress, row, samePlan, toolOutputSpec } from "./cards.js";
+import { TOOL_PREVIEW, asLines, findMark, lineOf, planProgress, row, toolOutputSpec } from "./cards.js";
+import { nextPlanOpen } from "./plan-logic.js";
 import { fileLink, resolveFilePath } from "./paths.js";
 import { findAutoRan, localFolderCandidates, oneLine as bangLine, pickLocalSpace, runLink, runMarkKey, tabScript } from "./bang.js";
 import { Find, searchLoaded } from "./find.js";
@@ -79,6 +80,8 @@ import { activityDrawer, backgroundStrip, emptyState, micButton, planStrip, plus
 import { SwarmPanel, swarmDrawer, swarmModal, swarmStrip } from "./swarm.js";
 import { ArtifactReviewPanel, artifactDialogCard, artifactModal, artifactStrip } from "./artifacts.js";
 import { pendingArtifactsOf } from "./artifact-logic.js";
+import { RecapReplies } from "./recap-replies.js";
+import { DEFAULT_RECAP_REPLIES, RECAP_REPLIES_SHARED } from "./recap-replies-logic.js";
 import { bgDetailLines, bgTicking } from "./background.js";
 import { openExternalFolder, openFile, openFolder, resolveRelativeFallback } from "./files.js";
 import { Composer } from "./composer.js";
@@ -90,11 +93,11 @@ import { CodeView, owners } from "./codeview.js";
 import { Viewer, readSvgSize } from "./viewer.js";
 import { TermBar } from "./termbar.js";
 import { DOCK_MIN, ModUi } from "./modui.js";
-import { DEFAULT_PROVIDER, MOD, PROVIDERS, PROVIDER_NAMES, alpha, homeRel, icon, message, monoFont, plural, relTime, spansText, spinner, tildePath, typedText, unwrapHc } from "./util.js";
+import { DEFAULT_PROVIDER, MOD, PROVIDERS, PROVIDER_NAMES, alpha, homeRel, icon, message, monoFont, plural, relTime, spansText, spinner, tildePath, typedText, unwrapHc, unwrapTeammate } from "./util.js";
 import { themeSig } from "./flavor.js";
 import { MAC } from "./platform.js";
 import { pickFiles } from "./file-picker.js";
-import { assembleMessageWithPastes, canUnpackInline, createPastedChip, formatCount, pasteChipTitle, rebalancePasteModes } from "./paste.js";
+import { assembleMessageWithPastes, canUnpackInline, createPastedChip, findMatchingPasteChip, formatCount, pasteChipTitle, rebalancePasteModes } from "./paste.js";
 import { failedSendSummary, mergeDraftIntoComposer, removeFailedSend, retainFailedSend } from "./unsent.js";
 import { resolveComposerUp, resolveEmptyComposerEnter } from "./queue-logic.js";
 import { GLASS_SHARED, glassTint, resolveChatGlass } from "./glass.js";
@@ -158,10 +161,14 @@ export default class HerdrChat extends View {
     // layout writes); `subagent`: the chat in a tab of its own (Open as tab), the host left paneless.
     this.sub = p.peek || p.subagent || null;
     this.peekMode = Boolean(p.peek);
+    // Team Chat Sharing guest view (props.shared): attaches to a local ViewerShareBridge speaking v1 WS, never runs hc or a local agent host.
+    this.sharedChat = p.shared && typeof p.shared === "object" ? p.shared : null;
+    this.sharedEndedReason = null;
+    this.sharedEndedMessage = null;
     // The terminal view (faces.js): this chat is the chat face of a Claude Code or Codex terminal. Its host
     // reads the TUI's session and types into it; it has no pane of its own, and the tab is the terminal's.
     // The props name the terminal as its machine's document does ("t5"): `view` is the app's name for it.
-    this.viewAttach = !this.sub && typeof p.attach === "string" ? bare(p.attach) : null;
+    this.viewAttach = !this.sub && !this.sharedChat && typeof p.attach === "string" ? bare(p.attach) : null;
     this.provider = p.provider ?? null; // an id of PROVIDERS; null: the registry's, else DEFAULT_PROVIDER
     this.cwd = p.cwd || null;
     this.store = new Store();
@@ -173,12 +180,15 @@ export default class HerdrChat extends View {
     this.dialog = new DialogCard((cx) => { this.debug?.mark(); cx?.notify(); }, () => this.composer.focus());
     this.dismissedQuotaId = null;
     this.activityOpen = true;
+    this.planOpen = false;
+    this.planShown = null;
     this.activityFollow = true;
     this.activityScroll = ScrollHandle.new();
     this.activityScrollCount = 0;
     this.activityPointerDown = false;
     this.swarm = new SwarmPanel(this, cx);
     this.artifacts = new ArtifactReviewPanel(this, cx);
+    this.recapReplies = new RecapReplies(this);
     this.picker = null;
     this.handoff = null;
     this.transcript = false;
@@ -210,25 +220,34 @@ export default class HerdrChat extends View {
     this.svgSizes = new Map(); // image path → {w, h} | null (loading)
     this.thumbsSeen = null; // debug only: image path → [[ms, w, h]…], the boxes its thumbnail was drawn at
     this.width = 0;
+    this.height = 0;
     this.homeDir = home();
     this.prefs = loadPrefs();
     this.replyStyleFile = DEFAULT_REPLY_STYLE;
     this.replyStyleOverride = null; // null: follow global default; "full" | "plain": per-chat override
+    this.recapRepliesFile = DEFAULT_RECAP_REPLIES;
     this.plainSent = null;
     this.seenPlainMode = this.isPlainMode();
-    if (shared(REPLY_STYLE_SHARED) === undefined) {
+    if (shared(REPLY_STYLE_SHARED) === undefined || shared(RECAP_REPLIES_SHARED) === undefined) {
       cx.spawn(async (cx) => {
         try {
           const text = await fs.readFile(`${appHome()}/data/herdr-chat/settings.json`, "utf8");
           const parsed = JSON.parse(text);
+          let dirty = false;
           const style = normalizeReplyStyle(parsed?.display?.replyStyle);
           if (style !== this.replyStyleFile) {
             this.replyStyleFile = style;
             this.seenPlainMode = this.isPlainMode();
             this.syncPlainHost(cx);
             this.syncCode(cx);
-            cx.notify();
+            dirty = true;
           }
+          const recapOn = parsed?.display?.recapReplies === true;
+          if (recapOn !== this.recapRepliesFile) {
+            this.recapRepliesFile = recapOn;
+            dirty = true;
+          }
+          if (dirty) cx.notify();
         } catch {}
       });
     }
@@ -332,26 +351,29 @@ export default class HerdrChat extends View {
       hostEnv: p.hostEnv ?? null,
       // Continue as chat on a top-level Pi TUI (new-chat's continueInPlace): its pid, model and thinking.
       handOver: p.afterPid ? { pid: p.afterPid, model: p.model ?? null, thinking: p.thinking ?? null } : null,
-      attachOnly: Boolean(this.sub),
+      attachOnly: Boolean(this.sub || this.sharedChat),
+      shared: Boolean(this.sharedChat),
       attach: this.viewAttach, // the host runs on the terminal's machine: its own name for it
       place: () => this.findPlace(),
-      // A chat in another machine's space: its host runs there (machines.js).
-      machine: () => (this.place ? machineOf(this.place.pane) : null),
+      // A chat in another machine's space: its host runs there (machines.js). Shared guest chats always connect locally to ViewerShareBridge.
+      machine: () => (this.sharedChat ? null : this.place ? machineOf(this.place.pane) : null),
       onRecord: (rec, cx) => this.onRecord(rec, cx),
       onFlush: (cx) => { this.debug.mark(); cx.notify(); },
       onChange: (cx) => { this.debug.mark(); cx.notify(); },
       log: (m) => this.log(m),
     });
     if (!this.cwd) this.cwd = p.cwd ?? null;
-    this.updater = new Updater({ sub: Boolean(this.sub), log: (m) => this.log(m) }); // a host older than the install (update.js)
+    this.updater = new Updater({ sub: Boolean(this.sub || this.sharedChat), log: (m) => this.log(m) }); // a host older than the install (update.js)
     cx.spawn(async (cx) => { await this.updater.load(); this.debug.mark(); cx.notify(); });
     this.conn.start(cx);
     this.commands(cx);
     // Data, not animation: where the host pane is, a TUI that finished, a
     // dialog's countdown. Cheap when nothing changed (no notify).
     cx.timer.every(400, (cx) => this.tick(cx));
-    this.composer.focus();
-    cx.timer.after(400, () => this.focusInput());
+    if (!this.isSharedReadOnly()) {
+      this.composer.focus();
+      cx.timer.after(400, () => this.focusInput());
+    }
     // The right-click menu's Open as a chat tab (chat-menu): straight on to the tab.
     if (this.peekMode && p.then === "tab") this.openAsTab(cx);
   }
@@ -540,7 +562,7 @@ export default class HerdrChat extends View {
   tick(cx) {
     if (!this.peekMode && !this.findPlace()) this.lookupPlace(cx);
     this.applyZoom();
-    if (this.store.loaded && !this.sub && !this.view) this.renameTab();
+    if (this.store.loaded && !this.sub && !this.view && !this.sharedChat) this.renameTab();
     const me = this.myPane();
     let changed = false;
     const zk = `${Boolean(me?.zoomed)}:${panes().find((p) => p.tab === me?.tab && p.zoomed)?.pane ?? ""}`;
@@ -548,7 +570,7 @@ export default class HerdrChat extends View {
     // Layout moves only while this tab is the shown one: a chat in a
     // background tab must never pull the person over to it.
     const shown = Boolean(me) && focused()?.tab === me.tab;
-    if (!this.sub) {
+    if (!this.sub && !this.sharedChat) {
       if (this.healHost(cx)) changed = true;
       if (this.updateTick(cx)) changed = true;
       if (!this.view) this.keepHostHidden(me, cx);
@@ -572,9 +594,9 @@ export default class HerdrChat extends View {
         if (this.bgOpenId) this.bgFetch(cx);
       }
     }
-    if (me && !this.sub) this.publishShows(me);
+    if (me && !this.sub && !this.sharedChat) this.publishShows(me);
     if (me && this.view) this.publishView(me);
-    if (shown) this.markSeen(me, cx);
+    if (shown && !this.sharedChat) this.markSeen(me, cx);
     if (this.sub && this.subKey() !== this.lastSubKey) { this.lastSubKey = this.subKey(); changed = true; } // the header bar
     // The hand-off's terminal (in its dialog): finished, back to the chat (the
     // host resumes the agent by itself).
@@ -621,7 +643,7 @@ export default class HerdrChat extends View {
     if (this.conn.status === "connected" && this.store.loaded) this.syncTheme(cx);
     if (this.svgWanted?.size) this.loadSizes(cx);
     if (this.mirrorWanted?.size) this.loadMirrors(cx);
-    if (Date.now() - (this.sweptAt ?? 0) > 30000) this.sweepOrphans(cx);
+    if (!this.sharedChat && Date.now() - (this.sweptAt ?? 0) > 30000) this.sweepOrphans(cx);
     // Elapsed seconds (thinking, the activity line) while Pi works: data, once a second while visible.
     const sec = Math.floor(Date.now() / 1000);
     if (visible && (this.store.working() || this.store.state.dialog) && sec !== this.lastSec) { this.lastSec = sec; changed = true; }
@@ -920,6 +942,12 @@ export default class HerdrChat extends View {
   defaultReplyStyle() {
     const live = shared(REPLY_STYLE_SHARED);
     return live === "plain" || live === "full" ? live : this.replyStyleFile;
+  }
+
+  /** Whether Recap predefined-answer buttons show above the Chat composer (off by default). */
+  recapRepliesEnabled() {
+    const live = shared(RECAP_REPLIES_SHARED);
+    return typeof live === "boolean" ? live : this.recapRepliesFile;
   }
 
   /** Effective reply style for this chat tab (per-chat override wins over global default). */
@@ -1248,6 +1276,7 @@ export default class HerdrChat extends View {
         cx.notify();
       }
     } else if (rec.t === "run_tab") {
+      if (this.sharedChat) return;
       if (!this.peekMode && Array.isArray(rec.commands) && rec.commands.length && (!rec.id || !this.ranTabIds.has(rec.id))) {
         if (rec.id) {
           this.ranTabIds.add(rec.id);
@@ -1257,6 +1286,10 @@ export default class HerdrChat extends View {
       }
     } else if (rec.t === "bye") {
       this.log(`bye: ${rec.reason}`);
+      if (this.sharedChat) {
+        this.sharedEndedReason = rec.reason || "share_ended";
+        this.sharedEndedMessage = typeof rec.message === "string" && rec.message ? rec.message : null;
+      }
       // Closed on purpose: another chat took the session over (not our own replaceHost).
       if (rec.reason === "shutdown" && !this.replacing()) this.byeAt = Date.now();
     }
@@ -1279,8 +1312,9 @@ export default class HerdrChat extends View {
       this.req("ack_editor_text", {}, cx);
     } else if (s.editorText == null) this.editorAcked = null;
     if (this.composer.menu?.kind === "slash") this.updateMenu(cx);
-    // The strip's steps stay open while the same plan is on, not for the next one.
-    if (!samePlan(this.planShown, s.plan)) this.planOpen = false;
+    // Keep the person's open/collapsed choice while the same plan is on;
+    // a new plan starts expanded in Antigravity and closed in other agents.
+    this.planOpen = nextPlanOpen(this.planShown, s.plan, this.planOpen, this.providerId());
     this.planShown = s.plan;
     if (this.pendingInitialPrompt && s.phase === "idle") {
       const init = this.pendingInitialPrompt;
@@ -1329,6 +1363,9 @@ export default class HerdrChat extends View {
   // `mode`: "auto" (Enter: steers while the agent works) or "followUp" (Alt+Enter: after this run).
   // A follow-up taken out of its lane for editing goes back to it on Enter (its lane never changes implicitly).
   send(cx, mode = "auto") {
+    if (this.isSharedReadOnly()) {
+      return this.flash("View-only shared chat: ask the host to enable Collaborate", cx);
+    }
     if (this.composer.chips.some((c) => c.pending && (c.kind === "paste" || this.remoteMachine()))) {
       return this.flash("Uploading attachments… try again once finished", cx);
     }
@@ -1434,6 +1471,49 @@ export default class HerdrChat extends View {
     this.composer.clear();
     this.timeline.toBottom();
     this.dispatchSend(draft, cx);
+  }
+
+  /** Count of user messages + inflight sends so Recap quick answers hide immediately once the user sends anything. */
+  userItemCount() {
+    let n = this.inflightSends?.size ?? 0;
+    for (const it of this.store?.items ?? []) {
+      if (it?.kind === "user") n += 1;
+    }
+    return n;
+  }
+
+  /** Dispatches a 1-click Recap predefined answer without touching any existing composer draft or attachments. */
+  /** @param {string} text @param {any} cx */
+  sendQuickReply(text, cx) {
+    const clean = String(text ?? "").trim();
+    if (!clean || this.isSharedReadOnly()) return;
+    const draft = {
+      id: `s-${Date.now()}-${++this.sendSeq}`,
+      rawText: clean,
+      text: clean,
+      chips: [],
+      images: [],
+      files: [],
+      pastes: [],
+      mode: "steer",
+      bang: false,
+      noBang: true,
+      hasAttachments: false,
+      slashMatch: null,
+      at: Date.now(),
+    };
+    this.timeline.toBottom();
+    this.dispatchSend(draft, cx);
+  }
+
+  /** Prefills a Recap predefined answer into the composer and focuses it for editing before sending. */
+  /** @param {string} text @param {any} cx */
+  prefillQuickReply(text, cx) {
+    if (this.isSharedReadOnly()) return;
+    this.composer.set(String(text ?? ""));
+    this.composer.focus();
+    this.debug?.mark?.();
+    cx?.notify?.();
   }
 
   dispatchSend(draft, cx, { retrying = false } = {}) {
@@ -1655,6 +1735,7 @@ export default class HerdrChat extends View {
   }
 
   abort(cx) {
+    if (this.sharedChat) return this.flash("Stopping an active run is host-only in shared chats", cx);
     this.fire("abort", {}, cx, (d, cx) => {
       const restored = (d?.restored ?? []).filter(Boolean);
       if (restored.length) {
@@ -1706,6 +1787,7 @@ export default class HerdrChat extends View {
   }
 
   pasteImage(cx) {
+    if (this.sharedChat) return this.flash("Sending images from a shared chat isn't enabled yet", cx);
     // A host on another machine would read that machine's clipboard: this computer's goes there instead.
     if (this.remoteMachine()) return this.pasteImageThere(cx);
     this.fire("clipboard_image", {}, cx, (d, cx) => {
@@ -1762,6 +1844,7 @@ export default class HerdrChat extends View {
   }
 
   drop(paths, cx) {
+    if (this.sharedChat) return this.flash("Uploading files from a shared chat isn't enabled yet", cx);
     for (const raw of paths) {
       const p = String(raw ?? "").trim();
       if (!p) continue;
@@ -1837,6 +1920,11 @@ export default class HerdrChat extends View {
   // ---- collapsed large pastes (paste.js) ----------------------------------------
 
   collapsePaste(rawText, cx) {
+    const existing = findMatchingPasteChip(this.composer.pasteChips(), rawText);
+    if (existing) {
+      this.unpackPaste(existing.id, cx);
+      return;
+    }
     const chip = createPastedChip(rawText, ++this.pasteSeq);
     this.composer.chips.push(chip);
     this.rebalancePastes(cx);
@@ -1922,12 +2010,11 @@ export default class HerdrChat extends View {
     const idx = this.composer.chips.findIndex((ch) => ch.kind === "paste" && ch.id === id);
     if (idx < 0) return;
     const ch = this.composer.chips[idx];
-    if (!canUnpackInline(ch, this.composer.value.length)) {
+    if (!canUnpackInline(ch, this.composer.value.length, this.composer.selectedLength())) {
       return this.flash(ch.hasControlChars ? "Contains terminal control characters: keep as .txt attachment" : "Too large to unpack inline: keep as .txt attachment", cx);
     }
-    this.composer.removeChip(idx, cx);
     this.composer.insertInline(ch.text);
-    this.rebalancePastes(cx);
+    this.composer.removeChip(idx, cx);
     this.pastePreviewId = null;
     this.composer.focus();
     this.debug.mark();
@@ -1962,7 +2049,7 @@ export default class HerdrChat extends View {
     const allLines = ch.text.split("\n");
     const shownLines = allLines.slice(0, MAX_PREVIEW_LINES);
     const hiddenLines = allLines.length - shownLines.length;
-    const canEdit = canUnpackInline(ch, this.composer.value.length);
+    const canEdit = canUnpackInline(ch, this.composer.value.length, this.composer.selectedLength());
     const copied = this.copiedAt.has("paste-preview");
     const btn = (id, label, { primary = false, danger = false, ic = null, onClick } = {}) => h_flex().id(id).h(28).px(10).gap(6).items_center().rounded(7).cursor_pointer()
       .border_1().border_color(primary ? t.solid : danger ? alpha(t.ansi1, 0.45) : t.input)
@@ -2869,6 +2956,7 @@ export default class HerdrChat extends View {
   // it): the composer takes the keyboard and the character, as in Claude's app (claim.js).
   /** @param {import("gpui-kit").KeyEvent} e @param {import("gpui-kit").Context} cx */
   typeAnywhere(e, cx) {
+    if (this.isSharedReadOnly()) return;
     const shielded = consumeShieldedTyping(e);
     if (shielded || this.composer.focused || this.keysBusy()) return;
     const ch = typedChar(e);
@@ -2883,7 +2971,7 @@ export default class HerdrChat extends View {
   // Ctrl+V, Ctrl+Shift+V (Super+V) or Shift+Insert outside the chat's inputs: into the composer, as its own paste.
   /** @param {import("gpui-kit").Context} cx */
   pasteAnywhere(cx) {
-    if (this.keysBusy()) return;
+    if (this.isSharedReadOnly() || this.keysBusy()) return;
     this.composer.focus();
     this.composer.pasteKey(cx);
     cx.notify();
@@ -3608,6 +3696,14 @@ export default class HerdrChat extends View {
   // editor (files.js). `mustExist`: a path an answer named, checked first (in
   // the chat's folder, on the space's machine).
   openFile(path, line, cx, { mustExist = false, anchor = null, nested = false } = {}) {
+    if (this.sharedChat) {
+      const text = line ? `${path}:${line}` : String(path ?? "");
+      if (text) {
+        cx.write_to_clipboard(text);
+        this.flash(`Copied host path ${text}`, cx, nested);
+      }
+      return;
+    }
     const me = this.myPane();
     const machine = this.remoteMachine();
     const cwd = this.cwd ?? this.store.state.cwd;
@@ -3835,6 +3931,8 @@ export default class HerdrChat extends View {
       case "send": return this.send(cx);
       case "peek:tab": return this.openAsTab(cx);
       case "peek:close": return this.closePeek();
+      case "shared:leave": return this.leaveShared(cx);
+      case "shared:close": return this.closeSharedTab();
       case "stop": return this.abort(cx);
       case "restart":
         if (this.conn.status === "stopped" || this.conn.status === "failed") { this.byeAt = null; this.conn.restart(); }
@@ -3854,6 +3952,7 @@ export default class HerdrChat extends View {
         if (what.startsWith("unsent:dismiss:")) return this.dismissFailedSend(what.slice(15), cx);
         if (what.startsWith("swarm:")) return this.swarm?.control(what.slice(6), cx);
         if (what.startsWith("artifact:")) return this.artifacts?.control(what.slice(9), cx);
+        if (what.startsWith("recap:")) return this.recapReplies?.control(what.slice(6), cx);
         if (what.startsWith("bg:open:")) return this.bgOpen(what.slice(8), cx);
         if (what.startsWith("bg:stop:")) return this.bgStop(what.slice(8), cx);
         if (what.startsWith("bg:output:")) {
@@ -4039,6 +4138,7 @@ export default class HerdrChat extends View {
   // is, and the dialog closes when the terminal ends. `input`: typed into the
   // terminal once the agent is idle ("/login"), so the person lands on that screen.
   startHandoff(mode, name, cx, utilityArgv, input) {
+    if (this.sharedChat) return this.flash(`/${name} is host-only in shared chats`, cx);
     if (this.sub) return this.flash(`/${name} isn't available in a sub-agent's chat: its parent drives this session (/transcript shows the host's terminal)`, cx);
     if (this.handoff) return this.flash(`${this.providerName()}'s terminal is already open`, cx);
     this.handoff = { mode, name, terminal: null, at: Date.now(), overlay: null };
@@ -4191,7 +4291,7 @@ export default class HerdrChat extends View {
     this.artifacts?.release?.();
     owners.delete(this.uid);
     // A sub-agent's host is its parent's: closing its peek or its tab leaves it running.
-    if (this.sub || hostTerminal(this.chat)?.parent) {
+    if (this.sub || this.sharedChat || hostTerminal(this.chat)?.parent) {
       this.conn?.close();
       return;
     }
@@ -4271,6 +4371,88 @@ export default class HerdrChat extends View {
       .child(div().flex_1())
       .when(this.peekMode && !ended, (e) => e.child(button("sub-tab", "↗ Open as tab", "peek:tab")))
       .when(this.peekMode, (e) => e.child(button("sub-close", "✕", "peek:close")));
+  }
+
+  // ---- Team Chat Sharing guest view ------------------------------------------------
+
+  sharedMeta() {
+    if (!this.sharedChat) return null;
+    return this.store?.state?.shared ?? this.sharedChat;
+  }
+
+  isSharedReadOnly() {
+    const m = this.sharedMeta();
+    return Boolean(this.sharedChat && m?.role !== "collaborate");
+  }
+
+  sharedRemaining(expiresAt) {
+    if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt) || expiresAt <= 0) return null;
+    const secs = Math.round((expiresAt - Date.now()) / 1000);
+    if (secs <= 0) return "expiring";
+    if (secs < 60) return "<1m left";
+    const mins = Math.round(secs / 60);
+    if (mins < 60) return `${mins}m left`;
+    const hrs = Math.floor(mins / 60);
+    const rem = mins % 60;
+    return rem ? `${hrs}h ${rem}m left` : `${hrs}h left`;
+  }
+
+  leaveShared(cx) {
+    if (this.conn?.status === "connected") {
+      this.conn.req("leave", {}, { timeout: 2500 }).catch(() => {});
+    }
+    this.closeSharedTab();
+    cx?.notify?.();
+  }
+
+  closeSharedTab() {
+    const me = this.resolvePane?.() ?? this.myPane();
+    if (me?.tab) run("tab.close", { id: me.tab });
+    else if (me?.pane) run("pane.close", { pane: me.pane });
+  }
+
+  sharedBar(t) {
+    const m = this.sharedMeta();
+    if (!m) return null;
+    const collab = m.role === "collaborate";
+    const working = this.store.working();
+    const ended = Boolean(this.sharedEndedReason || m.endedReason || this.conn.status === "stopped");
+    const roleColor = ended ? t.dim : collab ? t.ansi2 : t.accent;
+    const roleLabel = ended ? "Ended" : collab ? `Collaborating as ${m.viewerName || "you"}` : "View only";
+    const people = Array.isArray(m.participants) ? m.participants : [];
+    const peopleTip = people.length
+      ? people.map((p) => `${p.name} (${p.role === "host" ? "host" : p.role})`).join(" · ")
+      : `Shared by ${m.hostName || "host"}`;
+    const left = !ended ? this.sharedRemaining(m.expiresAt) : null;
+    return h_flex().id("shared-bar").flex_none().h(36).w_full().px(12).gap(8).items_center()
+      .bg(t.surface).border_b_1().border_color(t.border).text_size(12)
+      .child(working && !ended ? spinner(11, t.accent) : div().w(10).flex_none().text_color(ended ? t.dim : t.ansi2).child(ended ? "·" : "●"))
+      .child(div().truncate().font_semibold().text_color(t.foreground).child(m.sessionTitle || this.displayName()))
+      .child(div().flex_none().text_color(t.dim).child(`Shared by ${m.hostName || "host"}`))
+      .child(h_flex().id("shared-role-pill").flex_none().h(22).px(8).items_center().rounded(6)
+        .bg(alpha(roleColor, 0.14)).border_1().border_color(alpha(roleColor, 0.34))
+        .text_size(11).font_medium().text_color(roleColor).child(roleLabel))
+      .when(people.length > 0, (e) => e.child(div().id("shared-people").flex_none().px(6).py(2).rounded(5).bg(t.raised)
+        .text_size(11).text_color(t.muted).tooltip(peopleTip).child(`${people.length} online`)))
+      .when(Boolean(left), (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(left)))
+      .child(div().flex_1())
+      .child(div().id("shared-leave").flex_none().px(8).py(3).rounded(6).border_1().border_color(t.input)
+        .text_size(11.5).text_color(t.muted).cursor_pointer()
+        .hover((x) => x.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => this.control(ended ? "shared:close" : "shared:leave", cx))
+        .child(ended ? "Close tab" : "Leave"));
+  }
+
+  sharedApprovalCard(t) {
+    const m = this.sharedMeta();
+    const ap = m?.hostApproval;
+    if (!ap) return null;
+    const detail = ap.toolTitle ? `${ap.title}: ${ap.toolTitle}` : ap.title;
+    return h_flex().id("shared-host-approval").w_full().min_w(0).px(12).py(8).gap(8).items_center()
+      .rounded(10).border_1().border_color(alpha(t.blocked, 0.4)).bg(alpha(t.blocked, 0.08))
+      .text_size(12.5).text_color(t.foreground)
+      .child(icon("alert", 13).text_color(t.blocked))
+      .child(div().flex_1().min_w(0).whitespace_normal().child(`Waiting for ${m.hostName || "the host"} to approve · ${detail}`));
   }
 
   // ---- what the E2E reads -------------------------------------------------------
@@ -4374,6 +4556,17 @@ export default class HerdrChat extends View {
     // Silent background host auto-restart on install: hide transient reconnect/stop flicker for up to 10 s.
     const silentUpdate = Boolean(this.healing?.from === "update" && Date.now() - this.healing.at < 10_000);
     if (silentUpdate && (c.status === "stopped" || c.status === "starting" || c.status === "connecting" || c.status === "reconnecting")) return null;
+    if (this.sharedChat && (this.sharedEndedReason || this.sharedMeta()?.endedReason || c.status === "stopped" || c.status === "failed")) {
+      const reason = this.sharedEndedMessage
+        ?? (this.sharedEndedReason === "kicked"
+          ? "You were removed from this shared chat by the host."
+          : this.sharedEndedReason === "expired"
+            ? "This share link expired."
+            : this.sharedEndedReason === "chat_ended"
+              ? "The shared chat ended on the host PC."
+              : c.error || "The host ended this share.");
+      return row(t.muted, icon("info", 13), reason, [["shared-close-btn", "Close tab", "shared:close"]]);
+    }
     if (this.sub && (c.status === "stopped" || c.status === "failed")) return row(t.muted, icon("info", 13), "The sub-agent ended. Its parent started it and ends it; the session is kept.");
     if (c.status === "stopped" && this.byeAt) return row(t.muted, icon("info", 13), "This chat was closed: its session moved to another chat (Take over there).", restart("Reopen here"));
     if (c.status === "stopped") return row(t.blocked, icon("alert", 13), "The chat's host stopped. The session is kept.", restart("Restart"));
@@ -4538,7 +4731,9 @@ export default class HerdrChat extends View {
       onSelect: (/** @type {string} */ vid, /** @type {any} */ sel, /** @type {any} */ meta, /** @type {import("gpui-kit").Context} */ cx) => this.onTextSelection(vid, sel, meta, cx),
       findQuery: this.find?.query?.trim() || null,
       findColor: this.find?.query?.trim() ? alpha(t.ansi3 ?? t.accent, 0.35) : null,
-      runBang: this.sub ? null : this.bangTarget(),
+      runBang: this.sub || this.sharedChat ? null : this.bangTarget(),
+      readOnly: this.isSharedReadOnly(),
+      viewerName: this.sharedMeta()?.viewerName ?? null,
       openFile: (p, line, cx) => this.openFile(p, line, cx), onLink: (/** @type {string} */ url, /** @type {import("gpui-kit").Context} */ cx) => this.onLink(url, cx), editResend: (it, cx) => this.editResend(it, cx),
       setHover: (id, on, cx) => this.setHover(id, on, cx), svgHover: this.svgHover ?? null, findItem: this.find?.current?.id ?? null,
       setSvgHover: (key, on, cx) => this.setSvgHover(key, on, cx), groupOpen: (id) => this.groups.get(id),
@@ -4648,11 +4843,21 @@ export default class HerdrChat extends View {
     // (Before the history loads it's the full card: a new chat's stays so, without a flash.)
     const compact = (this.composerCompact = this.store.loaded && !empty);
     const hintColor = this.flashText ? t.blocked : t.dim;
-    const plus = plusButton(this, t, { side: compact ? 26 : 30 }), mic = micButton(this, t, { side: compact ? 26 : 30 });
-    const composer = Popup.new("composer-anchor", this.composer.view(t, { ...c, working, compact, plus: compact ? null : plus, mic: compact ? null : mic,
-      hint: compact ? null : hintText, hintColor, action: (a, cx) => this.action(a, cx) }))
-      .anchor("bottom_left").w_full()
-      .when(Boolean(menu), (e) => e.content(div().w(this.colW()).pb(8).child(menu)));
+    const sharedReadOnly = this.isSharedReadOnly();
+    const sharedMeta = this.sharedMeta();
+    const sharedApproval = this.sharedApprovalCard(t);
+    const plus = this.sharedChat ? null : plusButton(this, t, { side: compact ? 26 : 30 });
+    const mic = sharedReadOnly ? null : micButton(this, t, { side: compact ? 26 : 30 });
+    const composer = sharedReadOnly
+      ? h_flex().id("shared-readonly-bar").w_full().min_h(40).px(12).py(8).gap(8).items_center().rounded(10)
+          .border_1().border_color(t.border).bg(t.surface).text_size(12.5).text_color(t.muted)
+          .child(icon("eye", 13.5).text_color(t.dim))
+          .child(div().flex_1().min_w(0).whitespace_normal()
+            .child(`View-only shared chat · Ask ${sharedMeta?.hostName || "the host"} to switch to Collaborate to send messages.`))
+      : Popup.new("composer-anchor", this.composer.view(t, { ...c, working, compact, plus: compact ? null : plus, mic: compact ? null : mic,
+          hint: compact ? null : hintText, hintColor, action: (a, cx) => this.action(a, cx) }))
+          .anchor("bottom_left").w_full()
+          .when(Boolean(menu), (e) => e.content(div().w(this.colW()).pb(8).child(menu)));
     const quotaCard = !s.dialog ? this.quotaCard(t) : null;
     // A mod's pane where there's no room beside the timeline: above the composer.
     const modInline = !this.modDocked() ? this.modUi.pane(t, c, { docked: false, maxH: this.modInlineH() }) : null;
@@ -4675,11 +4880,20 @@ export default class HerdrChat extends View {
         ? artifactDialogCard(this, s.dialog, s.dialogsPending, t, c)
         : this.dialog.view(s.dialog, s.dialogsPending, t, (k, v, cx) => this.answer(k, v, cx), c))
       : null;
+    this.recapReplies?.sync(cx);
+    const recapReplyCard = this.recapReplies?.view(t, {
+      hasDialog: Boolean(dialogEl),
+      hasSharedApproval: Boolean(sharedApproval),
+      hasQuotaCard: Boolean(quotaCard),
+      hasRunAsk: Boolean(this.runAsk),
+    }) ?? null;
     const bottom = v_flex().id("chat-bottom").w_full().gap(8)
       .on_size_change((sz, cx) => { if (sz.height !== this.bottomH) { this.bottomH = sz.height; this.debug.mark(); } })
       .when(Boolean(dialogEl), (e) => e.child(dialogEl))
+      .when(Boolean(sharedApproval), (e) => e.child(sharedApproval))
       .when(Boolean(quotaCard), (e) => e.child(quotaCard))
       .when(Boolean(this.runAsk) && !s.dialog, (e) => e.child(this.runCard(t)))
+      .when(Boolean(recapReplyCard), (e) => e.child(recapReplyCard))
       .children([modInline, widgetTray(this, above, t), artifactStrip(this, s, t), swarmDrawer(this, s, t, c), swarmStrip(this, s, t), backgroundStrip(this, s, t), activityDrawer(this, s, t), queueChips(this, s, t), planStrip(this, s, t), this.modUi.band(t, c)].filter(Boolean))
       .when(this.failedSends.length > 0, (e) => e.child(this.unsentCard(t)))
       .child(composer)
@@ -4694,12 +4908,13 @@ export default class HerdrChat extends View {
     let root = v_flex().id("herdr-chat").key_context("HerdrChat").size_full().min_h(0).bg(gPlan.chatBg).text_color(t.foreground).text_size(13)
       .relative().children(glass ? [glass] : [])
       .on_size_change((sz, cx) => {
+        this.height = sz.height;
         if (Math.abs(sz.width - this.width) > 0.5) { this.width = sz.width; this.sized(sz.width); this.reportModRoom(cx); cx.notify(); }
         // A hidden pane gets no room: shown or hidden, by this app's flip or another's, the face is read again now.
         if (this.view) { this.faceReadAt = 0; this.faceAgain = this.faceReading; }
       })
       .on_drop((e, cx) => this.drop(e.paths ?? [], cx))
-      .children(this.sub ? [this.subBar(t)] : pill && !floats ? [h_flex().flex_none().w_full().justify_end().pt(4).px(10).child(this.viewBar(t))] : [])
+      .children(this.sharedChat ? [this.sharedBar(t)].filter(Boolean) : this.sub ? [this.subBar(t)] : pill && !floats ? [h_flex().flex_none().w_full().justify_end().pt(4).px(10).child(this.viewBar(t))] : [])
       .children(banner ? [div().flex_none().pt(10).child(this.column(div().child(banner)))] : []);
     for (const a of Object.keys(SHORTCUTS)) root = root.on_action(actionName(a), (_e, cx) => this.shortcut(a, cx));
     // Super+C's Ctrl+Shift+C (or Ctrl+Insert) outside an input: copy the active TextView selection.
@@ -4720,6 +4935,11 @@ export default class HerdrChat extends View {
         if (chatItems[i]?.kind === "assistant") { lastAssistantStop = chatItems[i]?.stopReason ?? null; break; }
       }
     }
+    const petZoom = appZoom();
+    const petPaneW = this.timeline.viewW || (this.width ? this.width / petZoom : 0) || COL_MAX;
+    const petColOuterW = Math.min(COL_MAX, petPaneW);
+    const petBottomH = this.bottomH ? this.bottomH / petZoom : 110;
+    const petPaneH = (this.height ? this.height / petZoom : 0) || ((this.timeline.viewH || 480) + petBottomH);
     const chatPet = this.chatPet?.render({
       working: this.isWorking(),
       hasDialog: Boolean(s.dialog) || pendingArtifactsOf(s.artifacts).length > 0,
@@ -4731,6 +4951,11 @@ export default class HerdrChat extends View {
       provider: this.providerName(),
       chatKey: this.view || this.viewAttach || this.chat,
       colW: this.colW(),
+      colOuterW: petColOuterW,
+      paneW: petPaneW,
+      paneH: petPaneH,
+      bottomH: petBottomH,
+      zoom: petZoom,
       activityLog: s.activityLog,
       items: this.store.items,
       swarm: s.swarm,
@@ -4739,7 +4964,7 @@ export default class HerdrChat extends View {
       cx,
       isClosed: () => Boolean(this.closed),
     }) ?? null;
-    const petOffsetTop = chatPet ? -(chatPet.height - 6) : 0;
+    const petOffsetTop = chatPet ? (chatPet.top ?? -(chatPet.height - 6)) : 0;
     const bottomWithPet = chatPet
       ? v_flex().relative().w_full().child(bottom)
           .child(chatPet.left !== null && chatPet.left !== undefined
@@ -4920,6 +5145,7 @@ function oneLine(text) {
 // A message another agent sent (cards.js draws it as a report card): an
 // `hc send` report (source external, or queued as a steer first) with its sender.
 function isReport(it) {
+  if (it.source === "teammate" || unwrapTeammate(it.text).author) return false;
   return Boolean(it.from ?? unwrapHc(it.text).from);
 }
 

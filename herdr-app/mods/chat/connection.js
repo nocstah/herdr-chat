@@ -170,7 +170,7 @@ export class Connection {
     const machine = this.o.machine?.() ?? null;
     const side = await hostSide(machine);
     const entry = await readRegistry(this.o.chat, side);
-    if (!entry?.port || !entry?.pid) {
+    if (!(entry?.port || entry?.wsPort) || !entry?.pid) {
       await this.ensureHost(cx, entry, side);
       return;
     }
@@ -257,6 +257,11 @@ export class Connection {
   // (it may still be starting) or we just did.
   async ensureHost(cx, entry, side = null) {
     const live = hostTerminal(this.o.chat);
+    // A shared guest chat attaches only to its local ViewerShareBridge; never spawns a host.
+    if (this.o.shared) {
+      this.set(this.connects ? "stopped" : "connecting", this.connects ? "Disconnected from shared chat" : "Connecting to shared chat…", cx);
+      return;
+    }
     // A sub-agent's chat only attaches: its host is the parent's to start and end.
     if (this.o.attachOnly) {
       if (live) this.set(this.connects ? "reconnecting" : "starting", null, cx);

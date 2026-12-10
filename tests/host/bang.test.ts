@@ -104,7 +104,7 @@ exit 0
 `, { mode: 0o755 });
     writeFileSync(join(dir, "run.sh"), tabScript(["sleep 0.6", "echo ran"]).replace("sleep 2", ":"));
     const noHc = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("HC_")));
-    const env = { ...noHc, PATH: `${dir}:${process.env.PATH ?? "/usr/bin:/bin"}`, HC_TERMINAL_ID: "t99", FAKE_ARGV: RUN_MARK };
+    const env = { ...noHc, SHELL: "/bin/sh", PATH: `${dir}:${process.env.PATH ?? "/usr/bin:/bin"}`, HC_TERMINAL_ID: "t99", FAKE_ARGV: RUN_MARK };
     // script(1) gives the tab's bash a terminal, as Herdr's tab does; what is written to it is typed there.
     const child = spawn("script", ["-qfec", `bash ${join(dir, "run.sh")}`, "/dev/null"], { env, stdio: ["pipe", "ignore", "ignore"] });
     const exited = new Promise<number | null>((done) => child.on("exit", done));

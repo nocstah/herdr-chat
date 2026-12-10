@@ -18,7 +18,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea } from "gpui-base";
 import { alpha, fileChip, icon, spinner, thumbnail } from "./util.js";
 import { formatMention } from "./file-picker.js";
-import { detectInsertedSpan, pasteChipTitle, pastePreviewLine, shouldCollapsePaste } from "./paste.js";
+import { canUnpackInline, detectInsertedSpan, pasteChipTitle, pastePreviewLine, shouldCollapsePaste } from "./paste.js";
 import { follow } from "./menus.js";
 import { keyHint } from "./shortcuts.js";
 import { MAC } from "./platform.js";
@@ -228,7 +228,7 @@ export class Composer {
   }
 
   // Inserts text directly into the textarea at the current cursor/selection without
-  // re-collapsing it (used when unpacking a paste chip via "Edit inline").
+  // re-collapsing it (used when unpacking a paste chip via "Edit inline" or pasting twice).
   insertInline(text) {
     this.suppressPasteCollapse = true;
     try {
@@ -240,6 +240,12 @@ export class Composer {
     } finally {
       this.suppressPasteCollapse = false;
     }
+  }
+
+  selectedLength() {
+    const sel = this.ta.selected_range?.();
+    if (!sel) return 0;
+    return Math.max(0, Math.abs((sel.end ?? 0) - (sel.start ?? 0)));
   }
 
   // Where `/command` of a known skill stands as a word in `text` (one per skill).
@@ -420,9 +426,14 @@ export class Composer {
             : icon("file-text", 12).text_color(t.accent);
         const title = pasteChipTitle(ch);
         const preview = pastePreviewLine(ch.text);
+        const canEdit = canUnpackInline(ch, this.value.length, this.selectedLength());
         const tip = ch.error
           ? `Paste attachment failed: ${ch.error} · Click to inspect or retry`
-          : [preview, ch.mode === "file" ? "Sent as .txt attachment" : "Sent inline verbatim", "Click to preview or edit inline"].filter(Boolean).join(" · ");
+          : [
+              preview,
+              ch.mode === "file" ? "Sent as .txt attachment" : "Sent inline verbatim",
+              canEdit ? "Click to preview · Paste again to expand inline" : "Click to preview",
+            ].filter(Boolean).join(" · ");
         let el = h_flex().id(`chip-${i}`).flex_none().h(26).pl(8).pr(6).gap(6).items_center().rounded(6)
           .border_1().border_color(ch.error ? alpha(t.ansi1, 0.55) : t.border)
           .bg(t.raised).text_size(11.5).text_color(t.foreground).cursor_pointer()

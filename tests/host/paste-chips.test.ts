@@ -3,6 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, statSync } from "node:fs";
+import { registerHooks } from "node:module";
 import { basename, dirname, join } from "node:path";
 import { idle, startHost } from "./harness.ts";
 import {
@@ -14,6 +15,7 @@ import {
   canUnpackInline,
   createPastedChip,
   detectInsertedSpan,
+  findMatchingPasteChip,
   normalizeLineEndings,
   pasteChipTitle,
   pastePreviewLine,
@@ -252,5 +254,197 @@ test("host attach_text saves verbatim UTF-8 text with 0600 permissions and obeys
     await c.waitFor(idle, 5000, "aborted");
   } finally {
     await h.stop();
+  }
+});
+
+test("findMatchingPasteChip and paste-twice-to-expand unpack collapsed paste chips inline", async () => {
+  const blockA = Array.from({ length: 12 }, (_, i) => `alpha line ${i + 1}`).join("\n");
+  const blockACrlf = blockA.replace(/\n/g, "\r\n");
+  const blockB = Array.from({ length: 14 }, (_, i) => `beta line ${i + 1}`).join("\n");
+
+  const chipA1 = createPastedChip(blockA, 1);
+  const chipB = createPastedChip(blockB, 2);
+  const chipA2 = createPastedChip(blockA, 3);
+  assert.equal(findMatchingPasteChip([], blockA), null);
+  assert.equal(findMatchingPasteChip([{ kind: "file", text: blockA }], blockA), null);
+  assert.equal(findMatchingPasteChip([chipA1, chipB], "different"), null);
+  // CRLF clipboard matches LF-normalized chip, and newest matching chip wins.
+  assert.equal(findMatchingPasteChip([chipA1, chipB, chipA2], blockACrlf), chipA2);
+  // Selection length reduces effective draft length when replacing highlighted text.
+  assert.equal(canUnpackInline(createPastedChip("x".repeat(10_000), 4), 10_000, 5_000), true);
+
+  // Exercise Composer pasteKey + native ta.on("change") with MainView's collapsePaste/unpackPaste logic.
+  const gpuiKitSrc = `
+    const chain = () => new Proxy({}, { get: (_t, p) => p === "then" ? undefined : () => chain() });
+    export const div = () => chain();
+    export const svg = () => chain();
+    export const image = () => chain();
+  `;
+  const gpuiBaseSrc = `
+    import { div } from "gpui-kit";
+    export const v_flex = () => div();
+    export const h_flex = () => div();
+    export const TextareaState = {
+      new(opts = {}) {
+        const handlers = new Map();
+        const state = {
+          _value: opts.value ?? "",
+          _sel: { start: 0, end: 0 },
+          _emit(ev, cx) { for (const fn of handlers.get(ev) ?? []) fn({}, cx); },
+          value() { return state._value; },
+          set_value(v) {
+            state._value = typeof v === "string" ? v : v.text;
+            state._sel = { start: state._value.length, end: state._value.length };
+          },
+          set_auto_grow() {},
+          set_selected_range(r) { state._sel = { start: r.start, end: r.end }; },
+          selected_range() { return state._sel; },
+          replace(t) {
+            const s = Math.min(state._sel.start, state._sel.end);
+            const e = Math.max(state._sel.start, state._sel.end);
+            state._value = state._value.slice(0, s) + t + state._value.slice(e);
+            const pos = s + t.length;
+            state._sel = { start: pos, end: pos };
+            state._emit("change", { notify() {} });
+          },
+          focus() {},
+          on(ev, fn) {
+            if (!handlers.has(ev)) handlers.set(ev, []);
+            handlers.get(ev).push(fn);
+            return true;
+          },
+        };
+        return state;
+      },
+    };
+    export const Textarea = { new: () => div() };
+    export const InputState = { new: () => ({ focus() {}, value() { return ""; }, set_value() {}, on() { return true; } }) };
+    export const Input = { new: () => div() };
+  `;
+  const herdrSrc = `
+    export const appHome = () => "/tmp/herdr-test-home";
+    export const readTextFile = async () => "";
+    export const settings = () => ({});
+    export const platform = () => "linux";
+  `;
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "gpui-kit" || specifier === "gpui-base" || specifier === "herdr") {
+        return { url: `paste-twice-mock:${specifier}`, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url === "paste-twice-mock:gpui-kit") return { format: "module", source: gpuiKitSrc, shortCircuit: true };
+      if (url === "paste-twice-mock:gpui-base") return { format: "module", source: gpuiBaseSrc, shortCircuit: true };
+      if (url === "paste-twice-mock:herdr") return { format: "module", source: herdrSrc, shortCircuit: true };
+      return nextLoad(url, context);
+    },
+  });
+
+  try {
+    const { Composer } = await import(`../../herdr-app/mods/chat/composer.js?paste-twice=${Date.now()}`);
+    let seq = 0;
+    const detached: string[] = [];
+    const flashes: string[] = [];
+    let clipboard = "";
+    const cx = {
+      notify() {},
+      read_from_clipboard: () => clipboard,
+    };
+
+    let composer: any;
+    const rebalance = () => {
+      const pastes = composer.pasteChips();
+      if (!pastes.length) return;
+      const { toDetach } = rebalancePasteModes(composer.value, pastes);
+      for (const ch of toDetach) {
+        if (ch.path) detached.push(ch.path);
+        ch.path = null;
+      }
+    };
+    const unpackPaste = (id: string) => {
+      const idx = composer.chips.findIndex((ch: any) => ch.kind === "paste" && ch.id === id);
+      if (idx < 0) return;
+      const ch = composer.chips[idx];
+      if (!canUnpackInline(ch, composer.value.length, composer.selectedLength())) {
+        flashes.push(ch.hasControlChars ? "control" : "size");
+        return;
+      }
+      composer.insertInline(ch.text);
+      composer.removeChip(idx, cx);
+    };
+    const collapsePaste = (rawText: string) => {
+      const existing = findMatchingPasteChip(composer.pasteChips(), rawText);
+      if (existing) {
+        unpackPaste(existing.id);
+        return;
+      }
+      composer.chips.push(createPastedChip(rawText, ++seq));
+      rebalance();
+    };
+
+    composer = new Composer(cx, {
+      onChange: () => rebalance(),
+      onPasteCollapse: (rawText: string) => collapsePaste(rawText),
+      onRemoveChip: (ch: any) => {
+        if (ch.kind === "paste") {
+          if (ch.path) detached.push(ch.path);
+          rebalance();
+        }
+      },
+    });
+
+    // 1) Keyboard paste once -> collapses into chip; paste same text twice (with CRLF) -> expands inline & removes chip!
+    composer.set("Review:\n");
+    clipboard = blockA;
+    composer.pasteKey(cx);
+    assert.equal(composer.value, "Review:\n");
+    assert.equal(composer.pasteChips().length, 1);
+    composer.pasteChips()[0].path = "/tmp/att/pasted-text.txt";
+
+    clipboard = blockACrlf;
+    composer.pasteKey(cx);
+    assert.equal(composer.pasteChips().length, 0, "second identical paste removes collapsed chip");
+    assert.equal(composer.value, `Review:\n${blockA}`, "second identical paste expands full text inline at cursor");
+    assert.deepEqual(detached, ["/tmp/att/pasted-text.txt"], "expanding detaches any uploaded temp .txt copy");
+
+    // 2) Multiple distinct pastes stay collapsed; pasting one of them again expands only that matching chip.
+    composer.clear();
+    clipboard = blockA;
+    composer.pasteKey(cx);
+    clipboard = blockB;
+    composer.pasteKey(cx);
+    assert.equal(composer.pasteChips().length, 2);
+
+    clipboard = blockA;
+    composer.pasteKey(cx);
+    assert.equal(composer.pasteChips().length, 1);
+    assert.equal(composer.pasteChips()[0].text, blockB);
+    assert.equal(composer.value, blockA);
+
+    // 3) Native / middle-click paste via ta.on("change") also collapses on 1st paste and expands inline on 2nd paste.
+    composer.clear();
+    composer.set("Prefix: ");
+    composer.ta._value = `Prefix: ${blockB}`;
+    composer.ta._emit("change", cx);
+    assert.equal(composer.value, "Prefix: ");
+    assert.equal(composer.pasteChips().length, 1);
+
+    composer.ta._value = `Prefix: ${blockB}`;
+    composer.ta._emit("change", cx);
+    assert.equal(composer.pasteChips().length, 0);
+    assert.equal(composer.value, `Prefix: ${blockB}`);
+
+    // 4) Control-char or >16k pastes keep their single .txt chip and flash an explanation instead of duplicating.
+    composer.clear();
+    clipboard = "\x1b[31mANSI failure\x1b[0m\nline 2";
+    composer.pasteKey(cx);
+    assert.equal(composer.pasteChips().length, 1);
+    composer.pasteKey(cx);
+    assert.equal(composer.pasteChips().length, 1, "control-char paste does not duplicate on second paste");
+    assert.deepEqual(flashes, ["control"]);
+  } finally {
+    hooks.deregister();
   }
 });

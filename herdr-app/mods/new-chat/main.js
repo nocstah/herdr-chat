@@ -35,7 +35,7 @@ import * as fs from "fs/promises";
 import { randomBytes } from "crypto";
 import { UpdateDialog, checkHosts, checkRelease, checkRunning } from "./update.js";
 import { appHas, bare, flip, viewProps, viewTerminal } from "./faces.js";
-import { REMOTE_CHECK, REPLY_STYLE_SHARED, VIEW_AGENTS, faceOf, flipsThere, remoteAnswer, replyStyleOf, started, withFace, withReplyStyle } from "./first-face.js";
+import { RECAP_REPLIES_SHARED, REMOTE_CHECK, REPLY_STYLE_SHARED, VIEW_AGENTS, faceOf, flipsThere, recapRepliesOf, remoteAnswer, replyStyleOf, started, withFace, withRecapReplies, withReplyStyle } from "./first-face.js";
 import { cwdFor } from "./cwd.js";
 
 const CHOICES = [
@@ -317,6 +317,18 @@ async function setReplyStyle(arg) {
   setShared(REPLY_STYLE_SHARED, arg);
 }
 
+/** `new-chat.recap-replies:<on|off>`: persists settings.json's display.recapReplies and broadcasts live to open chats. */
+async function setRecapReplies(arg) {
+  if (arg !== "on" && arg !== "off") throw new Error(`recap-replies takes on or off, not "${arg}".`);
+  const on = arg === "on";
+  const settings = await readSettings();
+  if (settings?.display?.recapReplies !== on) {
+    await fs.mkdir(`${appHome()}/data/herdr-chat`, { recursive: true });
+    await fs.writeFile(SETTINGS(), JSON.stringify(withRecapReplies(settings, on), null, 2) + "\n");
+  }
+  setShared(RECAP_REPLIES_SHARED, on);
+}
+
 /** What `machine` says of its own first face (first-face.js REMOTE_CHECK), asked over its core; null when it didn't
  *  answer. Kept a few seconds, for terminals starting there together. */
 const remoteChecks = new Map();
@@ -406,10 +418,12 @@ class FirstFace {
 class Commands {
   constructor(cx) {
     this.firstFace = new FirstFace(cx);
-    // Publish saved reply style into shared state so open chats inherit it live without disk polling.
+    // Publish saved chat display settings into shared state so open chats inherit them live without disk polling.
     cx.spawn(async () => {
       try {
-        if (shared(REPLY_STYLE_SHARED) === undefined) setShared(REPLY_STYLE_SHARED, replyStyleOf(await readSettings()));
+        const s = await readSettings();
+        if (shared(REPLY_STYLE_SHARED) === undefined) setShared(REPLY_STYLE_SHARED, replyStyleOf(s));
+        if (shared(RECAP_REPLIES_SHARED) === undefined) setShared(RECAP_REPLIES_SHARED, recapRepliesOf(s));
       } catch {}
     });
     // After an install (which reloads this mod) or at start: an update that ran, chats on older
@@ -438,8 +452,9 @@ class Commands {
           else if (c === "update-check") await updates(true);
           else if (c.startsWith("first-face:")) await setFirstFace(c.slice(11));
           else if (c.startsWith("reply-style:")) await setReplyStyle(c.slice(12));
+          else if (c.startsWith("recap-replies:")) await setRecapReplies(c.slice(14));
         } catch (e) {
-          notify({ title: c.startsWith("continue") ? "Continue as chat" : c.startsWith("flip") || c.startsWith("first-face") || c.startsWith("reply-style") ? "Chat view" : "New chat", body: String(e?.message ?? e), level: "error" });
+          notify({ title: c.startsWith("continue") ? "Continue as chat" : c.startsWith("flip") || c.startsWith("first-face") || c.startsWith("reply-style") || c.startsWith("recap-replies") ? "Chat view" : "New chat", body: String(e?.message ?? e), level: "error" });
         }
       }
     });

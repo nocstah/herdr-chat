@@ -2311,7 +2311,7 @@ export class Chat {
           text: a.text,
           images: a.images,
           mode: a.mode,
-          source: a.source === "external" ? "external" : "composer",
+          source: a.source === "external" ? "external" : a.source === "teammate" ? "teammate" : "composer",
           from: typeof a.from === "string" ? a.from : undefined,
           echo: a.echo !== false,
           noBang: a.noBang === true,

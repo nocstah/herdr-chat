@@ -102,7 +102,8 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
 
   // Right: Plain/Full reply style toggle (this chat), context, model + effort, permission mode.
   const right = [];
-  if (!tiny && typeof v.isPlainMode === "function") {
+  const isShared = Boolean(v.sharedChat);
+  if (!tiny && !isShared && typeof v.isPlainMode === "function") {
     const plain = v.isPlainMode();
     const chip = underChip("chip-reply-style", t, {
       color: plain ? t.accent : t.dim,
@@ -132,20 +133,22 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
     drawn.push("context", ...(cost != null ? ["cost"] : []));
   }
   const name = s.model?.name ?? s.model?.id ?? null;
-  const modelTip = withKey(`${v.providerName()}${s.model ? ` · ${name} (${s.model.provider}/${s.model.id})` : ""} · /model`, "model");
-  right.push(underChip("chip-model", t, { tip: modelTip, color: t.foreground, onClick: (_e, cx) => v.control("chip:model", cx) })
+  const modelTip = isShared
+    ? `${v.providerName()}${s.model ? ` · ${name}` : ""} (controlled by host)`
+    : withKey(`${v.providerName()}${s.model ? ` · ${name} (${s.model.provider}/${s.model.id})` : ""} · /model`, "model");
+  right.push(underChip("chip-model", t, { tip: modelTip, color: t.foreground, ...(isShared ? {} : { onClick: (_e, cx) => v.control("chip:model", cx) }) })
     .child(div().max_w(small ? 90 : 160).truncate().child(name ? modelLabel(name) : "Model")));
   drawn.push("model");
   // The effort: the agent's own picker where it has one; in the terminal view, the TUI's /model (where Claude Code sets it).
-  const pickEffort = caps?.thinkingLevels?.length > 0;
+  const pickEffort = !isShared && caps?.thinkingLevels?.length > 0;
   const effort = effortLabel(s.thinking) ?? (pickEffort ? "Effort" : null);
   if (effort && !small) {
     right.push(underChip("chip-thinking", t, { color: t.dim,
-      tip: pickEffort ? withKey(withKey(`Effort: ${effort} · /thinking`, "effort"), "cycleEffort") : `Effort: ${effort} · /model in ${v.providerName()} changes it`,
-      onClick: (_e, cx) => v.control(pickEffort ? "chip:thinking" : "chip:model", cx) }).child(effort));
+      tip: isShared ? `Effort: ${effort} (controlled by host)` : pickEffort ? withKey(withKey(`Effort: ${effort} · /thinking`, "effort"), "cycleEffort") : `Effort: ${effort} · /model in ${v.providerName()} changes it`,
+      ...(isShared ? {} : { onClick: (_e, cx) => v.control(pickEffort ? "chip:thinking" : "chip:model", cx) }) }).child(effort));
     drawn.push("thinking");
   }
-  const modes = caps?.permissionModes ?? [];
+  const modes = isShared ? [] : (caps?.permissionModes ?? []);
   const mode = modeLabel(s.permissionMode, modes);
   if (mode && !tiny) {
     const m = modes.find((x) => x.id === s.permissionMode);
@@ -398,7 +401,8 @@ export function queueChips(v, s, t) {
 }
 
 // The plan strip, right above the composer: "2/5", a progress bar and the
-// current step. A click opens the full list above it; another closes it.
+// current step. Starts expanded in Antigravity (closed elsewhere); clicking
+// toggles the full list above the strip.
 export function planStrip(v, s, t) {
   const plan = s.plan;
   if (!plan?.steps?.length) return null;

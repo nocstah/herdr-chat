@@ -17,7 +17,7 @@ export const LIMITS = {
   text: 256 * 1024,
 };
 
-export type UserSource = "composer" | "external" | "queued" | "extension";
+export type UserSource = "composer" | "external" | "queued" | "extension" | "teammate";
 export type StopReason = "stop" | "length" | "toolUse" | "error" | "aborted";
 
 export type ToolDetail =

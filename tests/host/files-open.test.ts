@@ -2,7 +2,6 @@
 // (`my-files` or `better-files`) via herdr-app/mods/chat/files-mod.js.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-// @ts-expect-error a plain JS module of the mod's
 import {
   findFilesMod,
   hasFilesPanel,
@@ -16,6 +15,7 @@ import {
   relativeSearchSpecs,
   revealFolderInFilesPanel,
   rootFor,
+  // @ts-expect-error a plain JS module of the mod's
 } from "../../herdr-app/mods/chat/files-mod.js";
 
 function makeApi({

@@ -189,15 +189,34 @@ export function rebalancePasteModes(draftText, pasteChips) {
 }
 
 /**
+ * Finds the most recent collapsed paste chip whose normalized text matches `rawText`
+ * (used for Claude Code-style "paste twice to expand inline").
+ * @param {Array<any>} pasteChips
+ * @param {string} rawText
+ * @returns {any | null}
+ */
+export function findMatchingPasteChip(pasteChips, rawText) {
+  const text = normalizeLineEndings(rawText);
+  if (!text || !Array.isArray(pasteChips) || !pasteChips.length) return null;
+  for (let i = pasteChips.length - 1; i >= 0; i--) {
+    const chip = pasteChips[i];
+    if (chip?.kind === "paste" && chip.text === text) return chip;
+  }
+  return null;
+}
+
+/**
  * Whether a paste chip can safely be unpacked inline into the composer textarea
  * for direct editing.
  * @param {any} chip
  * @param {number} currentDraftLength
+ * @param {number} [selectionLength]
  * @returns {boolean}
  */
-export function canUnpackInline(chip, currentDraftLength = 0) {
+export function canUnpackInline(chip, currentDraftLength = 0, selectionLength = 0) {
   if (!chip || chip.hasControlChars) return false;
-  return (Number(currentDraftLength) || 0) + (chip.charCount ?? 0) <= PASTE_INLINE_MAX_CHARS;
+  const draftLen = Math.max(0, (Number(currentDraftLength) || 0) - Math.max(0, Number(selectionLength) || 0));
+  return draftLen + (chip.charCount ?? 0) <= PASTE_INLINE_MAX_CHARS;
 }
 
 /**
