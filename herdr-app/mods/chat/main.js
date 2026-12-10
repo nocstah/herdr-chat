@@ -486,18 +486,23 @@ export default class HerdrChat extends View {
   }
 
   // The Herdr tab follows the chat's name while nobody renamed it: only when
-  // it's still the agent's id (the launcher's) or the name we gave it last.
+  // it's unnamed, still the launcher's initial agent id, or the name we gave it last.
   renameTab() {
     const me = this.myPane();
     const name = this.displayName();
     if (!me || name === "New chat") return;
     const tab = spaces().flatMap((sp) => sp.tabs).find((t) => t.id === me.tab);
-    if (!tab || tab.name === name) return;
-    const ours = PROVIDERS.includes(tab.name) || tab.name === this.tabName || !tab.named; // the launcher names it after the agent
-    if (!ours) return;
+    if (!tab) return;
+    const locked = shared("inapse-spaces.names")?.tabs?.[me.tab]?.u === 1;
+    if (locked && tab.named) { this.tabName = null; this.tabAutoNamed = true; return; }
+    if (!tab.named) { this.tabName = null; this.tabAutoNamed = false; }
+    const initial = !this.tabAutoNamed && PROVIDERS.includes(tab.name);
+    const ours = !tab.named || tab.name === this.tabName || initial; // the launcher names it after the agent
+    if (!ours) { this.tabName = null; this.tabAutoNamed = true; return; }
     const short = name.length > 32 ? name.slice(0, 31).trimEnd() + "…" : name;
     if (tab.name === short) return;
     this.tabName = short;
+    this.tabAutoNamed = true;
     run("tab.rename", { id: me.tab, name: short });
   }
 
