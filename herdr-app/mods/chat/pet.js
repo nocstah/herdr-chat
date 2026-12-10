@@ -717,22 +717,28 @@ function estimateBubbleDims(bubble, scale = 1, { tail = "bottom" } = {}) {
   }
 
   const px = Math.max(12, Math.round(15 * s));
-  const bodyH = Math.max(24, Math.round(27 * s));
-  const estBodyW = estTextW + px * 2;
+  const bodyH = Math.max(24, Math.round(28 * s));
+  const rad = sideMode ? Math.max(8, Math.round(9.5 * s)) : Math.max(12, Math.round(14.5 * s));
   if (sideMode) {
-    const tailH = Math.max(16, Math.round(20 * s));
+    const tailH = Math.max(15, Math.round(17.5 * s));
     const tailW = Math.round((tailH * 20) / 26);
-    const overlap = Math.max(borderW + 3, Math.round(tailW * 0.30));
+    const overlap = Math.max(borderW + 2, Math.round(tailW * 0.21 + borderW / 2));
     const tailPad = Math.max(6, tailW - overlap);
+    const estBodyW = estTextW + px * 2;
     return { width: estBodyW + tailPad + borderW * 2 + shX, height: bodyH + borderW * 2 + shY };
   }
   const tailH = Math.max(15, Math.round(18 * s));
-  const overlap = Math.max(borderW + 2, Math.round(tailH * 0.24));
+  const tailW = Math.round((tailH * 28) / 20);
+  const overlap = Math.max(borderW + 2, Math.round(tailH * 0.175 + borderW / 2));
   const tailDrop = Math.max(8, tailH - overlap);
+  const stemBaseW = Math.ceil((18.8 / 28) * tailW);
+  const minOuterW = rad * 2 + stemBaseW + 6;
+  const minBodyW = Math.max(0, minOuterW - borderW * 2);
+  const estBodyW = Math.max(minBodyW, estTextW + px * 2);
   return { width: estBodyW + borderW * 2 + shX, height: bodyH + borderW * 2 + tailDrop + shY };
 }
 
-function renderBubble(_t, id, bubble, scale = 1, { tail = "bottom", align = "start", anchorX = null, anchorRight = null } = {}) {
+export function renderBubble(_t, id, bubble, scale = 1, { tail = "bottom", align = "start", anchorX = null, anchorRight = null } = {}) {
   if (!bubble?.text) return null;
   const s = clamp(scale, 0.8, 3.5, 1.0);
   const txt = String(bubble.text);
@@ -885,17 +891,20 @@ function renderBubble(_t, id, bubble, scale = 1, { tail = "bottom", align = "sta
     };
   }
 
+  // Layer order: pill shadow -> clipped tail shadow -> pill ink -> tail fill+stroke -> body paper+text.
+  // Painting `body` last cleanly masks tail inner stubs at the exact border edge across all scales & DPIs,
+  // while corner-radius clamping + `min_w`/`h` guarantee the tail always sits on a flat pill edge.
   const px = Math.max(12, Math.round(15 * s));
-  const bodyH = Math.max(24, Math.round(27 * s));
+  const bodyH = Math.max(24, Math.round(28 * s));
   const sideMode = leftTail || rightTail;
-  const rad = sideMode ? Math.max(10, Math.round(12 * s)) : Math.max(14, Math.round(19 * s));
-  const innerRad = Math.max(6, rad - borderW);
-  const estBodyW = estTextW + px * 2;
-  const body = h_flex()
+  const rad = sideMode ? Math.max(8, Math.round(9.5 * s)) : Math.max(12, Math.round(14.5 * s));
+  const innerRad = Math.max(5, rad - borderW);
+  const makeBody = (minBodyW = 0) => h_flex()
     .id(`${id}-body`)
     .relative()
     .flex_none()
     .h(bodyH)
+    .when(minBodyW > 0, (el) => el.min_w(minBodyW))
     .px(px)
     .items_center()
     .justify_center()
@@ -912,17 +921,27 @@ function renderBubble(_t, id, bubble, scale = 1, { tail = "bottom", align = "sta
     );
 
   if (leftTail) {
-    const tailH = Math.max(16, Math.round(20 * s));
+    const tailH = Math.max(15, Math.round(17.5 * s));
     const tailW = Math.round((tailH * 20) / 26);
-    const overlap = Math.max(borderW + 3, Math.round(tailW * 0.30));
+    const overlap = Math.max(borderW + 2, Math.round(tailW * 0.21 + borderW / 2));
     const tailPad = Math.max(6, tailW - overlap);
+    const estBodyW = estTextW + px * 2;
     const tailShadow = v_flex()
       .absolute()
       .top(shY)
       .bottom(0)
       .left(shX)
+      .w(tailPad)
+      .overflow_hidden()
       .justify_center()
-      .child(svg("mods/chat/icons/pet-tail-left-fill.svg").w(tailW).h(tailH).text_color("#08050f6e"));
+      .child(
+        div()
+          .relative()
+          .flex_none()
+          .w(tailPad)
+          .h(tailH)
+          .child(svg("mods/chat/icons/pet-tail-left-shadow.svg").absolute().top(0).left(0).w(tailW).h(tailH).text_color("#08050f6e")),
+      );
     const tailBox = v_flex()
       .id(`${id}-tail`)
       .absolute()
@@ -952,23 +971,33 @@ function renderBubble(_t, id, bubble, scale = 1, { tail = "bottom", align = "sta
         .child(div().absolute().top(shY).bottom(0).left(tailPad + shX).right(0).rounded(rad).bg("#08050f6e"))
         .child(tailShadow)
         .child(div().absolute().top(0).bottom(shY).left(tailPad).right(shX).rounded(rad).bg(pal.ink))
-        .child(body)
-        .child(tailBox),
+        .child(tailBox)
+        .child(makeBody()),
     };
   }
 
   if (rightTail) {
-    const tailH = Math.max(16, Math.round(20 * s));
+    const tailH = Math.max(15, Math.round(17.5 * s));
     const tailW = Math.round((tailH * 20) / 26);
-    const overlap = Math.max(borderW + 3, Math.round(tailW * 0.30));
+    const overlap = Math.max(borderW + 2, Math.round(tailW * 0.21 + borderW / 2));
     const tailPad = Math.max(6, tailW - overlap);
+    const estBodyW = estTextW + px * 2;
     const tailShadow = v_flex()
       .absolute()
       .top(shY)
       .bottom(0)
       .right(0)
+      .w(tailPad)
+      .overflow_hidden()
       .justify_center()
-      .child(svg("mods/chat/icons/pet-tail-right-fill.svg").w(tailW).h(tailH).text_color("#08050f6e"));
+      .child(
+        div()
+          .relative()
+          .flex_none()
+          .w(tailPad)
+          .h(tailH)
+          .child(svg("mods/chat/icons/pet-tail-right-shadow.svg").absolute().top(0).right(0).w(tailW).h(tailH).text_color("#08050f6e")),
+      );
     const tailBox = v_flex()
       .id(`${id}-tail`)
       .absolute()
@@ -998,37 +1027,50 @@ function renderBubble(_t, id, bubble, scale = 1, { tail = "bottom", align = "sta
         .child(div().absolute().top(shY).bottom(0).left(shX).right(tailPad).rounded(rad).bg("#08050f6e"))
         .child(tailShadow)
         .child(div().absolute().top(0).bottom(shY).left(0).right(tailPad + shX).rounded(rad).bg(pal.ink))
-        .child(body)
-        .child(tailBox),
+        .child(tailBox)
+        .child(makeBody()),
     };
   }
 
   const tailH = Math.max(15, Math.round(18 * s));
   const tailW = Math.round((tailH * 28) / 20);
-  const overlap = Math.max(borderW + 2, Math.round(tailH * 0.24));
+  const overlap = Math.max(borderW + 2, Math.round(tailH * 0.175 + borderW / 2));
   const tailDrop = Math.max(8, tailH - overlap);
-  const maxTailEdge = Math.max(10, estBodyW + borderW * 2 - tailW - Math.round(14 * s));
+  // Outer stroke base spans x in [4.8, 23.6] of viewBox 28 (mirrored [4.4, 23.2] for align="end").
+  const stemL = ((alignEnd ? 4.4 : 4.8) / 28) * tailW;
+  const stemR = ((alignEnd ? 23.2 : 23.6) / 28) * tailW;
+  const stemBaseW = Math.ceil(stemR - stemL);
+  const minOuterW = rad * 2 + stemBaseW + 6;
+  const minBodyW = Math.max(0, minOuterW - borderW * 2);
+  const estBodyW = Math.max(minBodyW, estTextW + px * 2);
+  const conservativePillW = Math.max(minOuterW, Math.round(estTextW * 0.72) + px * 2 + borderW * 2);
+  const body = makeBody(minBodyW);
+
   if (alignEnd) {
-    const defaultTailRight = Math.min(maxTailEdge, Math.max(14, Math.round(20 * s)));
-    const tailRight = anchorRight !== null && Number.isFinite(Number(anchorRight))
-      ? Math.max(10, Math.min(maxTailEdge, Math.round(Number(anchorRight) - tailW * 0.35)))
-      : defaultTailRight;
+    const minInsetRight = Math.ceil(rad - (tailW - stemR)) + 1;
+    const maxInsetRight = Math.max(minInsetRight, Math.floor(conservativePillW - rad - (tailW - stemL)) - 1);
+    const defaultInsetRight = Math.max(minInsetRight, Math.min(maxInsetRight, Math.round(16 * s)));
+    const tipFromRight = (2.8 / 28) * tailW;
+    const insetRight = anchorRight !== null && Number.isFinite(Number(anchorRight))
+      ? Math.max(minInsetRight, Math.min(maxInsetRight, Math.round(Number(anchorRight) - tipFromRight)))
+      : defaultInsetRight;
     const tailShadow = div()
       .absolute()
       .bottom(0)
-      .right(Math.max(0, tailRight - shX))
+      .right(insetRight)
       .w(tailW)
-      .h(tailH)
-      .child(svg("mods/chat/icons/pet-tail-fill.svg").absolute().top(0).left(0).w(tailW).h(tailH).text_color("#08050f6e"));
+      .h(tailDrop)
+      .overflow_hidden()
+      .child(svg("mods/chat/icons/pet-tail-end-shadow.svg").absolute().bottom(0).left(0).w(tailW).h(tailH).text_color("#08050f6e"));
     const tailBox = div()
       .id(`${id}-tail`)
       .absolute()
       .bottom(shY)
-      .right(tailRight)
+      .right(insetRight + shX)
       .w(tailW)
       .h(tailH)
-      .child(svg("mods/chat/icons/pet-tail-fill.svg").absolute().top(0).left(0).w(tailW).h(tailH).text_color(pal.paper))
-      .child(svg("mods/chat/icons/pet-tail-stroke.svg").absolute().top(0).left(0).w(tailW).h(tailH).text_color(pal.ink));
+      .child(svg("mods/chat/icons/pet-tail-end-fill.svg").absolute().top(0).left(0).w(tailW).h(tailH).text_color(pal.paper))
+      .child(svg("mods/chat/icons/pet-tail-end-stroke.svg").absolute().top(0).left(0).w(tailW).h(tailH).text_color(pal.ink));
     return {
       width: estBodyW + borderW * 2 + shX,
       height: bodyH + borderW * 2 + tailDrop + shY,
@@ -1043,22 +1085,25 @@ function renderBubble(_t, id, bubble, scale = 1, { tail = "bottom", align = "sta
         .child(div().absolute().top(shY).bottom(tailDrop).left(shX).right(0).rounded(rad).bg("#08050f6e"))
         .child(tailShadow)
         .child(div().absolute().top(0).bottom(tailDrop + shY).left(0).right(shX).rounded(rad).bg(pal.ink))
-        .child(body)
-        .child(tailBox),
+        .child(tailBox)
+        .child(body),
     };
   }
 
-  const defaultTailLeft = Math.min(maxTailEdge, Math.max(16, Math.round(22 * s)));
+  const minTailLeft = Math.ceil(rad - stemL) + 1;
+  const maxTailLeft = Math.max(minTailLeft, Math.floor(conservativePillW - rad - stemR) - 1);
+  const defaultTailLeft = Math.max(minTailLeft, Math.min(maxTailLeft, Math.round(20 * s)));
   const tailLeft = anchorX !== null && Number.isFinite(Number(anchorX))
-    ? Math.max(10, Math.min(maxTailEdge, Math.round(Number(anchorX) - tailW * 0.15)))
+    ? Math.max(minTailLeft, Math.min(maxTailLeft, Math.round(Number(anchorX) - tailW * 0.15)))
     : defaultTailLeft;
   const tailShadow = div()
     .absolute()
     .bottom(0)
     .left(tailLeft + shX)
     .w(tailW)
-    .h(tailH)
-    .child(svg("mods/chat/icons/pet-tail-fill.svg").absolute().top(0).left(0).w(tailW).h(tailH).text_color("#08050f6e"));
+    .h(tailDrop)
+    .overflow_hidden()
+    .child(svg("mods/chat/icons/pet-tail-shadow.svg").absolute().bottom(0).left(0).w(tailW).h(tailH).text_color("#08050f6e"));
   const tailBox = div()
     .id(`${id}-tail`)
     .absolute()
@@ -1082,8 +1127,8 @@ function renderBubble(_t, id, bubble, scale = 1, { tail = "bottom", align = "sta
       .child(div().absolute().top(shY).bottom(tailDrop).left(shX).right(0).rounded(rad).bg("#08050f6e"))
       .child(tailShadow)
       .child(div().absolute().top(0).bottom(tailDrop + shY).left(0).right(shX).rounded(rad).bg(pal.ink))
-      .child(body)
-      .child(tailBox),
+      .child(tailBox)
+      .child(body),
   };
 }
 

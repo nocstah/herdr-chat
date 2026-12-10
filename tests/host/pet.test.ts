@@ -60,10 +60,16 @@ test("herdr-chat pet.js defines ChatPet, 2D drag-and-park, edge-flip bubbles, cr
   for (const svgName of [
     "pet-tail-fill.svg",
     "pet-tail-stroke.svg",
+    "pet-tail-shadow.svg",
+    "pet-tail-end-fill.svg",
+    "pet-tail-end-stroke.svg",
+    "pet-tail-end-shadow.svg",
     "pet-tail-left-fill.svg",
     "pet-tail-left-stroke.svg",
+    "pet-tail-left-shadow.svg",
     "pet-tail-right-fill.svg",
     "pet-tail-right-stroke.svg",
+    "pet-tail-right-shadow.svg",
   ]) {
     assert.equal(existsSync(resolve(iconsDir, svgName)), true, `missing ${svgName}`);
   }
@@ -433,6 +439,55 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     assert.equal(cpGrav.render(gOpts), null);
     assert.equal(cpGrav.isFalling, false);
     assert.equal(cpGrav.parkedPos.y, 0);
+
+    // 12. Speech bubble tail geometry: body paints over tail stubs, shadows clip cleanly, and tails never collide with rounded corners
+    const directChildren = (node: any) => node.calls.filter((c: any) => c[0] === "child").map((c: any) => c[1]);
+    const callArg = (node: any, name: string) => node?.calls?.find((c: any) => c[0] === name)?.[1];
+    const hasCall = (node: any, name: string) => Boolean(node?.calls?.some((c: any) => c[0] === name));
+    for (const scale of [0.8, 1.0, 1.5, 2.5, 3.0, 3.5]) {
+      const borderW = Math.max(2, Math.round(2.5 * scale));
+      const shX = Math.max(2, Math.round(2.5 * scale));
+      const rad = Math.max(12, Math.round(14.5 * scale));
+      const tailH = Math.max(15, Math.round(18 * scale));
+      const tailW = Math.round((tailH * 28) / 20);
+      for (const text of ["hi!", "done!"]) {
+        const endBubble = petMod.renderBubble({}, "end-test", { text, tone: "done", kind: "speech" }, scale, { tail: "bottom", align: "end", anchorRight: 43 });
+        const endKids = directChildren(endBubble.el);
+        assert.equal(endKids.length, 5);
+        const [, endTailShadow, , endTailBox, endBody] = endKids;
+        assert.equal(callArg(endTailBox, "id"), "end-test-tail");
+        assert.equal(callArg(endBody, "id"), "end-test-body");
+        assert.equal(hasCall(endTailShadow, "overflow_hidden"), true);
+        const insetRight = Number(callArg(endTailBox, "right")) - shX;
+        assert.equal(Number(callArg(endTailShadow, "right")), insetRight);
+        assert.ok(insetRight + (tailW - (23.2 / 28) * tailW) >= rad, `end tail right stem must clear corner radius at scale ${scale}`);
+
+        const startBubble = petMod.renderBubble({}, "start-test", { text, tone: "done", kind: "speech" }, scale, { tail: "bottom", align: "start", anchorX: 16 });
+        const startKids = directChildren(startBubble.el);
+        assert.equal(startKids.length, 5);
+        const [, startTailShadow, , startTailBox, startBody] = startKids;
+        assert.equal(callArg(startBody, "id"), "start-test-body");
+        assert.equal(hasCall(startTailShadow, "overflow_hidden"), true);
+        const tailLeft = Number(callArg(startTailBox, "left"));
+        assert.equal(Number(callArg(startTailShadow, "left")), tailLeft + shX);
+        assert.ok(tailLeft + (4.8 / 28) * tailW >= rad, `start tail left stem must clear corner radius at scale ${scale}`);
+
+        for (const side of ["left", "right"] as const) {
+          const sideBubble = petMod.renderBubble({}, `side-${side}`, { text, tone: "done", kind: "speech" }, scale, { tail: side });
+          const sideKids = directChildren(sideBubble.el);
+          assert.equal(sideKids.length, 5);
+          const [, sideShadow, sideInk, sideTail, sideBody] = sideKids;
+          assert.equal(callArg(sideTail, "id"), `side-${side}-tail`);
+          assert.equal(callArg(sideBody, "id"), `side-${side}-body`);
+          assert.equal(hasCall(sideShadow, "overflow_hidden"), true);
+          const sideRad = Number(callArg(sideInk, "rounded"));
+          const bodyH = Number(callArg(sideBody, "h"));
+          const flatV = bodyH + borderW * 2 - sideRad * 2;
+          const sideTailH = Math.max(15, Math.round(17.5 * scale));
+          assert.ok(flatV >= (16.2 / 26) * sideTailH, `side tail must fit flat vertical edge at scale ${scale}`);
+        }
+      }
+    }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
