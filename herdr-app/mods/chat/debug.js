@@ -17,13 +17,15 @@ export class Debug {
     this.chat = chat;
     this.snapshot = snapshot;
     this.writes = 0;
-    cx.spawn(async () => {
+    cx.spawn(async (cx) => {
       this.on = (await readTextFile(`${stateDir()}/debug/enabled`)) !== null;
       this.fps = (await readTextFile(`${stateDir()}/debug/fps`)) !== null; // the FPS HUD (gpui-fps) over the chat
-      if (this.on) onEnabled?.();
-      this.dirty = true;
+      if (this.on) {
+        onEnabled?.();
+        this.dirty = true;
+        cx.timer.every(150, (cx) => this.flush(cx));
+      }
     });
-    cx.timer.every(150, (cx) => this.flush(cx));
   }
 
   mark() {

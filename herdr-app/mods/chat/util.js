@@ -2,16 +2,26 @@
 
 import { div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
+import * as herdr from "herdr";
 import { appHome, settings } from "herdr";
 
 export const MOD = "chat"; // the folder: mods/chat (also the pane title)
 export const icon = (name, size = 14) => svg(`mods/${MOD}/icons/${name}.svg`).size(size).flex_none();
-// Herdr's own spinner (workspace-chrome/spinner.svg, spin(900)). On its own the
-// native spin repaints at ~8 fps (a 50° jump every ~120 ms: the "laggy" look); a
-// near-invisible native opacity loop on it (~30 fps) makes the window repaint
-// often enough for ~25 fps (23° steps). Measured: ~2.5 % app CPU while one shows.
+/** True when window motion should hold still (hidden, or unfocused with Paddock's pauseInactiveMotion enabled). */
+export function motionPaused() {
+  const w = typeof herdr.window === "function" ? herdr.window() : null;
+  if (w?.visible === false) return true;
+  if (w?.active === false) {
+    const prefs = typeof herdr.shared === "function" ? herdr.shared("paddock.prefs") : null;
+    if (prefs?.pauseInactiveMotion) return true;
+  }
+  return false;
+}
+// Herdr's native spinner (`spin(900)`). Avoid tacking on an invisible opacity `.loop(...)`,
+// which triggers continuous VSync full-window repaints (240 Hz on high-refresh displays).
 export const spinner = (size = 12, color) => {
-  const s = svg(`mods/${MOD}/icons/spinner.svg`).size(size).flex_none().spin(900).loop("opacity", { from: 0.97, to: 1, period: 1000 });
+  let s = svg(`mods/${MOD}/icons/spinner.svg`).size(size).flex_none();
+  if (!motionPaused()) s = s.spin(900);
   return color ? s.text_color(color) : s;
 };
 // An agent's mark: Herdr's program icons (copied into icons/providers/).

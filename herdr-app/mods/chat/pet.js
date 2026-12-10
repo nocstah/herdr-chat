@@ -20,10 +20,11 @@ const CELL_W = 192;
 const CELL_H = 208;
 const DONE_LINGER_MS = 10_000;
 const REVIEW_SETTLE_MS = 90_000;
-const HEARTBEAT_MS = 1_500;
+const HEARTBEAT_MS = 12_000;
 const DRAG_THRESHOLD_PX = 4;
 const DOUBLE_TAP_MS = 380;
 const DOUBLE_TAP_PX = 12;
+const GRAVITY_PX_S2 = 2400;
 const MAX_SAVED_SPOTS = 32;
 const FORBIDDEN_SPOT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const POKE_QUIPS = ["hey!", "let's go!", "on it!", "hi!", "ready!", "boop!"];
@@ -60,6 +61,141 @@ function isChecking() {
 function unzoomDelta(px, explicitZoom = null) {
   const z = Number(explicitZoom) > 0 ? Number(explicitZoom) : Number(herdr.settings?.()?.zoom);
   return Number.isFinite(z) && z > 0 ? px / z : px;
+}
+
+class DragVelocityTracker {
+  constructor(windowMs = 80) {
+    this.windowMs = windowMs;
+    this.samples = [];
+  }
+
+  reset(x = 0, y = 0, now = Date.now()) {
+    this.samples = [{ x: Number(x) || 0, y: Number(y) || 0, t: Number(now) || 0 }];
+  }
+
+  push(x, y, now = Date.now()) {
+    const ts = Number(now) || 0;
+    this.samples.push({ x: Number(x) || 0, y: Number(y) || 0, t: ts });
+    const cutoff = ts - this.windowMs;
+    while (this.samples.length > 2 && this.samples[0].t < cutoff) this.samples.shift();
+  }
+
+  velocity(now = Date.now(), { zoom = 1, maxVx = 950, maxVy = 950 } = {}) {
+    if (this.samples.length < 2) return { vx: 0, vy: 0 };
+    const ts = Number(now) || 0;
+    const last = this.samples[this.samples.length - 1];
+    if (ts - last.t > 90) return { vx: 0, vy: 0 };
+    const cutoff = last.t - this.windowMs;
+    let first = this.samples[0];
+    for (let i = 0; i < this.samples.length - 1; i++) {
+      if (this.samples[i].t >= cutoff) {
+        first = this.samples[i];
+        break;
+      }
+    }
+    const dtSec = (last.t - first.t) / 1000;
+    if (dtSec < 0.008) return { vx: 0, vy: 0 };
+    const z = Number(zoom) > 0 ? Number(zoom) : 1;
+    return {
+      vx: clamp(((last.x - first.x) / z) / dtSec, -maxVx, maxVx, 0),
+      vy: clamp(((last.y - first.y) / z) / dtSec, -maxVy, maxVy, 0),
+    };
+  }
+}
+
+export function resolveChatLedgeY({ x = 0, prevY = 0, width = 60, colOuterW = 800, floorY = 100 } = {}) {
+  const centerX = x + width * 0.5;
+  const overComposer = centerX >= -10 && centerX <= colOuterW + 10;
+  if (overComposer && prevY <= 18) return 0;
+  return floorY;
+}
+
+class PetDropBody {
+  constructor({ x = 0, y = 0, vx = 0, vy = 0, now = Date.now(), gravity = GRAVITY_PX_S2 } = {}) {
+    this.x = Number(x) || 0;
+    this.y = Number(y) || 0;
+    this.vx = Number(vx) || 0;
+    this.vy = Number(vy) || 0;
+    this.gravity = gravity;
+    this.startedAt = Number(now) || 0;
+    this.lastAt = this.startedAt;
+    this.bounces = 0;
+    this.settled = false;
+  }
+
+  snapToRest({ minX = -Infinity, maxX = Infinity, minY = -Infinity, maxY = Infinity, resolveFloorY } = {}) {
+    this.x = clamp(this.x, minX, maxX, this.x);
+    const floorY = typeof resolveFloorY === "function" ? resolveFloorY(this.x, this.y, this.y) : maxY;
+    this.y = clamp(floorY, minY, maxY, floorY);
+    this.vx = 0;
+    this.vy = 0;
+    this.settled = true;
+    return { x: Math.round(this.x), y: Math.round(this.y), settled: true, airborne: false, nextDelayMs: null };
+  }
+
+  step(now, { minX = -Infinity, maxX = Infinity, minY = -Infinity, maxY = Infinity, resolveFloorY } = {}) {
+    const ts = Number(now) || this.lastAt;
+    if (this.settled) {
+      return { x: Math.round(this.x), y: Math.round(this.y), settled: true, airborne: false, nextDelayMs: null };
+    }
+    if (ts - this.startedAt >= 2200) {
+      return this.snapToRest({ minX, maxX, minY, maxY, resolveFloorY });
+    }
+    const rawDt = Math.max(0, (ts - this.lastAt) / 1000);
+    this.lastAt = ts;
+    const totalDt = Math.min(0.08, rawDt);
+    const steps = totalDt <= 0 ? 0 : Math.max(1, Math.ceil(totalDt / 0.016));
+    const h = steps > 0 ? totalDt / steps : 0;
+
+    for (let i = 0; i < steps && !this.settled; i++) {
+      const prevY = this.y;
+      this.x += this.vx * h;
+      this.vx *= Math.pow(0.08, h);
+      if (this.x < minX) {
+        this.x = minX;
+        this.vx = Math.abs(this.vx) > 20 ? -this.vx * 0.35 : 0;
+      } else if (this.x > maxX) {
+        this.x = maxX;
+        this.vx = Math.abs(this.vx) > 20 ? -this.vx * 0.35 : 0;
+      }
+      if (Math.abs(this.vx) < 12) this.vx = 0;
+
+      this.vy = Math.min(1800, this.vy + this.gravity * h);
+      this.y += this.vy * h;
+      if (this.y < minY) {
+        this.y = minY;
+        if (this.vy < 0) this.vy = -this.vy * 0.25;
+      }
+      const floorRaw = typeof resolveFloorY === "function" ? resolveFloorY(this.x, this.y, prevY) : maxY;
+      const floorY = clamp(floorRaw, minY, maxY, maxY);
+      if (this.vy >= 0 && this.y >= floorY) {
+        this.y = floorY;
+        const rebound = Math.min(320, Math.abs(this.vy) * 0.24);
+        if (rebound >= 55 && this.bounces < 2) {
+          this.vy = -rebound;
+          this.vx *= 0.45;
+          this.bounces += 1;
+        } else if (Math.abs(this.vx) < 28) {
+          this.vx = 0;
+          this.vy = 0;
+          this.settled = true;
+        } else {
+          this.vy = 0;
+          this.vx *= Math.pow(0.0005, h);
+        }
+      }
+    }
+
+    const curFloor = typeof resolveFloorY === "function" ? resolveFloorY(this.x, this.y, this.y) : maxY;
+    const altitude = Math.max(0, curFloor - this.y);
+    return {
+      x: Math.round(this.x),
+      y: Math.round(this.y),
+      settled: this.settled,
+      airborne: !this.settled && altitude > 8,
+      nextDelayMs: this.settled ? null : 16,
+    };
+  }
 }
 
 function isLeftDragReleased(e) {
@@ -288,6 +424,7 @@ class MiniAnimator {
     this.doneAt = null;
     this.hadActiveTurn = false;
     this.walkingDir = null;
+    this.falling = false;
   }
 
   _enter(rowKey, now, oneShotNext = null) {
@@ -312,16 +449,33 @@ class MiniAnimator {
     if (!dir) {
       if (this.walkingDir) {
         this.walkingDir = null;
-        this._enter(this._steady(now), now);
+        if (!this.falling) this._enter(this._steady(now), now);
       }
       return;
     }
+    this.falling = false;
     this.walkingDir = dir;
     this._enter(dir === "left" ? "running-left" : "running-right", now);
   }
 
+  setFalling(active, now) {
+    const on = Boolean(active);
+    if (on) {
+      this.walkingDir = null;
+      if (!this.falling) {
+        this.falling = true;
+        this._enter("jumping", now);
+      }
+      return;
+    }
+    if (!this.falling) return;
+    this.falling = false;
+    if (!this.walkingDir) this._enter(this._steady(now), now);
+  }
+
   poke(now) {
     this.walkingDir = null;
+    this.falling = false;
     const steady = this._steady(now);
     const anim = this.state === "idle" || this.state === "done" ? "waving" : "jumping";
     this._enter(anim, now, steady);
@@ -338,7 +492,7 @@ class MiniAnimator {
     }
     const prev = this.state;
     this.state = next;
-    if (this.walkingDir) return;
+    if (this.walkingDir || this.falling) return;
     if (next === prev) {
       if (next === "done" && this.row === "review" && this.doneAt !== null && now - this.doneAt >= REVIEW_SETTLE_MS) {
         this._enter("idle", now);
@@ -467,7 +621,7 @@ class ChatRoamer {
         this.x += Math.sign(diff) * stepPx;
         this.dir = diff >= 0 ? "right" : "left";
       }
-      return { x: Math.round(this.x), walking: this.walking, dir: this.dir, nextMoveMs: this.walking ? 50 : null };
+      return { x: Math.round(this.x), walking: this.walking, dir: this.dir, nextMoveMs: this.walking ? 80 : null };
     }
 
     this.lastStepAt = now;
@@ -476,7 +630,7 @@ class ChatRoamer {
         const jump = (0.22 + this._rand() * 0.42) * span;
         const goRight = this.x - this.minX < span * 0.3 ? true : this.maxX - this.x < span * 0.3 ? false : this._rand() >= 0.5;
         this._walkTo(goRight ? this.x + jump : this.x - jump, now);
-        if (this.walking) return { x: Math.round(this.x), walking: true, dir: this.dir, nextMoveMs: 50 };
+        if (this.walking) return { x: Math.round(this.x), walking: true, dir: this.dir, nextMoveMs: 80 };
         this.nextWalkAt = now + 8_000;
       }
     }
@@ -933,7 +1087,7 @@ function renderBubble(_t, id, bubble, scale = 1, { tail = "bottom", align = "sta
   };
 }
 
-function spriteBox(id, asset, row, frame, height, { preload = true, tip = null, onPress = null, gazeIndex = null, overlayChild = null } = {}) {
+function spriteBox(id, asset, row, frame, height, { preload = true, tip = null, onPress = null, gazeIndex = null, overlayChild = null, airborne = false } = {}) {
   const base = String(asset.cacheBase).replace(/\/+$/, "");
   const cw = Number(asset.cellW) > 0 ? Number(asset.cellW) : CELL_W;
   const ch = Number(asset.cellH) > 0 ? Number(asset.cellH) : CELL_H;
@@ -946,8 +1100,9 @@ function spriteBox(id, asset, row, frame, height, { preload = true, tip = null, 
       ? [0, 2, 4, 12, 14].map((i) => `${base}/gaze-${i}.png`).filter((p) => p !== src)
       : meta.durations.map((_, i) => `${base}/${row}-${i}.png`).filter((p) => p !== src))
     : [];
-  const shadowW = Math.max(16, Math.round(width * 0.62));
-  const shadowH = Math.max(3, Math.round(height * 0.08));
+  const shadowW = Math.max(12, Math.round(width * (airborne ? 0.42 : 0.62)));
+  const shadowH = Math.max(2, Math.round(height * (airborne ? 0.05 : 0.08)));
+  const shadowColor = airborne ? "#0000001c" : "#00000038";
   let el = div()
     .id(id)
     .relative()
@@ -955,7 +1110,7 @@ function spriteBox(id, asset, row, frame, height, { preload = true, tip = null, 
     .w(width)
     .h(height)
     .when(Boolean(tip), (n) => n.tooltip(tip))
-    .child(div().absolute().bottom(1).left(Math.round((width - shadowW) / 2)).w(shadowW).h(shadowH).rounded_full().bg("#00000038"))
+    .child(div().absolute().bottom(1).left(Math.round((width - shadowW) / 2)).w(shadowW).h(shadowH).rounded_full().bg(shadowColor))
     .child(image(src).w(width).h(height))
     .when(Boolean(overlayChild), (n) => n.child(overlayChild))
     .when(prewarm.length > 0, (n) => n.child(
@@ -1005,6 +1160,10 @@ export class ChatPet {
     this.lastTapX = 0;
     this.lastTapY = 0;
     this.parkedPos = null; // { x, y } relative to bottomWithPet top-left (`y = 0` is composer perch)
+    this.vel = new DragVelocityTracker(80);
+    this.fall = null;
+    this.lastFallBounds = null;
+    this.lastSpotKey = "";
     this.loadedSpotKey = null;
     this.tuckedForTurn = false;
     this.wasActiveTurn = false;
@@ -1014,6 +1173,7 @@ export class ChatPet {
   get state() { return this.anim.state; }
   get doneAt() { return this.anim.doneAt; }
   get isParked() { return this.parkedPos !== null; }
+  get isFalling() { return Boolean(this.fall && !this.fall.settled); }
   get hovered() { return this.hoverOnGroup || this.hoverOnBar; }
   set hovered(v) {
     const on = Boolean(v);
@@ -1021,8 +1181,15 @@ export class ChatPet {
     if (!on) this.hoverOnBar = false;
   }
 
-  _clearTransientState(now = Date.now()) {
+  _clearTransientState(now = Date.now(), spotKey = this.lastSpotKey) {
     const wasDragging = this.dragging || this.dragMoved || this.dragDir !== null;
+    const wasFalling = Boolean(this.fall);
+    if (this.fall && this.lastFallBounds) {
+      const landed = this.fall.snapToRest(this.lastFallBounds);
+      this.parkedPos = { x: landed.x, y: landed.y };
+      if (spotKey) writeSavedChatSpot(spotKey, this.parkedPos);
+    }
+    this.fall = null;
     this.dragging = false;
     this.dragMoved = false;
     this.dragDir = null;
@@ -1031,9 +1198,13 @@ export class ChatPet {
     this.partyPressAt = 0;
     this.hoverOnGroup = false;
     this.hoverOnBar = false;
-    if (wasDragging) {
+    if (wasDragging || wasFalling) {
       this.anim.setWalk(null, now);
-      for (const pa of this.partyAnims.values()) pa.setWalk(null, now);
+      this.anim.setFalling(false, now);
+      for (const pa of this.partyAnims.values()) {
+        pa.setWalk(null, now);
+        pa.setFalling(false, now);
+      }
     }
   }
 
@@ -1046,6 +1217,7 @@ export class ChatPet {
 
   resetSpot(spotKey = null, now = Date.now()) {
     this.parkedPos = null;
+    this.fall = null;
     this.dragging = false;
     this.dragMoved = false;
     this.dragDir = null;
@@ -1055,7 +1227,11 @@ export class ChatPet {
     this.tuckedForTurn = false;
     this.lastTapAt = 0;
     this.anim.setWalk(null, now);
-    for (const pa of this.partyAnims.values()) pa.setWalk(null, now);
+    this.anim.setFalling(false, now);
+    for (const pa of this.partyAnims.values()) {
+      pa.setWalk(null, now);
+      pa.setFalling(false, now);
+    }
     if (spotKey) writeSavedChatSpot(spotKey, null);
   }
 
@@ -1070,13 +1246,22 @@ export class ChatPet {
     if (this.timerPending || isClosed()) return;
     if (!cx?.timer?.after) return;
     this.timerPending = true;
-    const ms = Math.max(40, Math.min(2200, Math.round(Number(delayMs) || 180)));
+    const ms = Math.max(16, Math.min(2200, Math.round(Number(delayMs) || 180)));
     cx.timer.after(ms, (cx) => {
       this.timerPending = false;
       if (isClosed()) return;
-      if (herdr.window?.()?.visible === false) {
+      const win = typeof herdr.window === "function" ? herdr.window() : null;
+      if (win?.visible === false) {
         this._schedule(cx, 1200, isClosed);
         return;
+      }
+      const fallingNow = Boolean(this.fall && !this.fall.settled);
+      if (win?.active === false && !this.dragging && !fallingNow) {
+        const prefs = typeof herdr.shared === "function" ? herdr.shared("paddock.prefs") : null;
+        if (prefs?.pauseInactiveMotion) {
+          this._schedule(cx, 1200, isClosed);
+          return;
+        }
       }
       cx.notify();
     });
@@ -1177,6 +1362,7 @@ export class ChatPet {
     }
 
     const spotKey = sanitizeSpotKey(chatKey || paneId || "");
+    this.lastSpotKey = spotKey;
     this._ensureSavedSpotLoaded(spotKey);
 
     const transitions = cfg.transitions !== false;
@@ -1195,9 +1381,9 @@ export class ChatPet {
 
     if (mode === "working") {
       const lingeringDone = this.anim.state === "done" && this.anim.doneAt !== null && now - this.anim.doneAt < DONE_LINGER_MS;
-      const activeNow = this.dragging || this.anim.state === "working" || this.anim.state === "blocked" || this.anim.state === "failed" || lingeringDone || partyWorkers.length > 0;
+      const activeNow = this.dragging || Boolean(this.fall) || this.anim.state === "working" || this.anim.state === "blocked" || this.anim.state === "failed" || lingeringDone || partyWorkers.length > 0;
       if (!activeNow) {
-        this._clearTransientState(now);
+        this._clearTransientState(now, spotKey);
         this.tuckedForTurn = false;
         this._reportVisibility(paneId, false, now);
         return null;
@@ -1206,7 +1392,7 @@ export class ChatPet {
 
     if (this.tuckedForTurn) {
       // Keep Floating Pet yielded while user explicitly tucked this Chat pane's pet away
-      this._clearTransientState(now);
+      this._clearTransientState(now, spotKey);
       this._reportVisibility(paneId, true, now);
       return null;
     }
@@ -1237,28 +1423,51 @@ export class ChatPet {
     const effPaneH = Math.max(effBottomH + height + 60, Number(paneH) || (effBottomH + 520));
     const marginLeft = Math.max(0, Math.round((effPaneW - effColOuterW) / 2));
 
-    // Full 2D drag bounds across the entire Chat pane (including left/right margins outside the 800px column)
+    // Full 2D drag bounds across the entire Chat pane (including left/right margins & bottom floor)
     const minPaneX = -marginLeft + 6;
     const maxPaneX = Math.max(minPaneX, Math.round(effColOuterW + marginLeft - width - partyReserve - 6));
     const anchorBaseY = isEmpty ? Math.round(effPaneH * 0.50) : (effPaneH - effBottomH);
     const minPaneY = -Math.max(48, Math.round(anchorBaseY - height - 10));
-    const maxPaneY = isEmpty
-      ? Math.max(24, Math.round(effPaneH - anchorBaseY - height + 4))
-      : Math.max(12, Math.round(effBottomH - height + 4));
+    const floorY = isEmpty
+      ? Math.max(24, Math.round(effPaneH - anchorBaseY - 10))
+      : Math.max(12, Math.round(effBottomH - 10));
+    const maxPaneY = floorY;
+    const resolveFloorY = (x, _y, prevY) => resolveChatLedgeY({ x, prevY, width, colOuterW: effColOuterW, floorY });
+    const fallBounds = { minX: minPaneX, maxX: maxPaneX, minY: minPaneY, maxY: maxPaneY, resolveFloorY };
+    this.lastFallBounds = fallBounds;
 
     const bubbleScale = clamp(cfg.bubbleScale, 0.8, 3.5, 1.0);
     let spriteLeft;
     let offsetY = 0;
     let nextDelay = null;
+    let airborneNow = Boolean(this.dragging && this.dragMoved);
     const roamOn = cfg.roam !== false;
+
+    if (!this.dragging && this.fall) {
+      const hidden = herdr.window?.()?.visible === false;
+      const step = hidden ? this.fall.snapToRest(fallBounds) : this.fall.step(now, fallBounds);
+      this.parkedPos = { x: step.x, y: step.y };
+      if (step.settled) {
+        this.fall = null;
+        airborneNow = false;
+        this.anim.setFalling(false, now);
+        this.roamer.x = clamp(this.parkedPos.x, this.roamer.minX, this.roamer.maxX, this.roamer.x);
+        writeSavedChatSpot(spotKey, this.parkedPos);
+      } else {
+        airborneNow = step.airborne;
+        this.anim.setFalling(step.airborne, now);
+        nextDelay = step.nextDelayMs;
+      }
+    }
 
     if (this.parkedPos !== null) {
       spriteLeft = Math.round(clamp(this.parkedPos.x, minPaneX, maxPaneX, 14));
       offsetY = Math.round(clamp(this.parkedPos.y, minPaneY, maxPaneY, 0));
       if (this.dragging && this.dragMoved && this.dragDir) {
         this.anim.setWalk(this.dragDir, now);
-      } else {
+      } else if (!this.fall) {
         this.anim.setWalk(null, now);
+        this.anim.setFalling(false, now);
       }
     } else if (roamOn) {
       const bubbleReserve = cfg.bubbles !== false ? Math.max(width, Math.round(92 * bubbleScale)) : width;
@@ -1298,8 +1507,11 @@ export class ChatPet {
       }
       if (this.dragging && this.dragMoved && this.dragDir) {
         pa.setWalk(this.dragDir, now);
+      } else if (this.fall && airborneNow) {
+        pa.setFalling(true, now);
       } else {
         pa.setWalk(null, now);
+        pa.setFalling(false, now);
         pa.sync(w.status, transitions, now);
       }
       const pf = pa.tick(speed, now);
@@ -1313,6 +1525,7 @@ export class ChatPet {
       const mini = spriteBox(`chat-pet-party-${i}`, companionAsset, pf.row, pf.frame, miniH, {
         preload: false,
         tip: miniTip,
+        airborne: airborneNow,
         onPress: () => {
           this.pressedPartyId = w.id;
           this.partyPressAt = Date.now();
@@ -1462,8 +1675,10 @@ export class ChatPet {
         .on_mouse_down("left", stopDown)
         .child(miniPillBtn("chat-pet-nudge", "⇄", "Move pet to the other side", (_e, cx) => {
           cx.stop_propagation();
-          const targetX = onRightHalf ? minPaneX + 8 : Math.max(minPaneX + 8, maxPaneX - 8);
-          this.parkedPos = { x: Math.round(targetX), y: offsetY };
+          const targetX = Math.round(onRightHalf ? minPaneX + 8 : Math.max(minPaneX + 8, maxPaneX - 8));
+          const targetY = resolveChatLedgeY({ x: targetX, prevY: 0, width, colOuterW: effColOuterW, floorY });
+          this.fall = null;
+          this.parkedPos = { x: targetX, y: targetY };
           writeSavedChatSpot(spotKey, this.parkedPos);
           cx.notify();
         }))
@@ -1491,7 +1706,10 @@ export class ChatPet {
       gazeIndex: idleGaze,
       tip,
       overlayChild: hoverBar,
+      airborne: airborneNow,
     });
+
+    const effZoom = Number(zoom) > 0 ? Number(zoom) : (Number(herdr.settings?.()?.zoom) || 1);
 
     const finishDrag = (e, cx, { cancelled = false } = {}) => {
       if (!this.dragging) return;
@@ -1510,6 +1728,25 @@ export class ChatPet {
         this.anim.setWalk(null, ts);
         for (const pa of this.partyAnims.values()) pa.setWalk(null, ts);
         if (this.parkedPos) {
+          const { vx, vy } = this.vel.velocity(ts, { zoom: effZoom });
+          const targetFloorY = resolveFloorY(this.parkedPos.x, this.parkedPos.y, this.parkedPos.y);
+          const needsGravity = this.parkedPos.y < targetFloorY - 2 || Math.abs(vx) >= 28 || vy < -30;
+          if (needsGravity && !isChecking()) {
+            this.fall = new PetDropBody({
+              x: this.parkedPos.x,
+              y: this.parkedPos.y,
+              vx,
+              vy,
+              now: ts,
+            });
+            if (targetFloorY - this.parkedPos.y >= 20 || vy < -120) {
+              this.anim.setFalling(true, ts);
+              for (const pa of this.partyAnims.values()) pa.setFalling(true, ts);
+            }
+          } else {
+            this.fall = null;
+            this.parkedPos = { x: this.parkedPos.x, y: Math.round(targetFloorY) };
+          }
           this.roamer.x = clamp(this.parkedPos.x, this.roamer.minX, this.roamer.maxX, this.roamer.x);
           writeSavedChatSpot(spotKey, this.parkedPos);
         }
@@ -1544,6 +1781,11 @@ export class ChatPet {
     const onDown = (e, cx) => {
       cx.stop_propagation();
       const ts = Date.now();
+      if (this.fall) {
+        this.fall = null;
+        this.anim.setFalling(false, ts);
+        for (const pa of this.partyAnims.values()) pa.setFalling(false, ts);
+      }
       this.dragging = true;
       this.dragMoved = false;
       this.dragDir = null;
@@ -1556,6 +1798,7 @@ export class ChatPet {
       this.dragStartWinX = Number(e?.position?.x) || 0;
       this.dragStartWinY = Number(e?.position?.y) || 0;
       this.dragLastWinX = this.dragStartWinX;
+      this.vel.reset(this.dragStartWinX, this.dragStartWinY, ts);
       this.dragOriginX = spriteLeft;
       this.dragOriginY = offsetY;
       cx.notify();
@@ -1569,6 +1812,8 @@ export class ChatPet {
       }
       const winX = Number(e?.position?.x) || 0;
       const winY = Number(e?.position?.y) || 0;
+      const nowMove = Date.now();
+      this.vel.push(winX, winY, nowMove);
       const rawDx = winX - this.dragStartWinX;
       const rawDy = winY - this.dragStartWinY;
       const stepDx = winX - this.dragLastWinX;
@@ -1581,7 +1826,7 @@ export class ChatPet {
       const nextX = Math.round(clamp(this.dragOriginX + unzoomDelta(rawDx, zoom), minPaneX, maxPaneX, this.dragOriginX));
       const nextY = Math.round(clamp(this.dragOriginY + unzoomDelta(rawDy, zoom), minPaneY, maxPaneY, this.dragOriginY));
       this.parkedPos = { x: nextX, y: nextY };
-      this.anim.setWalk(this.dragDir, Date.now());
+      this.anim.setWalk(this.dragDir, nowMove);
       cx.notify();
     };
 
@@ -1661,7 +1906,7 @@ export class ChatPet {
       })
       .on_mouse_down("left", onDown)
       .on_mouse_down("right", onRightDown)
-      .on_window_mouse_move(onMove)
+      .when(this.dragging, (n) => n.on_window_mouse_move(onMove))
       .on_window_mouse_up("left", finishDrag)
       .child(coreGroup);
 
@@ -1675,6 +1920,7 @@ export class ChatPet {
       top: topPx,
       offsetY,
       parked: this.parkedPos !== null,
+      falling: Boolean(this.fall && !this.fall.settled),
       bubbleSide,
       bubbleScale: effBubbleScale,
       row: frame.row,

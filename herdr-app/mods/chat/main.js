@@ -51,6 +51,33 @@ import { MessageMenu } from "./msgmenu.js";
 import { formatForChat } from "./chat-copy.js";
 import { HOVER_CLAIM_MS, consumeShieldedTyping, isKeysBusy, markTypingShielded, mayClaim, typedChar } from "./claim.js";
 
+/** Lightweight retained child view for the inline Chat companion pet so sprite ticks,
+ *  roaming, dragging, and 60fps gravity drops re-render only the pet node instead of the
+ *  entire Chat timeline + glass gradient stack. */
+class ChatPetView extends View {
+  init(props) {
+    this.ownerId = props?.ownerId ?? null;
+    this.rev = props?.rev ?? 0;
+  }
+
+  update(props) {
+    this.ownerId = props?.ownerId ?? this.ownerId;
+    this.rev = props?.rev ?? 0;
+  }
+
+  render(cx) {
+    const owner = owners.get(this.ownerId);
+    if (!owner || owner.closed || !owner.lastPetInput) return div().size(0);
+    const chatPet = owner.chatPet?.render({ ...owner.lastPetInput, cx }) ?? null;
+    if (!chatPet) return div().size(0);
+    const petOffsetTop = chatPet.top ?? -(chatPet.height - 6);
+    const placed = chatPet.left !== null && chatPet.left !== undefined
+      ? div().absolute().top(petOffsetTop).left(chatPet.left).child(chatPet.el)
+      : div().absolute().top(petOffsetTop).right(10).child(chatPet.el);
+    return div().relative().w_full().h(0).child(placed);
+  }
+}
+
 // What each chat pane shows, for the agents list (mods/chat-agents/chat-focus.js): pane → agent's terminal.
 const SHOWS = "herdr-chat.panes";
 // A terminal view's pane → its terminal, for the top bar's switch (mods/chat-switch).
@@ -253,6 +280,11 @@ export default class HerdrChat extends View {
     }
     this.glassFile = null;
     this.chatPet = new ChatPet();
+    this.petView = typeof cx?.new === "function" ? cx.new(ChatPetView, { ownerId: this.uid, rev: 0 }) : null;
+    this.petRev = 0;
+    this.lastPetSig = "";
+    this.lastPetInput = null;
+    this.bgTickSkip = 0;
     if (shared(GLASS_SHARED) === undefined) {
       cx.spawn(async (cx) => {
         try {
@@ -565,16 +597,31 @@ export default class HerdrChat extends View {
   }
 
   tick(cx) {
-    if (!this.peekMode && !this.findPlace()) this.lookupPlace(cx);
-    this.applyZoom();
-    if (this.store.loaded && !this.sub && !this.view && !this.sharedChat) this.renameTab();
     const me = this.myPane();
-    let changed = false;
-    const zk = `${Boolean(me?.zoomed)}:${panes().find((p) => p.tab === me?.tab && p.zoomed)?.pane ?? ""}`;
-    if (zk !== this.lastZoomed) { this.lastZoomed = zk; this.debug.mark(); } // the dump shows it
     // Layout moves only while this tab is the shown one: a chat in a
     // background tab must never pull the person over to it.
     const shown = Boolean(me) && focused()?.tab === me.tab;
+    const idleBg = !shown
+      && Boolean(this.place)
+      && !this.handoff
+      && !this.editorTerm
+      && !this.olderWanted
+      && !this.svgWanted?.size
+      && !this.mirrorWanted?.size
+      && !this.copiedAt.size
+      && !this.flashText
+      && !this.confirmClose
+      && !this.store.working()
+      && !this.store.state.dialog
+      && !this.bgOpenId
+      && !bgTicking(this.store.state.background);
+    if (idleBg && (++this.bgTickSkip % 5) !== 0) return;
+    if (!this.peekMode && !this.findPlace()) this.lookupPlace(cx);
+    this.applyZoom();
+    if (this.store.loaded && !this.sub && !this.view && !this.sharedChat) this.renameTab();
+    let changed = false;
+    const zk = `${Boolean(me?.zoomed)}:${panes().find((p) => p.tab === me?.tab && p.zoomed)?.pane ?? ""}`;
+    if (zk !== this.lastZoomed) { this.lastZoomed = zk; this.debug.mark(); } // the dump shows it
     if (!this.sub && !this.sharedChat) {
       if (this.healHost(cx)) changed = true;
       if (this.updateTick(cx)) changed = true;
@@ -4298,6 +4345,8 @@ export default class HerdrChat extends View {
     this.activityScroll?.release?.();
     this.swarm?.release?.();
     this.artifacts?.release?.();
+    try { this.petView?.release?.(); } catch {}
+    this.petView = null;
     owners.delete(this.uid);
     // A sub-agent's host is its parent's: closing its peek or its tab leaves it running.
     if (this.sub || this.sharedChat || hostTerminal(this.chat)?.parent) {
@@ -4949,7 +4998,7 @@ export default class HerdrChat extends View {
     const petColOuterW = Math.min(COL_MAX, petPaneW);
     const petBottomH = this.bottomH ? this.bottomH / petZoom : 110;
     const petPaneH = (this.height ? this.height / petZoom : 0) || ((this.timeline.viewH || 480) + petBottomH);
-    const chatPet = this.chatPet?.render({
+    const petInput = {
       working: this.isWorking(),
       hasDialog: Boolean(s.dialog) || pendingArtifactsOf(s.artifacts).length > 0,
       hasRunAsk: Boolean(this.runAsk),
@@ -4971,15 +5020,59 @@ export default class HerdrChat extends View {
       swarm: s.swarm,
       t,
       paneId: this.place?.pane ?? null,
-      cx,
       isClosed: () => Boolean(this.closed),
-    }) ?? null;
-    const petOffsetTop = chatPet ? (chatPet.top ?? -(chatPet.height - 6)) : 0;
+    };
+    this.lastPetInput = petInput;
+    const actLogArr = Array.isArray(s.activityLog) ? s.activityLog : null;
+    const actTail = actLogArr && actLogArr.length ? actLogArr[actLogArr.length - 1] : null;
+    const itemTail = Array.isArray(chatItems) && chatItems.length ? chatItems[chatItems.length - 1] : null;
+    const swarmSig = Array.isArray(s.swarm?.workers)
+      ? s.swarm.workers.map((w) => `${w.id ?? ""}:${w.status ?? ""}:${w.activity ?? ""}`).join(",")
+      : "";
+    const petSig = [
+      petInput.working ? 1 : 0,
+      petInput.hasDialog ? 1 : 0,
+      petInput.hasRunAsk ? 1 : 0,
+      this.viewStatus ?? "",
+      s.phase ?? "",
+      lastAssistantStop ?? "",
+      petInput.providerId ?? "",
+      petInput.chatKey ?? "",
+      Math.round(petInput.colW),
+      Math.round(petPaneW),
+      Math.round(petPaneH),
+      Math.round(petBottomH),
+      empty ? 1 : 0,
+      petZoom,
+      actLogArr ? actLogArr.length : 0,
+      actTail ? `${actTail.id ?? ""}:${actTail.tool ?? ""}:${actTail.status ?? ""}:${actTail.text ?? ""}` : "",
+      Array.isArray(chatItems) ? chatItems.length : 0,
+      itemTail ? `${itemTail.id ?? ""}:${itemTail.kind ?? ""}:${itemTail.tool ?? ""}:${itemTail.status ?? ""}:${itemTail.streaming ? 1 : 0}` : "",
+      swarmSig,
+      petInput.paneId ?? "",
+      appWindow()?.active !== false ? 1 : 0,
+      t.background ?? "",
+      t.accent ?? "",
+    ].join("|");
+    let petOverlayEl = null;
+    if (this.petView) {
+      try {
+        if (petSig !== this.lastPetSig) {
+          this.lastPetSig = petSig;
+          this.petView.set_props({ ownerId: this.uid, rev: ++this.petRev });
+        }
+        petOverlayEl = div().absolute().top(0).left(0).right(0).h(0).child(this.petView);
+      } catch {
+        this.petView = null;
+      }
+    }
+    const chatPet = petOverlayEl ? { overlay: petOverlayEl } : (this.chatPet?.render({ ...petInput, cx }) ?? null);
+    const petOffsetTop = chatPet && !chatPet.overlay ? (chatPet.top ?? -(chatPet.height - 6)) : 0;
     const bottomWithPet = chatPet
       ? v_flex().relative().w_full().child(bottom)
-          .child(chatPet.left !== null && chatPet.left !== undefined
+          .child(chatPet.overlay ?? (chatPet.left !== null && chatPet.left !== undefined
             ? div().absolute().top(petOffsetTop).left(chatPet.left).child(chatPet.el)
-            : div().absolute().top(petOffsetTop).right(10).child(chatPet.el))
+            : div().absolute().top(petOffsetTop).right(10).child(chatPet.el)))
       : bottom;
 
     if (empty) {

@@ -307,10 +307,10 @@ export class Viewer {
         if (m.platform || m.control || m.alt) return;
         if (this.key(e.key_char ?? e.key)) { this.want(cx); cx.stop_propagation(); cx.notify(); }
       })
-      .on_window_mouse_move((e, cx) => {
+      .when(Boolean(this.drag && this.dragOrigin), (el) => el.on_window_mouse_move((e, cx) => {
         if (!this.drag || !this.dragOrigin) return;
         if (this.dragMove(e.position.x - this.dragOrigin.x, e.position.y - this.dragOrigin.y)) cx.notify();
-      })
+      }))
       .on_window_mouse_up("left", (_e, cx) => { if (this.drag) { this.dragEnd(); cx.notify(); } })
       .child(h_flex().gap(4).items_center()
         .child(div().flex_none().max_w(260).truncate().text_size(12).text_color(t.dim).child(this.path.split("/").pop()))

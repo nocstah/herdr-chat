@@ -170,12 +170,15 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     assert.equal(r1.parked, false);
     assert.equal(r1.bubbleSide, "above");
 
+    // Idle ChatPet does not attach on_window_mouse_move until dragging (zero idle mouse-move overhead)
+    assert.equal(r1.el.calls.find((c: any) => c[0] === "on_window_mouse_move"), undefined);
+
     // Drag left into the wide left glass margin (-220px) and up near the top of the pane (-700px)
     const down = r1.el.calls.find((c: any) => c[0] === "on_mouse_down" && c[1] === "left")[2];
-    const move = r1.el.calls.find((c: any) => c[0] === "on_window_mouse_move")[1];
-    const up = r1.el.calls.find((c: any) => c[0] === "on_window_mouse_up" && c[1] === "left")[2];
-
     down({ position: { x: 700, y: 750 } }, cx);
+    const rDrag = cp.render(baseOpts);
+    const move = rDrag.el.calls.find((c: any) => c[0] === "on_window_mouse_move")[1];
+    const up = rDrag.el.calls.find((c: any) => c[0] === "on_window_mouse_up" && c[1] === "left")[2];
     move({ position: { x: 80, y: 40 }, pressed_button: "left" }, cx);
     const rMid = cp.render(baseOpts);
     assert.equal(rMid.row, "running-left");
@@ -237,8 +240,9 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     // 1. Outside-window mouse release (modifiers present, pressed_button undefined or omitted) finishes drag cleanly
     const rPreOut = cp.render(baseOpts);
     const downOut = rPreOut.el.calls.find((c: any) => c[0] === "on_mouse_down" && c[1] === "left")[2];
-    const moveOut = rPreOut.el.calls.find((c: any) => c[0] === "on_window_mouse_move")[1];
     downOut({ position: { x: 400, y: 600 } }, cx);
+    const rDragOut = cp.render(baseOpts);
+    const moveOut = rDragOut.el.calls.find((c: any) => c[0] === "on_window_mouse_move")[1];
     moveOut({ position: { x: 260, y: 500 }, modifiers: {}, pressed_button: "left" }, cx);
     assert.equal(cp.dragging, true);
     assert.equal(cp.isParked, true);
@@ -251,7 +255,8 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     const pokeBefore = cp.pokeCount;
     const rPreCancel = cp.render(baseOpts);
     rPreCancel.el.calls.find((c: any) => c[0] === "on_mouse_down" && c[1] === "left")[2]({ position: { x: 260, y: 500 } }, cx);
-    rPreCancel.el.calls.find((c: any) => c[0] === "on_window_mouse_move")[1]({ position: { x: 261, y: 500 }, modifiers: {} }, cx);
+    const rDragCancel = cp.render(baseOpts);
+    rDragCancel.el.calls.find((c: any) => c[0] === "on_window_mouse_move")[1]({ position: { x: 261, y: 500 }, modifiers: {} }, cx);
     assert.equal(cp.dragging, false);
     assert.equal(cp.pokeCount, pokeBefore);
     assert.equal(cp.isParked, true);
@@ -350,8 +355,9 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     const rProto = cpProto.render({ ...baseOpts, chatKey: "__proto__", paneId: "__proto__" });
     assert.ok(rProto);
     rProto.el.calls.find((c: any) => c[0] === "on_mouse_down" && c[1] === "left")[2]({ position: { x: 200, y: 500 } }, cx);
-    rProto.el.calls.find((c: any) => c[0] === "on_window_mouse_move")[1]({ position: { x: 250, y: 500 }, pressed_button: "left" }, cx);
-    rProto.el.calls.find((c: any) => c[0] === "on_window_mouse_up" && c[1] === "left")[2]({ position: { x: 250, y: 500 } }, cx);
+    const rProtoDrag = cpProto.render({ ...baseOpts, chatKey: "__proto__", paneId: "__proto__" });
+    rProtoDrag.el.calls.find((c: any) => c[0] === "on_window_mouse_move")[1]({ position: { x: 250, y: 500 }, pressed_button: "left" }, cx);
+    rProtoDrag.el.calls.find((c: any) => c[0] === "on_window_mouse_up" && c[1] === "left")[2]({ position: { x: 250, y: 500 } }, cx);
     assert.equal(({} as any).x, undefined);
 
     // Saving a 33rd valid spot evicts "oldest-chat" (lowest `at`), NOT numeric key "100"
@@ -359,13 +365,74 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     const rLru = cpLru.render({ ...baseOpts, chatKey: "chat-newest" });
     assert.ok(rLru);
     rLru.el.calls.find((c: any) => c[0] === "on_mouse_down" && c[1] === "left")[2]({ position: { x: 200, y: 500 } }, cx);
-    rLru.el.calls.find((c: any) => c[0] === "on_window_mouse_move")[1]({ position: { x: 260, y: 480 }, pressed_button: "left" }, cx);
-    rLru.el.calls.find((c: any) => c[0] === "on_window_mouse_up" && c[1] === "left")[2]({ position: { x: 260, y: 480 } }, cx);
+    const rLruDrag = cpLru.render({ ...baseOpts, chatKey: "chat-newest" });
+    rLruDrag.el.calls.find((c: any) => c[0] === "on_window_mouse_move")[1]({ position: { x: 260, y: 480 }, pressed_button: "left" }, cx);
+    rLruDrag.el.calls.find((c: any) => c[0] === "on_window_mouse_up" && c[1] === "left")[2]({ position: { x: 260, y: 480 } }, cx);
     const afterLru = mockMod.store.get(petMod.PET_CHAT_SPOTS_SHARED);
     assert.equal(Object.keys(afterLru).length, 32);
     assert.equal(afterLru["oldest-chat"], undefined, "oldest entry by `at` must be evicted");
     assert.ok(afterLru["100"], "newer numeric key must NOT be evicted early");
     assert.ok(afterLru["chat-newest"]);
+
+    // 11. Gravity drop-to-ledge physics:
+    //     (a) Dropped over center chat column -> falls under gravity and perches flush on the composer top ledge (y = 0)
+    const cpGrav = new petMod.ChatPet();
+    const gOpts = { ...baseOpts, chatKey: "chat-gravity" };
+    const rG0 = cpGrav.render(gOpts);
+    assert.ok(rG0);
+    rG0.el.calls.find((c: any) => c[0] === "on_mouse_down" && c[1] === "left")[2]({ position: { x: 500, y: 740 } }, cx);
+    const rG0Drag = cpGrav.render(gOpts);
+    rG0Drag.el.calls.find((c: any) => c[0] === "on_window_mouse_move")[1]({ position: { x: 500, y: 380 }, modifiers: {}, pressed_button: "left" }, cx);
+    rG0Drag.el.calls.find((c: any) => c[0] === "on_window_mouse_up" && c[1] === "left")[2]({ position: { x: 500, y: 380 }, click_count: 1 }, cx);
+    assert.equal(cpGrav.isFalling, true);
+    const rFalling = cpGrav.render(gOpts);
+    assert.equal(rFalling.falling, true);
+    assert.equal(rFalling.row, "jumping");
+    // Step gravity forward until landed
+    let gNow = cpGrav.fall.startedAt;
+    for (let i = 0; i < 140 && cpGrav.fall; i++) {
+      gNow += 16;
+      const step = cpGrav.fall.step(gNow, cpGrav.lastFallBounds);
+      cpGrav.parkedPos = { x: step.x, y: step.y };
+      if (step.settled) cpGrav.fall = null;
+    }
+    assert.equal(cpGrav.isFalling, false);
+    assert.equal(cpGrav.parkedPos.y, 0, "dropping over the composer column must land flush on y = 0");
+
+    //     (b) Dropped in the left glass margin -> falls all the way down to the pane bottom floor (y = floorY > 0)
+    const rG1 = cpGrav.render(gOpts);
+    rG1.el.calls.find((c: any) => c[0] === "on_mouse_down" && c[1] === "left")[2]({ position: { x: 900, y: 740 } }, cx);
+    const rG1Drag = cpGrav.render(gOpts);
+    rG1Drag.el.calls.find((c: any) => c[0] === "on_window_mouse_move")[1]({ position: { x: 100, y: 340 }, modifiers: {}, pressed_button: "left" }, cx);
+    rG1Drag.el.calls.find((c: any) => c[0] === "on_window_mouse_up" && c[1] === "left")[2]({ position: { x: 100, y: 340 }, click_count: 1 }, cx);
+    assert.ok(cpGrav.parkedPos.x < -50, `expected left margin x < -50, got ${cpGrav.parkedPos.x}`);
+    assert.equal(cpGrav.isFalling, true);
+    // Catching mid-fall interrupts gravity immediately
+    const rMidFall = cpGrav.render(gOpts);
+    rMidFall.el.calls.find((c: any) => c[0] === "on_mouse_down" && c[1] === "left")[2]({ position: { x: 100, y: 400 } }, cx);
+    assert.equal(cpGrav.isFalling, false);
+    // Re-release in left margin and let gravity settle on bottom floor
+    const rMidFallDrag = cpGrav.render(gOpts);
+    rMidFallDrag.el.calls.find((c: any) => c[0] === "on_window_mouse_move")[1]({ position: { x: 90, y: 420 }, modifiers: {}, pressed_button: "left" }, cx);
+    rMidFallDrag.el.calls.find((c: any) => c[0] === "on_window_mouse_up" && c[1] === "left")[2]({ position: { x: 90, y: 420 }, click_count: 1 }, cx);
+    assert.equal(cpGrav.isFalling, true);
+    cpGrav.fall.startedAt = Date.now() - 2500;
+    const rMarginLanded = cpGrav.render(gOpts);
+    assert.equal(cpGrav.isFalling, false);
+    assert.ok(rMarginLanded.offsetY >= 90, `expected left-margin drop to land on bottom floor (>=90), got ${rMarginLanded.offsetY}`);
+    assert.equal(mockMod.store.get(petMod.PET_CHAT_SPOTS_SHARED)?.["chat-gravity"]?.y, rMarginLanded.offsetY);
+
+    //     (c) Unmounting/tucking mid-fall snaps & saves the landed ledge spot cleanly
+    const rForSnap = cpGrav.render(gOpts);
+    rForSnap.el.calls.find((c: any) => c[0] === "on_mouse_down" && c[1] === "left")[2]({ position: { x: 100, y: 740 } }, cx);
+    const rForSnapDrag = cpGrav.render(gOpts);
+    rForSnapDrag.el.calls.find((c: any) => c[0] === "on_window_mouse_move")[1]({ position: { x: 600, y: 400 }, modifiers: {}, pressed_button: "left" }, cx);
+    rForSnapDrag.el.calls.find((c: any) => c[0] === "on_window_mouse_up" && c[1] === "left")[2]({ position: { x: 600, y: 400 }, click_count: 1 }, cx);
+    assert.equal(cpGrav.isFalling, true);
+    cpGrav.tuckedForTurn = true;
+    assert.equal(cpGrav.render(gOpts), null);
+    assert.equal(cpGrav.isFalling, false);
+    assert.equal(cpGrav.parkedPos.y, 0);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

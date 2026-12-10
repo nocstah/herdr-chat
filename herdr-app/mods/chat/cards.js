@@ -11,7 +11,7 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, TextView } from "gpui-base";
-import { absTime, alpha, count, duration, fileChip, icon, money, plural, relTime, shortPath, spinner, thumbnail, typedText, unwrapHc, unwrapTeammate } from "./util.js";
+import { absTime, alpha, count, duration, fileChip, icon, money, motionPaused, plural, relTime, shortPath, spinner, thumbnail, typedText, unwrapHc, unwrapTeammate } from "./util.js";
 import { blocks, copyButton, diffView, outputBox, prose, textDiff } from "./rich.js";
 import { cardLive, defaultOpen, groupCards, groupSummary, thinkingOpen, thinkingPreview } from "./rows.js";
 import { SPACE } from "./space.js";
@@ -303,7 +303,7 @@ function assistant(it, c, footer, slot) {
       .when(display.status === "pending", (e) => e.child(h_flex().id(`plain-pending-${it.id}`).flex_none().max_w_full().min_w(0).px(7).py(2).gap(5).items_center().rounded(6)
         .bg(alpha(t.accent, 0.1)).text_size(11.5).text_color(t.muted)
         .child(spinner(10, t.accent))
-        .child(div().flex_shrink_1().min_w(0).whitespace_normal().child("Simplifying…").loop("opacity", { from: 0.55, to: 1, period: 1400 }))))
+        .child(div().flex_shrink_1().min_w(0).whitespace_normal().child("Simplifying…").when(!motionPaused(), (el) => el.loop("opacity", { from: 0.55, to: 1, period: 1400 })))))
     : null;
   const original = display.mode === "plain" && display.text !== (it.text ?? "") ? it.text : null;
   return hoverable(v_flex().relative().w_full().min_w(0).gap(SPACE.slotGap), it, c, display.text, original)
@@ -333,7 +333,7 @@ export function thinking(it, c) {
       .hover((s) => s.bg(t.hover).text_color(f.thinking)).on_click((_e, cx) => c.toggle(it.id, cx))
       .child(icon(open ? "chevron-down" : "chevron-right", 12).text_color(f.thinkingDone))
       .child(it.streaming
-        ? div().flex_none().text_color(f.thinking).child(label).loop("opacity", { from: 0.4, to: 1, period: 1400 })
+        ? div().flex_none().text_color(f.thinking).child(label).when(!motionPaused(), (el) => el.loop("opacity", { from: 0.4, to: 1, period: 1400 }))
         : div().flex_none().child(label))
       .when(secs != null, (e) => e.child(div().flex_none().text_color(t.dim).child(`${secs}s`)))
       .when(Boolean(preview), (e) => e.child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(preview))))
@@ -602,7 +602,7 @@ function activity(c) {
   if (!a) return div();
   if (c.activityOpen && !a.waiting) return div();
   const lead = a.waiting
-    ? div().flex_none().pt(5).child(div().w(8).h(8).rounded_full().bg(t.blocked).loop("opacity", { from: 0.35, to: 1, period: 1200 }))
+    ? div().flex_none().pt(5).child(div().w(8).h(8).rounded_full().bg(t.blocked).when(!motionPaused(), (el) => el.loop("opacity", { from: 0.35, to: 1, period: 1200 })))
     : div().flex_none().pt(3).child(spinner(12, t.working));
   const canExpand = !a.waiting && Boolean(c.toggleActivity);
   const countN = canExpand ? (c.activityLogCount ?? 0) : 0;

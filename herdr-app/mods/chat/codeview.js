@@ -182,7 +182,7 @@ export class CodeView extends View {
           cx.notify();
         }
       })
-      .on_window_mouse_move((e, cx) => {
+      .when(Boolean(this.outDrag), (el) => el.on_window_mouse_move((e, cx) => {
         const d = this.outDrag;
         if (!d) return;
         const z = appZoom();
@@ -193,16 +193,16 @@ export class CodeView extends View {
           const next = clamp(d.top + (((e.position.y - d.y) / z) * m.maxTop) / Math.max(1, m.textH - thumbH), 0, m.maxTop);
           if (next !== this.outTop) { this.outTop = next; this.outPinned = true; cx.notify(); }
         }
-      })
-      .on_window_mouse_up("left", () => { this.outDrag = null; })
+      }))
+      .on_window_mouse_up("left", (_e, cx) => { if (this.outDrag) { this.outDrag = null; cx.notify(); } })
       .child(div().relative().w_full().h(m.textH).overflow_hidden()
         .child(v_flex().absolute().top(OUT_PAD_TOP + start * OUT_LINE_H - this.outTop).left(-this.outLeft).items_start().children(rows)))
       .when(overY, (e) => e.child(div().id(`${id}-sy`).absolute().right(1).top(thumbTop).w(OUT_BAR).h(thumbH).rounded(3)
         .bg(alpha(t.muted, 0.35)).hover((s) => s.bg(alpha(t.muted, 0.6)))
-        .on_mouse_down("left", (ev, cx) => { this.outDrag = { axis: "y", y: ev.position.y, top: this.outTop }; cx.stop_propagation(); })))
+        .on_mouse_down("left", (ev, cx) => { this.outDrag = { axis: "y", y: ev.position.y, top: this.outTop }; cx.stop_propagation(); cx.notify(); })))
       .when(overX, (e) => e.child(div().id(`${id}-sx`).absolute().bottom(1).left(thumbLeft).h(OUT_BAR).w(thumbW).rounded(3)
         .bg(alpha(t.muted, 0.35)).hover((s) => s.bg(alpha(t.muted, 0.6)))
-        .on_mouse_down("left", (ev, cx) => { this.outDrag = { axis: "x", x: ev.position.x, left: this.outLeft }; cx.stop_propagation(); })));
+        .on_mouse_down("left", (ev, cx) => { this.outDrag = { axis: "x", x: ev.position.x, left: this.outLeft }; cx.stop_propagation(); cx.notify(); })));
   }
 
   // The selection as text (null when empty).
@@ -293,16 +293,17 @@ export class CodeView extends View {
         if (e.click_count >= 2) this.reportSelection(e.position ?? null, cx);
         else owners.get(this.p.owner)?.onCodeSelection?.(this.p.key, null, cx);
       })
-      .on_window_mouse_move((e, cx) => {
+      .when(Boolean(this.dragging && this.sel), (el) => el.on_window_mouse_move((e, cx) => {
         if (!this.dragging || !this.sel) return;
         const p = at(e);
         if (!p || (p.r === this.sel.b.r && p.c === this.sel.b.c)) return;
         this.sel = { a: this.sel.a, b: p };
         this.changed(cx);
-      })
+      }))
       .on_window_mouse_up("left", (e, cx) => {
         if (!this.dragging) return;
         this.dragging = false;
+        this.changed(cx);
         this.reportSelection(e?.position ?? null, cx);
       })
       // The wheel never moves the lines (up/down scrolls the chat: overflow_scroll on both axes

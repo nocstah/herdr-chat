@@ -38,7 +38,12 @@ function statusMark(st, t, color) {
       .text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
   }
   const box = h_flex().size(14).flex_none().items_center().justify_center();
-  if (st === "working") return box.child(svg("mods/chat/icons/spinner.svg").size(12).flex_none().text_color(color).spin(900));
+  if (st === "working") {
+    const w = typeof appWindow === "function" ? appWindow() : null;
+    const still = w?.visible === false || (w?.active === false && Boolean(shared("paddock.prefs")?.pauseInactiveMotion));
+    const sp = svg("mods/chat/icons/spinner.svg").size(12).flex_none().text_color(color);
+    return box.child(still ? sp : sp.spin(900));
+  }
   if (st === "done") return box.child(div().size(7).flex_none().rounded(4).bg(color));
   if (st === "ended") return box.child(div().text_color(color).child("·"));
   return box.child(div().size(7).flex_none().rounded(4).border(1.5).border_color(t.idle ?? t.dim));

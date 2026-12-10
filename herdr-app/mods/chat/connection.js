@@ -155,6 +155,7 @@ export class Connection {
     });
     // Requests nobody answered within their time: fail them, keep the loop.
     cx.timer.every(1000, () => {
+      if (this.pending.size === 0) return;
       const now = Date.now();
       for (const [id, p] of this.pending) {
         if (now > p.deadline) {
