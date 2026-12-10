@@ -195,7 +195,14 @@ export async function flip(cx, terminal, face, props = null) {
     }
     try {
       await rpc("doc.set", { name: "herdr-app", value, version, ...on(machine) });
-      setShared(FACES, { ...(shared(FACES) ?? {}), [terminal]: { face: want, at: Date.now() } });
+      const now = Date.now();
+      const liveTerms = new Set((panes?.() ?? []).map((p) => p?.terminal).filter(Boolean));
+      const merged = { ...(shared(FACES) ?? {}), [terminal]: { face: want, at: now } };
+      const kept = Object.entries(merged)
+        .filter(([k, v]) => k === terminal || liveTerms.has(k) || (v && typeof v === "object" && now - Number(v.at || 0) < 7 * 86400 * 1000))
+        .sort((a, b) => (Number(b[1]?.at) || 0) - (Number(a[1]?.at) || 0))
+        .slice(0, 60);
+      setShared(FACES, Object.fromEntries(kept));
       return { face: want, pane: qualify(machine, view?.id ?? null), term: qualify(machine, f.term.id), tab: qualify(machine, f.tab), created };
     } catch (/** @type {any} */ e) {
       if (e?.kind !== "conflict" || i >= 10) throw e;

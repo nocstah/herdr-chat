@@ -30,7 +30,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { appHome, closeOverlay, exec, focused, hc, knownAgents, nextCommand, notify, openOverlay, panes, props, readTextFile, run, setShared, shared, spaces, terminals, theme } from "herdr";
+import { appHome, closeOverlay, exec, focused, hc, knownAgents, nextCommand, notify, openOverlay, panes, props, readTextFile, run, setShared, shared, spaces, terminals, theme, window as appWindow } from "herdr";
 import * as fs from "fs/promises";
 import { randomBytes } from "crypto";
 import { UpdateDialog, checkHosts, checkRelease, checkRunning } from "./update.js";
@@ -358,11 +358,12 @@ class FirstFace {
     this.allowed = new Set();
     this.busy = false;
     // The first look after the app has listed its terminals: what runs then keeps its face.
-    cx.timer.after(2000, () => cx.timer.every(500, () => void this.look(cx)));
+    cx.timer.after(2000, () => cx.timer.every(1000, () => void this.look(cx)));
   }
 
   async look(cx) {
     if (this.busy) return;
+    if (!this.pending.size && typeof appWindow === "function" && appWindow()?.visible === false) return;
     this.busy = true;
     try {
       const list = terminals().filter((t) => t?.address);

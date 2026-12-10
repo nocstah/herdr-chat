@@ -1066,12 +1066,13 @@ export default class HerdrChat extends View {
     const { rgb, columnAdd: add, fadePx } = plan;
     /** @param {number} a @returns {`#${string}`} */
     const hex = (a) => /** @type {`#${string}`} */ (rgb + Math.round(a * 255).toString(16).padStart(2, "0"));
-    // The fade: 2 px strips easing out (smoothstep). Not a gradient: a path's alpha adds to the window's
+    // The fade: 4 px strips easing out (smoothstep). Not a gradient: a path's alpha adds to the window's
     // instead of blending (a fade to the column came out opaque at its inner edge).
-    const n = Math.floor(fadePx / 2);
+    const STRIP_PX = 4;
+    const n = Math.floor(fadePx / STRIP_PX);
     const strip = (i) => {
       const x = (i + 0.5) / n;
-      return div().flex_none().w(2).h_full().bg(hex(add * x * x * (3 - 2 * x)));
+      return div().flex_none().w(STRIP_PX).h_full().bg(hex(add * x * x * (3 - 2 * x)));
     };
     const fade = (out) => (n > 0 ? Array.from({ length: n }, (_, i) => strip(out ? n - 1 - i : i)) : []);
     return div().absolute().top(0).bottom(0).left(0).right(0).overflow_hidden().flex().justify_center()
