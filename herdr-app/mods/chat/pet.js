@@ -2,7 +2,7 @@
 // published by Inapse Spaces). Supports:
 //   - Per-harness Crew pets (Claude Code, Antigravity, Codex, Pi) + Random-per-tab mode
 //   - Direct 1:1 2D drag-and-park anywhere inside the Chat pane (including wide side margins & top corners),
-//     with walk-direction animation, per-chat spot memory, double-click reset, and hover quick-controls
+//     with walk-direction animation, per-chat spot memory, double-click reset, and right-click quick-controls
 //   - Autonomous composer roaming when unparked (walks left/right along the composer edge, sprints to wave when blocked)
 //   - Tool-aware micro speech & thought bubbles with automatic edge-aware flipping (above / left / right / right-aligned)
 //   - Swarm & sub-agent Companion Party (up to 4 smaller crew pets working alongside the main pet)
@@ -1187,9 +1187,9 @@ export class ChatPet {
     this.gazeUntil = 0;
     this.nextGazeAt = Date.now() + 6_500;
 
-    // 2D drag, per-chat parked spot, hover bar, and temporary tuck state
-    this.hoverOnGroup = false;
-    this.hoverOnBar = false;
+    // 2D drag, per-chat parked spot, right-click quick menu, and temporary tuck state
+    this.menuOpen = false;
+    this.menuClosedAt = 0;
     this.dragging = false;
     this.dragMoved = false;
     this.dragDir = null;
@@ -1219,12 +1219,6 @@ export class ChatPet {
   get doneAt() { return this.anim.doneAt; }
   get isParked() { return this.parkedPos !== null; }
   get isFalling() { return Boolean(this.fall && !this.fall.settled); }
-  get hovered() { return this.hoverOnGroup || this.hoverOnBar; }
-  set hovered(v) {
-    const on = Boolean(v);
-    this.hoverOnGroup = on;
-    if (!on) this.hoverOnBar = false;
-  }
 
   _clearTransientState(now = Date.now(), spotKey = this.lastSpotKey) {
     const wasDragging = this.dragging || this.dragMoved || this.dragDir !== null;
@@ -1241,8 +1235,7 @@ export class ChatPet {
     this.dragDownClickCount = 0;
     this.pressedPartyId = null;
     this.partyPressAt = 0;
-    this.hoverOnGroup = false;
-    this.hoverOnBar = false;
+    this.menuOpen = false;
     if (wasDragging || wasFalling) {
       this.anim.setWalk(null, now);
       this.anim.setFalling(false, now);
@@ -1525,15 +1518,21 @@ export class ChatPet {
     } else if (roamOn) {
       const bubbleReserve = cfg.bubbles !== false ? Math.max(width, Math.round(92 * bubbleScale)) : width;
       this.roamer.setBounds(14, Math.max(14, effColOuterW - bubbleReserve - partyReserve - 14));
-      const busyTool = Boolean(liveTool) && now - this.lastToolAt < 6_000;
-      const step = this.roamer.step({ state: this.anim.state, busyTool, now });
-      spriteLeft = step.x;
-      if (step.walking && now >= this.pokedUntil) {
-        this.anim.setWalk(step.dir, now);
-      } else {
+      if (this.menuOpen) {
+        this.roamer.walking = false;
         this.anim.setWalk(null, now);
+        spriteLeft = Math.round(clamp(this.roamer.x, this.roamer.minX, this.roamer.maxX, 14));
+      } else {
+        const busyTool = Boolean(liveTool) && now - this.lastToolAt < 6_000;
+        const step = this.roamer.step({ state: this.anim.state, busyTool, now });
+        spriteLeft = step.x;
+        if (step.walking && now >= this.pokedUntil) {
+          this.anim.setWalk(step.dir, now);
+        } else {
+          this.anim.setWalk(null, now);
+        }
+        if (step.nextMoveMs) nextDelay = step.nextMoveMs;
       }
-      if (step.nextMoveMs) nextDelay = step.nextMoveMs;
     } else {
       this.anim.setWalk(null, now);
       spriteLeft = Math.max(14, effColOuterW - width - partyReserve - 14);
@@ -1703,7 +1702,7 @@ export class ChatPet {
       .on_click(onClick)
       .child(glyph);
 
-    const hoverBar = (this.hoverOnGroup || this.hoverOnBar) && !this.dragging
+    const menuBar = this.menuOpen && !this.dragging
       ? h_flex()
         .id("chat-pet-bar")
         .absolute()
@@ -1719,15 +1718,18 @@ export class ChatPet {
         .border_color(themeObj.border ?? "#ffffff24")
         .bg(tint(themeObj.popover ?? themeObj.surface ?? "#161b22", "eb"))
         .shadow_sm()
-        .on_hover((h, cx) => {
-          if (this.hoverOnBar !== h) {
-            this.hoverOnBar = h;
-            cx.notify();
-          }
-        })
         .on_mouse_down("left", stopDown)
+        .on_mouse_down("right", stopDown)
+        .on_mouse_down_out((e, cx) => {
+          if (!this.menuOpen) return;
+          this.menuOpen = false;
+          if (!e?.button || e.button === "right") this.menuClosedAt = Date.now();
+          cx.notify();
+        })
         .child(miniPillBtn("chat-pet-nudge", "⇄", "Move pet to the other side", (_e, cx) => {
           cx.stop_propagation();
+          this.menuOpen = false;
+          this.menuClosedAt = Date.now();
           const targetX = Math.round(onRightHalf ? minPaneX + 8 : Math.max(minPaneX + 8, maxPaneX - 8));
           const targetY = resolveChatLedgeY({ x: targetX, prevY: 0, width, colOuterW: effColOuterW, floorY });
           this.fall = null;
@@ -1737,15 +1739,22 @@ export class ChatPet {
         }))
         .when(this.parkedPos !== null, (bar) => bar.child(miniPillBtn("chat-pet-reset", "↺", "Return to composer perch (or double-click pet)", (_e, cx) => {
           cx.stop_propagation();
+          this.menuOpen = false;
+          this.menuClosedAt = Date.now();
           this.resetSpot(spotKey, Date.now());
           cx.notify();
         })))
         .child(miniPillBtn("chat-pet-settings", "⚙", "Pet settings", (_e, cx) => {
           cx.stop_propagation();
+          this.menuOpen = false;
+          this.menuClosedAt = Date.now();
+          cx.notify();
           try { herdr.run?.("inapse-spaces.pet-settings"); } catch {}
         }))
         .child(miniPillBtn("chat-pet-hide", "✕", "Tuck pet away for this run", (_e, cx) => {
           cx.stop_propagation();
+          this.menuOpen = false;
+          this.menuClosedAt = Date.now();
           this.tuckedForTurn = true;
           this._clearTransientState(Date.now());
           cx.notify();
@@ -1753,12 +1762,14 @@ export class ChatPet {
       : null;
 
     const resetHint = this.parkedPos !== null ? " · Double-click to reset spot" : "";
-    const tip = `${asset.label || asset.id}${provider ? ` · ${provider}` : ""} · ${frame.label}\nDrag anywhere in chat${resetHint} · Click to play · Right-click for Pet settings`;
+    const tip = this.menuOpen
+      ? null
+      : `${asset.label || asset.id}${provider ? ` · ${provider}` : ""} · ${frame.label}\nDrag anywhere in chat${resetHint} · Click to play · Right-click for preferences`;
     const mainSprite = spriteBox("chat-pet-companion", asset, frame.row, frame.frame, height, {
       preload: true,
       gazeIndex: idleGaze,
       tip,
-      overlayChild: hoverBar,
+      overlayChild: menuBar,
       airborne: airborneNow,
     });
 
@@ -1842,7 +1853,7 @@ export class ChatPet {
       this.dragging = true;
       this.dragMoved = false;
       this.dragDir = null;
-      this.hoverOnBar = false;
+      this.menuOpen = false;
       this.dragDownClickCount = Number(e?.click_count) || 0;
       if (!this.pressedPartyId || ts - this.partyPressAt > 50) {
         this.pressedPartyId = null;
@@ -1885,7 +1896,15 @@ export class ChatPet {
 
     const onRightDown = (_e, cx) => {
       cx.stop_propagation();
-      try { herdr.run?.("inapse-spaces.pet-settings"); } catch {}
+      if (this.menuOpen) {
+        this.menuOpen = false;
+        this.menuClosedAt = Date.now();
+      } else if (Date.now() - this.menuClosedAt < 250) {
+        return;
+      } else {
+        this.menuOpen = true;
+      }
+      cx.notify();
     };
 
     const partyWrap = partyEls.length > 0
@@ -1951,12 +1970,6 @@ export class ChatPet {
       .when(bubbleSide !== "above", (n) => n.items_start())
       .when(this.dragging, (n) => n.cursor_grabbing())
       .when(!this.dragging, (n) => n.cursor_grab())
-      .on_hover((h, cx) => {
-        if (this.hoverOnGroup !== h) {
-          this.hoverOnGroup = h;
-          cx.notify();
-        }
-      })
       .on_mouse_down("left", onDown)
       .on_mouse_down("right", onRightDown)
       .when(this.dragging, (n) => n.on_window_mouse_move(onMove))

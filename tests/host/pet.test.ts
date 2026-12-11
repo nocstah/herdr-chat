@@ -89,7 +89,7 @@ test("herdr-chat main.js wires ChatPet with provider, pane bounds, swarm, activi
   assert.match(mainSrc, /const bottomWithPet = chatPet/);
 });
 
-test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip, hover nudge/reset/tuck, and spot memory", async () => {
+test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip, right-click quick-preferences menu, and spot memory", async () => {
   const tmp = mkdtempSync(join(tmpdir(), "herdr-chat-pet-test-"));
   try {
     writeFileSync(join(tmp, "mock.mjs"), `
@@ -205,23 +205,43 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     assert.equal(rRestored.parked, true);
     assert.equal(rRestored.offsetY, cp.parkedPos.y);
 
-    // Hovering reveals #chat-pet-bar with nudge, reset, settings, and hide buttons
-    const hover = rMid.el.calls.find((c: any) => c[0] === "on_hover")[1];
-    hover(true, cx);
-    const rHovered = cp.render(baseOpts);
-    const bar = findById(rHovered.el, "chat-pet-bar");
+    // Hover does NOT open #chat-pet-bar; tooltip points to right-click for preferences
+    assert.equal(rMid.el.calls.find((c: any) => c[0] === "on_hover"), undefined);
+    assert.equal(findById(rMid.el, "chat-pet-bar"), null);
+    const closedTip = findById(rMid.el, "chat-pet-companion")?.calls.find((c: any) => c[0] === "tooltip")?.[1];
+    assert.match(String(closedTip), /Right-click for preferences/);
+
+    // Right-clicking reveals #chat-pet-bar with nudge, reset, settings, and hide buttons (without running settings directly)
+    const ranBeforeRight = mockMod.ran.length;
+    const rightDown = rMid.el.calls.find((c: any) => c[0] === "on_mouse_down" && c[1] === "right")[2];
+    rightDown({}, cx);
+    assert.equal(mockMod.ran.length, ranBeforeRight);
+    const rMenuOpen = cp.render(baseOpts);
+    const bar = findById(rMenuOpen.el, "chat-pet-bar");
     assert.ok(bar);
-    const nudgeBtn = findById(rHovered.el, "chat-pet-nudge");
-    const resetBtn = findById(rHovered.el, "chat-pet-reset");
-    const hideBtn = findById(rHovered.el, "chat-pet-hide");
+    assert.equal(findById(rMenuOpen.el, "chat-pet-companion")?.calls.find((c: any) => c[0] === "tooltip"), undefined);
+    const nudgeBtn = findById(rMenuOpen.el, "chat-pet-nudge");
+    const resetBtn = findById(rMenuOpen.el, "chat-pet-reset");
+    const settingsBtn = findById(rMenuOpen.el, "chat-pet-settings");
+    const hideBtn = findById(rMenuOpen.el, "chat-pet-hide");
     assert.ok(nudgeBtn);
     assert.ok(resetBtn);
+    assert.ok(settingsBtn);
     assert.ok(hideBtn);
 
-    // Nudge jumps to opposite (right) side of the pane
+    // Clicking the settings gear wheel closes #chat-pet-bar and opens Pet settings directly
+    settingsBtn.calls.find((c: any) => c[0] === "on_click")[1]({}, cx);
+    assert.ok(mockMod.ran.includes("inapse-spaces.pet-settings"));
+    assert.equal(findById(cp.render(baseOpts).el, "chat-pet-bar"), null);
+
+    // Reopen via right-click -> Nudge jumps to opposite (right) side of the pane and closes the bar
+    cp.menuClosedAt = 0;
+    cp.render(baseOpts).el.calls.find((c: any) => c[0] === "on_mouse_down" && c[1] === "right")[2]({}, cx);
+    const rForNudge = cp.render(baseOpts);
     const xBeforeNudge = cp.parkedPos.x;
-    nudgeBtn.calls.find((c: any) => c[0] === "on_click")[1]({}, cx);
+    findById(rForNudge.el, "chat-pet-nudge").calls.find((c: any) => c[0] === "on_click")[1]({}, cx);
     assert.ok(cp.parkedPos.x > xBeforeNudge + 400);
+    assert.equal(findById(cp.render(baseOpts).el, "chat-pet-bar"), null);
 
     // Double-click resets parked spot back to composer roaming
     const rParkedRight = cp.render(baseOpts);
@@ -229,8 +249,12 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     rParkedRight.el.calls.find((c: any) => c[0] === "on_window_mouse_up" && c[1] === "left")[2]({ position: { x: 900, y: 40 }, click_count: 2 }, cx);
     assert.equal(cp.isParked, false);
 
-    // Clicking Tuck away (✕) hides the Chat pet for this run while keeping Floating Pet yielded, and wakes on the next new turn
+    // Clicking Tuck away (✕) from the right-click menu hides the Chat pet for this run while keeping Floating Pet yielded, and wakes on the next new turn
+    cp.menuClosedAt = 0;
+    cp.roamer.walking = true;
+    cp.render(baseOpts).el.calls.find((c: any) => c[0] === "on_mouse_down" && c[1] === "right")[2]({}, cx);
     const rForHide = cp.render(baseOpts);
+    assert.equal(cp.roamer.walking, false, "roaming should pause while right-click preferences menu is open");
     findById(rForHide.el, "chat-pet-hide").calls.find((c: any) => c[0] === "on_click")[1]({}, cx);
     const rHidden = cp.render(baseOpts);
     assert.equal(rHidden, null);
@@ -311,18 +335,24 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     assert.equal(rNarrowMid.bubbleSide, "above");
     assert.ok(rNarrowMid.left >= 6, `expected narrow above bubble left >= 6, got ${rNarrowMid.left}`);
 
-    // 6. Right-half hoverBar anchors right(0) and stays visible when pointer moves from group to overhanging bar
+    // 6. Right-half menuBar anchors right(0), closes on outside left-click, and toggles closed on repeat right-click
     cpNarrow.parkedPos = { x: 380, y: 0 };
-    const rRightHover0 = cpNarrow.render(narrowOpts);
-    rRightHover0.el.calls.find((c: any) => c[0] === "on_hover")[1](true, cx);
-    const rRightHover1 = cpNarrow.render(narrowOpts);
-    const barRight = findById(rRightHover1.el, "chat-pet-bar");
+    const rRightMenu0 = cpNarrow.render(narrowOpts);
+    const narrowRight = rRightMenu0.el.calls.find((c: any) => c[0] === "on_mouse_down" && c[1] === "right")[2];
+    narrowRight({}, cx);
+    const rRightMenu1 = cpNarrow.render(narrowOpts);
+    const barRight = findById(rRightMenu1.el, "chat-pet-bar");
     assert.ok(barRight);
     assert.ok(barRight.calls.some((c: any) => c[0] === "right" && c[1] === 0));
-    barRight.calls.find((c: any) => c[0] === "on_hover")[1](true, cx);
-    rRightHover1.el.calls.find((c: any) => c[0] === "on_hover")[1](false, cx);
-    const rHoverOnBarOnly = cpNarrow.render(narrowOpts);
-    assert.ok(findById(rHoverOnBarOnly.el, "chat-pet-bar"), "hoverBar must stay visible while hovered directly");
+    barRight.calls.find((c: any) => c[0] === "on_mouse_down_out")[1]({ button: "left" }, cx);
+    assert.equal(findById(cpNarrow.render(narrowOpts).el, "chat-pet-bar"), null);
+    // Immediate reopen after left-click outside works; repeat right-click (capture down_out + bubble right) toggles closed
+    narrowRight({}, cx);
+    const barRight2 = findById(cpNarrow.render(narrowOpts).el, "chat-pet-bar");
+    assert.ok(barRight2);
+    barRight2.calls.find((c: any) => c[0] === "on_mouse_down_out")[1]({ button: "right" }, cx);
+    narrowRight({}, cx);
+    assert.equal(findById(cpNarrow.render(narrowOpts).el, "chat-pet-bar"), null);
 
     // 7. Swarm party aligns to top (items_start) with mainSprite when bubbleSide !== "above"
     cpNarrow.parkedPos = { x: 320, y: -700 };
