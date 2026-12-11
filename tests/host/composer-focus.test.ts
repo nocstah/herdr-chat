@@ -70,6 +70,7 @@ test("composer card focuses textarea on click anywhere outside buttons and chips
   `;
 
   const herdrSrc = `
+    export const exec = async () => ({ code: 1, stdout: "", stderr: "" }); // the composer's wl-paste read
     export const appHome = () => "/tmp/herdr-test-home";
     export const readTextFile = async () => "";
     export const settings = () => ({});

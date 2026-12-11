@@ -209,6 +209,7 @@ test("cards.js and artifacts.js expose lazy Copy for chat buttons alongside Copy
     export const ScrollHandle = class {};
   `;
   const herdrSrc = `
+    export const exec = async () => ({ code: 1, stdout: "", stderr: "" }); // the composer's wl-paste read
     export const appHome = () => "/tmp/herdr-test";
     export const home = () => "/tmp";
     export const settings = () => ({});

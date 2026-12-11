@@ -117,7 +117,7 @@ type ChatState = {
   usage: { contextTokens: number | null; contextWindow: number | null; percent: number | null;
            cost: number | null } | null;
   queue: { steering: string[]; followUp: string[] };
-  dialog: Dialog | null;         // the oldest open extension dialog; answer it to see the next
+  dialog: Dialog | null;         // the oldest blocking dialog, else the oldest non-blocking question
   dialogsPending: number;        // open dialogs, including `dialog`
   statuses: { key: string; spans: Span[] }[];             // extension setStatus, key order
   widgets: { key: string; placement: "aboveEditor" | "belowEditor"; lines: Span[][] }[];
@@ -369,7 +369,7 @@ built-ins with the agent's commands:
   choices: { id: string; label: string; kind: "allow" | "allow_always" | "deny" | "other"; description?: string }[];
   timeoutAt?: number }
 // method "questions": the agent asks the user (Claude AskUserQuestion, Codex requestUserInput).
-{ id; method: "questions"; title: string;
+{ id; method: "questions"; title: string; nonBlocking?: boolean;
   questions: { id: string; header?: string; question: string;
                options: { label: string; description?: string; recommended?: boolean }[]; multiSelect: boolean; allowOther: boolean }[] }
 ```
@@ -380,6 +380,12 @@ marks it with a "(Recommended)" suffix, which stays in the label because the ans
 `dialog_answer` takes, as well as `value` / `confirmed` / `cancelled`:
 - for `permission`: `choice` (a choice id), plus an optional `message` (the reason for a deny, or feedback for the agent);
 - for `questions`: `answers: { [questionId]: string | string[] }`.
+
+Codex's queued asynchronous questions set `nonBlocking: true`: they do not
+mark the host blocked, survive turn completion, and yield to blocking dialogs.
+Their answers go through the TUI's structured question reply envelope after
+checking its composer is open. Answers made in the terminal close the chat card;
+history restores only unanswered questions.
 
 ### Item additions
 

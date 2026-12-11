@@ -21,7 +21,8 @@ import { formatMention } from "./file-picker.js";
 import { canUnpackInline, detectInsertedSpan, pasteChipTitle, pastePreviewLine, shouldCollapsePaste } from "./paste.js";
 import { follow } from "./menus.js";
 import { keyHint } from "./shortcuts.js";
-import { MAC } from "./platform.js";
+import { MAC, LINUX } from "./platform.js";
+import { exec } from "herdr";
 
 const CONTEXTS = ["HerdrChatMenu", "HerdrChatEmpty", "HerdrChatComposer", "HerdrChatAsk", "HerdrChatQuestions"];
 const EXTRA_INPUTS = ["HerdrChatFind", "HerdrChatDialog", "HerdrChatEditor", "HerdrChatModInput"];
@@ -144,7 +145,10 @@ export class Composer {
     this.history = null; // {list, i, text}
     this.focused = false;
     this.suppressPasteCollapse = false;
+    this.pasteRevision = 0; // bumped by each edit and blur: a slow wl-paste read checks nothing moved
+    this.pasteRequest = 0;
     this.ta.on("change", (_e, cx) => {
+      this.pasteRevision++;
       const before = this.value;
       const next = this.ta.value();
       if (!this.suppressPasteCollapse && this.onPasteCollapse) {
@@ -173,8 +177,8 @@ export class Composer {
       onChange?.(cx);
     });
     this.ta.on("focus", (_e, cx) => { this.focused = true; cx.notify(); });
-    this.ta.on("blur", (_e, cx) => { this.focused = false; cx.notify(); });
-    this.ta.on("paste_other", (_e, cx) => onPasteOther?.(cx));
+    this.ta.on("blur", (_e, cx) => { this.focused = false; this.pasteRevision++; cx.notify(); });
+    this.ta.on("paste_other", (_e, cx) => this.pasteKey(cx));
     this.onPasteOther = onPasteOther;
   }
 
@@ -184,23 +188,45 @@ export class Composer {
     if (!copyField(this.ta, cx)) this.copyMiss?.(cx);
   }
 
-  // A paste key of COMPOSER_PASTE_KEYS: large plain-text pastes collapse into a chip
-  // (keeping formatting verbatim and the composer tidy); short pastes go inline at the
-  // cursor; empty text falls back to image paste.
+  // A paste key of COMPOSER_PASTE_KEYS (and a paste the field found no text in): large plain-text pastes collapse
+  // into a chip (keeping formatting verbatim and the composer tidy); short pastes go inline at the cursor; empty
+  // text falls back to image paste. GPUI can miss an external Wayland text offer (dictation is one): on Linux,
+  // wl-paste is asked before a paste of no text counts as an image. Never the chat's host: a remote chat still
+  // pastes this PC's clipboard.
   pasteKey(cx) {
+    const request = ++this.pasteRequest;
     let text;
     try {
       text = cx.read_from_clipboard();
     } catch {}
     if (text) {
-      if (shouldCollapsePaste(text) && this.onPasteCollapse) {
-        this.onPasteCollapse(text, cx);
-        cx.notify();
-      } else {
-        this.ta.replace(text);
-      }
-    } else {
+      this.pasteText(text, cx);
+      return;
+    }
+    if (!LINUX) {
       this.onPasteOther?.(cx);
+      return;
+    }
+    const revision = this.pasteRevision;
+    const value = this.ta.value();
+    const selection = JSON.stringify(this.ta.selected_range?.());
+    cx.spawn(async (cx) => {
+      const r = await exec("wl-paste", ["--no-newline", "--type", "text"], { on: "", timeout: 800 }).catch(() => null);
+      // A slow read must not overwrite later typing, a new selection, or a
+      // different field. A newer paste also supersedes this one.
+      if (request !== this.pasteRequest || revision !== this.pasteRevision || !this.focused
+          || value !== this.ta.value() || selection !== JSON.stringify(this.ta.selected_range?.())) return;
+      if (r?.code === 0 && r.stdout) this.pasteText(r.stdout, cx);
+      else this.onPasteOther?.(cx);
+    });
+  }
+
+  pasteText(text, cx) {
+    if (this.onPasteCollapse && shouldCollapsePaste(text)) {
+      this.onPasteCollapse(text, cx);
+      cx.notify();
+    } else {
+      this.ta.replace(text);
     }
   }
 

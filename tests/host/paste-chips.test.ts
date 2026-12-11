@@ -322,6 +322,7 @@ test("findMatchingPasteChip and paste-twice-to-expand unpack collapsed paste chi
     export const Input = { new: () => div() };
   `;
   const herdrSrc = `
+    export const exec = async () => ({ code: 1, stdout: "", stderr: "" }); // the composer's wl-paste read
     export const appHome = () => "/tmp/herdr-test-home";
     export const readTextFile = async () => "";
     export const settings = () => ({});

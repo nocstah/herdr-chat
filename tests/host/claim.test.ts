@@ -174,6 +174,7 @@ test("swarm start card, drawer inputs, and maximized modal keep keystrokes and f
   `;
 
   const herdrSrc = `
+    export const exec = async () => ({ code: 1, stdout: "", stderr: "" }); // the composer's wl-paste read
     export const appHome = () => "/tmp/herdr-claim-test";
     export const readTextFile = async () => "";
     export const settings = () => ({ font_family: "JetBrains Mono", dark: true });

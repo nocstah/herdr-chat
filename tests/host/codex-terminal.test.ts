@@ -9,7 +9,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CodexTerminalAdapter } from "../../host/providers/codex/terminal.ts";
 import type { BindIO } from "../../host/providers/codex/bind.ts";
+import { rolloutMessages } from "../../host/providers/codex/bind.ts";
 import type { NormalizedEvent } from "../../host/providers/types.ts";
+import { Chat } from "../../host/chat.ts";
+import { Attachments } from "../../host/attachments.ts";
 
 process.env.HERDR_CHAT_SESSION_MS ??= "200";
 type Rec = Record<string, any>;
@@ -42,7 +45,7 @@ if (cmd === "events") {
 const A = "01a1fd8c-6900-7000-8000-0000000000a1";
 const B = "01a1fd8c-6900-7000-8000-0000000000b2";
 
-function rig(o: { sent?: boolean } = {}) {
+function rig(o: { sent?: boolean; idleRecorded?: boolean } = {}) {
   const d = mkdtempSync(join(tmpdir(), "herdr-chat-cv-"));
   const cwd = join(d, "proj");
   const home = join(d, "codex");
@@ -62,12 +65,14 @@ function rig(o: { sent?: boolean } = {}) {
     cwd: () => cwd,
     start: () => Date.now() - 60_000,
     env: (_p, n) => (n === "CODEX_HOME" ? home : null),
-    openRollouts: () => (shown && running ? [shown] : []),
+    openRollouts: () => (shown && running && !o.idleRecorded ? [shown] : []),
     loaded: () => [],
     rolloutOf: () => null,
     meta: (p) => ({ id: p.includes(A) ? A : B, cwd, interactive: true }),
     tuis: () => [],
     prompts: () => [],
+    recorded: () => o.idleRecorded ? [file(A), file(B)].filter(existsSync) : [],
+    messages: p => rolloutMessages(p, true),
   };
   let n = 0;
   const write = (id: string, recs: [string, Rec][]) => appendFileSync(file(id), recs.map(([type, payload]) => JSON.stringify({ timestamp: new Date(1_800_000_000_000 + ++n * 1000).toISOString(), type, payload }) + "\n").join(""));
@@ -121,6 +126,34 @@ const QUESTION = `
     3. None of the above  Optionally, add details in notes (tab)
 
   tab to add notes | enter to submit answer | esc to interrupt`;
+
+for (const [late, working] of [[false, false], [true, false], [true, true]]) test(`history loads without sending a message (late discovery=${late}, working=${working})`, async () => {
+  const r = rig({ idleRecorded: !late });
+  const chat = new Chat({ chat: "idle-test", cwd: join(r.d, "proj"), session: null,
+    adapter: r.adapter, terminal: null, view: "t5", attachments: new Attachments(join(r.d, "attachments")), log: m => r.logs.push(m) });
+  const answer = "The parser now handles nested quoted values correctly.";
+  try {
+    r.write(A, [
+      ["session_meta", { id: A, cwd: join(r.d, "proj"), source: "cli" }],
+      ["event_msg", { type: "task_started", turn_id: "old-turn" }],
+      r.user("old-user", "Please fix nested quoted values in the parser."),
+      r.said("old-answer", answer),
+      ["event_msg", { type: "task_complete", turn_id: "old-turn" }],
+    ]);
+    if (late) r.show(null);
+    r.screen(`• ${answer}\n\n› Ask Codex to do anything`);
+    r.event({ terminals: [{ address: "t5", state: "live", foreground: { pid: 4242, name: "codex", argv: ["codex"] }, status: { app: "codex", state: working ? "working" : "idle" } }] });
+    chat.start();
+    await until("chat ready", () => chat.state.phase === (working ? "working" : "idle"));
+    if (late) r.show(A); // A writer becomes discoverable while the TUI remains idle.
+    await until("existing answer loaded", () => chat.timeline.items.some(it => it.kind === "assistant" && it.text === answer));
+    assert.equal(chat.state.phase, working ? "working" : "idle");
+    assert.equal(chat.timeline.items.filter(it => it.kind === "user").length, 1);
+    assert.equal(chat.timeline.items.filter(it => it.kind === "assistant").length, 1);
+    assert.ok(!chat.timeline.items.some(it => it.kind === "notice" && it.text.includes("started a run on its own")), "history is not replayed as new work");
+    assert.ok(!r.calls().some(c => c[0] === "send" || c[0] === "keys"), "opening chat sends nothing to Codex");
+  } finally { await chat.shutdown(); r.done(); }
+});
 
 test("the view: the TUI's conversation as history, a send typed in, the run with the terminal's status, its cards answered by key, a /new followed", async () => {
   const r = rig();
@@ -405,4 +438,84 @@ test("the view's images: saved as files and named in the message for Codex's ima
   } finally {
     r.done();
   }
+});
+
+
+test("async questions appear while Codex works, survive settling, send native replies, and close when answered in the TUI", async () => {
+  const r = rig();
+  const question = (id: string) => r.item({type: "AgentMessage", id, content: [{type:"Text",text:"Which test color?"}], phase:"final_answer", delivery:"async", questions:[{title:"Which test color?",options:["Red","Blue"]}]});
+  try {
+    r.write(A, [["session_meta", {id:A,cwd:"/proj",source:"cli"}]]);
+    r.event({terminals:[{address:"t5",state:"live",foreground:{pid:4242,name:"codex",argv:["codex"]},status:{app:"codex",state:"working"}}]});
+    await r.adapter.start(null,r.host);
+    await r.adapter.history();
+    r.screen("• Working (esc to interrupt)\n\n• Queued follow-up inputs\n  ? 1 question\n    shift+← to answer\n\n› Ask Codex to do anything");
+    r.write(A,[question("call_color")]);
+    await until("async question while working",()=>r.events.some(e=>e.type==="ask" && e.ask.id==="tv-async-call_color"));
+    const ask=(r.events.find(e=>e.type==="ask" && e.ask.id==="tv-async-call_color") as any).ask;
+    assert.equal(ask.nonBlocking,true);
+    assert.deepEqual(ask.questions[0].options.map((o:any)=>o.label),["Red","Blue"]);
+    const qid=ask.questions[0].id;
+    r.status("idle"); await pause();
+    r.adapter.answer(ask.id,{answers:{[qid]:"Blue"}});
+    await until("native structured reply sent",()=>r.calls().some(c=>c[0]==="send"));
+    const sent=r.calls().find(c=>c[0]==="send");
+    assert.deepEqual(sent.slice(0,4),["send","--json","--force","t5"]);
+    const reply=sent.at(-1);
+    assert.match(reply,/<send_user_message_question_reply>/);
+    assert.deepEqual(JSON.parse(reply.split("\n")[1]),[{answer:"Blue",question:"Which test color?",questionItemId:JSON.stringify(["request_user_input_async","call_color",0])}]);
+    assert.ok(!r.calls().some(c=>c[0]==="keys"),"answering does not navigate the terminal's overlays");
+    r.write(A,[r.user("reply",reply),question("call_other")]);
+    await until("second question",()=>r.events.some(e=>e.type==="ask" && e.ask.id==="tv-async-call_other"));
+    const external=reply.replaceAll("call_color","call_other");
+    r.write(A,[r.user("external",external)]);
+    await until("answer elsewhere closes card",()=>r.events.some(e=>e.type==="ask_closed" && e.id==="tv-async-call_other"));
+    r.events.length=0; await r.adapter.history();
+    assert.ok(!r.events.some(e=>e.type==="ask"),"reloading does not resurrect answered questions");
+  } finally {r.done();}
+});
+
+test("chat keeps an async question after completion and prioritizes a blocking approval", async () => {
+  const r = rig();
+  const chat = new Chat({ chat: "async-test", cwd: join(r.d,"proj"), session: null,
+    adapter: r.adapter, terminal: null, view: "t5", attachments: new Attachments(join(r.d,"attachments")), log: m => r.logs.push(m) });
+  try {
+    r.write(A, [["session_meta", {id:A,cwd:join(r.d,"proj"),source:"cli"}]]);
+    r.event({terminals:[{address:"t5",state:"live",foreground:{pid:4242,name:"codex",argv:["codex"]},status:{app:"codex",state:"idle"}}]});
+    r.screen("› Ask Codex to do anything");
+    chat.start();
+    await until("chat ready",()=>chat.state.phase==="idle");
+    r.status("working");
+    await until("chat working",()=>chat.state.phase==="working");
+    r.write(A, [r.item({type:"AgentMessage",id:"call_chat",delivery:"async",content:[],questions:[{title:"Which test color?",options:["Red","Blue"]}]})]);
+    await until("question card",()=>chat.state.dialog?.id==="tv-async-call_chat");
+    assert.equal(chat.state.phase,"working");
+    r.screen(APPROVAL); r.status("blocked");
+    await until("approval takes priority",()=>chat.state.dialog?.method==="permission");
+    assert.equal(chat.state.dialogsPending,2);
+    r.screen("› Ask Codex to do anything"); r.status("idle");
+    await until("question survives turn completion",()=>chat.state.phase==="idle" && chat.state.dialog?.id==="tv-async-call_chat");
+    assert.equal(chat.state.dialogsPending,1);
+    const d=chat.state.dialog!;
+    assert.equal(d.method,"questions");
+    if(d.method!=="questions") throw new Error("Expected questions");
+    chat.dialogAnswer({dialog:d.id,answers:{[d.questions[0]!.id]:"A custom color"}});
+    await until("answer sent",()=>r.calls().some(c=>c[0]==="send"));
+    assert.match(r.calls().find(c=>c[0]==="send").at(-1),/A custom color/);
+    assert.equal(chat.state.dialog,null);
+  } finally { await chat.shutdown(); r.done(); }
+});
+
+test("an async answer waits for the composer instead of typing into an approval", async () => {
+  const r = rig();
+  try {
+    r.write(A, [["session_meta", {id:A,cwd:"/proj",source:"cli"}],r.item({type:"AgentMessage",id:"call_guard",delivery:"async",content:[],questions:[{title:"Which test color?"}]})]);
+    r.event({terminals:[{address:"t5",state:"live",foreground:{pid:4242,name:"codex",argv:["codex"]},status:{app:"codex",state:"idle"}}]});
+    await r.adapter.start(null,r.host); await r.adapter.history();
+    r.screen(APPROVAL);
+    r.adapter.answer("tv-async-call_guard",{answers:{[JSON.stringify(["request_user_input_async","call_guard",0])]:"Blue"}});
+    await until("question retained with an explanation",()=>r.events.some(e=>e.type==="notice" && e.text.includes("another dialog open")));
+    assert.ok(!r.calls().some(c=>c[0]==="send"));
+    assert.equal(r.events.filter(e=>e.type==="ask" && e.ask.id==="tv-async-call_guard").length,2);
+  } finally { r.done(); }
 });

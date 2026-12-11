@@ -26,6 +26,7 @@ import { homedir } from "node:os";
 import { bindRollout, findRollout, isCodexTui, LINUX_IO } from "./bind.ts";
 import type { BindIO, Binding } from "./bind.ts";
 import { RolloutFollower } from "./items.ts";
+import { AsyncQuestions, questionReplies } from "./async-questions.ts";
 import { codexModels, modelAnswer, newLines, startingModel } from "./models.ts";
 import { imageLines, pruneImages, saveImages, withImageLines } from "../sent-images.ts";
 import { codexAtPrompt, codexMovesTo, codexPromptKey, readCodexPrompt } from "./screen.ts";
@@ -140,6 +141,8 @@ export function rolloutRecords(path: string, home: string, depth = 0): Rec[] {
 /** A message's images, named in it as sent-images.ts writes them: shown as its images, without those lines. */
 function withImages(ev: NormalizedEvent): NormalizedEvent {
   if (ev.type !== "user_message") return ev;
+  const replies = questionReplies(ev.text);
+  if (replies.length) ev = { ...ev, text: replies.map(r => `${r.question}\n${r.answer}`).join("\n\n") };
   const m = imageLines(ev.text);
   if (!m.images.length) return ev;
   const images = [...(ev.imageBlocks ?? []), ...m.images];
@@ -183,6 +186,8 @@ export class CodexTerminalAdapter implements ProviderAdapter {
   private binding = false;
   private usageNow: { contextTokens: number | null; contextWindow: number | null } = { contextTokens: null, contextWindow: null };
   private ask: { id: string; key: string; prompt: CodexPrompt } | null = null;
+  private asyncQuestions = new AsyncQuestions();
+  private asyncAnswering = new Set<string>();
   private askSeq = 0;
   private askTimer: NodeJS.Timeout | null = null;
   private answering = false;
@@ -191,6 +196,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
   private effortNow: string | null = null;
   private snapshot: Promise<void>;
   private gotSnapshot: () => void = () => {};
+  private started = false;
 
   constructor(opts: CodexTerminalOptions) {
     this.opts = opts;
@@ -369,7 +375,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
       }
       this.quitSaid = false;
       let b: Binding = bindRollout(this.fg!.pid, this.io);
-      if (b.path === null && b.why === "ambiguous") {
+      if (b.path === null) {
         const screen = await this.screenText();
         if (this.disposed || !this.fg) return;
         b = bindRollout(this.fg.pid, this.io, () => screen);
@@ -386,13 +392,18 @@ export class CodexTerminalAdapter implements ProviderAdapter {
       if (b.path === this.file) return;
       const first = this.file === null;
       this.log(`conversation ${b.id} (${b.how})`);
+      for (const id of this.asyncQuestions.ids()) this.emit({ type: "ask_closed", id });
+      this.asyncQuestions = new AsyncQuestions();
       this.file = b.path;
       this.thread = b.id;
       this.follower = null;
       this.offset = 0;
       this.clearQueued();
-      if (!first) this.awaitingHistory = true;
-      this.emit({ type: "session", id: b.id, file: b.path, ...(first ? {} : { reload: true }) });
+      // A late first binding is existing history too. Load it as a snapshot,
+      // rather than replaying old user messages as fresh turns/activity.
+      const reload = !first || this.started;
+      if (reload) this.awaitingHistory = true;
+      this.emit({ type: "session", id: b.id, file: b.path, ...(reload ? { reload: true } : {}) });
     } catch (e) {
       this.log(`binding: ${(e as Error).message}`);
     } finally {
@@ -454,6 +465,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
       } catch {
         continue;
       }
+      for (const id of this.asyncQuestions.feed(r)) this.showAsyncQuestion(id);
       const before = this.follower.turn;
       for (const ev of this.follower.feed(r)) this.emit(this.matchEcho(withImages(ev)));
       if (this.follower.turn !== before) ended = this.follower.turn === "ended";
@@ -482,6 +494,37 @@ export class CodexTerminalAdapter implements ProviderAdapter {
   }
 
   // ---------------------------------------------------------------- its dialogs
+
+  private showAsyncQuestion(id: string): void {
+    this.emit({ type: "ask_closed", id });
+    const ask = this.asyncQuestions.ask(id);
+    if (ask) this.emit({ type: "ask", ask });
+  }
+
+  private answerAsyncQuestion(id: string, a: AskAnswer): void {
+    if (this.asyncAnswering.has(id)) return;
+    if ("cancelled" in a) { this.asyncQuestions.dismiss(id); return; }
+    const questions = this.asyncQuestions;
+    this.asyncAnswering.add(id);
+    void (async () => {
+      const text = questions.reply(id, a);
+      const screen = await this.screenText();
+      if (questions !== this.asyncQuestions || !questions.ask(id)) throw new Error(CHANGED);
+      if (!this.live || !this.codexRuns()) throw new Error("Codex's terminal is no longer running.");
+      if (screen === null || !codexAtPrompt(screen)) throw new Error("Codex has another dialog open. Close it before answering this question.");
+      // Paste the TUI's own structured reply into its composer. Codex handles
+      // it as a follow-up while working, or a new turn when it has finished.
+      // A queued question can mark the terminal blocked even with its composer
+      // open. Only bypass that status after checking the current screen above.
+      const r = await this.hc(["send", "--json", "--force", this.opts.terminal, text], 70_000);
+      if (r.code !== 0) throw new Error(sendError(r.stdout || r.stderr) || `hc send: exit ${r.code}`);
+      questions.dismiss(id);
+      if (questions === this.asyncQuestions) this.emit({ type: "ask_closed", id });
+    })().catch((e: Error) => {
+      this.emit({ type: "notice", level: "warning", source: "host", text: `Couldn't send the answer to Codex: ${e.message}` });
+      if (questions === this.asyncQuestions) this.showAsyncQuestion(id);
+    }).finally(() => this.asyncAnswering.delete(id));
+  }
 
   private watchAsk(): void {
     if (this.askTimer || this.disposed) return;
@@ -644,6 +687,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     if (this.status === "blocked") this.watchAsk();
     const hasHistory = Boolean(this.file && existsSync(this.file));
     this.awaitingHistory = Boolean(session) || hasHistory;
+    this.started = true;
     return { streaming, hasHistory };
   }
 
@@ -658,6 +702,8 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     const out: NormalizedEvent[] = [];
     // The model, effort and limits it had last are the chat's state, not its history: sent as they are now.
     const now = new Map<string, NormalizedEvent>();
+    this.asyncQuestions = new AsyncQuestions();
+    for (const r of records) this.asyncQuestions.feed(r);
     for (const r of records) for (const ev of past.feed(r)) {
       if (ev.type === "model" || ev.type === "thinking") now.set(ev.type, ev);
       else if (ev.type === "status") now.set(`status:${ev.key}`, ev);
@@ -674,6 +720,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     this.follower.effort = past.effort;
     this.follower.contextWindow = past.contextWindow;
     this.follower.limits = past.limits;
+    for (const id of this.asyncQuestions.ids()) this.showAsyncQuestion(id);
     return out;
   }
 
@@ -745,6 +792,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
   }
 
   answer(askId: string, a: AskAnswer): void {
+    if (this.asyncQuestions.ask(askId)) { this.answerAsyncQuestion(askId, a); return; }
     const ask = this.ask;
     const what = "choice" in a ? `choice ${a.choice}${a.message ? " with a reason" : ""}` : Object.keys(a).join(",");
     if (!ask || ask.id !== askId) {

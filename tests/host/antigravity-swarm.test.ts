@@ -805,6 +805,7 @@ test("SwarmPanel never creates GPUI InputState/TextareaState during render and p
   `;
 
   const herdrSrc = `
+    export const exec = async () => ({ code: 1, stdout: "", stderr: "" }); // the composer's wl-paste read
     export const appHome = () => ${JSON.stringify(d)};
     export const settings = () => ({ font_family: "JetBrains Mono", dark: true });
     export const readTextFile = async () => "";
