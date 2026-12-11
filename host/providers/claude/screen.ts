@@ -44,8 +44,9 @@ const SUBMIT_RE = /^\s*(❯\s*)?(?:Submit|Next)$/;
 const SOLID_RE = /^\s*─{8,}/;
 const DASHED_RE = /^\s*╌{8,}\s*$/;
 const BOX_RE = /^\[([ ✔✓xX])\]\s+(.*)$/;
-const QUESTION_HINT_RE = /(?:enter to select.*to navigate.*|(?:(?:↑\/↓ to navigate|←\/→ to switch)\s*·\s*)*(?:enter to (?:select|submit|confirm)|space to toggle)(?:\s*·\s*ctrl\+g to edit in vim)?\s*·\s*)esc to cancel/i;
-const DRAFT_HINT_RE = /enter to (?:submit|confirm)|ctrl\+g to edit in vim/i;
+// "ctrl+g to edit in <editor>": the editor is $VISUAL/$EDITOR's name (Vim, Omarchy-launch-editor, …), shown while the cursor is on the row that takes text.
+const QUESTION_HINT_RE = /(?:enter to select.*to navigate.*|(?:(?:↑\/↓ to navigate|←\/→ to switch)\s*·\s*)*(?:enter to (?:select|submit|confirm)|space to toggle)(?:\s*·\s*ctrl\+g to edit in [^·]+?)?\s*·\s*)esc to cancel/i;
+const DRAFT_HINT_RE = /enter to (?:submit|confirm)|ctrl\+g to edit in\b/i;
 const CONFIRM_HINT_RE = /enter to confirm.*esc to (?:cancel|exit|go back)/i;
 const CHIP_RE = /^\s*[☐☒☑✔]\s+(\S.*)$/;
 const MODERN_CHIP_RE = /^\s*Ask(?:\s*·\s*(\S.*))?$/;

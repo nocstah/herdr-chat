@@ -646,3 +646,46 @@ test("Claude Code 2.1.340 AskUserQuestion dialogs: multi-select Next tab with cu
     r.done();
   }
 });
+
+test("Claude Code 2.1.341: a typed answer to a single choice goes in once the cursor is on its row, whatever editor the hint names", async () => {
+  const r = rig();
+  const screen = (s: string) => writeFileSync(join(r.d, "screen.txt"), s);
+  const asks = () => r.events.filter((e) => e.type === "ask").map((e: any) => e.ask);
+  const keys = () => r.calls().filter((c) => c[0] === "keys" || (c[0] === "send" && c.includes("--force")));
+  process.env.HERDR_CHAT_ASK_MS = "40";
+  const RULE = "─".repeat(78);
+  const dialog = (cursorOn: number, hint: string) => [
+    RULE,
+    "  Ask · Name",
+    "",
+    "  Which name should we use?",
+    ...["Alpha", "Beta", "Gamma", "Type something else"].map((label, i) => `  ${i === cursorOn ? "❯" : " "} ${i + 1}. ${label}`),
+    "",
+    hint,
+  ].join("\n");
+  try {
+    const S1 = "11111111-1111-4111-8111-111111111111";
+    r.register(S1);
+    r.write(S1, [prompt("Name it")]);
+    r.event({ terminals: [{ address: "t9", state: "live", foreground: { pid: r.pid, name: "claude", argv: ["claude"] }, status: { app: "claude", state: "working" } }] });
+    await r.adapter.start(null, r.host);
+    await r.adapter.history();
+
+    screen(dialog(0, "  ↑/↓ to navigate · enter to select · esc to cancel"));
+    r.status("blocked");
+    await until("the question card", () => asks().length === 1);
+    assert.equal(asks()[0].questions[0].allowOther, true);
+
+    r.adapter.answer(asks()[0].id, { answers: { q: "Inapse Hyprflip" } });
+    await until("moved to Type something else", () => keys().length === 1);
+    assert.deepEqual(keys()[0], ["keys", "--json", "t9", "down", "down", "down"]);
+    // On the row that takes text, 2.1.341's hint names $EDITOR: the host waited for "Vim" and gave up.
+    screen(dialog(3, "  ↑/↓ to navigate · enter to submit · ctrl+g to edit in Omarchy-launch-editor · esc to cancel"));
+    await until("the answer typed", () => keys().length === 2);
+    assert.deepEqual(keys()[1], ["send", "--json", "--force", "t9", "Inapse Hyprflip"]);
+    assert.equal(r.events.some((e: any) => e.type === "notice" && /didn't take the keys/.test(e.text ?? "")), false);
+  } finally {
+    delete process.env.HERDR_CHAT_ASK_MS;
+    r.done();
+  }
+});
