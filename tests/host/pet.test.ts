@@ -33,6 +33,7 @@ test("herdr-chat pet.js defines ChatPet, 2D drag-and-park, edge-flip bubbles, cr
   assert.match(src, /export const PET_CHAT_VISIBLE_SHARED = "herdr\.pet\.chatVisible"/);
   assert.match(src, /export const PET_CHAT_SPOTS_SHARED = "herdr\.pet\.chatSpots"/);
   assert.match(src, /export function resolveChatPetAsset/);
+  assert.match(src, /export function resolveChatDoneSpot/);
   assert.match(src, /export function deriveChatPetStatus/);
   assert.match(src, /export function deriveChatBubble/);
   assert.match(src, /export function collectPartyWorkers/);
@@ -531,6 +532,118 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     assert.equal(cpOff.isFalling, false);
     mockMod.store.set(petMod.PET_SHARED, { ...mockMod.store.get(petMod.PET_SHARED), enabled: false });
     assert.equal(cpOff.render(baseOpts), null);
+
+    // 14. Text-safe `done` parking: moves pet + "done!" bubble out of the summary text column
+    mockMod.store.set(petMod.PET_SHARED, {
+      enabled: true,
+      chatView: "always",
+      roam: true,
+      bubbles: true,
+      bubbleScale: 2.5,
+      swarmParty: true,
+      size: 120,
+      speed: 1,
+      transitions: true,
+      active: fox,
+      pets: { fox },
+    });
+
+    // (a) Pure geometry helper across wide, left-biased, and narrow panes
+    const rightMarginSpot = petMod.resolveChatDoneSpot({ paneW: 1400, colOuterW: 800, width: 57, floorY: 110, currentX: 500 });
+    assert.equal(rightMarginSpot.zone, "right-margin");
+    assert.ok(rightMarginSpot.x >= 808, `expected right-margin x >= 808, got ${rightMarginSpot.x}`);
+    assert.equal(rightMarginSpot.y, 110);
+
+    const leftMarginSpot = petMod.resolveChatDoneSpot({ paneW: 1400, colOuterW: 800, width: 57, floorY: 110, currentX: 40 });
+    assert.equal(leftMarginSpot.zone, "left-margin");
+    assert.ok(leftMarginSpot.x + 57 <= -8, `expected left-margin right edge <= -8, got ${leftMarginSpot.x + 57}`);
+    assert.equal(leftMarginSpot.y, 110);
+
+    const narrowSpot = petMod.resolveChatDoneSpot({ paneW: 680, colOuterW: 680, width: 57, floorY: 110, currentX: 200 });
+    assert.equal(narrowSpot.zone, "right-corner");
+    assert.equal(narrowSpot.y, 0);
+    assert.ok(narrowSpot.x >= 600);
+
+    // (b) Wide pane: working -> done scurries off the text column into the right margin without flashing "done!" over text
+    const cpDoneWide = new petMod.ChatPet();
+    const wideDoneOpts = { ...baseOpts, chatKey: "chat-done-wide", paneW: 1400, colOuterW: 800, colW: 752 };
+    cpDoneWide.roamer.x = 500;
+    const rWideWork = cpDoneWide.render({ ...wideDoneOpts, working: true });
+    assert.ok(rWideWork);
+    assert.equal(rWideWork.offsetY, 0);
+    const rWideStart = cpDoneWide.render({ ...wideDoneOpts, working: false });
+    assert.ok(rWideStart);
+    assert.equal(rWideStart.state, "done");
+    assert.equal(rWideStart.doneZone, "right-margin");
+    assert.equal(rWideStart.row, "running-right");
+    assert.equal(findById(rWideStart.el, "chat-pet-bubble"), null, "must not flash done bubble while still crossing over text column");
+
+    // Step forward until settled cleanly in the empty right margin beside the composer
+    for (let i = 0; i < 40 && cpDoneWide.donePark && !cpDoneWide.donePark.settled; i++) {
+      cpDoneWide.donePark.lastStepAt -= 60;
+      cpDoneWide.render({ ...wideDoneOpts, working: false });
+    }
+    const rWideSettled = cpDoneWide.render({ ...wideDoneOpts, working: false });
+    assert.ok(rWideSettled);
+    assert.equal(cpDoneWide.donePark?.settled, true);
+    assert.ok(rWideSettled.left >= 808, `expected settled pet outside text column (>=808), got ${rWideSettled.left}`);
+    assert.ok(rWideSettled.offsetY >= 100, `expected settled pet on margin floor beside composer, got ${rWideSettled.offsetY}`);
+    assert.equal(rWideSettled.bubbleSide, "above");
+    assert.ok(findById(rWideSettled.el, "chat-pet-bubble"), "done bubble should show once settled in clear right margin");
+
+    // Medium margin (paneW=1000 -> 100px right margin) with 2.5x bubbleScale shrinks bubble to stay inside margin, never spilling left over text
+    const rTightMargin = cpDoneWide.render({ ...wideDoneOpts, paneW: 1000, working: false });
+    assert.ok(rTightMargin);
+    assert.equal(rTightMargin.doneZone, "right-margin");
+    assert.ok(rTightMargin.left >= 800, `expected tight-margin done pet + bubble to stay >= 800, got ${rTightMargin.left}`);
+    assert.ok(rTightMargin.bubbleScale < 2.5, `expected tight-margin bubble to scale down to fit margin, got ${rTightMargin.bubbleScale}`);
+
+    // Settling from done -> idle keeps the pet parked in the margin instead of jumping back onto the text; starting a new turn returns it to the composer
+    cpDoneWide.anim.doneAt = Date.now() - 100_000;
+    const rIdleInMargin = cpDoneWide.render({ ...wideDoneOpts, working: false });
+    assert.ok(rIdleInMargin);
+    assert.equal(rIdleInMargin.state, "idle");
+    assert.ok(rIdleInMargin.left >= 808, "pet should remain parked in margin after done settles to idle");
+    const rNextTurnWork = cpDoneWide.render({ ...wideDoneOpts, working: true });
+    assert.ok(rNextTurnWork);
+    assert.equal(rNextTurnWork.doneZone, null);
+    assert.equal(rNextTurnWork.offsetY, 0);
+
+    // (c) Left-margin done spot keeps "done!" bubble aligned leftward inside the left margin (never spilling into [0, 800])
+    const cpDoneLeft = new petMod.ChatPet();
+    cpDoneLeft.roamer.x = 30;
+    cpDoneLeft.render({ ...wideDoneOpts, chatKey: "chat-done-left", working: true });
+    cpDoneLeft.render({ ...wideDoneOpts, chatKey: "chat-done-left", working: false });
+    cpDoneLeft.donePark.lastStepAt -= 3_000; // fast-forward settle
+    const rLeftSettled = cpDoneLeft.render({ ...wideDoneOpts, chatKey: "chat-done-left", working: false });
+    assert.ok(rLeftSettled);
+    assert.equal(rLeftSettled.doneZone, "left-margin");
+    assert.ok(rLeftSettled.left < -60, `expected left-margin bubble+pet group left < -60, got ${rLeftSettled.left}`);
+    assert.ok(findById(rLeftSettled.el, "chat-pet-bubble"));
+
+    // (d) Narrow split pane (no side margin): parks flush right with a low-tucked horizontal side bubble instead of towering over text
+    const cpDoneNarrow = new petMod.ChatPet();
+    const narrowDoneOpts = { ...baseOpts, chatKey: "chat-done-narrow", colW: 420, colOuterW: 460, paneW: 460, paneH: 800 };
+    cpDoneNarrow.render({ ...narrowDoneOpts, working: true });
+    cpDoneNarrow.render({ ...narrowDoneOpts, working: false });
+    if (cpDoneNarrow.donePark) cpDoneNarrow.donePark.lastStepAt -= 3_000;
+    const rNarrowDone = cpDoneNarrow.render({ ...narrowDoneOpts, working: false });
+    assert.ok(rNarrowDone);
+    assert.equal(rNarrowDone.doneZone, "right-corner");
+    assert.equal(rNarrowDone.offsetY, 0);
+    assert.equal(rNarrowDone.bubbleSide, "left");
+    assert.ok(rNarrowDone.el.calls.some((c: any) => c[0] === "items_end"), "narrow done bubble should tuck low along the composer border");
+    assert.ok(rNarrowDone.bubbleScale < 2.5, "narrow done bubble should cap height so it never towers above the pet");
+
+    // (e) With roaming disabled (`roam: false`), done still parks immediately in the clear right margin
+    mockMod.store.set(petMod.PET_SHARED, { ...mockMod.store.get(petMod.PET_SHARED), roam: false });
+    const cpDoneNoRoam = new petMod.ChatPet();
+    cpDoneNoRoam.render({ ...wideDoneOpts, chatKey: "chat-done-noroam", working: true });
+    const rNoRoamDone = cpDoneNoRoam.render({ ...wideDoneOpts, chatKey: "chat-done-noroam", working: false });
+    assert.ok(rNoRoamDone);
+    assert.equal(rNoRoamDone.doneZone, "right-margin");
+    assert.ok(rNoRoamDone.left >= 808);
+    assert.ok(rNoRoamDone.offsetY >= 100);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

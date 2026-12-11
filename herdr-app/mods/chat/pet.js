@@ -25,6 +25,8 @@ const DRAG_THRESHOLD_PX = 4;
 const DOUBLE_TAP_MS = 380;
 const DOUBLE_TAP_PX = 12;
 const GRAVITY_PX_S2 = 2400;
+const DONE_PARK_SPEED_X = 340;
+const DONE_PARK_SPEED_Y = 540;
 const MAX_SAVED_SPOTS = 32;
 const FORBIDDEN_SPOT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const POKE_QUIPS = ["hey!", "let's go!", "on it!", "hi!", "ready!", "boop!"];
@@ -108,6 +110,56 @@ export function resolveChatLedgeY({ x = 0, prevY = 0, width = 60, colOuterW = 80
   const overComposer = centerX >= -10 && centerX <= colOuterW + 10;
   if (overComposer && prevY <= 18) return 0;
   return floorY;
+}
+
+/**
+ * Computes a text-safe resting spot for the Chat pet when the agent finishes (`done`),
+ * preferring an empty side margin beside the composer (outside the centered text column)
+ * so neither the pet nor its "done!" speech bubble covers the summary text.
+ * Falls back to the far-right composer corner with a low-tucked side bubble on narrow panes.
+ */
+export function resolveChatDoneSpot({
+  paneW = 800,
+  colOuterW = 800,
+  width = 60,
+  partyReserve = 0,
+  floorY = 100,
+  isEmpty = false,
+  currentX = null,
+  preferredSide = null,
+} = {}) {
+  const effColOuterW = Math.max(160, Number(colOuterW) || 800);
+  const effPaneW = Math.max(effColOuterW, Number(paneW) || effColOuterW);
+  const marginLeft = Math.max(0, Math.round((effPaneW - effColOuterW) / 2));
+  const marginRight = Math.max(0, effPaneW - effColOuterW - marginLeft);
+  const footprintW = Math.max(20, Number(width) || 60) + Math.max(0, Number(partyReserve) || 0);
+  const minPaneX = -marginLeft + 6;
+  const maxPaneX = Math.max(minPaneX, Math.round(effColOuterW + marginRight - footprintW - 6));
+  const marginGap = 12;
+  const minMarginNeeded = footprintW + marginGap + 6;
+
+  const canRight = marginRight >= minMarginNeeded;
+  const canLeft = marginLeft >= minMarginNeeded;
+  const marginY = isEmpty ? 0 : Math.max(0, Math.round(Number(floorY) || 0));
+
+  if (canRight || canLeft) {
+    let useLeft = false;
+    if (preferredSide === "left" && canLeft) useLeft = true;
+    else if (preferredSide === "right" && canRight) useLeft = false;
+    else if (!canRight) useLeft = true;
+    else if (canLeft && Number.isFinite(Number(currentX))) {
+      const centerX = Number(currentX) + (Number(width) || 60) * 0.5;
+      useLeft = centerX < effColOuterW * 0.35;
+    }
+    if (useLeft) {
+      const x = Math.round(clamp(-footprintW - marginGap, minPaneX, -footprintW - 8, minPaneX));
+      return { x, y: marginY, zone: "left-margin" };
+    }
+    const x = Math.round(clamp(effColOuterW + marginGap, effColOuterW + 8, maxPaneX, maxPaneX));
+    return { x, y: marginY, zone: "right-margin" };
+  }
+
+  return { x: maxPaneX, y: 0, zone: "right-corner" };
 }
 
 class PetDropBody {
@@ -1205,6 +1257,7 @@ export class ChatPet {
     this.lastTapX = 0;
     this.lastTapY = 0;
     this.parkedPos = null; // { x, y } relative to bottomWithPet top-left (`y = 0` is composer perch)
+    this.donePark = null; // temporary text-safe parking spot when the agent finishes (`done`)
     this.vel = new DragVelocityTracker(80);
     this.fall = null;
     this.lastFallBounds = null;
@@ -1229,6 +1282,7 @@ export class ChatPet {
       if (spotKey) writeSavedChatSpot(spotKey, this.parkedPos);
     }
     this.fall = null;
+    this.donePark = null;
     this.dragging = false;
     this.dragMoved = false;
     this.dragDir = null;
@@ -1263,6 +1317,7 @@ export class ChatPet {
 
   resetSpot(spotKey = null, now = Date.now()) {
     this.parkedPos = null;
+    this.donePark = null;
     this.fall = null;
     this.dragging = false;
     this.dragMoved = false;
@@ -1468,10 +1523,11 @@ export class ChatPet {
     const effBottomH = Math.max(64, Number(bottomH) || 110);
     const effPaneH = Math.max(effBottomH + height + 60, Number(paneH) || (effBottomH + 520));
     const marginLeft = Math.max(0, Math.round((effPaneW - effColOuterW) / 2));
+    const marginRight = Math.max(0, effPaneW - effColOuterW - marginLeft);
 
     // Full 2D drag bounds across the entire Chat pane (including left/right margins & bottom floor)
     const minPaneX = -marginLeft + 6;
-    const maxPaneX = Math.max(minPaneX, Math.round(effColOuterW + marginLeft - width - partyReserve - 6));
+    const maxPaneX = Math.max(minPaneX, Math.round(effColOuterW + marginRight - width - partyReserve - 6));
     const anchorBaseY = isEmpty ? Math.round(effPaneH * 0.50) : (effPaneH - effBottomH);
     const minPaneY = -Math.max(48, Math.round(anchorBaseY - height - 10));
     const floorY = isEmpty
@@ -1507,6 +1563,7 @@ export class ChatPet {
     }
 
     if (this.parkedPos !== null) {
+      this.donePark = null;
       spriteLeft = Math.round(clamp(this.parkedPos.x, minPaneX, maxPaneX, 14));
       offsetY = Math.round(clamp(this.parkedPos.y, minPaneY, maxPaneY, 0));
       if (this.dragging && this.dragMoved && this.dragDir) {
@@ -1515,9 +1572,115 @@ export class ChatPet {
         this.anim.setWalk(null, now);
         this.anim.setFalling(false, now);
       }
+    } else if (this.anim.state === "done" || (this.anim.state === "idle" && this.donePark !== null)) {
+      // Park clear of the summary text column (empty side margin beside the composer when wide enough,
+      // or flush-right corner paired with a low-tucked side bubble on narrow split panes).
+      const preferredSide = this.donePark?.zone === "left-margin"
+        ? "left"
+        : this.donePark?.zone === "right-margin"
+          ? "right"
+          : null;
+      const startX = roamOn
+        ? Math.round(clamp(this.roamer.x, minPaneX, maxPaneX, 14))
+        : Math.max(14, effColOuterW - width - partyReserve - 14);
+      const spot = resolveChatDoneSpot({
+        paneW: effPaneW,
+        colOuterW: effColOuterW,
+        width,
+        partyReserve,
+        floorY,
+        isEmpty,
+        currentX: this.donePark ? this.donePark.x : startX,
+        preferredSide,
+      });
+      const hiddenNow = herdr.window?.()?.visible === false;
+      if (!this.donePark) {
+        const instant = !roamOn || isChecking() || hiddenNow || (Math.abs(spot.x - startX) < 12 && spot.y === 0);
+        this.donePark = {
+          zone: spot.zone,
+          x: instant ? spot.x : startX,
+          y: instant ? spot.y : 0,
+          targetX: spot.x,
+          targetY: spot.y,
+          settled: instant,
+          lastStepAt: now,
+        };
+      } else {
+        this.donePark.zone = spot.zone;
+        this.donePark.targetX = spot.x;
+        this.donePark.targetY = spot.y;
+      }
+
+      if (this.donePark.settled) {
+        this.donePark.x = spot.x;
+        this.donePark.y = spot.y;
+        this.anim.setWalk(null, now);
+        this.anim.setFalling(false, now);
+      } else if (this.menuOpen || this.dragging) {
+        this.donePark.lastStepAt = now;
+        this.anim.setWalk(null, now);
+        this.anim.setFalling(false, now);
+      } else if (hiddenNow || now - this.donePark.lastStepAt >= 2_000) {
+        this.donePark.x = spot.x;
+        this.donePark.y = spot.y;
+        this.donePark.settled = true;
+        this.donePark.lastStepAt = now;
+        this.anim.setWalk(null, now);
+        this.anim.setFalling(false, now);
+      } else {
+        const dt = Math.min(0.25, Math.max(0, (now - this.donePark.lastStepAt) / 1000));
+        this.donePark.lastStepAt = now;
+        const dx = this.donePark.targetX - this.donePark.x;
+        const stepX = DONE_PARK_SPEED_X * dt;
+        let walkDir = null;
+        if (Math.abs(dx) <= stepX + 1) {
+          this.donePark.x = this.donePark.targetX;
+        } else {
+          this.donePark.x += Math.sign(dx) * stepX;
+          walkDir = dx > 0 ? "right" : "left";
+        }
+        const clearedComposer = this.donePark.x >= effColOuterW
+          || this.donePark.x + width + partyReserve <= 0
+          || this.donePark.x === this.donePark.targetX;
+        let hoppingDown = false;
+        if (clearedComposer) {
+          const dy = this.donePark.targetY - this.donePark.y;
+          const stepY = DONE_PARK_SPEED_Y * dt;
+          if (Math.abs(dy) <= stepY + 1) {
+            this.donePark.y = this.donePark.targetY;
+          } else {
+            this.donePark.y += Math.sign(dy) * stepY;
+            hoppingDown = true;
+          }
+        }
+        if (this.donePark.x === this.donePark.targetX && this.donePark.y === this.donePark.targetY) {
+          this.donePark.settled = true;
+          this.anim.setWalk(null, now);
+          this.anim.setFalling(false, now);
+          if (transitions && this.anim.state === "done") {
+            this.anim._enter("jumping", now, "review");
+          }
+        } else if (hoppingDown) {
+          this.anim.setFalling(true, now);
+          airborneNow = true;
+          nextDelay = 32;
+        } else if (walkDir) {
+          this.anim.setWalk(walkDir, now);
+          nextDelay = 32;
+        } else {
+          nextDelay = 32;
+        }
+      }
+      spriteLeft = Math.round(clamp(this.donePark.x, minPaneX, maxPaneX, spot.x));
+      offsetY = Math.round(clamp(this.donePark.y, minPaneY, maxPaneY, spot.y));
     } else if (roamOn) {
       const bubbleReserve = cfg.bubbles !== false ? Math.max(width, Math.round(92 * bubbleScale)) : width;
       this.roamer.setBounds(14, Math.max(14, effColOuterW - bubbleReserve - partyReserve - 14));
+      if (this.donePark) {
+        // Returning from a text-safe done margin spot when a new turn begins
+        this.roamer.x = clamp(this.donePark.x, this.roamer.minX, this.roamer.maxX, this.roamer.maxX);
+        this.donePark = null;
+      }
       if (this.menuOpen) {
         this.roamer.walking = false;
         this.anim.setWalk(null, now);
@@ -1534,6 +1697,7 @@ export class ChatPet {
         if (step.nextMoveMs) nextDelay = step.nextMoveMs;
       }
     } else {
+      this.donePark = null;
       this.anim.setWalk(null, now);
       spriteLeft = Math.max(14, effColOuterW - width - partyReserve - 14);
     }
@@ -1596,12 +1760,18 @@ export class ChatPet {
 
     const themeObj = t ?? (typeof herdr.theme === "function" ? herdr.theme() : {});
     const showToolBubble = Boolean(liveTool) && (liveTool.active || now - this.lastToolAt < 6_000);
-    const bubble = cfg.bubbles !== false
+    const partyFootprint = partyEls.length > 0 ? partyReserve + 4 : 0;
+    const inRightMargin = spriteLeft >= effColOuterW;
+    const inLeftMargin = spriteLeft + width + partyFootprint <= 0;
+    const overTextColumn = !inRightMargin && !inLeftMargin;
+    const movingToClearDone = Boolean(this.anim.state === "done" && this.donePark && !this.donePark.settled && overTextColumn);
+    const pokedNow = now < this.pokedUntil;
+    const bubble = cfg.bubbles !== false && (!movingToClearDone || pokedNow)
       ? deriveChatBubble({
         state: this.anim.state,
         tool: showToolBubble ? liveTool : null,
         hasRunAsk,
-        poked: now < this.pokedUntil,
+        poked: pokedNow,
         pokeCount: this.pokeCount,
       })
       : null;
@@ -1624,16 +1794,17 @@ export class ChatPet {
     }
 
     // Decide edge-aware bubble placement & adaptive scale so bubbles never clip off narrow split panes
+    // and never spill back over the readable text column when parked in a side margin or when `done`.
     const sideGap = 4;
     const spriteLeftInPane = spriteLeft + marginLeft;
     const spriteTopInPane = anchorBaseY + (6 - height) + offsetY;
     const onRightHalf = spriteLeftInPane + width / 2 > effPaneW * 0.54;
-    const partyFootprint = partyEls.length > 0 ? partyReserve + 4 : 0;
 
     let bubbleSide = "above"; // "above" | "left" | "right"
     let bubbleAlign = "start";
     let effBubbleScale = bubbleScale;
     let clampedShift = 0;
+    let tuckBubbleLow = false;
 
     if (bubble) {
       const aboveFull = estimateBubbleDims(bubble, bubbleScale, { tail: "bottom" });
@@ -1647,6 +1818,48 @@ export class ChatPet {
         if (sideFull.width > availSideW) {
           effBubbleScale = clamp(bubbleScale * (availSideW / sideFull.width), 0.8, bubbleScale, bubbleScale);
         }
+      } else if (this.anim.state === "done" && overTextColumn && !pokedNow) {
+        // Narrow pane (or pet perched over the text column) while `done`: tuck the "done!" bubble beside the pet
+        // at composer-top level instead of stacking it vertically over the summary lines above.
+        const availLeftW = Math.max(40, spriteLeftInPane - sideGap - 8);
+        const availRightW = Math.max(40, effPaneW - (spriteLeftInPane + width + partyFootprint) - sideGap - 8);
+        bubbleSide = availLeftW >= 72 || availLeftW >= availRightW ? "left" : "right";
+        tuckBubbleLow = true;
+        const availSideW = bubbleSide === "left" ? availLeftW : availRightW;
+        const sideFull = estimateBubbleDims(bubble, bubbleScale, { tail: bubbleSide === "left" ? "right" : "left" });
+        let scaleCap = bubbleScale;
+        if (sideFull.width > availSideW) {
+          scaleCap = Math.min(scaleCap, bubbleScale * (availSideW / sideFull.width));
+        }
+        if (sideFull.height > height) {
+          scaleCap = Math.min(scaleCap, bubbleScale * (height / sideFull.height));
+        }
+        effBubbleScale = clamp(scaleCap, 0.8, bubbleScale, bubbleScale);
+      } else if (inRightMargin) {
+        // Keep bubbles strictly inside the empty right margin rather than flipping left over the text column.
+        const availRightMarginW = Math.max(56, (effPaneW - 8) - spriteLeftInPane);
+        if (aboveFull.width > availRightMarginW) {
+          effBubbleScale = clamp(bubbleScale * (availRightMarginW / aboveFull.width), 0.8, bubbleScale, bubbleScale);
+        }
+        const effAbove = estimateBubbleDims(bubble, effBubbleScale, { tail: "bottom" });
+        const rightOverflow = (spriteLeftInPane + effAbove.width) - (effPaneW - 8);
+        if (rightOverflow > 0) {
+          bubbleAlign = "end";
+          const idealShift = Math.max(0, effAbove.width - width);
+          const maxShiftInMargin = Math.max(0, spriteLeft - (effColOuterW + 6));
+          clampedShift = Math.round(Math.min(idealShift, maxShiftInMargin));
+        }
+      } else if (inLeftMargin) {
+        // Align right edge of bubble with pet in the left margin so it grows leftward away from the text column.
+        const availLeftMarginW = Math.max(56, (spriteLeftInPane + width) - 8);
+        if (aboveFull.width > availLeftMarginW) {
+          effBubbleScale = clamp(bubbleScale * (availLeftMarginW / aboveFull.width), 0.8, bubbleScale, bubbleScale);
+        }
+        const effAbove = estimateBubbleDims(bubble, effBubbleScale, { tail: "bottom" });
+        bubbleAlign = "end";
+        const idealShift = Math.max(0, effAbove.width - width);
+        const maxShiftLeft = Math.max(0, spriteLeft - minPaneX);
+        clampedShift = Math.round(Math.min(idealShift, maxShiftLeft));
       } else {
         const maxAboveW = Math.max(96, effPaneW - 16);
         if (aboveFull.width > maxAboveW) {
@@ -1730,6 +1943,7 @@ export class ChatPet {
           cx.stop_propagation();
           this.menuOpen = false;
           this.menuClosedAt = Date.now();
+          this.donePark = null;
           const targetX = Math.round(onRightHalf ? minPaneX + 8 : Math.max(minPaneX + 8, maxPaneX - 8));
           const targetY = resolveChatLedgeY({ x: targetX, prevY: 0, width, colOuterW: effColOuterW, floorY });
           this.fall = null;
@@ -1884,6 +2098,7 @@ export class ChatPet {
       this.dragLastWinX = winX;
       if (!this.dragMoved && Math.hypot(rawDx, rawDy) < DRAG_THRESHOLD_PX) return;
       this.dragMoved = true;
+      this.donePark = null;
       if (stepDx < -1) this.dragDir = "left";
       else if (stepDx > 1) this.dragDir = "right";
       else if (!this.dragDir) this.dragDir = rawDx < 0 ? "left" : "right";
@@ -1918,22 +2133,28 @@ export class ChatPet {
 
     if (bubbleInfo && bubbleSide === "left") {
       coreGroup = h_flex()
-        .items_start()
+        .when(tuckBubbleLow, (n) => n.items_end())
+        .when(!tuckBubbleLow, (n) => n.items_start())
         .gap(sideGap)
-        .child(div().pt(Math.max(0, Math.round(height * 0.04))).child(bubbleInfo.el))
+        .child(tuckBubbleLow
+          ? div().pb(Math.max(2, Math.round(height * 0.12))).child(bubbleInfo.el)
+          : div().pt(Math.max(0, Math.round(height * 0.04))).child(bubbleInfo.el))
         .child(mainSprite.el)
         .when(Boolean(partyWrap), (n) => n.child(partyWrap));
-      anchorTopOffset = height - 6;
+      anchorTopOffset = (tuckBubbleLow ? Math.max(height, bubbleInfo.height) : height) - 6;
       groupLeft = spriteLeft - (bubbleInfo.width + sideGap);
       totalH = Math.max(height, bubbleInfo.height);
     } else if (bubbleInfo && bubbleSide === "right") {
       coreGroup = h_flex()
-        .items_start()
+        .when(tuckBubbleLow, (n) => n.items_end())
+        .when(!tuckBubbleLow, (n) => n.items_start())
         .gap(sideGap)
         .child(mainSprite.el)
         .when(Boolean(partyWrap), (n) => n.child(partyWrap))
-        .child(div().pt(Math.max(0, Math.round(height * 0.04))).child(bubbleInfo.el));
-      anchorTopOffset = height - 6;
+        .child(tuckBubbleLow
+          ? div().pb(Math.max(2, Math.round(height * 0.12))).child(bubbleInfo.el)
+          : div().pt(Math.max(0, Math.round(height * 0.04))).child(bubbleInfo.el));
+      anchorTopOffset = (tuckBubbleLow ? Math.max(height, bubbleInfo.height) : height) - 6;
       totalH = Math.max(height, bubbleInfo.height);
     } else if (bubbleInfo && bubbleAlign === "end") {
       const spriteRow = h_flex()
@@ -1966,8 +2187,8 @@ export class ChatPet {
 
     const groupEl = h_flex()
       .id("chat-pet-group")
-      .when(bubbleSide === "above", (n) => n.items_end())
-      .when(bubbleSide !== "above", (n) => n.items_start())
+      .when(bubbleSide === "above" || tuckBubbleLow, (n) => n.items_end())
+      .when(bubbleSide !== "above" && !tuckBubbleLow, (n) => n.items_start())
       .when(this.dragging, (n) => n.cursor_grabbing())
       .when(!this.dragging, (n) => n.cursor_grab())
       .on_mouse_down("left", onDown)
@@ -1986,6 +2207,7 @@ export class ChatPet {
       top: topPx,
       offsetY,
       parked: this.parkedPos !== null,
+      doneZone: this.donePark?.zone ?? null,
       falling: Boolean(this.fall && !this.fall.settled),
       bubbleSide,
       bubbleScale: effBubbleScale,
