@@ -405,7 +405,10 @@ export class AgyTranscriptFollower {
           const shortId = bg[1]!.split("/").pop() ?? bg[1]!;
           const state = bg[2]!;
           const level = state === "failed" ? "error" : state === "was canceled" ? "warning" : "info";
-          out.push({ type: "notice", level, source: "host", text: `Background task ${shortId} ${state}.`, ...t });
+          // Routine `finished` completions use `notify` + `info`, which rows.js hides so they don't
+          // clutter the transcript or split work groups; failures and cancellations remain visible.
+          const source = state === "finished" ? "notify" : "host";
+          out.push({ type: "notice", level, source, text: `Background task ${shortId} ${state}.`, ...t });
           return out;
         }
         if (!this.history) {

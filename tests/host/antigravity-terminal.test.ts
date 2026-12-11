@@ -12,6 +12,8 @@ import { transcriptPath } from "../../host/providers/antigravity/bind.ts";
 import type { AgyBindIO } from "../../host/providers/antigravity/bind.ts";
 import { parseModelsOutput } from "../../host/providers/antigravity/models.ts";
 import type { NormalizedEvent } from "../../host/providers/types.ts";
+// @ts-ignore JS mod helper
+import { buildRows } from "../../herdr-app/mods/chat/rows.js";
 
 process.env.HERDR_CHAT_SESSION_MS ??= "200";
 type Rec = Record<string, any>;
@@ -1811,6 +1813,160 @@ test("Antigravity flushes live WAL DB-only fatal errors across step gaps before 
     await chat.shutdown();
   } finally {
     try { writer?.close(); } catch {}
+    r.done();
+  }
+});
+
+test("revisiting an idle Antigravity session loads history once without dumping notices or filling activityLog", async () => {
+  const r = rig();
+  try {
+    const t0 = Date.now() - 60_000;
+    const iso = (s: number) => new Date(t0 + s * 1000).toISOString();
+    r.write(A, [
+      { step_index: 0, type: "USER_INPUT", status: "DONE", created_at: iso(0), content: "<USER_REQUEST>\nVerify and commit\n</USER_REQUEST>" },
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: iso(1),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 4000,
+        output_tokens: 120,
+        tool_calls: [
+          {
+            name: "update_steps",
+            args: { steps: JSON.stringify([{ title: "Run tests", status: "in_progress" }, { title: "Commit", status: "pending" }]) },
+          },
+          { name: "run_command", args: { CommandLine: JSON.stringify("git status -s") } },
+        ],
+      },
+      { step_index: 2, type: "GENERIC", status: "DONE", created_at: iso(2), content: "OK" },
+      { step_index: 3, type: "GENERIC", status: "DONE", created_at: iso(3), content: "Tool is running as a background task with task id: conv/task-837" },
+      { step_index: 4, type: "SYSTEM_MESSAGE", status: "DONE", created_at: iso(8), content: 'Task id "conv/task-837" finished with result:\nCommand exited with code 0.' },
+      {
+        step_index: 5,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: iso(9),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 5000,
+        output_tokens: 80,
+        tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("npm test") } }],
+      },
+      { step_index: 6, type: "GENERIC", status: "DONE", created_at: iso(10), content: "Tool is running as a background task with task id: conv/task-929" },
+      { step_index: 7, type: "SYSTEM_MESSAGE", status: "DONE", created_at: iso(12), content: 'Task id "conv/task-929" was canceled with result:\ncanceled' },
+      { step_index: 8, type: "SYSTEM_MESSAGE", status: "DONE", created_at: iso(15), content: 'Task id "conv/task-1320" finished with result:\nCommand exited with code 0.' },
+      {
+        step_index: 9,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: iso(16),
+        model: "gemini-4-neon-xhigh",
+        input_tokens: 6000,
+        output_tokens: 200,
+        content: "All wrapped up and committed.",
+      },
+    ]);
+    r.event({
+      terminals: [{
+        address: "t5",
+        state: "live",
+        foreground: { pid: 4000, name: "fish", argv: ["fish", "-ic", "agy"] },
+        status: { app: "antigravity", state: "idle" },
+      }],
+    });
+
+    const chat = new Chat({
+      chat: "c-agy-revisit-idle",
+      cwd: r.d,
+      session: null,
+      adapter: r.adapter,
+      terminal: null,
+      attachments: new Attachments(join(r.d, "att")),
+      view: "t5",
+      log: () => {},
+    });
+    chat.sinks.push({ patch: () => {}, snapshot: () => {}, toast: () => {}, bye: () => {} });
+    chat.start(null);
+    await chat.whenReady(5000);
+    await pause(250);
+
+    // 1. Historical tool calls must NOT leak into activityLog during startup.
+    assert.deepEqual(chat.state.activityLog, []);
+    // 2. Final item must be the actual final reply, never a duplicated wall of startup notices.
+    const last = chat.timeline.items.at(-1);
+    assert.equal(last?.kind, "assistant");
+    assert.equal(last?.kind === "assistant" ? last.text : "", "All wrapped up and committed.");
+    // 3. No notice from history may be duplicated.
+    const notices = chat.timeline.items.filter((it) => it.kind === "notice");
+    assert.equal(notices.filter((n) => n.text.includes("task-837")).length, 1);
+    assert.equal(notices.filter((n) => n.text.includes("task-929")).length, 1);
+    assert.equal(notices.filter((n) => n.text.includes("Plan created")).length, 1);
+    // 4. In rendered rows, routine `finished` background task notices stay hidden while the final reply carries the footer.
+    const rows = buildRows(chat.timeline.items, chat.state);
+    assert.ok(!rows.some((row: any) => row.kind === "item" && row.item.kind === "notice" && /task-837|task-1320/.test(row.item.text)));
+    assert.equal(rows.at(-1)?.kind, "item");
+    assert.equal(rows.at(-1)?.item?.kind, "assistant");
+    assert.ok(rows.at(-1)?.footer, "final assistant row should carry the run footer");
+
+    await chat.shutdown();
+  } finally {
+    r.done();
+  }
+});
+
+test("late-binding an existing idle Antigravity transcript reloads cleanly as history instead of live tailing", async () => {
+  const r = rig();
+  try {
+    r.show(null);
+    r.write(A, [
+      { step_index: 0, type: "USER_INPUT", status: "DONE", content: "<USER_REQUEST>\nEarlier task\n</USER_REQUEST>" },
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        model: "gemini-4-neon-xhigh",
+        tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("git log -1") } }],
+      },
+      { step_index: 2, type: "GENERIC", status: "DONE", content: "ok" },
+      { step_index: 3, type: "SYSTEM_MESSAGE", status: "DONE", content: 'Task id "conv/task-50" finished with result:\nok' },
+      { step_index: 4, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-xhigh", content: "Earlier answer." },
+    ]);
+    r.event({
+      terminals: [{
+        address: "t5",
+        state: "live",
+        foreground: { pid: 4000, name: "fish", argv: ["fish", "-ic", "agy"] },
+        status: { app: "antigravity", state: "idle" },
+      }],
+    });
+
+    const chat = new Chat({
+      chat: "c-agy-late-idle",
+      cwd: r.d,
+      session: null,
+      adapter: r.adapter,
+      terminal: null,
+      attachments: new Attachments(join(r.d, "att")),
+      view: "t5",
+      log: () => {},
+    });
+    chat.sinks.push({ patch: () => {}, snapshot: () => {}, toast: () => {}, bye: () => {} });
+    chat.start(null);
+    await chat.whenReady(5000);
+    assert.equal(chat.timeline.items.length, 0);
+
+    // Now `agy --resume` binds its existing conversation lock after start() already finished.
+    r.show(A);
+    await until("late idle history loaded", () =>
+      chat.timeline.items.some((it) => it.kind === "assistant" && it.text === "Earlier answer."),
+    );
+    await pause(250);
+    assert.deepEqual(chat.state.activityLog, []);
+    assert.equal(chat.timeline.items.at(-1)?.kind, "assistant");
+
+    await chat.shutdown();
+  } finally {
     r.done();
   }
 });

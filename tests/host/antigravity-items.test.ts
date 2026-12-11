@@ -147,6 +147,8 @@ test("AgyTranscriptFollower maps a full turn, pairs tool calls across history->l
   assert.deepEqual(f.feed({ step_index: 5, type: "SYSTEM_MESSAGE", status: "DONE", content: "<SYSTEM_MESSAGE>\nReminder: work efficiently.\n</SYSTEM_MESSAGE>" }), []);
   const evBg = f.feed({ step_index: 6, type: "SYSTEM_MESSAGE", status: "DONE", content: 'Task id "abc/task-12" finished with result:\nok' });
   assert.equal(evBg[0]!.type, "notice");
+  assert.equal((evBg[0] as any).level, "info");
+  assert.equal((evBg[0] as any).source, "notify");
   assert.match((evBg[0] as any).text, /task-12 finished/);
 
   // Final assistant answer closes the turn.
@@ -520,4 +522,7 @@ test("decodeAgyDbStep and AgyTranscriptFollower surface DB-only fatal errors (wi
   const bgFail = f.feed({ step_index: 54, type: "SYSTEM_MESSAGE", status: "DONE", content: 'Task id "conv/t99" failed with result:\nboom' });
   assert.equal((bgFail[0] as any).level, "error");
   assert.equal((bgFail[0] as any).source, "host");
+  const bgCancel = f.feed({ step_index: 55, type: "SYSTEM_MESSAGE", status: "DONE", content: 'Task id "conv/t100" was canceled with result:\ncanceled' });
+  assert.equal((bgCancel[0] as any).level, "warning");
+  assert.equal((bgCancel[0] as any).source, "host");
 });

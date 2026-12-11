@@ -230,6 +230,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
   private fullCache = new Map<number, Rec>();
   private fullWait: { step: number; since: number } | null = null;
   private awaitingHistory = false;
+  private started = false;
   private running = false;
   private settling = false;
   private sent: { id: string; text: string; at: number; file?: string | null; stepBefore?: number }[] = [];
@@ -449,7 +450,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       this.watchAsk();
     } else {
       this.closeAsk();
-      if (state === "working") this.watchWorkStatus();
+      if (state === "working" && !this.awaitingHistory) this.watchWorkStatus();
     }
     if (this.queued.length && (prev === "blocked" || state === "blocked")) this.publishQueue();
   }
@@ -701,7 +702,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     this.sawWorkingScreen = false;
     this.setQuotaWarning(null);
     this.emit({ type: "run_started" });
-    if (this.status !== "blocked") this.watchWorkStatus();
+    if (this.status !== "blocked" && !this.awaitingHistory) this.watchWorkStatus();
   }
 
   private settle(aborted = false): void {
@@ -901,10 +902,18 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       this.artifactOnlyBlock = false;
       this.dismissedArtifactKey = null;
       this.lastArtifactKey = null;
-      if (!first) this.awaitingHistory = true;
-      this.emit({ type: "session", id: b.id, file: b.path, ...(first ? {} : { reload: true }) });
+      let nonEmpty = false;
+      try {
+        nonEmpty = statSync(b.path).size > 0;
+      } catch {}
+      const lateExisting = first && this.started && !this.running
+        && this.status !== "working" && this.status !== "blocked"
+        && this.sent.length === 0 && nonEmpty;
+      const reload = !first || lateExisting;
+      if (reload) this.awaitingHistory = true;
+      this.emit({ type: "session", id: b.id, file: b.path, ...(reload ? { reload: true } : {}) });
       this.syncSwarm(true);
-      if (first) this.publishArtifacts(true);
+      if (first && !reload) this.publishArtifacts(true);
     } catch (e) {
       this.log(`binding: ${(e as Error).message}`);
     } finally {
@@ -1817,6 +1826,10 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
 
   async start(session: string | null, host: AdapterHost): Promise<StartInfo> {
     this.host = host;
+    this.started = false;
+    // Block live tailing from syncFromScreen()/onStatus() during startup so historical steps
+    // are loaded once through history() instead of replaying live into activityLog and startup notices.
+    this.awaitingHistory = true;
     this.watch();
     await Promise.race([this.snapshot, new Promise((r) => setTimeout(r, 5000))]);
     if (!this.live) throw new AgentError(`Terminal ${this.opts.terminal} has ended.`, true);
@@ -1853,17 +1866,21 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     this.sessionTimer.unref();
     const streaming = this.status === "working" || this.status === "blocked";
     if (streaming) this.running = true;
-    if (this.status === "blocked") this.watchAsk();
-    else if (this.status === "working") this.watchWorkStatus();
     const hasHistory = Boolean(this.file && existsSync(this.file));
+    this.started = true;
     this.awaitingHistory = Boolean(session) || hasHistory;
+    if (this.status === "blocked") this.watchAsk();
+    else if (this.status === "working" && !this.awaitingHistory) this.watchWorkStatus();
     return { streaming, hasHistory };
   }
 
   async history(): Promise<NormalizedEvent[]> {
     this.awaitingHistory = false;
     const file = this.file;
-    if (!file || !existsSync(file)) return [];
+    if (!file || !existsSync(file)) {
+      if (this.status === "working" && this.running) this.watchWorkStatus();
+      return [];
+    }
     const { lines, next } = this.readLines(file, 0);
     this.offset = next;
     this.fullOffset = 0;
@@ -1963,6 +1980,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     if (this.usageNow.contextTokens !== null) queueMicrotask(() => this.emit({ type: "turn_end" }));
     past.setLive();
     this.follower = past;
+    if (this.status === "working" && this.running) this.watchWorkStatus();
     return out;
   }
 
