@@ -52,7 +52,10 @@ const SPECIAL_STEPS_HEX_SQL =
   "OR (step_type = 132 AND status IN (5, 6, 7)) " +
   "ORDER BY idx";
 
-type CacheEntry = { key: string; steps: Map<number, AgyDbSyntheticRecord>; maxIdx: number };
+/** A forked conversation's parent (`parent_references`, its last row): the conversation, and its last step this one holds. */
+export type AgyParentRef = { id: string; last: number };
+
+type CacheEntry = { key: string; steps: Map<number, AgyDbSyntheticRecord>; maxIdx: number; parent: AgyParentRef | null };
 const dbCache = new Map<string, CacheEntry>();
 
 type PbField = { num: number; wire: number; varint?: number; bytes?: Uint8Array };
@@ -159,6 +162,17 @@ function pbAllBytes(buf: Uint8Array | null | undefined, num: number): Uint8Array
 function pbStr(buf: Uint8Array | null | undefined): string {
   if (!buf || buf.length === 0) return "";
   return utf8.decode(buf);
+}
+
+/**
+ * One `parent_references` row (Antigravity CLI 1.5.27, read from its forks): field 6 the parent conversation's id,
+ * field 2 the last step copied from it (kept up to date by a /rewind in the copy). Its last row is the nearest parent.
+ */
+export function decodeAgyParentRef(data: Uint8Array | null | undefined): AgyParentRef | null {
+  const id = pbStr(pbFirstBytes(data, 6)).trim();
+  const last = pbFirstVarint(data, 2);
+  if (!/^[0-9a-f-]{8,64}$/i.test(id) || last === null || !Number.isFinite(last)) return null;
+  return { id, last };
 }
 
 function pbTimestampIso(tsMsg: Uint8Array | null | undefined): string | undefined {
@@ -417,11 +431,20 @@ function copyFileBounded(srcPath: string, dstPath: string, maxBytes: number): nu
   }
 }
 
-function querySnapshotRows(snapDb: string): { rows: AgyDbStepRow[]; maxIdx: number } {
+const PARENT_SQL = "SELECT data FROM parent_references ORDER BY idx DESC LIMIT 1";
+
+function querySnapshotRows(snapDb: string): { rows: AgyDbStepRow[]; maxIdx: number; parent: AgyParentRef | null } {
   const DatabaseSync = getNodeSqlite();
   if (DatabaseSync) {
     const db = new DatabaseSync(snapDb, { readOnly: true });
     try {
+      let parent: AgyParentRef | null = null;
+      try {
+        const row = db.prepare(PARENT_SQL).get() as { data?: Uint8Array | Buffer | null } | undefined;
+        if (row?.data) parent = decodeAgyParentRef(new Uint8Array(row.data.buffer, row.data.byteOffset, row.data.byteLength));
+      } catch {
+        // no parent_references (an older CLI): not a fork as far as we can tell
+      }
       const maxRow = db.prepare("SELECT max(idx) AS max_idx FROM steps").get() as { max_idx?: number | null } | undefined;
       const maxIdx = typeof maxRow?.max_idx === "number" && Number.isFinite(maxRow.max_idx) ? maxRow.max_idx : -1;
       const rawRows = db.prepare(SPECIAL_STEPS_SQL).all() as Array<{
@@ -438,13 +461,20 @@ function querySnapshotRows(snapDb: string): { rows: AgyDbStepRow[]; maxIdx: numb
           : new Uint8Array(r.step_payload);
         rows.push({ idx: r.idx, stepType: Number(r.step_type), status: Number(r.status), payload });
       }
-      return { rows, maxIdx };
+      return { rows, maxIdx, parent };
     } finally {
       db.close();
     }
   }
 
   // Fallback for Node 20 runtimes without built-in `node:sqlite`: use `sqlite3 -json` if installed.
+  let parent: AgyParentRef | null = null;
+  try {
+    const hex = execFileSync("sqlite3", ["-readonly", snapDb, "SELECT hex(data) FROM parent_references ORDER BY idx DESC LIMIT 1;"], {
+      encoding: "utf8", timeout: 3000, stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    if (hex) parent = decodeAgyParentRef(new Uint8Array(Buffer.from(hex, "hex")));
+  } catch {}
   const out = execFileSync(
     "sqlite3",
     ["-readonly", "-json", snapDb, `SELECT coalesce(max(idx), -1) AS max_idx FROM steps; ${SPECIAL_STEPS_HEX_SQL};`],
@@ -464,7 +494,7 @@ function querySnapshotRows(snapDb: string): { rows: AgyDbStepRow[]; maxIdx: numb
         status: Number(r.status),
         payload: new Uint8Array(Buffer.from(r.hex_payload, "hex")),
       }));
-    return { rows, maxIdx };
+    return { rows, maxIdx, parent };
   }
   const parsed = JSON.parse(out) as Array<{ max_idx?: number; idx?: number; step_type?: number; status?: number; hex_payload?: string }>;
   let maxIdx = -1;
@@ -480,30 +510,30 @@ function querySnapshotRows(snapDb: string): { rows: AgyDbStepRow[]; maxIdx: numb
       });
     }
   }
-  return { rows, maxIdx };
+  return { rows, maxIdx, parent };
 }
 
 /**
  * Read settled error/canceled/refused steps from `conversations/<id>.db`, cached by
  * `.db` + `.db-wal` stat metadata so unchanged files incur zero copies or queries.
  */
-export function readAgyDbSpecialSteps(dbPath: string | null | undefined): { steps: Map<number, AgyDbSyntheticRecord>; maxIdx: number } {
-  if (!dbPath || !existsSync(dbPath)) return { steps: new Map(), maxIdx: -1 };
+export function readAgyDbSpecialSteps(dbPath: string | null | undefined): { steps: Map<number, AgyDbSyntheticRecord>; maxIdx: number; parent: AgyParentRef | null } {
+  if (!dbPath || !existsSync(dbPath)) return { steps: new Map(), maxIdx: -1, parent: null };
   let snapDir: string | null = null;
   try {
     const dbStat = statSync(dbPath);
-    if (!dbStat.isFile()) return { steps: new Map(), maxIdx: -1 };
+    if (!dbStat.isFile()) return { steps: new Map(), maxIdx: -1, parent: null };
     const walPath = `${dbPath}-wal`;
     const walStat = existsSync(walPath) ? statSync(walPath) : null;
     const totalBytes = dbStat.size + (walStat?.isFile() ? walStat.size : 0);
-    if (totalBytes <= 0 || totalBytes > MAX_DB_SNAPSHOT_BYTES) return { steps: new Map(), maxIdx: -1 };
+    if (totalBytes <= 0 || totalBytes > MAX_DB_SNAPSHOT_BYTES) return { steps: new Map(), maxIdx: -1, parent: null };
 
     const key = `${dbStat.dev}:${dbStat.ino}:${dbStat.size}:${dbStat.mtimeMs}|${
       walStat?.isFile() ? `${walStat.dev}:${walStat.ino}:${walStat.size}:${walStat.mtimeMs}` : "nowal"
     }`;
     const hit = dbCache.get(dbPath);
     if (hit && hit.key === key) {
-      return { steps: hit.steps, maxIdx: hit.maxIdx };
+      return { steps: hit.steps, maxIdx: hit.maxIdx, parent: hit.parent };
     }
 
     snapDir = mkdtempSync(join(tmpdir(), "herdr-chat-agy-db-"));
@@ -519,7 +549,7 @@ export function readAgyDbSpecialSteps(dbPath: string | null | undefined): { step
       postWal?.isFile() ? `${postWal.dev}:${postWal.ino}:${postWal.size}:${postWal.mtimeMs}` : "nowal"
     }`;
 
-    const { rows, maxIdx } = querySnapshotRows(snapDb);
+    const { rows, maxIdx, parent } = querySnapshotRows(snapDb);
     const steps = new Map<number, AgyDbSyntheticRecord>();
     for (const row of rows) {
       const decoded = decodeAgyDbStep(row);
@@ -529,15 +559,15 @@ export function readAgyDbSpecialSteps(dbPath: string | null | undefined): { step
     // Only cache when `.db` and `.db-wal` did not change mid-copy, preventing torn WAL frame caching.
     if (postKey === key) {
       dbCache.delete(dbPath);
-      dbCache.set(dbPath, { key, steps, maxIdx });
+      dbCache.set(dbPath, { key, steps, maxIdx, parent });
       if (dbCache.size > MAX_CACHE_ENTRIES) {
         const oldest = dbCache.keys().next().value;
         if (oldest !== undefined) dbCache.delete(oldest);
       }
     }
-    return { steps, maxIdx };
+    return { steps, maxIdx, parent };
   } catch {
-    return { steps: new Map(), maxIdx: -1 };
+    return { steps: new Map(), maxIdx: -1, parent: null };
   } finally {
     if (snapDir) {
       try { rmSync(snapDir, { recursive: true, force: true }); } catch {}

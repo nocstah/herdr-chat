@@ -26,6 +26,8 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import { claudeAtPrompt, movesTo, promptInput, promptKey, readClaudeSendNowKeys, readPrompt, readRewindChoices, readRewindList } from "./screen.ts";
 import { waitForPrompt } from "../prompt-wait.ts";
+import { forkFailed, forkingNow, refuseFork, refuseInput, sameRow, stepToRow } from "../terminal-fork.ts";
+import type { RewindList } from "../terminal-fork.ts";
 import type { PromptWait } from "../prompt-wait.ts";
 import type { Row, ScreenPrompt } from "./screen.ts";
 import { TranscriptFollower } from "./follow.ts";
@@ -44,7 +46,6 @@ import type {
 } from "../types.ts";
 
 type Rec = Record<string, any>;
-type RewindList = NonNullable<ReturnType<typeof readRewindList>>;
 type Fg = { pid: number; name: string | null; argv: string[] };
 
 const num = (v: string | undefined, d: number) => (v && Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : d);
@@ -63,7 +64,6 @@ const NOT_HERE = "Do that in Claude Code's terminal: Ctrl+Shift+J flips to it.";
 const BUSY = "Claude Code is working: run the command when it's done, or in a new tab.";
 const ASKING = "Claude Code is asking something in its terminal: answer it there first (Ctrl+Shift+J shows it), then send.";
 const ASKING_CARD = "Claude Code is asking something: answer its card above the composer first, then send.";
-const FORKING = "Claude Code is forking in its terminal: send when it's done.";
 /** At most this many rows of /rewind's list are stepped over looking for a message. */
 const REWIND_MAX = 2000;
 const CHANGED = "Claude Code's dialog changed in the terminal: answer the new one.";
@@ -142,13 +142,7 @@ export function rewindLabel(text: string): string {
   return norm(text.split("\n").find((l) => l.trim()) ?? "");
 }
 
-/** A row of /rewind's list (or another message's label) shows that label: the same, or its start cut off with "…". */
-export function sameRow(row: string, label: string): boolean {
-  const cut = /…$/.test(row.trim());
-  const r = norm(row.trim().replace(/…$/, ""));
-  if (!r || !label) return false;
-  return r === label || (cut && label.startsWith(r));
-}
+export { sameRow };
 
 /** The message /rewind quotes is this one: the same words (its lines may wrap anywhere), or their start cut off with "…". */
 export function sameText(quote: string, text: string): boolean {
@@ -893,7 +887,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
   /** Typed into the terminal, as the person would; Claude Code takes a message mid-run and queues it itself. */
   async prompt(p: { id: string; text: string; images: ImageBlock[]; mode: PromptMode; busy: boolean; noBang?: boolean }): Promise<{ disposition: Disposition }> {
     if (!this.live) throw new AgentError("Claude Code's terminal has ended.", true);
-    if (this.forking) throw new Error(FORKING);
+    if (this.forking) throw new Error(forkingNow("Claude Code"));
     if (!this.registry()) throw new Error("Claude Code isn't running in its terminal. Start it there (Ctrl+Shift+J flips to it).");
     // Typing would answer its question (hc send refuses too).
     if (this.status === "blocked") throw new Error(this.ask ? ASKING_CARD : ASKING);
@@ -971,12 +965,9 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
   }
 
   async fork(point: string): Promise<{ text: string }> {
-    if (!this.live) throw new AgentError("Claude Code's terminal has ended.", true);
-    if (this.forking) throw new Error("Claude Code is already forking in its terminal.");
-    const reg = this.registry();
-    if (!reg || !this.file) throw new Error("Claude Code isn't running in its terminal. Start it there (Ctrl+Shift+J flips to it).");
-    if (this.status === "working") throw new Error("Claude Code is working: fork once it's done (or stop it first).");
-    if (this.status === "blocked") throw new Error(this.ask ? ASKING_CARD : ASKING);
+    const found = this.registry();
+    refuseFork({ agent: "Claude Code", live: this.live, runs: Boolean(found && this.file), forking: this.forking, status: this.status, asking: this.ask ? ASKING_CARD : ASKING });
+    const reg = found!; // (refused above without one)
     const points = this.points();
     const i = points.findIndex((p) => p.id === point);
     if (i < 0) throw new Error("That message isn't in this session any more");
@@ -984,6 +975,8 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     const original = reg.id;
     this.forking = true;
     try {
+      const screen = await this.screenText();
+      refuseInput("Claude Code", screen === null ? null : promptInput(screen));
       this.log(`fork: before ${p.id} (${p.at ? `at ${p.at}` : "the first message"})`);
       if (!p.at) {
         await this.typeCommand("/clear");
@@ -1007,7 +1000,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
       } catch (e) {
         this.forkCut = null;
         await this.backTo(original, copy);
-        throw new Error(`Couldn't fork in Claude Code's terminal: ${(e as Error).message}. It's on this session as before (/rewind there forks by hand).`);
+        throw new Error(forkFailed("Claude Code", (e as Error).message, "It's on this session as before (/rewind there forks by hand)."));
       }
       await this.clearInput(p.text);
       return { text: p.text };
@@ -1069,40 +1062,34 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
       list = await this.screenUntil(readRewindList, 4000);
     }
     if (!list) throw new Error("its /rewind list didn't open");
-    const label = rewindLabel(text);
-    for (let step = 0; step < REWIND_MAX; step++) {
-      const was: RewindList = list!;
-      await this.pressKeys(["up"]);
-      list = await this.screenUntil((s): RewindList | null => {
-        const l = readRewindList(s);
-        return l && (l.at !== was.at || l.drawn !== was.drawn) ? l : null;
-      }, 1500);
-      if (!list) throw new Error("that message isn't in its /rewind list");
-      if (!sameRow(list.selected, label) || later-- > 0) continue;
-      await this.pressKeys(["enter"]);
-      const step2 = await this.screenUntil(readRewindChoices, 2500);
-      if (!step2) throw new Error("its /rewind didn't ask what to restore");
-      if (!sameText(step2.quote, text)) {
-        // Another message that starts the same: back to the list, and on up.
-        await this.pressKeys(["esc"]);
-        list = await this.screenUntil(readRewindList, 2500);
-        if (!list) throw new Error("its /rewind list didn't come back");
-        continue;
-      }
-      const row = step2.rows.findIndex((r) => /^Restore conversation$/i.test(r.label));
-      if (row < 0) throw new Error("its /rewind has no Restore conversation");
-      const from = step2.rows.findIndex((r) => r.selected);
-      const d = row - Math.max(from, 0);
-      await this.pressKeys(Array.from({ length: Math.abs(d) }, () => (d > 0 ? "down" : "up")));
-      const on = await this.screenUntil((s) => (readRewindChoices(s)?.rows.find((r) => r.selected)?.label === step2.rows[row]!.label ? true : null), 1500);
-      if (!on) throw new Error("its cursor didn't reach Restore conversation");
-      await this.pressKeys(["enter"]);
-      if (!(await this.screenUntil((s) => (!readRewindList(s) && !readRewindChoices(s) && promptInput(s) !== null ? true : null), 4000))) {
-        throw new Error("its /rewind didn't close");
-      }
-      return;
-    }
-    throw new Error("its /rewind list is longer than it looks through");
+    await stepToRow({
+      list, read: readRewindList, until: (f, ms) => this.screenUntil(f, ms), keys: (k) => this.pressKeys(k),
+      label: rewindLabel(text), later, max: REWIND_MAX,
+      pick: async () => {
+        await this.pressKeys(["enter"]);
+        const step2 = await this.screenUntil(readRewindChoices, 2500);
+        if (!step2) throw new Error("its /rewind didn't ask what to restore");
+        if (!sameText(step2.quote, text)) {
+          // Another message that starts the same: back to the list, and on up.
+          await this.pressKeys(["esc"]);
+          const back = await this.screenUntil(readRewindList, 2500);
+          if (!back) throw new Error("its /rewind list didn't come back");
+          return back;
+        }
+        const row = step2.rows.findIndex((r) => /^Restore conversation$/i.test(r.label));
+        if (row < 0) throw new Error("its /rewind has no Restore conversation");
+        const from = step2.rows.findIndex((r) => r.selected);
+        const d = row - Math.max(from, 0);
+        await this.pressKeys(Array.from({ length: Math.abs(d) }, () => (d > 0 ? "down" : "up")));
+        const on = await this.screenUntil((s) => (readRewindChoices(s)?.rows.find((r) => r.selected)?.label === step2.rows[row]!.label ? true : null), 1500);
+        if (!on) throw new Error("its cursor didn't reach Restore conversation");
+        await this.pressKeys(["enter"]);
+        if (!(await this.screenUntil((s) => (!readRewindList(s) && !readRewindChoices(s) && promptInput(s) !== null ? true : null), 4000))) {
+          throw new Error("its /rewind didn't close");
+        }
+        return null;
+      },
+    });
   }
 
   /** The message /rewind put back in the TUI's input goes (it's the chat composer's now): Ctrl+U takes a line, and the line break before it. */

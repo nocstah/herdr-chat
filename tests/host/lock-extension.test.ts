@@ -18,10 +18,14 @@ async function load(env: Record<string, string | undefined>) {
   Object.assign(process.env, env);
   for (const [k, v] of Object.entries(env)) if (v === undefined) delete process.env[k];
   const handlers: Record<string, (event: unknown, ctx: unknown) => unknown> = {};
+  const commands: Record<string, { description: string; handler: (args: string, ctx: any) => Promise<void> }> = {};
   const mod = await import(EXT);
-  mod.default({ on: (name: string, fn: (event: unknown, ctx: unknown) => unknown) => (handlers[name] = fn) });
+  mod.default({
+    on: (name: string, fn: (event: unknown, ctx: unknown) => unknown) => (handlers[name] = fn),
+    registerCommand: (name: string, c: { description: string; handler: (args: string, ctx: any) => Promise<void> }) => (commands[name] = c),
+  });
   const start = (file: string) => handlers.session_start?.({ reason: "startup" }, { hasUI: false, sessionManager: { getSessionFile: () => file } });
-  return { handlers, start, restore: () => { process.env = saved; } };
+  return { handlers, commands, start, restore: () => { process.env = saved; } };
 }
 
 async function labels(dir: string, n: number): Promise<{ terminal: string; labels: string[] }[]> {
@@ -40,8 +44,8 @@ test("lock extension: in a core terminal, each session Pi opens (start, then a s
     x.start("/s/first.jsonl");
     x.start("/s/after-resume.jsonl"); // Pi emits session_start again after /resume, /new, /fork
     assert.deepEqual(await labels(dir, 2), [
-      { terminal: "t7", labels: ["herdr-chat.session=/s/first.jsonl"] },
-      { terminal: "t7", labels: ["herdr-chat.session=/s/after-resume.jsonl"] },
+      { terminal: "t7", labels: ["herdr-chat.session=/s/first.jsonl", "herdr-chat-lock.version=2"] },
+      { terminal: "t7", labels: ["herdr-chat.session=/s/after-resume.jsonl", "herdr-chat-lock.version=2"] },
     ]);
   } finally {
     x.restore();
@@ -61,4 +65,33 @@ test("lock extension: no label outside a core terminal, nor in a chat host's own
   }
   await sleep(300);
   assert.equal(existsSync(join(dir, "label.log")), false);
+});
+
+test("lock extension: /herdr-chat-fork <entry> (the chat view's /fork) copies the session through the entry before it, or starts a new one before the first", async () => {
+  const x = await load({ HC_TERMINAL_ID: undefined, HERDR_CHAT_HOST: undefined });
+  try {
+    const cmd = x.commands["herdr-chat-fork"]!;
+    assert.ok(cmd, "registered");
+    const calls: unknown[][] = [];
+    const notes: string[] = [];
+    const entries: Record<string, { id: string; parentId: string | null }> = { u1: { id: "u1", parentId: null }, a1: { id: "a1", parentId: "u1" }, u2: { id: "u2", parentId: "a1" } };
+    const ctx = {
+      sessionManager: { getEntry: (id: string) => entries[id], getSessionFile: () => "/s/one.jsonl" },
+      fork: async (...a: unknown[]) => { calls.push(["fork", ...a]); return { cancelled: false }; },
+      newSession: async (...a: unknown[]) => { calls.push(["newSession", ...a]); return { cancelled: false }; },
+      ui: { notify: (m: string) => notes.push(m) },
+    };
+    await cmd.handler(" u2 ", ctx);
+    assert.deepEqual(calls, [["fork", "a1", { position: "at" }]], "through the answer before it: nothing put back in Pi's editor");
+    await cmd.handler("u1", ctx);
+    assert.deepEqual(calls[1], ["newSession", { parentSession: "/s/one.jsonl" }]);
+    await cmd.handler("nope", ctx);
+    assert.equal(calls.length, 2);
+    assert.match(notes[0]!, /no entry nope/);
+    ctx.fork = async () => ({ cancelled: true });
+    await cmd.handler("u2", ctx);
+    assert.match(notes[1]!, /cancelled/);
+  } finally {
+    x.restore();
+  }
 });

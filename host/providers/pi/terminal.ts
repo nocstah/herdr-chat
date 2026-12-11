@@ -28,20 +28,24 @@ import { dirname, join } from "node:path";
 import { bindPiSession, isPiTui, LINUX_IO } from "./bind.ts";
 import type { PiBindIO, PiBinding } from "./bind.ts";
 import { activeBranchEntries, PiSessionFollower } from "./items.ts";
+import { contentText, countImages } from "./content.ts";
+import { userText } from "./skill.ts";
 import { newLines, parseListModelsOutput, piCommandAnswer, piStartingState } from "./models.ts";
 import type { PiCatalogModel } from "./models.ts";
-import { piAtPrompt, piMovesTo, piPromptKey, readPiFooter, readPiPrompt } from "./screen.ts";
+import { piAtPrompt, piEditorText, piMovesTo, piPromptKey, readPiFooter, readPiPrompt } from "./screen.ts";
 import type { PiFooterInfo, PiPrompt } from "./screen.ts";
 import { PI_THINKING_LEVELS, modelEnabled } from "./adapter.ts";
 import { readSettings } from "./sessions.ts";
 import { PI_TOOLS } from "./tools.ts";
 import { imageLines, pruneImages, saveImages } from "../sent-images.ts";
 import { waitForPrompt } from "../prompt-wait.ts";
+import { forkingNow, refuseFork, refuseInput, typeUntil } from "../terminal-fork.ts";
+import { typedText } from "../../skill.ts";
 import type { PromptWait } from "../prompt-wait.ts";
 import { AgentError } from "../types.ts";
 import type {
   AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, Capabilities, Disposition,
-  ForkToTabPlan, ImageBlock, ModelInfo, NormalizedEvent, PromptMode, ProviderAdapter, SessionSource,
+  ForkPoint, ForkToTabPlan, ImageBlock, ModelInfo, NormalizedEvent, PromptMode, ProviderAdapter, SessionSource,
   StartInfo, UsageInfo,
 } from "../types.ts";
 
@@ -86,7 +90,6 @@ const VIEW_COMMANDS: [string, string][] = [
   ["resume", "Resume another session (in the terminal)"],
   ["name", "Set the session display name"],
   ["tree", "Navigate the session tree (in the terminal)"],
-  ["fork", "Fork from an earlier message (in the terminal)"],
   ["clone", "Duplicate the current session"],
   ["session", "Show session info and stats (in the terminal)"],
   ["export", "Export the session (HTML or JSONL)"],
@@ -126,7 +129,7 @@ export class PiTerminalAdapter implements ProviderAdapter {
   readonly tools = PI_TOOLS;
   readonly capabilities: Capabilities = {
     steer: true, followUp: true, thinkingLevels: PI_THINKING_LEVELS, permissions: false, permissionModes: [],
-    extensionUi: false, compact: false, compactInstructions: false, rename: false, fork: false,
+    extensionUi: false, compact: false, compactInstructions: false, rename: false, fork: true,
     images: true, cost: true, tui: false,
   };
   // /resume opens Pi's own interactive picker in the terminal.
@@ -144,6 +147,10 @@ export class PiTerminalAdapter implements ProviderAdapter {
   private status: string | null = null;
   private fg: Fg | null = null;
   private labelSession: string | null = null;
+  /** herdr-chat-lock's version in that Pi (its terminal's `herdr-chat-lock.version` label): 2 has /herdr-chat-fork. */
+  private lockVersion = 0;
+  /** A /fork from the chat is typing in the terminal: sends wait. */
+  private forking = false;
   private file: string | null = null;
   private sessionId: string | null = null;
   private agentDir: string | null = null;
@@ -240,6 +247,8 @@ export class PiTerminalAdapter implements ProviderAdapter {
 
   private noteLabels(labels: unknown): boolean {
     if (!labels || typeof labels !== "object") return false;
+    const v = Number((labels as Rec)["herdr-chat-lock.version"]);
+    if (Number.isFinite(v) && v > 0) this.lockVersion = v;
     const next = typeof (labels as Rec)["herdr-chat.session"] === "string"
       ? ((labels as Rec)["herdr-chat.session"] as string).trim() || null
       : null;
@@ -735,6 +744,7 @@ export class PiTerminalAdapter implements ProviderAdapter {
 
   async prompt(p: { id: string; text: string; images: ImageBlock[]; mode: PromptMode; busy: boolean; noBang?: boolean }): Promise<{ disposition: Disposition }> {
     if (!this.live) throw new AgentError("Pi's terminal has ended.", true);
+    if (this.forking) throw new Error(forkingNow("Pi"));
     if (!this.piRuns()) throw new Error("Pi isn't running in its terminal. Start it there (Ctrl+Shift+J flips to it).");
     if (this.status === "blocked") throw new Error(this.ask ? ASKING_CARD : ASKING);
 
@@ -774,6 +784,64 @@ export class PiTerminalAdapter implements ProviderAdapter {
     }
     if (command) return { disposition: "handled" };
     return { disposition: p.busy ? "queued" : "started" };
+  }
+
+  // ---------------------------------------------------------------- /fork (from an earlier message)
+  //
+  // Pi forks itself: herdr-chat-lock's `/herdr-chat-fork <entry>`, typed as a command, makes the session Pi's own
+  // /fork would (up to the entry before that message), without putting the message back in Pi's editor: the chat's
+  // composer has it. Pi moves to the new session, the extension labels the terminal with it, and the chat follows.
+
+  /** The person's messages on the session's branch, oldest first (id: the entry), as they'd type them again. */
+  private points(): ForkPoint[] {
+    const file = this.file;
+    if (!file || !existsSync(file)) return [];
+    const { branch } = activeBranchEntries(this.parse(this.read(0).lines));
+    const out: ForkPoint[] = [];
+    for (const e of branch) {
+      const m = e?.type === "message" ? e.message : null;
+      if (!m || m.role !== "user" || typeof e.id !== "string") continue;
+      const u = userText(imageLines(contentText(m.content)).text);
+      const text = typedText(u.text, u.skill);
+      if (text.trim() || countImages(m.content)) out.push({ id: e.id, text });
+    }
+    return out;
+  }
+
+  async forkPoints(): Promise<ForkPoint[]> {
+    return this.points();
+  }
+
+  async fork(point: string): Promise<{ text: string }> {
+    refuseFork({ agent: "Pi", live: this.live, runs: this.piRuns(), forking: this.forking, status: this.status, asking: this.ask ? ASKING_CARD : ASKING });
+    if (!this.file) throw new Error("Pi has no session in its terminal yet.");
+    await this.refreshTerminalLabel();
+    if (this.lockVersion < 2) {
+      throw new Error("This Pi's herdr-chat-lock extension can't fork from the chat yet: update herdr-chat, then /reload in Pi (or use /fork in Pi's terminal).");
+    }
+    const p = this.points().find((x) => x.id === point);
+    if (!p) throw new Error("That message isn't in this session any more");
+    const before = this.file;
+    this.forking = true;
+    try {
+      const screen = await this.screenText();
+      refuseInput("Pi", screen === null ? null : piEditorText(screen));
+      this.log(`fork: before ${p.id}`);
+      await typeUntil({
+        hc: this.opts.hc, terminal: this.opts.terminal, text: `/herdr-chat-fork ${p.id}`, error: sendError,
+        done: async () => {
+          await this.checkSession();
+          return this.file !== before;
+        },
+      }).catch((e: Error) => {
+        throw new Error(/didn't go through/.test(e.message)
+          ? "Pi didn't move to a new session (if an extension cancelled the fork, Pi says so in its terminal: Ctrl+Shift+J shows it)"
+          : `Couldn't fork in Pi's terminal: ${e.message}`);
+      });
+      return { text: p.text };
+    } finally {
+      this.forking = false;
+    }
   }
 
   readonly nativeForkToTab = true;

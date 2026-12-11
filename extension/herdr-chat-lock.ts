@@ -16,6 +16,12 @@
 // switch): Herdr's right-click menu (mod chat-menu) offers Continue as chat
 // for a Pi sub-agent with that label, which resumes the session in a chat.
 //
+// The terminal view of that Pi (herdr-chat's chat on the person's own TUI)
+// forks from the chat with `/herdr-chat-fork <entry id>`: a new session up to
+// the entry before that message of the person's, as Pi's /fork makes, without
+// the message put back in Pi's editor (the chat's composer has it). The label
+// `herdr-chat-lock.version=2` says this extension has that command.
+//
 // Installed by herdr-chat's install.sh into ~/.pi/agent/extensions/.
 
 import { execFile } from "node:child_process";
@@ -70,13 +76,15 @@ function reportHandoffSession(file: string | undefined) {
 // as before. One call at a time, in order: a quick switch never leaves the
 // label on the session before it.
 let labelling: Promise<void> = Promise.resolve();
+// 2: /herdr-chat-fork. Not `herdr-chat.*`: mod new-chat takes those labels for a chat's own terminal.
+const VERSION = 2;
 function labelSession(file: string | undefined) {
   const terminal = process.env.HC_TERMINAL_ID;
   if (!terminal || !file) return;
   const hc = process.env.HERDR_CHAT_HC || "hc";
   labelling = labelling.then(() => new Promise<void>((done) => {
     try {
-      execFile(hc, ["label", terminal, `herdr-chat.session=${file}`], { timeout: 5000 }, () => done());
+      execFile(hc, ["label", terminal, `herdr-chat.session=${file}`, `herdr-chat-lock.version=${VERSION}`], { timeout: 5000 }, () => done());
     } catch {
       done(); // no hc: nothing to label
     }
@@ -85,6 +93,24 @@ function labelSession(file: string | undefined) {
 
 export default function herdrChatLock(pi: ExtensionAPI) {
   if (process.env.HERDR_CHAT_HOST === "1") return;
+
+  // The chat view's /fork. Pi's own /fork forks before the message and puts it back in the editor; this copies
+  // the conversation through the entry before it instead (what /clone does), which is the same session without that.
+  pi.registerCommand("herdr-chat-fork", {
+    description: "Fork before one of your messages (the Herdr chat view's /fork)",
+    handler: async (args, ctx) => {
+      const id = String(args ?? "").trim();
+      const entry = id ? ctx.sessionManager.getEntry(id) : undefined;
+      if (!entry) {
+        ctx.ui.notify(`herdr-chat-fork: there's no entry ${id || "(none given)"} in this session`, "error");
+        return;
+      }
+      const r = entry.parentId
+        ? await ctx.fork(entry.parentId, { position: "at" })
+        : await ctx.newSession({ parentSession: ctx.sessionManager.getSessionFile() }); // before the first message: nothing to keep
+      if (r?.cancelled) ctx.ui.notify("An extension cancelled the fork", "warning");
+    },
+  });
 
   pi.on("session_before_switch", async (event, ctx) => {
     if (event.reason !== "resume") return;

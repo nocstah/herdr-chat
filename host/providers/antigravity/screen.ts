@@ -798,6 +798,48 @@ export function agyHasOverlay(screen: string): boolean {
 }
 
 /**
+ * What Antigravity's composer holds: its lines between the rules (`>` taken off the first), "" when it's empty
+ * or shows its placeholder, null when it isn't shown (a dialog, a menu, the /rewind list).
+ */
+export function agyComposerDraft(screen: string): string | null {
+  const plain = String(screen ?? "").replace(ANSI_ESCAPE_RE, "");
+  if (readAgyPrompt(plain)) return null;
+  const lines = screenLines(plain);
+  if (lines.length < 3) return null;
+  const comp = findAgyComposer(lines, { maxBelow: 2, maxScanTail: 12 });
+  if (!comp || comp.topRule < 0) return null;
+  const box = comp.box.filter((l) => !blank(l));
+  if (!box.length) return "";
+  if (!/^\s*>/.test(box[0]!)) return null;
+  const first = box[0]!.replace(/^\s*>\s?/, "").trim();
+  if (box.length === 1 && COMPOSER_PLACEHOLDER_RE.test(first)) return "";
+  return [first, ...box.slice(1).map((l) => l.trim())].join("\n").trim();
+}
+
+/**
+ * Antigravity's /rewind list (CLI 1.5.27), from its title to its key hint: the person's messages, oldest first,
+ * each on one line (cut at the width with "..."), its age under it, then "(current)"; `>` marks the cursor.
+ * The row under the cursor, its line in the list, and the list's lines; null when it isn't shown.
+ */
+export function readAgyRewindList(screen: string): { selected: string; at: number; drawn: string } | null {
+  const lines = screenLines(String(screen ?? "").replace(ANSI_ESCAPE_RE, ""));
+  let title = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (/^\s*Rewind Conversation\s*$/i.test(lines[i]!)) {
+      title = i;
+      break;
+    }
+  }
+  if (title < 0) return null;
+  const hint = lines.findIndex((l, i) => i > title && /Keyboard:.*\benter\s+Select\b.*\besc\s+Cancel\b/i.test(l));
+  if (hint < 0) return null;
+  const block = lines.slice(title + 1, hint);
+  const at = block.findIndex((l) => /^\s*>\s+\S/.test(l));
+  if (at < 0) return null;
+  return { selected: block[at]!.replace(/^\s*>\s+/, "").trim(), at, drawn: block.join("\n") };
+}
+
+/**
  * Whether Antigravity's idle `> ...` composer box currently holds unsubmitted draft text
  * (optionally matching the prefix of `snippet`), rather than an empty prompt or placeholder.
  */

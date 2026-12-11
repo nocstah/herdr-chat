@@ -286,7 +286,7 @@ test("/fork in the terminal view: a many-line message, and one that only starts 
   }
 });
 
-test("/fork in the terminal view: before the first message is /clear; refused while it works", async () => {
+test("/fork in the terminal view: before the first message is /clear; refused while it works or with text in its input", async () => {
   const c = conversation(["Fix the bug", "Try again"]);
   const r = rig(["Fix the bug", "Try again"]);
   try {
@@ -298,6 +298,11 @@ test("/fork in the terminal view: before the first message is /clear; refused wh
     assert.deepEqual(sent(r.calls()), []);
     r.event({ method: "event", params: { type: "status", terminal: "t9", data: { status: { app: "claude", state: "idle" } } } });
     await new Promise((res) => setTimeout(res, 150));
+    // Text in its input: /clear typed after it would send both.
+    writeFileSync(join(r.d, "tui.json"), JSON.stringify({ ...r.tuiState(), input: "half a thought" }));
+    await assert.rejects(r.adapter.fork!(c.p[0]!.uuid), /Claude Code's input has text in its terminal: send or clear it there first/);
+    assert.deepEqual(sent(r.calls()), []);
+    writeFileSync(join(r.d, "tui.json"), JSON.stringify({ ...r.tuiState(), input: "" }));
     assert.deepEqual(await r.adapter.fork!(c.p[0]!.uuid), { text: "Fix the bug" });
     assert.deepEqual(sent(r.calls()), ["/clear"]);
     assert.equal(r.tuiState().session, CLEAR);

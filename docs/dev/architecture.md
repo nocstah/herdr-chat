@@ -92,7 +92,8 @@ asks the host which session it has open, `herdr-chat-host tui-session
 (`host/providers/<agent>/tui.ts`):
 
 - **Pi:** the lock extension labels the TUI's terminal with its session file
-  (`herdr-chat.session`); the model and thinking level are the session's last
+  (`herdr-chat.session`, and its version as `herdr-chat-lock.version`: the
+  terminal view's fork needs version 2's `/herdr-chat-fork`); the model and thinking level are the session's last
   `model_change` and `thinking_level_change` entries.
 - **Claude Code:** its registry of live processes,
   `~/.claude/sessions/<pid>.json` (`sessionId`, `cwd`).

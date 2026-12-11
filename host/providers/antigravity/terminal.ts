@@ -19,16 +19,16 @@
 //   and permission mode (`Shift+Tab` verified against the status bar).
 import { spawn } from "node:child_process";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { bindConversation, isAgyTui, LINUX_IO } from "./bind.ts";
 import type { AgyBindIO, AgyBinding } from "./bind.ts";
-import { AgyTranscriptFollower, modelInfoOf } from "./items.ts";
+import { AgyTranscriptFollower, extractUserText, modelInfoOf } from "./items.ts";
 import { agyConversationDbPath, readAgyDbSpecialSteps, warningFromDbErrorRecord } from "./db.ts";
 import { commandAnswer, EFFORT_ORDER, findModelGroup, newLines, parseModelLabel, parseModelsOutput, startingState } from "./models.ts";
 import type { AgyModelGroup } from "./models.ts";
-import { agyAtPrompt, agyComposerHasDraft, agyHasOverlay, agyMovesTo, agyPromptKey, extractAgyShellOutput, parseAgyPermissionBody, readAgyArtifactReview, readAgyBackgroundTasks, readAgyFeedbackSurvey, readAgyInterrupted, readAgyPrompt, readAgyQuotaWarning, readAgyRunningCommand, readAgyScreenSteps, readAgyScreenSwarm, readAgySendNowKey, readAgyStatusBar, readAgyWorkingStatus } from "./screen.ts";
+import { agyAtPrompt, agyComposerDraft, agyComposerHasDraft, agyHasOverlay, agyMovesTo, agyPromptKey, extractAgyShellOutput, parseAgyPermissionBody, readAgyArtifactReview, readAgyBackgroundTasks, readAgyFeedbackSurvey, readAgyInterrupted, readAgyPrompt, readAgyQuotaWarning, readAgyRewindList, readAgyRunningCommand, readAgyScreenSteps, readAgyScreenSwarm, readAgySendNowKey, readAgyStatusBar, readAgyWorkingStatus } from "./screen.ts";
 import type { AgyMode, AgyPrompt, AgyRow, AgyScreenBackground, AgyScreenSwarm } from "./screen.ts";
 import { AgyArtifactTracker, formatArtifactReviewSubmission } from "./artifacts.ts";
 import type { ArtifactEntry, ArtifactReviewRequest } from "./artifacts.ts";
@@ -47,10 +47,12 @@ import { ANTIGRAVITY_TOOLS } from "./tools.ts";
 import { firstLine } from "../../tools.ts";
 import { imageLines, pruneImages, saveImages, withImageLines } from "../sent-images.ts";
 import { waitForPrompt } from "../prompt-wait.ts";
+import { forkFailed, forkingNow, refuseFork, refuseInput, sameRow, stepToRow, typeUntil } from "../terminal-fork.ts";
+import type { RewindList } from "../terminal-fork.ts";
 import type { PromptWait } from "../prompt-wait.ts";
 import { AgentError } from "../types.ts";
 import type {
-  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BackgroundDetail, Capabilities, Disposition, ForkToTabPlan, ImageBlock,
+  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BackgroundDetail, Capabilities, Disposition, ForkPoint, ForkToTabPlan, ImageBlock,
   NormalizedEvent, PermissionChoice, PermissionMode, PromptMode, ProviderAdapter, QuotaWarning, SessionSource, StartInfo, UsageInfo,
 } from "../types.ts";
 
@@ -102,6 +104,102 @@ function isTruncatedRecord(r: Rec): boolean {
   return false;
 }
 
+const stepOf = (r: Rec): number | null => (typeof r.step_index === "number" && Number.isFinite(r.step_index) ? r.step_index : null);
+
+/**
+ * Records with what a /rewind in place dropped taken out: Antigravity writes the steps from the message it went
+ * back to again, after the ones it had (CLI 1.5.27 leaves those in `transcript.jsonl`), so a message at a step
+ * already written drops every record from that step on.
+ */
+export function withoutRewound(records: Rec[]): Rec[] {
+  let out: Rec[] = [];
+  let top = -1;
+  for (const r of records) {
+    const step = stepOf(r);
+    if (step !== null && r.type === "USER_INPUT" && step <= top) {
+      out = out.filter((x) => (stepOf(x) ?? -1) < step);
+      top = step;
+    }
+    out.push(r);
+    if (step !== null && step > top) top = step;
+  }
+  return out;
+}
+
+/** A transcript's records (one cut short in it read from `transcript_full.jsonl`), what a rewind dropped left out. */
+function transcriptRecords(file: string): Rec[] {
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch {
+    return [];
+  }
+  const parse = (t: string): Rec[] => {
+    const out: Rec[] = [];
+    for (const line of t.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const r = JSON.parse(line);
+        if (r && typeof r === "object" && !Array.isArray(r)) out.push(r);
+      } catch {}
+    }
+    return out;
+  };
+  const records = parse(text);
+  const full = fullTranscriptPath(file);
+  if (full && records.some((r) => stepOf(r) !== null && isTruncatedRecord(r))) {
+    let fullText = "";
+    try {
+      fullText = readFileSync(full, "utf8");
+    } catch {}
+    const byStep = new Map<number, Rec>();
+    for (const r of parse(fullText)) if (stepOf(r) !== null) byStep.set(stepOf(r)!, r);
+    for (let i = 0; i < records.length; i++) {
+      const step = stepOf(records[i]!);
+      if (step !== null && isTruncatedRecord(records[i]!)) records[i] = byStep.get(step) ?? records[i]!;
+    }
+  }
+  return withoutRewound(records);
+}
+
+/** Another conversation's transcript beside this one (`brain/<id>/.system_generated/logs/transcript.jsonl`). */
+function transcriptBeside(file: string, id: string): string | null {
+  const logs = dirname(file);
+  const sys = dirname(logs);
+  if (basename(file) !== "transcript.jsonl" || basename(logs) !== "logs" || basename(sys) !== ".system_generated") return null;
+  return join(dirname(dirname(sys)), id, ".system_generated", "logs", "transcript.jsonl");
+}
+
+/**
+ * The steps a forked conversation holds from before it was forked. Antigravity's /fork copies them into the new
+ * conversation's database but writes its `transcript.jsonl` only from the fork on; its parent's transcript has them
+ * (the parent's parent's, for a fork of a fork), up to the last step copied (`parent_references`, kept up to date by a
+ * /rewind in the copy). None for a conversation that isn't a fork.
+ */
+export function inheritedRecords(file: string, depth = 0): Rec[] {
+  if (depth > 16) return [];
+  const parent = readAgyDbSpecialSteps(agyConversationDbPath(file)).parent;
+  const from = parent ? transcriptBeside(file, parent.id) : null;
+  if (!parent || !from || from === file) return [];
+  return withoutRewound([...inheritedRecords(from, depth + 1), ...transcriptRecords(from)]).filter((r) => (stepOf(r) ?? Infinity) <= parent.last);
+}
+
+/** A row of Antigravity's /rewind list as it shows a message: its words on one line, cut at 80 with "...". */
+function agyRewindRow(text: string): string {
+  const t = text.replace(/\s+/g, " ").trim();
+  return t.length > 80 ? `${t.slice(0, 77)}...` : t;
+}
+
+/** The input /rewind filled is that message: the same words (wrapped anywhere), or the part of them it shows. */
+function sameDraft(draft: string, text: string): boolean {
+  const bare = (s: string) => s.replace(/\s+/g, "");
+  const d = bare(draft);
+  const t = bare(text);
+  return d.length > 0 && (d === t || (d.length >= 24 && t.includes(d)));
+}
+
+const REWIND_MAX = 2000;
+
 /** Shorten Antigravity's verbose always-allow prefix choice labels while preserving the full text as tooltip description. */
 function formatAgyChoiceLabel(raw: string): { label: string; description?: string } {
   const compact = (prefix: string) => {
@@ -142,7 +240,6 @@ const VIEW_COMMANDS: [string, string][] = [
   ["clear", "Start a new conversation"],
   ["new", "Start a new conversation"],
   ["resume", "Resume another conversation (in the terminal)"],
-  ["fork", "Fork this conversation"],
   ["compact", "Compact the conversation"],
   ["config", "Settings (in the terminal)"],
   ["permissions", "Allow, ask and deny rules (in the terminal)"],
@@ -204,11 +301,13 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
   readonly tools = ANTIGRAVITY_TOOLS;
   readonly capabilities: Capabilities = {
     steer: true, followUp: false, thinkingLevels: [], permissions: true, permissionModes: MODES, extensionUi: false,
-    compact: false, compactInstructions: false, rename: false, fork: false, images: true, cost: false, tui: false,
+    compact: false, compactInstructions: false, rename: false, fork: true, images: true, cost: false, tui: false,
   };
   readonly sessions: SessionSource = { kind: "files", files: () => [], describe: () => null };
 
   private opts: AntigravityTerminalOptions;
+  /** A /fork from the chat is typing in the terminal: sends wait, the conversation check waits (fork() binds the copy). */
+  private forking = false;
   private io: AgyBindIO;
   private host: AdapterHost | null = null;
   private events: ChildProcessWithoutNullStreams | null = null;
@@ -843,8 +942,8 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     if (bar.effort && bar.effort !== this.effortNow) this.emit({ type: "thinking", level: bar.effort });
   }
 
-  private async checkSession(): Promise<void> {
-    if (this.binding || this.disposed) return;
+  private async checkSession(force = false): Promise<void> {
+    if (this.binding || this.disposed || (this.forking && !force)) return;
     this.binding = true;
     try {
       if (!this.fg) return;
@@ -905,7 +1004,9 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       let nonEmpty = false;
       try {
         nonEmpty = statSync(b.path).size > 0;
-      } catch {}
+      } catch {
+        nonEmpty = inheritedRecords(b.path).length > 0; // a fork before its first message: its parent's steps
+      }
       const lateExisting = first && this.started && !this.running
         && this.status !== "working" && this.status !== "blocked"
         && this.sent.length === 0 && nonEmpty;
@@ -1794,6 +1895,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
 
   private async typeInlineCommand(line: string, check: (bar: ReturnType<typeof readAgyStatusBar>) => boolean): Promise<void> {
     if (!this.live) throw new AgentError("Antigravity's terminal has ended.", true);
+    if (this.forking) throw new Error(forkingNow("Antigravity"));
     if (!this.agyRuns()) throw new Error("Antigravity isn't running in its terminal. Start it there (Ctrl+Shift+J flips to it).");
     const artifactBypass = this.canBypassArtifactBlock();
     if (this.status === "blocked" && !artifactBypass) throw new Error(this.ask ? ASKING_CARD : ASKING);
@@ -1866,7 +1968,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     this.sessionTimer.unref();
     const streaming = this.status === "working" || this.status === "blocked";
     if (streaming) this.running = true;
-    const hasHistory = Boolean(this.file && existsSync(this.file));
+    const hasHistory = Boolean(this.file && (existsSync(this.file) || inheritedRecords(this.file).length));
     this.started = true;
     this.awaitingHistory = Boolean(session) || hasHistory;
     if (this.status === "blocked") this.watchAsk();
@@ -1877,7 +1979,9 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
   async history(): Promise<NormalizedEvent[]> {
     this.awaitingHistory = false;
     const file = this.file;
-    if (!file || !existsSync(file)) {
+    // A fork's steps from before it (its own transcript starts after them; none yet before its first message).
+    const inherited = file ? inheritedRecords(file) : [];
+    if (!file || (!existsSync(file) && !inherited.length)) {
       if (this.status === "working" && this.running) this.watchWorkStatus();
       return [];
     }
@@ -1901,6 +2005,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       parsed.push(rec);
       if (isTruncatedRecord(rec) && typeof rec.step_index === "number") truncated.add(rec.step_index);
     }
+    parsed.unshift(...inherited);
     const fullFile = fullTranscriptPath(file);
     if (fullFile && existsSync(fullFile)) {
       if (truncated.size > 0) {
@@ -1986,6 +2091,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
 
   async prompt(p: { id: string; text: string; images: ImageBlock[]; mode: PromptMode; busy: boolean; noBang?: boolean }): Promise<{ disposition: Disposition }> {
     if (!this.live) throw new AgentError("Antigravity's terminal has ended.", true);
+    if (this.forking) throw new Error(forkingNow("Antigravity"));
     if (!this.agyRuns()) throw new Error("Antigravity isn't running in its terminal. Start it there (Ctrl+Shift+J flips to it).");
     const artifactBypass = this.canBypassArtifactBlock();
     if (this.status === "blocked" && !artifactBypass) throw new Error(this.ask ? ASKING_CARD : ASKING);
@@ -2057,6 +2163,154 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     this.queued.splice(idx, 1);
     this.publishQueue();
     return true;
+  }
+
+  // ---------------------------------------------------------------- /fork (from an earlier message)
+  //
+  // As a person would in the TUI: /fork (a copy of the conversation; the TUI moves to it, the original stays as it
+  // was), then /rewind in the copy to that message (Antigravity's rewind is the conversation's only, the files are
+  // left as they are, and it's saved at once; the message goes back in the input). The row picked is checked against
+  // what /rewind puts in the input. Before the first message there's nothing to keep: /clear. The copy's history is
+  // its parent's up to the fork (inheritedRecords).
+
+  /** The person's messages in the conversation, oldest first (id: the step; raw: as /rewind shows it, image lines and all). */
+  private points(): { id: string; text: string; raw: string }[] {
+    const file = this.file;
+    if (!file) return [];
+    const records = withoutRewound([...inheritedRecords(file), ...transcriptRecords(file)]);
+    const out: { id: string; text: string; raw: string }[] = [];
+    for (const r of records) {
+      if (r.type !== "USER_INPUT" || stepOf(r) === null || (r.source && r.source !== "USER_EXPLICIT")) continue;
+      const raw = typeof r.content === "string" ? extractUserText(r.content) : "";
+      if (!raw) continue;
+      out.push({ id: String(stepOf(r)), text: imageLines(raw).text, raw });
+    }
+    return out;
+  }
+
+  async forkPoints(): Promise<ForkPoint[]> {
+    return this.points().map(({ id, text }) => ({ id, text }));
+  }
+
+  async fork(point: string): Promise<{ text: string }> {
+    refuseFork({ agent: "Antigravity", live: this.live, runs: this.agyRuns(), forking: this.forking, status: this.status, asking: this.ask ? ASKING_CARD : ASKING });
+    if (!this.file || !this.conversationId) throw new Error("Antigravity has no conversation in its terminal yet.");
+    const points = this.points();
+    const i = points.findIndex((p) => p.id === point);
+    if (i < 0) throw new Error("That message isn't in this conversation any more");
+    const p = points[i]!;
+    const original = this.conversationId;
+    this.forking = true;
+    try {
+      // Typing goes after what's in its input: it's empty, at the prompt.
+      const screen = await this.screenText();
+      refuseInput("Antigravity", screen === null ? null : agyComposerDraft(screen));
+      this.log(`fork: before step ${p.id}${i ? "" : " (the first message)"}`);
+      const moved = () => {
+        const id = this.boundId();
+        return id !== null && id !== original;
+      };
+      if (i === 0) {
+        await this.typeCommand("/clear", moved);
+        await this.bindNow();
+        return { text: p.text };
+      }
+      await this.typeCommand("/fork", moved);
+      const copy = this.boundId()!;
+      try {
+        if (!(await this.screenUntil((s) => (agyComposerDraft(s) === "" ? true : null), 5000))) throw new Error("its prompt didn't come back after /fork");
+        const label = agyRewindRow(p.raw);
+        await this.rewindTo(p.raw, points.slice(i + 1).filter((q) => sameRow(agyRewindRow(q.raw), label)).length);
+      } catch (e) {
+        await this.backTo(original, copy, p.raw);
+        throw new Error(forkFailed("Antigravity", (e as Error).message, "It's on this conversation as before (/fork, then /rewind in the copy, forks by hand)."));
+      }
+      await this.clearInput(p.raw);
+      await this.bindNow();
+      return { text: p.text };
+    } finally {
+      this.forking = false;
+    }
+  }
+
+  /** The conversation the TUI has open now (its lock or database), or null. */
+  private boundId(): string | null {
+    const fg = this.fg;
+    return fg ? bindConversation(fg.pid, this.io).id : null;
+  }
+
+  /** The chat on the conversation the TUI has open (a check already running finishes first). */
+  private async bindNow(): Promise<void> {
+    for (const t0 = Date.now(); this.binding && Date.now() - t0 < 3000; ) await new Promise((r) => setTimeout(r, 50));
+    await this.checkSession(true);
+  }
+
+  /** Typed into the terminal as a command (pasted, then Enter), until `done()` says it went through. */
+  private typeCommand(text: string, done: () => boolean | Promise<boolean>, ms = 10_000): Promise<void> {
+    this.log(`fork: typed ${text.split(" ")[0]}`);
+    return typeUntil({ hc: this.opts.hc, terminal: this.opts.terminal, text, done, error: sendError, ms });
+  }
+
+  /** The screen once `f` finds what it looks for there, or null after `ms`. */
+  private async screenUntil<T>(f: (screen: string) => T | null, ms: number): Promise<T | null> {
+    for (const t0 = Date.now(); ; await new Promise((r) => setTimeout(r, 60))) {
+      const s = await this.screenText();
+      const v = s === null ? null : f(s);
+      if (v !== null) return v;
+      if (Date.now() - t0 > ms) return null;
+    }
+  }
+
+  /** /rewind, its cursor stepped up from "(current)" to that message (`later` rows after it that look the same stepped over), Enter. */
+  private async rewindTo(raw: string, later: number): Promise<void> {
+    const shown = async () => {
+      const s = await this.screenText();
+      return s !== null && readAgyRewindList(s) !== null;
+    };
+    await this.typeCommand("/rewind", shown, 4000).catch((e: Error) => {
+      throw new Error(/didn't go through/.test(e.message) ? "its /rewind list didn't open" : e.message);
+    });
+    const list: RewindList | null = await this.screenUntil(readAgyRewindList, 1500);
+    if (!list) throw new Error("its /rewind list didn't open");
+    await stepToRow({
+      list, read: readAgyRewindList, until: (f, ms) => this.screenUntil(f, ms), keys: (k) => this.pressKeys(k),
+      label: agyRewindRow(raw), later, max: REWIND_MAX,
+      pick: async () => {
+        await this.pressKeys(["enter"]);
+        const draft = await this.screenUntil((s) => (readAgyRewindList(s) ? null : agyComposerDraft(s) || null), 4000);
+        if (draft === null) throw new Error("its /rewind didn't put the message back in its input");
+        if (!sameDraft(draft, raw)) throw new Error("its /rewind went back to another message");
+        return null;
+      },
+    });
+  }
+
+  /** The message /rewind put back in the TUI's input goes (it's the chat composer's now): Ctrl+U takes a line. */
+  private async clearInput(text: string): Promise<void> {
+    const keys = Math.min(2 * text.split("\n").length + 2, 400);
+    for (let tries = 0; tries < 3; tries++) {
+      await this.pressKeys(Array.from({ length: keys }, () => "ctrl+u"));
+      if ((await this.screenUntil((s) => (agyComposerDraft(s) === "" ? true : null), 1000)) !== null) return;
+    }
+    this.log("fork: Antigravity's input still has the message");
+  }
+
+  /** After a fork that went wrong: its list closed, its input as it was, and the TUI on the conversation it was on (the copy stays, unused). */
+  private async backTo(original: string, copy: string, raw: string): Promise<void> {
+    try {
+      for (let i = 0; i < 4; i++) {
+        const s = await this.screenText();
+        if (s === null || !readAgyRewindList(s)) break;
+        await this.pressKeys(["esc"]);
+        await new Promise((r) => setTimeout(r, 300));
+      }
+      const s = await this.screenText();
+      if (s && agyComposerDraft(s)) await this.clearInput(raw);
+      if (this.boundId() === copy) await this.typeCommand(`/resume ${original}`, () => this.boundId() === original);
+    } catch (e) {
+      this.log(`fork: back to ${original}: ${(e as Error).message}`);
+    }
+    await this.bindNow();
   }
 
   readonly nativeForkToTab = false;

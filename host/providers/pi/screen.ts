@@ -199,3 +199,19 @@ export function piAtPrompt(screen: string): boolean {
   const rules = tail.filter((l) => RULE_RE.test(l.trim())).length;
   return rules >= 2 && Boolean(readPiFooter(screen));
 }
+
+/**
+ * What Pi's editor holds: its lines between the last two rules at the bottom (the upper one may carry the folder,
+ * `──── /proj ─`), "" when it's empty, null when Pi shows a dialog or picker or no editor.
+ */
+export function piEditorText(screen: string): string | null {
+  if (readPiPrompt(screen)) return null;
+  const lines = screenLines(screen);
+  if (lines.slice(-14).some((l) => OPEN_OVERLAY_RE.test(l))) return null;
+  const rule = (l: string) => /^[─━═]{3,}(?:\s.*\s[─━═]+)?$/.test(l.trim());
+  const bottom = lines.findLastIndex((l, i) => i >= lines.length - 6 && rule(l));
+  if (bottom < 1) return null;
+  const top = lines.findLastIndex((l, i) => i < bottom && rule(l));
+  if (top < 0) return null;
+  return lines.slice(top + 1, bottom).map((l) => l.trim()).join("\n").trim();
+}
