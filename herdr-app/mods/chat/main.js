@@ -3417,8 +3417,9 @@ export default class HerdrChat extends View {
         const args = [...cmd.slice(1), url, ...(sp ? ["--space", sp] : [])];
         cx.spawn(async (cx) => {
           try {
-            const r = await exec(cmd[0], args, { timeout: 15000 });
-            if (r?.code === 0) return;
+            const r = await exec(cmd[0], args, { timeout: 25000 });
+            // 0 = opened in space browser, 4 = explicitly refused & notified by OmaRelay (never double-open externally)
+            if (r?.code === 0 || r?.code === 4) return;
           } catch {}
           cx.open_url(url);
         });
