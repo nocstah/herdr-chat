@@ -332,3 +332,61 @@ test("Claude Code 2.1.340 AskUserQuestion: Ask · Header, Space to toggle, 40-co
     assert.deepEqual(pr.rows.map((r) => r.label), ["Submit answers", "Cancel"]);
   }
 });
+
+test("Claude Code 2.1.341: the cursor on the row that takes text names the person's editor in the hint ($EDITOR, not always Vim)", () => {
+  // As 2.1.341 draws it with EDITOR=omarchy-launch-editor: a single choice, the second of two questions.
+  const rows = (cursorOn: number, last = "Type something else") => [
+    "  Ask  Fruit ✔   Name   Submit",
+    "",
+    "  Which name should we use?",
+    ...[["Alpha", "First letter"], ["Beta", "Second letter"], ["Gamma", "Third letter"], [last, null]].flatMap(([label, note], i) => [
+      `  ${i === cursorOn ? "❯" : " "} ${i + 1}. ${label}`,
+      ...(note ? [`       ${note}`] : []),
+    ]),
+    "",
+  ];
+  const onAlpha = readPrompt([RULE, ...rows(0), "  ↑/↓ to navigate · ←/→ to switch · enter to select · esc to cancel"].join("\n"))!;
+  assert.equal(onAlpha.kind, "question");
+  for (const hint of [
+    "  ↑/↓ to navigate · enter to submit · ctrl+g to edit in Omarchy-launch-editor · esc to cancel",
+    "  ↑/↓ to navigate · enter to submit · ctrl+g to edit in Visual Studio Code · esc to cancel",
+  ]) {
+    const onOther = readPrompt([RULE, ...rows(3), hint].join("\n"))!;
+    assert.equal(onOther?.kind, "question", hint);
+    if (onOther.kind !== "question" || onAlpha.kind !== "question") continue;
+    assert.equal(onOther.stops.find((r) => r.selected)?.stop, onOther.other?.stop, "the cursor reads as on the Type row");
+    assert.equal(promptKey(onOther), promptKey(onAlpha), "the same dialog as before the move");
+  }
+  // What was typed so far, the cursor still on it.
+  const drafted = readPrompt([RULE, ...rows(3, "Delta custom"), "  ↑/↓ to navigate · enter to submit · ctrl+g to edit in Omarchy-launch-editor · esc to cancel"].join("\n"))!;
+  assert.equal(promptKey(drafted), promptKey(onAlpha));
+  if (drafted.kind === "question") assert.equal(drafted.other?.label, "Delta custom");
+
+  // A multiple choice's text row: "enter to confirm", and a 60-column pane wraps the hint under the editor's name.
+  const multi = (hint: string[]) => [
+    RULE,
+    "  Ask · Tools",
+    "",
+    "  Which tools?",
+    "    1. [✔] Hammer",
+    "           Nails",
+    "    2. [ ] Saw",
+    "           Cuts",
+    "  ❯ 3. [ ] Type something else",
+    "       Submit",
+    "",
+    ...hint,
+  ].join("\n");
+  for (const hint of [
+    ["  ↑/↓ to navigate · enter to confirm · ctrl+g to edit in Omarchy-launch-editor · esc to cancel"],
+    ["  enter to confirm · ctrl+g to edit in", "  Omarchy-launch-editor · esc to cancel"],
+  ]) {
+    const pm = readPrompt(multi(hint))!;
+    assert.equal(pm?.kind, "question", hint.join(" / "));
+    if (pm.kind !== "question") continue;
+    assert.equal(pm.multi, true);
+    assert.equal(pm.other?.label, "Type something else");
+    assert.equal(pm.stops.find((r) => r.selected)?.stop, pm.other?.stop);
+    assert.equal(pm.submit?.stop, 3);
+  }
+});
