@@ -153,6 +153,11 @@ const LINE_IDS = new WeakMap();
 let NEXT_LINE_ID = 0;
 /** In-memory cache of recently observed Herdr sessions (never persisted to shared.json). */
 const RECENT_SESSIONS = new Map();
+// How long a view reuses its session index. A draw links every prose chunk (and syncCode signs every markdown block),
+// and each build reads every agent, terminal, space and pane: built per chunk, a long chat's draw ran past Herdr's
+// 50 ms render budget and was cut off ("interrupted"), leaving the view blank. A link can lag a session by this much.
+const SESSION_INDEX_MS = 1000;
+const NO_SESSIONS = { resolve: () => null, signatureFor: () => "" };
 const linesIdOf = (lines) => {
   if (!lines || typeof lines !== "object") return 0;
   let id = LINE_IDS.get(lines);
@@ -3404,11 +3409,13 @@ export default class HerdrChat extends View {
 
   // Live session resolver for interlinks (`t242` -> clickable tab/space link).
   sessionIndex() {
-    if (this.sharedChat) return { resolve: () => null, signatureFor: () => "" };
+    if (this.sharedChat) return NO_SESSIONS;
+    const now = Date.now();
+    if (this.sessionIdx && now - this.sessionIdx.at < SESSION_INDEX_MS) return this.sessionIdx.index;
     const currentAddress = this.view ?? hostTerminal(this.chat)?.address ?? null;
     const currentSpace = this.place?.space ?? null;
     const currentMachine = this.remoteMachine() ?? (currentAddress ? machineOf(currentAddress) : null);
-    return buildChatSessionIndex({
+    const index = buildChatSessionIndex({
       agents: agents(),
       terminals: terminals(),
       spaces: spaces(),
@@ -3417,7 +3424,10 @@ export default class HerdrChat extends View {
       currentMachine,
       currentAddress,
       cache: RECENT_SESSIONS,
+      now,
     });
+    this.sessionIdx = { at: now, index };
+    return index;
   }
 
   /** @param {string} text @returns {string} */
