@@ -417,6 +417,7 @@ function renderArtifactMarkdown(id, entry, t, c, { loading = false, error = null
   return v_flex().w_full().min_w(0).gap(8)
     .child(markdown(id, content, c?.onLink, t, {
       onSelect: c?.onSelect ? (vid, sel, src, cx) => c.onSelect(vid, sel, { itemId: `artifact:${entry.name}`, source: src }, cx) : null,
+      linkSession: c?.linkSession ?? null,
     }))
     .when(Boolean(entry?.truncated), (e) => e.child(
       h_flex().pt(8).gap(6).items_center().border_t_1().border_color(alpha(t.border, 0.7)).text_size(11.5).text_color(t.dim)

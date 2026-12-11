@@ -99,6 +99,7 @@ import { Timeline, appZoom } from "./timeline.js";
 import { TOOL_PREVIEW, asLines, findMark, lineOf, planProgress, row, toolOutputSpec } from "./cards.js";
 import { nextPlanOpen } from "./plan-logic.js";
 import { fileLink, resolveFilePath } from "./paths.js";
+import { buildChatSessionIndex, linkSessions, resolveSessionTarget, sessionLink } from "./session-links.js";
 import { findAutoRan, localFolderCandidates, oneLine as bangLine, pickLocalSpace, runLink, runMarkKey, tabScript } from "./bang.js";
 import { Find, searchLoaded } from "./find.js";
 import { buildRows, cardLive, defaultOpen, groupCards, plainProgress } from "./rows.js";
@@ -150,6 +151,8 @@ const modelTab = (p) => p.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCa
 
 const LINE_IDS = new WeakMap();
 let NEXT_LINE_ID = 0;
+/** In-memory cache of recently observed Herdr sessions (never persisted to shared.json). */
+const RECENT_SESSIONS = new Map();
 const linesIdOf = (lines) => {
   if (!lines || typeof lines !== "object") return 0;
   let id = LINE_IDS.get(lines);
@@ -161,7 +164,7 @@ const linesIdOf = (lines) => {
 const sameCodeProps = (p, props) =>
   Boolean(p.output) === Boolean(props.output) && (p.output
     ? p.linesId === props.linesId && p.first === props.first && p.headFirst === props.headFirst && p.folded === props.folded && p.previewCap === props.previewCap && p.colorKey === props.colorKey && p.themeKey === props.themeKey
-    : p.markdown === props.markdown && p.code === props.code && p.lang === props.lang && p.full === props.full && p.copied === props.copied && p.themeKey === props.themeKey && p.findQuery === props.findQuery && (p.lines?.length ?? 0) === (props.lines?.length ?? 0));
+    : p.markdown === props.markdown && p.code === props.code && p.lang === props.lang && p.full === props.full && p.copied === props.copied && p.themeKey === props.themeKey && p.findQuery === props.findQuery && p.sessionKey === props.sessionKey && (p.lines?.length ?? 0) === (props.lines?.length ?? 0));
 
 export default class HerdrChat extends View {
   init(_props, cx) {
@@ -1239,7 +1242,7 @@ export default class HerdrChat extends View {
     const themeKey = themeSig(theme());
     const findQuery = this.find?.query?.trim() || "";
     const resolvedItemId = itemId ?? cur?.props?.itemId ?? this.code.wanted.get(key)?.props?.itemId ?? String(key).replace(/^(?:plain|pruned):/, "").split(":")[0];
-    const props = block.type === "markdown" ? { owner: this.uid, key, itemId: resolvedItemId, markdown: block.text ?? "", id: `md-${key.replace(/[^a-z0-9_-]/gi, "-")}`, themeKey, findQuery }
+    const props = block.type === "markdown" ? { owner: this.uid, key, itemId: resolvedItemId, markdown: block.text ?? "", id: `md-${key.replace(/[^a-z0-9_-]/gi, "-")}`, themeKey, findQuery, sessionKey: this.sessionSigFor(block.text ?? "") }
       : { owner: this.uid, key, itemId: resolvedItemId, lang: block.lang ?? null, code: block.code ?? "", lines: block.lines ?? null,
         full: this.expanded.has(`code:${key}`), copied: this.copiedAt.has(`code:${key}`), themeKey };
     this.code.set(key, props, block, sameCodeProps);
@@ -3399,6 +3402,78 @@ export default class HerdrChat extends View {
     });
   }
 
+  // Live session resolver for interlinks (`t242` -> clickable tab/space link).
+  sessionIndex() {
+    if (this.sharedChat) return { resolve: () => null, signatureFor: () => "" };
+    const currentAddress = this.view ?? hostTerminal(this.chat)?.address ?? null;
+    const currentSpace = this.place?.space ?? null;
+    const currentMachine = this.remoteMachine() ?? (currentAddress ? machineOf(currentAddress) : null);
+    return buildChatSessionIndex({
+      agents: agents(),
+      terminals: terminals(),
+      spaces: spaces(),
+      panes: panes(),
+      currentSpace,
+      currentMachine,
+      currentAddress,
+      cache: RECENT_SESSIONS,
+    });
+  }
+
+  /** @param {string} text @returns {string} */
+  linkSessionText(text) {
+    if (this.sharedChat || !text) return text;
+    return linkSessions(text, this.sessionIndex().resolve);
+  }
+
+  /** @param {string} text @returns {string} */
+  sessionSigFor(text) {
+    if (this.sharedChat || !text) return "";
+    return this.sessionIndex().signatureFor(text);
+  }
+
+  /** Computes a combined signature across retained markdown blocks that reference sessions. */
+  retainedSessionSig() {
+    if (this.sharedChat || !this.codeViews?.size) return "";
+    let idx = null;
+    const parts = [];
+    for (const [key, entry] of this.codeViews.entries()) {
+      const md = entry?.props?.markdown;
+      if (typeof md !== "string" || !md) continue;
+      if (!entry?.props?.sessionKey && !/(?<![\w/.:~@$-])(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/)?t(?=[0-9a-z]*\d)[0-9a-z]{1,8}(?![\w/-]|\.[A-Za-z])/.test(md)) continue;
+      idx ??= this.sessionIndex();
+      const sig = idx.signatureFor(md);
+      if (sig) parts.push(`${key}=${sig}`);
+    }
+    return parts.join(";");
+  }
+
+  /** Jumps directly to another Herdr session (`t242`, `omac/t12`), honoring Chat vs Terminal face.
+   *  @param {string} address @param {import("gpui-kit").Context} cx @param {{ nested?: boolean }} [opts] */
+  openSession(address, cx, { nested = false } = {}) {
+    if (this.sharedChat) {
+      this.flash("Session links stay on the host PC", cx, nested);
+      return;
+    }
+    const plan = resolveSessionTarget(address, {
+      agents: agents(),
+      terminals: terminals(),
+      spaces: spaces(),
+      panes: panes(),
+      chatPanes: /** @type {Record<string, string> | null} */ (shared(SHOWS)),
+      chatViews: /** @type {Record<string, string> | null} */ (shared(VIEW_PANES)),
+      chatFaces: /** @type {Record<string, any> | null} */ (shared("herdr-chat.faces")),
+    });
+    if (!plan.ok) {
+      this.flash(plan.reason, cx, nested);
+      return;
+    }
+    if (this.peekMode) this.closePeek();
+    for (const [cmd, args] of plan.commands) run(cmd, args);
+    this.debug.mark();
+    this.notifyChat(cx, nested);
+  }
+
   // A link in an answer: a file link (rich.js linkPaths, `file://…`, or a
   // relative/absolute path) opens in Herdr's files viewer (else an editor), as
   // a tool's path does, once it's there; HTTP(S) links go to the system.
@@ -3406,6 +3481,8 @@ export default class HerdrChat extends View {
   onLink(url, cx, { nested = false } = {}) {
     const bang = runLink(url);
     if (bang) return this.askRun([bang], cx, nested);
+    const sess = sessionLink(url);
+    if (sess) return this.openSession(sess.address, cx, { nested });
     const f = fileLink(url);
     if (f) return this.openFile(f.path, f.line, cx, { mustExist: true, anchor: f.anchor, nested });
     if (/^https?:\/\//i.test(url)) {
@@ -4802,6 +4879,9 @@ export default class HerdrChat extends View {
       readOnly: this.isSharedReadOnly(),
       viewerName: this.sharedMeta()?.viewerName ?? null,
       openFile: (p, line, cx) => this.openFile(p, line, cx), onLink: (/** @type {string} */ url, /** @type {import("gpui-kit").Context} */ cx) => this.onLink(url, cx), editResend: (it, cx) => this.editResend(it, cx),
+      linkSession: (/** @type {string} */ text) => this.linkSessionText(text),
+      resolveSession: (/** @type {string} */ tok, /** @type {string} */ before) => this.sessionIndex().resolve(tok, before),
+      openSession: (/** @type {string} */ addr, /** @type {import("gpui-kit").Context} */ cx) => this.openSession(addr, cx),
       setHover: (id, on, cx) => this.setHover(id, on, cx), svgHover: this.svgHover ?? null, findItem: this.find?.current?.id ?? null,
       setSvgHover: (key, on, cx) => this.setSvgHover(key, on, cx), groupOpen: (id) => this.groups.get(id),
       groupAnim: (id) => this.groupAnims.get(id) ?? null, groupMeasured: (id, h, cx) => this.groupMeasured(id, h, cx),
@@ -4858,6 +4938,17 @@ export default class HerdrChat extends View {
         this.syncCode(cx);
         cx.notify();
       });
+    }
+    const sessionSig = this.retainedSessionSig();
+    if (sessionSig !== (this.seenSessionSig ?? "")) {
+      this.seenSessionSig = sessionSig;
+      if (!this.sessionSyncHop) {
+        this.sessionSyncHop = cx.timer.after(0, (cx) => {
+          this.sessionSyncHop = null;
+          this.syncCode(cx);
+          cx.notify();
+        });
+      }
     }
     const rows = (this.rows = space(buildRows(this.store.items, s, { plainMode })));
     this.children = rows.children;

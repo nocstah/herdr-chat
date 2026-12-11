@@ -214,6 +214,7 @@ test("retained markdown CodeView clicks wake HerdrChat so flashes and run cards 
   const main = readFileSync(new URL("../../herdr-app/mods/chat/main.js", import.meta.url), "utf8");
   assert.match(main, /onLink\(url,\s*cx,\s*\{\s*nested\s*=\s*false\s*\}\s*=\s*\{\}\)/);
   assert.match(main, /askRun\(commands,\s*cx,\s*nested\s*=\s*false\)[\s\S]*?this\.notifyChat\(cx,\s*nested\)/);
+  assert.match(main, /openSession\(address,\s*cx,\s*\{[^}]*nested\s*=\s*false[^}]*\}\s*=\s*\{\}\)[\s\S]*?this\.notifyChat\(cx,\s*nested\)/);
   assert.match(main, /openFile\(path,\s*line,\s*cx,\s*\{[^}]*nested\s*=\s*false[^}]*\}\s*=\s*\{\}\)/);
 });
 
@@ -221,7 +222,7 @@ test("onLink honors inapse-spaces.open-url EXIT_REFUSED (4) without opening exte
   const main = readFileSync(new URL("../../herdr-app/mods/chat/main.js", import.meta.url), "utf8");
   const at = main.indexOf("  onLink(url, cx,");
   assert.ok(at > 0);
-  const body = main.slice(at, at + 1100);
+  const body = main.slice(at, at + 1400);
   assert.match(body, /exec\(cmd\[0\],\s*args,\s*\{\s*timeout:\s*25000\s*\}\)/);
   assert.match(body, /if\s*\(r\?\.code === 0 \|\| r\?\.code === 4\)\s*return;/);
 });

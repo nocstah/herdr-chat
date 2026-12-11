@@ -28,14 +28,16 @@ const HEADING = /^ {0,3}#{1,6}(\s|$)/;
 // HTML tags literal and `selection.range` aligned with Markdown source.
 /** @typedef {(url: string, cx: import("gpui-kit").Context) => void} OnLink */
 /** @typedef {(viewId: string, sel: any, source: string, cx: import("gpui-kit").Context) => void} OnSelect */
+/** @typedef {(text: string) => string} LinkSession */
 /**
  * @param {string} id
  * @param {string} text
  * @param {OnLink} [onLink]
- * @param {{ t?: any, codeTint?: boolean, onSelect?: OnSelect | null, findQuery?: string | null, findColor?: string | null }} [opts]
+ * @param {{ t?: any, codeTint?: boolean, onSelect?: OnSelect | null, findQuery?: string | null, findColor?: string | null, linkSession?: LinkSession | null }} [opts]
  */
 export const prose = (id, text, onLink, opts) => {
-  const base = onLink ? linkPaths(text) : text;
+  const linkedPaths = onLink ? linkPaths(text) : text;
+  const base = onLink && opts?.linkSession ? opts.linkSession(linkedPaths) : linkedPaths;
   const wantTint = Boolean(opts?.t && opts.codeTint !== false);
   const codeBg = wantTint ? flavorPalette(opts.t).codeBg : null;
   let view = TextView.markdown(id, base).selectable(true);
@@ -97,8 +99,9 @@ const HEADING_STYLE = [
 // pins its style to Theme::global(cx) and resets foreground to theme.foreground, so we render
 // single-line colored headers directly with GPUI spans while keeping inline code pills, emphasis
 // and clickable links working.
-function styledInline(id, text, color, onLink, t, f, { size = 14, lh = "20px", align = "left" } = {}) {
-  const src = onLink ? linkPaths(text) : text;
+function styledInline(id, text, color, onLink, t, f, { size = 14, lh = "20px", align = "left", linkSession = null } = {}) {
+  const linkedPaths = onLink ? linkPaths(text) : text;
+  const src = onLink && linkSession ? linkSession(linkedPaths) : linkedPaths;
   const runs = parseInlineSpans(src);
   const plain = runs.length === 1 && !runs[0].code && !runs[0].url && !runs[0].italic && !runs[0].strike;
   if (plain) {
@@ -154,7 +157,7 @@ function renderTable(id, chunk, onLink, t, f, opts) {
   if (chunk.headers.length > 5) return prose(id, chunk.text, onLink, { ...opts, t });
   const alignCell = (el, a) => (a === "right" ? el.justify_end() : a === "center" ? el.justify_center() : el);
   const headCell = (cid, txt, a) => alignCell(h_flex().flex_1().min_w(0).px(10).py(6), a)
-    .child(div().min_w(0).child(styledInline(cid, txt || " ", f.tableHead, onLink, t, f, { size: 13, lh: "19px", align: a })));
+    .child(div().min_w(0).child(styledInline(cid, txt || " ", f.tableHead, onLink, t, f, { size: 13, lh: "19px", align: a, linkSession: opts?.linkSession ?? null })));
   const cell = (cid, txt, a, cellOpts) => alignCell(h_flex().flex_1().min_w(0).px(10).py(6), a)
     .child(div().min_w(0).child(prose(cid, txt || " ", onLink, cellOpts)));
   const head = h_flex().w_full().bg(f.tableHeadBg).border_b_1().border_color(t?.border).text_size(13).font_semibold().text_color(f.tableHead)
@@ -176,7 +179,7 @@ function renderChunk(id, p, onLink, t, f, opts) {
       const title = stripHeading(p.text);
       return div().w_full().min_w(0)
         .when(level === 1, (e) => e.pb(4).border_b_1().border_color(f.h1Rule))
-        .child(styledInline(id, title, col, onLink, t, f, st));
+        .child(styledInline(id, title, col, onLink, t, f, { ...st, linkSession: opts?.linkSession ?? null }));
     }
     case "hr":
       return div().w_full().py(4).child(div().w_full().h(1).bg(f.hr));
@@ -207,7 +210,7 @@ function renderChunk(id, p, onLink, t, f, opts) {
  * @param {string} text
  * @param {OnLink} [onLink]
  * @param {any} [t]
- * @param {{ onSelect?: OnSelect | null, findQuery?: string | null, findColor?: string | null }} [opts]
+ * @param {{ onSelect?: OnSelect | null, findQuery?: string | null, findColor?: string | null, linkSession?: LinkSession | null }} [opts]
  */
 export function markdown(id, text, onLink, t, opts) {
   const parts = mdChunks(picturesAsLinks(text || " "));
@@ -245,6 +248,7 @@ function renderOneBlock(b, key, prefix, it, c, gap) {
       onSelect: c.onSelect ? (vid, sel, src, cx) => c.onSelect(vid, sel, { itemId: it.id, source: src }, cx) : null,
       findQuery: c.findQuery ?? null,
       findColor: c.findColor ?? null,
+      linkSession: c.linkSession ?? null,
     });
   }
   return div().pt(gap).child(el);

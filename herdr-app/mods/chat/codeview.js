@@ -345,6 +345,7 @@ export class CodeView extends View {
           onSelect: owner ? (vid, sel, src, cx) => owner.onTextSelection(vid, sel, { itemId, source: src, nested: true }, cx) : null,
           findQuery: p.findQuery || null,
           findColor: p.findQuery ? alpha(t.ansi3 ?? t.accent, 0.35) : null,
+          linkSession: owner ? (s) => owner.linkSessionText(s) : null,
         },
       );
     }

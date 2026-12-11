@@ -263,13 +263,31 @@ function report(it, from, text, c) {
   const shown = open ? text : lines.slice(0, REPORT_LINES).join("\n").slice(0, 1000).trimEnd() + "\n\n…";
   // Its actions sit in the header (a click there doesn't fold the card): no row under it.
   const acts = h_flex().id(`report-acts-${it.id}`).flex_none().on_click((_e, cx) => cx.stop_propagation()).child(actions(it, null, c, { text, chatCopy: true }));
+  // Resolve the sender short code (`from` = "t242" or "t242 review") into a clickable session chip when known.
+  const fromToken = String(from ?? "").trim().split(/\s+/)[0] ?? "";
+  const fromSession = fromToken && c.resolveSession ? c.resolveSession(fromToken) : null;
+  const fromCanJump = Boolean(fromSession?.alive && !fromSession.isSelf && c.openSession);
+  const fromDisplay = fromSession
+    ? (fromSession.alive ? `${fromSession.label} (${fromSession.bare})` : `${fromSession.label} (closed)`)
+    : from;
+  const fromEl = fromCanJump
+    ? h_flex().id(`report-from-${it.id}`).flex_none().max_w(320).px(6).h(20).gap(4).items_center().rounded(5)
+      .bg(alpha(t.accent, 0.14)).border_1().border_color(alpha(t.accent, 0.38)).cursor_pointer()
+      .hover((s) => s.bg(alpha(t.accent, 0.24)).border_color(alpha(t.accent, 0.75)))
+      .tooltip(`Jump to ${fromDisplay}`)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); c.openSession(fromSession.address, cx); })
+      .child(div().min_w(0).truncate().font_medium().text_color(t.foreground).child(fromDisplay))
+      .child(div().flex_none().text_size(11).text_color(t.accent).child("↗"))
+    : div().min_w(0).truncate().font_medium().text_color(fromSession && !fromSession.alive ? t.muted : t.foreground).child(fromDisplay);
   return hoverable(v_flex(), it, c)
     .child(v_flex().id(`report-${it.id}`).w_full().rounded(10).border_1().border_color(t.border).bg(t.surface).overflow_hidden()
       .child(h_flex().id(`report-head-${it.id}`).h(30).px(10).gap(7).items_center().text_size(12).text_color(t.muted)
         .when(long, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => c.toggle(`report:${it.id}`, cx)))
         .child(icon("corner-up-right", 12).text_color(t.ansi6 ?? t.dim))
         .child(div().flex_none().child("from"))
-        .child(div().flex_1().min_w(0).truncate().font_medium().text_color(t.foreground).child(from))
+        .child(fromEl)
+        .child(div().flex_1())
         .child(acts)
         .when(long, (e) => e.child(h_flex().flex_none().gap(4).items_center().text_size(11.5).text_color(t.dim)
           .child(open ? "Fold" : plural(lines.length, "line")).child(icon(open ? "chevron-up" : "chevron-down", 11)))))
@@ -279,6 +297,7 @@ function report(it, from, text, c) {
           onSelect: c.onSelect ? (vid, sel, src, cx) => c.onSelect(vid, sel, { itemId: it.id, source: src }, cx) : null,
           findQuery: c.findQuery ?? null,
           findColor: c.findColor ?? null,
+          linkSession: c.linkSession ?? null,
         })))
       .when(long && !open, (e) => e.child(div().id(`report-more-${it.id}`).px(12).pb(8).text_size(11.5).text_color(t.accent).cursor_pointer()
         .on_click((_e, cx) => c.toggle(`report:${it.id}`, cx)).child("Show all"))));
