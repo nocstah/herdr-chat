@@ -644,6 +644,73 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     assert.equal(rNoRoamDone.doneZone, "right-margin");
     assert.ok(rNoRoamDone.left >= 808);
     assert.ok(rNoRoamDone.offsetY >= 100);
+
+    // 15. Same-tab HC comm link keeps ChatPet awake in "working" mode, publishes live pet anchor
+    //     coordinates, turns Codex V2 gaze toward the peer pet, and waves with a micro-bubble on burst.
+    const basePetState = mockMod.store.get(petMod.PET_SHARED);
+    mockMod.store.set(petMod.PET_SHARED, {
+      ...basePetState,
+      chatView: "working",
+      roam: false,
+      bubbles: true,
+      bubbleScale: 1,
+      active: { ...basePetState.active, hasGaze: true },
+      pets: { dewey: { ...basePetState.pets.dewey, hasGaze: true } },
+    });
+    const nowTs = Date.now();
+    mockMod.store.set(petMod.PANE_COMM_SHARED, {
+      version: 1,
+      tab: "tb-split",
+      at: nowTs,
+      edges: [
+        {
+          key: "t1\0t2",
+          fromPane: "p-chat-comm",
+          toPane: "p-peer",
+          fromAddr: "t1",
+          toAddr: "t2",
+          fromLabel: "Claude",
+          toLabel: "Codex",
+          kind: "send",
+          state: "active",
+          bidirectional: false,
+          at: nowTs,
+          color: "#5b8def",
+          fromX: 240,
+          fromY: 500,
+          toX: 880,
+          toY: 500,
+        },
+      ],
+    });
+    const cpComm = new petMod.ChatPet();
+    const rComm = cpComm.render({ ...baseOpts, paneId: "p-chat-comm", chatKey: "chat-comm", working: false });
+    assert.ok(rComm, "ChatPet should stay awake in working mode while talking via same-tab HC comm");
+    assert.equal(rComm.row, "waving", "fresh HC send burst triggers a cheerful wave reaction");
+    const visComm = mockMod.store.get(petMod.PET_CHAT_VISIBLE_SHARED)?.panes?.["p-chat-comm"];
+    assert.equal(visComm?.visible, true);
+    assert.ok(Number.isFinite(visComm?.x) && Number.isFinite(visComm?.y), "publishes live pane-local pet center anchor");
+    assert.ok(visComm.w > 0 && visComm.h > 0 && visComm.paneW > 0 && visComm.paneH > 0);
+    const commBubble = petMod.deriveChatBubble({
+      state: "idle",
+      tool: null,
+      paneComm: { isSender: true, peerLabel: "Codex", kind: "send", isBurst: true },
+    });
+    assert.equal(commBubble?.text, "→ Codex!");
+    const recvBubble = petMod.deriveChatBubble({
+      state: "idle",
+      tool: null,
+      paneComm: { isSender: false, peerLabel: "Claude", kind: "send", isBurst: true },
+    });
+    assert.equal(recvBubble?.text, "from Claude!");
+    // Urgent blocked bubble always wins over comm burst bubble
+    const blockedBubble = petMod.deriveChatBubble({
+      state: "blocked",
+      tool: null,
+      paneComm: { isSender: true, peerLabel: "Codex", kind: "send", isBurst: true },
+    });
+    assert.equal(blockedBubble?.text, "need you!");
+    mockMod.store.delete(petMod.PANE_COMM_SHARED);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

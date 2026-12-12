@@ -5208,6 +5208,13 @@ export default class HerdrChat extends View {
       const swarmSig = Array.isArray(s.swarm?.workers)
         ? s.swarm.workers.map((w) => `${w.id ?? ""}:${w.status ?? ""}:${w.activity ?? ""}`).join(",")
         : "";
+      const rawPaneComm = shared("herdr.pane.comm");
+      const commEdge = rawPaneComm && typeof rawPaneComm === "object" && Array.isArray(rawPaneComm.edges) && petInput.paneId
+        ? rawPaneComm.edges.find((e) => e && (e.state === "active" || e.state === "blocked") && (e.fromPane === petInput.paneId || e.toPane === petInput.paneId))
+        : null;
+      const commSig = commEdge
+        ? `${commEdge.key ?? ""}:${commEdge.state}:${commEdge.kind}:${commEdge.at}:${commEdge.fromPane === petInput.paneId ? "s" : "r"}:${Math.round(Number(commEdge.toX) - Number(commEdge.fromX))},${Math.round(Number(commEdge.toY) - Number(commEdge.fromY))}`
+        : "";
       const petSig = [
         petInput.working ? 1 : 0,
         petInput.hasDialog ? 1 : 0,
@@ -5228,6 +5235,7 @@ export default class HerdrChat extends View {
         Array.isArray(chatItems) ? chatItems.length : 0,
         itemTail ? `${itemTail.id ?? ""}:${itemTail.kind ?? ""}:${itemTail.tool ?? ""}:${itemTail.status ?? ""}:${itemTail.streaming ? 1 : 0}` : "",
         swarmSig,
+        commSig,
         petInput.paneId ?? "",
         appWindow()?.active !== false ? 1 : 0,
         t.background ?? "",

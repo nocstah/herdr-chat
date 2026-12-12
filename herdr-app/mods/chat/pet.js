@@ -15,6 +15,11 @@ import { toolVerb } from "./flavor.js";
 export const PET_SHARED = "herdr.pet";
 export const PET_CHAT_VISIBLE_SHARED = "herdr.pet.chatVisible";
 export const PET_CHAT_SPOTS_SHARED = "herdr.pet.chatSpots";
+export const PANE_COMM_SHARED = "herdr.pane.comm";
+
+const COMM_BURST_MS = 4_500;
+const COMM_SNAP_TTL_MS = 60_000;
+const ANCHOR_THROTTLE_MS = 120;
 
 const CELL_W = 192;
 const CELL_H = 208;
@@ -398,11 +403,67 @@ export function extractLiveTool(activityLog, items) {
   return null;
 }
 
+/** Maps a vector `(dx, dy)` to a Codex V2 16-direction clockwise gaze frame index (`0..15`, 0 = up). */
+function gazeDirFromVector(dx, dy) {
+  const x = Number(dx) || 0;
+  const y = Number(dy) || 0;
+  let deg = (Math.atan2(x, -y) * 180) / Math.PI;
+  if (deg < 0) deg += 360;
+  return Math.floor(((deg + 11.25) % 360) / 22.5) % 16;
+}
+
+/** Reads the highest-priority active same-tab HC comm link touching `paneId` from `shared("herdr.pane.comm")`. */
+export function readPaneCommForPane(paneId, now = Date.now()) {
+  if (!paneId || typeof herdr.shared !== "function") return null;
+  const raw = herdr.shared(PANE_COMM_SHARED);
+  if (!raw || typeof raw !== "object" || !Array.isArray(raw.edges) || !raw.edges.length) return null;
+  const snapAt = Number(raw.at) || 0;
+  if (snapAt > 0 && now - snapAt > COMM_SNAP_TTL_MS) return null;
+  for (const e of raw.edges) {
+    if (!e || typeof e !== "object") continue;
+    if (e.state !== "active" && e.state !== "blocked") continue;
+    const isSender = e.fromPane === paneId;
+    const isReceiver = e.toPane === paneId;
+    if (!isSender && !isReceiver) continue;
+    const at = Number(e.at) || 0;
+    const selfX = isSender ? Number(e.fromX) : Number(e.toX);
+    const selfY = isSender ? Number(e.fromY) : Number(e.toY);
+    const peerX = isSender ? Number(e.toX) : Number(e.fromX);
+    const peerY = isSender ? Number(e.toY) : Number(e.fromY);
+    const dx = Number.isFinite(peerX - selfX) ? peerX - selfX : 0;
+    const dy = Number.isFinite(peerY - selfY) ? peerY - selfY : 0;
+    const rawPeerLabel = String(isSender ? (e.toLabel ?? "") : (e.fromLabel ?? "")).trim();
+    const peerLabel = rawPeerLabel.length > 12 ? `${rawPeerLabel.slice(0, 11)}…` : (rawPeerLabel || "peer");
+    const kind = typeof e.kind === "string" ? e.kind : "send";
+    const isBurst = kind === "send" && at > 0 && now - at <= COMM_BURST_MS;
+    return {
+      key: e.key ?? "",
+      isSender,
+      peerLabel,
+      kind,
+      state: e.state,
+      bidirectional: Boolean(e.bidirectional),
+      at,
+      isBurst,
+      dx,
+      dy,
+    };
+  }
+  return null;
+}
+
 /** Derives a compact 1-3 word cartoon speech or thinking bubble for the chat pet. */
-export function deriveChatBubble({ state, tool, hasRunAsk = false, poked = false, pokeCount = 0 } = {}) {
+export function deriveChatBubble({ state, tool, hasRunAsk = false, poked = false, pokeCount = 0, paneComm = null } = {}) {
   if (poked) return { text: POKE_QUIPS[Math.abs(pokeCount) % POKE_QUIPS.length], tone: "accent", kind: "speech" };
   if (state === "blocked") return { text: hasRunAsk ? "run this?" : "need you!", tone: "blocked", kind: "speech" };
   if (state === "failed") return { text: "uh oh!", tone: "failed", kind: "speech" };
+  if (paneComm?.isBurst && !(state === "working" && tool)) {
+    return {
+      text: paneComm.isSender ? `→ ${paneComm.peerLabel}!` : `from ${paneComm.peerLabel}!`,
+      tone: "accent",
+      kind: "speech",
+    };
+  }
   if (state === "working") {
     if (tool) {
       const k = String(tool.kind ?? "").toLowerCase();
@@ -418,6 +479,9 @@ export function deriveChatBubble({ state, tool, hasRunAsk = false, poked = false
       if (k === "bash" || k === "script") return { text: "running…", tone: "working", kind: "thought" };
     }
     return { text: "thinking…", tone: "working", kind: "thought" };
+  }
+  if (paneComm?.kind === "wait" && paneComm.isSender) {
+    return { text: `waiting on ${paneComm.peerLabel}…`, tone: "working", kind: "thought" };
   }
   if (state === "done") return { text: "done!", tone: "done", kind: "speech" };
   return null;
@@ -1228,6 +1292,8 @@ export class ChatPet {
     this.partyAnims = new Map();
     this.timerPending = false;
     this.lastHeartbeatAt = 0;
+    this.lastAnchorAt = 0;
+    this.lastCommBurstAt = 0;
     this.lastReportedVisible = null;
     this.lastReportedPane = null;
     this.wasFocused = false;
@@ -1368,7 +1434,7 @@ export class ChatPet {
     });
   }
 
-  _reportVisibility(paneId, visible, now) {
+  _reportVisibility(paneId, visible, now, anchor = null, { trackAnchor = false } = {}) {
     if (!paneId || typeof herdr.setShared !== "function") return;
     const vis = Boolean(visible);
     const focusedPane = typeof herdr.focused === "function" ? herdr.focused()?.pane : null;
@@ -1378,16 +1444,30 @@ export class ChatPet {
 
     const cur = typeof herdr.shared === "function" ? herdr.shared(PET_CHAT_VISIBLE_SHARED) : null;
     const existingEntry = cur?.panes?.[paneId];
+    const hasAnchor = Boolean(vis && anchor && Number.isFinite(anchor.x) && Number.isFinite(anchor.y));
+    const prevAx = Number(existingEntry?.x);
+    const prevAy = Number(existingEntry?.y);
+    const missingAnchor = hasAnchor && !(Number.isFinite(prevAx) && Number.isFinite(prevAy));
+    const anchorDist = hasAnchor && Number.isFinite(prevAx) && Number.isFinite(prevAy)
+      ? Math.hypot(anchor.x - prevAx, anchor.y - prevAy)
+      : 0;
+    const anchorMoved = hasAnchor
+      && trackAnchor
+      && anchorDist >= 6
+      && (now - (this.lastAnchorAt || 0) >= ANCHOR_THROTTLE_MS || (!this.dragging && !this.roamer.walking && !this.fall));
     const changed = gainedFocus
       || this.lastReportedVisible !== vis
       || this.lastReportedPane !== paneId
-      || existingEntry?.visible !== vis;
+      || existingEntry?.visible !== vis
+      || missingAnchor
+      || anchorMoved;
     const staleHeartbeat = vis && now - this.lastHeartbeatAt >= HEARTBEAT_MS;
     if (!changed && !staleHeartbeat) return;
 
     this.lastReportedVisible = vis;
     this.lastReportedPane = paneId;
     this.lastHeartbeatAt = now;
+    if (hasAnchor) this.lastAnchorAt = now;
 
     const panesMap = {};
     if (cur?.panes && typeof cur.panes === "object") {
@@ -1397,7 +1477,9 @@ export class ChatPet {
         if (k !== paneId && now - at <= 60_000) panesMap[k] = v;
       }
     }
-    panesMap[paneId] = { visible: vis, at: now };
+    panesMap[paneId] = hasAnchor
+      ? { visible: vis, at: now, x: anchor.x, y: anchor.y, w: anchor.w, h: anchor.h, paneW: anchor.paneW, paneH: anchor.paneH }
+      : { visible: vis, at: now };
     const topPane = vis ? paneId : (cur?.pane === paneId ? null : (cur?.pane ?? null));
     const topAt = vis ? now : (cur?.pane === paneId ? 0 : (Number(cur?.at) || 0));
     try {
@@ -1478,11 +1560,19 @@ export class ChatPet {
 
     this.anim.sync(raw, transitions, now);
 
+    const paneComm = readPaneCommForPane(paneId, now);
+    if (paneComm?.isBurst && paneComm.at !== this.lastCommBurstAt) {
+      this.lastCommBurstAt = paneComm.at;
+      if (transitions && !this.dragging && !this.fall && (this.anim.state === "idle" || this.anim.state === "done")) {
+        this.anim._enter("waving", now, this.anim._steady(now));
+      }
+    }
+
     const partyWorkers = cfg.swarmParty !== false ? collectPartyWorkers(swarm, items) : [];
 
     if (mode === "working") {
       const lingeringDone = this.anim.state === "done" && this.anim.doneAt !== null && now - this.anim.doneAt < DONE_LINGER_MS;
-      const activeNow = this.dragging || Boolean(this.fall) || this.anim.state === "working" || this.anim.state === "blocked" || this.anim.state === "failed" || lingeringDone || partyWorkers.length > 0;
+      const activeNow = this.dragging || Boolean(this.fall) || this.anim.state === "working" || this.anim.state === "blocked" || this.anim.state === "failed" || lingeringDone || partyWorkers.length > 0 || Boolean(paneComm);
       if (!activeNow) {
         this._clearTransientState(now, spotKey);
         this.tuckedForTurn = false;
@@ -1755,9 +1845,6 @@ export class ChatPet {
 
     this._schedule(cx, nextDelay, isClosed);
 
-    // Immediately publish per-pane visibility so the Floating Pet yields on Frame 0 with zero blink
-    this._reportVisibility(paneId, true, now);
-
     const themeObj = t ?? (typeof herdr.theme === "function" ? herdr.theme() : {});
     const showToolBubble = Boolean(liveTool) && (liveTool.active || now - this.lastToolAt < 6_000);
     const partyFootprint = partyEls.length > 0 ? partyReserve + 4 : 0;
@@ -1773,12 +1860,23 @@ export class ChatPet {
         hasRunAsk,
         poked: pokedNow,
         pokeCount: this.pokeCount,
+        paneComm,
       })
       : null;
 
-    // Subtle idle look-around glances for Codex V2 / OpenPets spritesheets (`hasGaze`)
+    // Subtle idle look-around glances (or locked peer-pet gaze during active same-tab HC comm!) for Codex V2 sprites
     let idleGaze = null;
-    if (asset.hasGaze && !this.dragging && frame.row === "idle" && !this.roamer.walking && now >= this.pokedUntil) {
+    if (
+      asset.hasGaze
+      && !this.dragging
+      && !this.roamer.walking
+      && now >= this.pokedUntil
+      && paneComm
+      && (frame.row === "idle" || frame.row === "review")
+      && Math.hypot(paneComm.dx, paneComm.dy) >= 12
+    ) {
+      idleGaze = gazeDirFromVector(paneComm.dx, paneComm.dy);
+    } else if (asset.hasGaze && !this.dragging && frame.row === "idle" && !this.roamer.walking && now >= this.pokedUntil) {
       if (now < this.gazeUntil && this.gazeDir !== null) {
         idleGaze = this.gazeDir;
       } else if (now >= this.nextGazeAt) {
@@ -1798,6 +1896,22 @@ export class ChatPet {
     const sideGap = 4;
     const spriteLeftInPane = spriteLeft + marginLeft;
     const spriteTopInPane = anchorBaseY + (6 - height) + offsetY;
+    // Publish per-pane visibility + exact live pet center so Floating Pet yields cleanly and
+    // in-tab HC communication arcs attach directly to this pet as it roams or gets dragged!
+    this._reportVisibility(
+      paneId,
+      true,
+      now,
+      {
+        x: Math.round(spriteLeftInPane + width / 2),
+        y: Math.round(spriteTopInPane + height * 0.48),
+        w: width,
+        h: height,
+        paneW: Math.round(effPaneW),
+        paneH: Math.round(effPaneH),
+      },
+      { trackAnchor: Boolean(paneComm) },
+    );
     const onRightHalf = spriteLeftInPane + width / 2 > effPaneW * 0.54;
 
     let bubbleSide = "above"; // "above" | "left" | "right"
