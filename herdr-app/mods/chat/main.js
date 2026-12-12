@@ -5212,8 +5212,14 @@ export default class HerdrChat extends View {
       const commEdge = rawPaneComm && typeof rawPaneComm === "object" && Array.isArray(rawPaneComm.edges) && petInput.paneId
         ? rawPaneComm.edges.find((e) => e && (e.state === "active" || e.state === "blocked") && (e.fromPane === petInput.paneId || e.toPane === petInput.paneId))
         : null;
+      const commIsSender = Boolean(commEdge && commEdge.fromPane === petInput.paneId);
+      const commGaze = commEdge
+        ? (Number.isInteger(commIsSender ? commEdge.fromGaze : commEdge.toGaze)
+          ? (commIsSender ? commEdge.fromGaze : commEdge.toGaze)
+          : -1)
+        : -1;
       const commSig = commEdge
-        ? `${commEdge.key ?? ""}:${commEdge.state}:${commEdge.kind}:${commEdge.at}:${commEdge.fromPane === petInput.paneId ? "s" : "r"}:${Math.round(Number(commEdge.toX) - Number(commEdge.fromX))},${Math.round(Number(commEdge.toY) - Number(commEdge.fromY))}`
+        ? `${commEdge.key ?? ""}:${commEdge.state}:${commEdge.kind}:${commEdge.at}:${commIsSender ? "s" : "r"}:${commGaze}`
         : "";
       const petSig = [
         petInput.working ? 1 : 0,

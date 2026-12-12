@@ -710,6 +710,20 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
       paneComm: { isSender: true, peerLabel: "Codex", kind: "send", isBurst: true },
     });
     assert.equal(blockedBubble?.text, "need you!");
+
+    // Active comm pauses autonomous roaming AND never spams `setShared("herdr.pet.chatVisible")` on repeated renders or unsettled `donePark`!
+    mockMod.store.set(petMod.PET_SHARED, { ...mockMod.store.get(petMod.PET_SHARED), roam: true });
+    const cpNoStorm = new petMod.ChatPet();
+    cpNoStorm.roamer.walking = true;
+    const rStill = cpNoStorm.render({ ...baseOpts, paneId: "p-chat-comm", chatKey: "chat-comm-nostorm", working: true });
+    assert.ok(rStill);
+    assert.equal(cpNoStorm.roamer.walking, false, "ChatPet pauses autonomous pacing while tethered via HC comm");
+    const firstVisRef = mockMod.store.get(petMod.PET_CHAT_VISIBLE_SHARED);
+    // Simulate unsettled donePark animation: must NOT rewrite `herdr.pet.chatVisible` mid-slide!
+    cpNoStorm.donePark = { zone: "right-margin", x: 100, y: 0, targetX: 400, targetY: 100, settled: false, lastStepAt: Date.now() - 40 };
+    cpNoStorm.render({ ...baseOpts, paneId: "p-chat-comm", chatKey: "chat-comm-nostorm", working: false });
+    assert.equal(mockMod.store.get(petMod.PET_CHAT_VISIBLE_SHARED), firstVisRef, "unsettled donePark must not spam setShared");
+
     mockMod.store.delete(petMod.PANE_COMM_SHARED);
   } finally {
     rmSync(tmp, { recursive: true, force: true });

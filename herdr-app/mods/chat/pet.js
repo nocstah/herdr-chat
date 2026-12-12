@@ -19,7 +19,8 @@ export const PANE_COMM_SHARED = "herdr.pane.comm";
 
 const COMM_BURST_MS = 4_500;
 const COMM_SNAP_TTL_MS = 60_000;
-const ANCHOR_THROTTLE_MS = 120;
+const ANCHOR_THROTTLE_MS = 1_500;
+const ANCHOR_MIN_DELTA_PX = 16;
 
 const CELL_W = 192;
 const CELL_H = 208;
@@ -432,6 +433,10 @@ export function readPaneCommForPane(paneId, now = Date.now()) {
     const peerY = isSender ? Number(e.toY) : Number(e.fromY);
     const dx = Number.isFinite(peerX - selfX) ? peerX - selfX : 0;
     const dy = Number.isFinite(peerY - selfY) ? peerY - selfY : 0;
+    const rawGaze = isSender ? e.fromGaze : e.toGaze;
+    const gazeIndex = Number.isInteger(rawGaze) && rawGaze >= 0 && rawGaze < 16
+      ? rawGaze
+      : (Math.hypot(dx, dy) >= 12 ? gazeDirFromVector(dx, dy) : null);
     const rawPeerLabel = String(isSender ? (e.toLabel ?? "") : (e.fromLabel ?? "")).trim();
     const peerLabel = rawPeerLabel.length > 12 ? `${rawPeerLabel.slice(0, 11)}…` : (rawPeerLabel || "peer");
     const kind = typeof e.kind === "string" ? e.kind : "send";
@@ -445,6 +450,7 @@ export function readPaneCommForPane(paneId, now = Date.now()) {
       bidirectional: Boolean(e.bidirectional),
       at,
       isBurst,
+      gazeIndex,
       dx,
       dy,
     };
@@ -1451,10 +1457,17 @@ export class ChatPet {
     const anchorDist = hasAnchor && Number.isFinite(prevAx) && Number.isFinite(prevAy)
       ? Math.hypot(anchor.x - prevAx, anchor.y - prevAy)
       : 0;
+    // Never publish anchor coordinates mid-animation (roaming, dragging, falling, or donePark sliding):
+    // every `setShared` refreshes every mod in the window, so only sync once the pet has settled.
+    const petSettled = !this.dragging
+      && !this.fall
+      && !this.roamer.walking
+      && !(this.donePark && !this.donePark.settled);
     const anchorMoved = hasAnchor
       && trackAnchor
-      && anchorDist >= 6
-      && (now - (this.lastAnchorAt || 0) >= ANCHOR_THROTTLE_MS || (!this.dragging && !this.roamer.walking && !this.fall));
+      && petSettled
+      && anchorDist >= ANCHOR_MIN_DELTA_PX
+      && now - (this.lastAnchorAt || 0) >= ANCHOR_THROTTLE_MS;
     const changed = gainedFocus
       || this.lastReportedVisible !== vis
       || this.lastReportedPane !== paneId
@@ -1771,7 +1784,8 @@ export class ChatPet {
         this.roamer.x = clamp(this.donePark.x, this.roamer.minX, this.roamer.maxX, this.roamer.maxX);
         this.donePark = null;
       }
-      if (this.menuOpen) {
+      if (this.menuOpen || paneComm) {
+        // Pause autonomous composer pacing while menu is open or actively tethered to a peer pet via HC.
         this.roamer.walking = false;
         this.anim.setWalk(null, now);
         spriteLeft = Math.round(clamp(this.roamer.x, this.roamer.minX, this.roamer.maxX, 14));
@@ -1873,9 +1887,9 @@ export class ChatPet {
       && now >= this.pokedUntil
       && paneComm
       && (frame.row === "idle" || frame.row === "review")
-      && Math.hypot(paneComm.dx, paneComm.dy) >= 12
+      && Number.isInteger(paneComm.gazeIndex)
     ) {
-      idleGaze = gazeDirFromVector(paneComm.dx, paneComm.dy);
+      idleGaze = paneComm.gazeIndex;
     } else if (asset.hasGaze && !this.dragging && frame.row === "idle" && !this.roamer.walking && now >= this.pokedUntil) {
       if (now < this.gazeUntil && this.gazeDir !== null) {
         idleGaze = this.gazeDir;
@@ -1896,8 +1910,8 @@ export class ChatPet {
     const sideGap = 4;
     const spriteLeftInPane = spriteLeft + marginLeft;
     const spriteTopInPane = anchorBaseY + (6 - height) + offsetY;
-    // Publish per-pane visibility + exact live pet center so Floating Pet yields cleanly and
-    // in-tab HC communication arcs attach directly to this pet as it roams or gets dragged!
+    // Publish per-pane visibility + settled pet center so Floating Pet yields cleanly and
+    // in-tab HC communication arcs attach directly to this pet without mid-animation refresh storms.
     this._reportVisibility(
       paneId,
       true,
