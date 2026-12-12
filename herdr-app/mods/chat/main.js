@@ -224,6 +224,15 @@ export default class HerdrChat extends View {
     this.swarm = new SwarmPanel(this, cx);
     this.artifacts = new ArtifactReviewPanel(this, cx);
     this.recapReplies = new RecapReplies(this);
+    this._hasInapseSpaces = null;
+    if (typeof herdr.readTextFile === "function" && !(typeof herdr.checking === "function" && herdr.checking())) {
+      cx.spawn(async () => {
+        try {
+          const raw = await herdr.readTextFile(`${appHome()}/mods/inapse-spaces/mod.json`);
+          if (raw != null) this._hasInapseSpaces = true;
+        } catch {}
+      });
+    }
     this.picker = null;
     this.handoff = null;
     this.transcript = false;
@@ -3106,17 +3115,54 @@ export default class HerdrChat extends View {
     });
   }
 
+  /** True when the Inapse Spaces mod is installed in Herdr (enables the cascading Agent menu submenu). */
+  hasInapseSpaces() {
+    if (this._hasInapseSpaces === true) return true;
+    try {
+      const root = typeof layout === "function" ? layout() : null;
+      const walk = (n) => {
+        if (!n || typeof n !== "object") return false;
+        if (n.content?.mod === "inapse-spaces") return true;
+        return Array.isArray(n.children) && n.children.some(walk);
+      };
+      if (walk(root)) { this._hasInapseSpaces = true; return true; }
+    } catch {}
+    try {
+      if (shared("inapse-spaces.names") != null || shared("inapse-spaces.recap-heads") != null) {
+        this._hasInapseSpaces = true;
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
   /** Pane metadata for the right-click menu, or null in peek overlays / outside a tab. */
   paneMenuTarget() {
     const me = this.resolvePane();
     if (!me) return null;
+    const hostAddr = !this.view && !this.sub ? hostTerminal(this.chat)?.address ?? null : null;
+    const agentAddr = this.sharedChat ? null : (this.view || hostAddr || (typeof this.sub === "string" ? this.sub : null));
+    let agentMenu = null;
+    if (agentAddr && this.hasInapseSpaces()) {
+      const ag = (agents() ?? []).find((a) => a?.address === agentAddr) ?? null;
+      const sp = ag?.space
+        ?? me.space
+        ?? (me.tab ? (spaces() ?? []).find((s) => (s?.tabs ?? []).some((tb) => tb?.id === me.tab))?.id ?? null : null);
+      agentMenu = {
+        terminal: agentAddr,
+        space: sp,
+        pane: me.pane,
+        tab: me.tab ?? null,
+      };
+    }
     return {
       pane: me.pane,
       tab: me.tab ?? null,
       zoomed: Boolean(me.zoomed),
       view: this.view ?? null,
-      host: !this.view && !this.sub ? hostTerminal(this.chat)?.address ?? null : null,
+      host: hostAddr,
       sub: Boolean(this.sub),
+      agentMenu,
     };
   }
 
@@ -3146,7 +3192,7 @@ export default class HerdrChat extends View {
     openOverlay({
       mod: MOD,
       kind: "popup",
-      props: { messageMenu: { items: menu.items } },
+      props: { messageMenu: { items: menu.items, modName: MOD } },
       width: menu.width,
       height: menu.height,
     });
@@ -4925,7 +4971,7 @@ export default class HerdrChat extends View {
   }
 
   render(cx) {
-    if (this.messageMenuView) return this.messageMenuView.render();
+    if (this.messageMenuView) return this.messageMenuView.render(cx);
     if (this.viewer) return this.viewer.render(cx);
     if (this.termbar) return this.termbar.render(cx);
     // The host's hidden pane took the focus (agent.focus, the agents list, cmd-]): a

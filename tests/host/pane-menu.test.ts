@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 // @ts-expect-error plain JS mod file
-import { buildChatMenu, formatChord, paneMenuItems, planClosePane, resolveChatPane, shortcutFor } from "../../herdr-app/mods/chat/panemenu.js";
+import { buildChatMenu, computeSubmenuPosition, formatChord, paneMenuItems, planClosePane, resolveChatPane, shortcutFor } from "../../herdr-app/mods/chat/panemenu.js";
 // @ts-expect-error plain JS mod file
 import { messageMenuItems } from "../../herdr-app/mods/chat/selcopy.js";
 
@@ -558,6 +558,236 @@ test("cards.js message rows and chrome.js activity rows stop right-click propaga
     assert.equal(stopped, true);
     assert.deepEqual(actCalls, ["Read src/a.ts"]);
   } finally {
+    hooks.deregister();
+  }
+});
+
+test("paneMenuItems includes cascading Agent menu submenu above Close pane, computeSubmenuPosition flips left near right edge, and MessageMenu expands/collapses it cleanly", async () => {
+  const paneItems = paneMenuItems(
+    {
+      pane: "pChat",
+      tab: "tb1",
+      zoomed: false,
+      view: "t5",
+      agentMenu: { terminal: "t5", space: "sp1", pane: "pChat", tab: "tb1" },
+    },
+    { keyBindings: SAMPLE_KEYS, mac: false, flipKey: "Ctrl+Shift+J" },
+  );
+  assert.deepEqual(
+    paneItems.map((i: any) => [i.id, i.kind, i.label, Boolean(i.submenu), Boolean(i.separator)]),
+    [
+      ["pane-rename", "command", "Rename", false, false],
+      ["pane-split-right", "command", "Split right", false, false],
+      ["pane-split-down", "command", "Split down", false, false],
+      ["pane-zoom", "command", "Zoom", false, false],
+      ["pane-terminal", "command", "Switch to terminal", false, false],
+      ["pane-agent-menu", "agent-menu", "Agent menu", true, true],
+      ["pane-close", "close-pane", "Close pane", false, true],
+    ],
+  );
+  const built = buildChatMenu([], paneItems);
+  assert.equal(built.items.length, 7);
+  assert.equal(built.height, 14 + 7 * 31 + 2 * 9);
+
+  // Viewport-aware positioning: right side when room, flips left near right edge, respects zoom
+  assert.deepEqual(
+    computeSubmenuPosition({
+      rowBounds: { x: 250, y: 180, width: 234, height: 31 },
+      viewport: { width: 1600, height: 900 },
+      zoom: 1,
+    }),
+    { x: 486, y: 175 },
+  );
+  assert.deepEqual(
+    computeSubmenuPosition({
+      rowBounds: { x: 1320, y: 180, width: 234, height: 31 },
+      viewport: { width: 1600, height: 900 },
+      zoom: 1,
+    }),
+    { x: 1042, y: 175 },
+  );
+
+  const ran: Array<[string, any]> = [];
+  const closed: string[] = [];
+  const overlays: any[] = [];
+  const cmdQueue: string[] = [];
+  let cmdWaiter: ((c: string) => void) | null = null;
+  let nextSubId = 1;
+  const pushCmd = (c: string) => {
+    if (cmdWaiter) { const r = cmdWaiter; cmdWaiter = null; r(c); }
+    else cmdQueue.push(c);
+  };
+
+  const gpuiKitSrc = `
+    function makeNode(tag) {
+      const node = {
+        _tag: tag, _id: null, _children: [], _clicks: [], _keyDown: [], _hover: [], _mouseMove: [], _mouseDown: new Map(),
+      };
+      const proxy = new Proxy(node, {
+        get(target, prop) {
+          if (prop in target) return target[prop];
+          if (prop === "id") return (v) => { target._id = v; return proxy; };
+          if (prop === "on_click") return (fn) => { target._clicks.push(fn); return proxy; };
+          if (prop === "on_hover") return (fn) => { target._hover.push(fn); return proxy; };
+          if (prop === "on_mouse_move") return (fn) => { target._mouseMove.push(fn); return proxy; };
+          if (prop === "on_key_down") return (fn) => { target._keyDown.push(fn); return proxy; };
+          if (prop === "on_mouse_down") return (btn, fn) => { target._mouseDown.set(btn, fn); return proxy; };
+          if (prop === "child") return (ch) => { if (ch != null) target._children.push(ch); return proxy; };
+          if (prop === "children") return (chs) => { if (Array.isArray(chs)) for (const ch of chs) if (ch != null) target._children.push(ch); return proxy; };
+          if (prop === "when") return (cond, fn) => (cond ? fn(proxy) : proxy);
+          if (prop === "hover") return (fn) => { fn(makeNode("hover")); return proxy; };
+          return () => proxy;
+        },
+      });
+      return proxy;
+    }
+    export const div = () => makeNode("div");
+    export const svg = (p) => { const n = makeNode("svg"); n._svg = p; return n; };
+    export const image = () => makeNode("image");
+  `;
+  const gpuiBaseSrc = `
+    import { div } from "gpui-kit";
+    export const v_flex = () => div();
+    export const h_flex = () => div();
+    export const TextView = { markdown: () => div() };
+  `;
+  const herdrSrc = `
+    export const closeOverlay = (id) => globalThis.__subTest.closed.push(id);
+    export const openOverlay = (spec) => globalThis.__subTest.open(spec);
+    export const nextCommand = () => globalThis.__subTest.nextCommand();
+    export const panes = () => [{ pane: "pChat", tab: "tb1", terminal: null, mod: "chat" }];
+    export const props = () => ({ overlay: "ov-chat-menu" });
+    export const run = (cmd, args) => globalThis.__subTest.ran.push([cmd, args]);
+    export const theme = () => ({
+      popover: "#1e1e1e", foreground: "#ffffff", muted: "#aaaaaa", dim: "#777777",
+      border: "#333333", hover: "#2a2a2a", selected: "#334455",
+    });
+    export const appHome = () => "/tmp/herdr-test";
+    export const settings = () => ({ zoom: 1 });
+  `;
+  (globalThis as any).__subTest = {
+    ran,
+    closed,
+    open(spec: any) {
+      const id = `ov-agent-${nextSubId++}`;
+      overlays.push({ id, ...spec });
+      return id;
+    },
+    nextCommand: () => new Promise<string>((resolve) => {
+      if (cmdQueue.length) resolve(cmdQueue.shift()!);
+      else cmdWaiter = resolve;
+    }),
+  };
+
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "gpui-kit" || specifier === "gpui-base" || specifier === "herdr") {
+        return { url: `chat-submenu-mock:${specifier}`, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url === "chat-submenu-mock:gpui-kit") return { format: "module", source: gpuiKitSrc, shortCircuit: true };
+      if (url === "chat-submenu-mock:gpui-base") return { format: "module", source: gpuiBaseSrc, shortCircuit: true };
+      if (url === "chat-submenu-mock:herdr") return { format: "module", source: herdrSrc, shortCircuit: true };
+      return nextLoad(url, context);
+    },
+  });
+
+  const findById = (node: any, id: string): any => {
+    if (!node || typeof node !== "object") return null;
+    if (node._id === id) return node;
+    for (const ch of node._children ?? []) {
+      const hit = findById(ch, id);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  try {
+    const modUrl = new URL("../../herdr-app/mods/chat/msgmenu.js", import.meta.url).href + `?t=${Date.now()}`;
+    const { MessageMenu }: any = await import(modUrl);
+
+    const timers: Array<{ ms: number; fn: (c: any) => void; cancelled: boolean }> = [];
+    let focused = 0;
+    const cx: any = {
+      window: { viewport_size: () => ({ width: 1600, height: 900 }), mouse_position: () => ({ x: 300, y: 200 }) },
+      focus_handle: () => ({ focus: () => { focused++; }, release: () => {} }),
+      notify: () => {},
+      stop_propagation: () => {},
+      spawn: (fn: (c: any) => Promise<void>) => { void fn(cx); },
+      timer: {
+        after: (ms: number, fn: (c: any) => void) => {
+          const entry = { ms, fn, cancelled: false };
+          timers.push(entry);
+          return { cancel: () => { entry.cancelled = true; } };
+        },
+      },
+    };
+
+    const menu = new MessageMenu({ items: built.items, modName: "chat" }, cx);
+    const tree = menu.render(cx);
+    const agentRow = findById(tree, "chat-msg-menu-pane-agent-menu");
+    const closeRow = findById(tree, "chat-msg-menu-pane-close");
+    assert.ok(agentRow);
+    assert.ok(closeRow);
+
+    // Hover Agent menu -> opens after 110ms beside the row
+    agentRow._mouseMove[0]({ bounds: { x: 250, y: 240, width: 234, height: 31 }, position: { x: 320, y: 250 } }, cx);
+    agentRow._hover[0](true, cx);
+    assert.equal(timers.at(-1)?.ms, 110);
+    timers.at(-1)!.fn(cx);
+    assert.equal(overlays.length, 1);
+    assert.deepEqual(overlays[0], {
+      id: "ov-agent-1",
+      mod: "inapse-spaces",
+      kind: "popup",
+      width: 276,
+      at: { x: 486, y: 235 },
+      props: {
+        view: "agent-menu",
+        terminal: "t5",
+        space: "sp1",
+        pane: "pChat",
+        tab: "tb1",
+        parentOverlay: "ov-chat-menu",
+        parentMod: "chat",
+        fromPaneMenu: true,
+      },
+    });
+
+    // Diagonal hover across Close pane then leaving before 180ms cancels close
+    closeRow._hover[0](true, cx);
+    assert.equal(timers.at(-1)?.ms, 180);
+    closeRow._hover[0](false, cx);
+    assert.equal(timers.at(-1)?.cancelled, true);
+    assert.deepEqual(closed, []);
+
+    // agent-menu-closed:<id> notification clears open state and refocuses parent MessageMenu
+    const focusedBefore = focused;
+    pushCmd("agent-menu-closed:ov-agent-1");
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(menu.subOverlayId, null);
+    assert.equal(focused, focusedBefore + 1);
+
+    // Clicking Agent menu opens immediately without closing parent; Escape closes submenu first, then parent
+    agentRow._clicks[0]({}, cx);
+    assert.equal(overlays.length, 2);
+    assert.equal(menu.subOverlayId, "ov-agent-2");
+    tree._keyDown[0]({ key: "escape" }, cx);
+    assert.deepEqual(closed, ["ov-agent-2"]);
+    assert.equal(menu.subOverlayId, null);
+    tree._keyDown[0]({ key: "escape" }, cx);
+    assert.deepEqual(closed, ["ov-agent-2", "ov-chat-menu"]);
+
+    // Teardown close() closes any open submenu
+    agentRow._clicks[0]({}, cx);
+    assert.equal(menu.subOverlayId, "ov-agent-3");
+    menu.close();
+    assert.ok(closed.includes("ov-agent-3"));
+  } finally {
+    delete (globalThis as any).__subTest;
     hooks.deregister();
   }
 });
