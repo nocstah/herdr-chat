@@ -761,7 +761,7 @@ test("paneMenuItems includes cascading Agent menu submenu above Close pane, comp
     assert.equal(timers.at(-1)?.ms, 180);
     closeRow._hover[0](false, cx);
     assert.equal(timers.at(-1)?.cancelled, true);
-    assert.deepEqual(closed, []);
+    assert.deepEqual([...closed], []);
 
     // agent-menu-closed:<id> notification clears open state and refocuses parent MessageMenu
     const focusedBefore = focused;
@@ -776,10 +776,10 @@ test("paneMenuItems includes cascading Agent menu submenu above Close pane, comp
     assert.equal(overlays.length, 2);
     assert.equal(menu.subOverlayId, "ov-agent-2");
     tree._keyDown[0]({ key: "escape" }, cx);
-    assert.deepEqual(closed, ["ov-agent-2"]);
+    assert.deepEqual([...closed], ["ov-agent-2"]);
     assert.equal(menu.subOverlayId, null);
     tree._keyDown[0]({ key: "escape" }, cx);
-    assert.deepEqual(closed, ["ov-agent-2", "ov-chat-menu"]);
+    assert.deepEqual([...closed], ["ov-agent-2", "ov-chat-menu"]);
 
     // Teardown close() closes any open submenu
     agentRow._clicks[0]({}, cx);
