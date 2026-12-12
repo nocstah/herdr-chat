@@ -94,8 +94,8 @@ import { getDoc, hideHost, locate } from "./hostpane.js";
 import { SHORTCUTS, actionName, errors as keyErrors, keyHint, loadShortcuts, shortcuts, withKey } from "./shortcuts.js";
 import { keepKeys } from "./keymap.js";
 import { Connection, hostSide, hostTerminal, readConfig, runsHost } from "./connection.js";
-import { Store } from "./store.js";
-import { Timeline, appZoom } from "./timeline.js";
+import { KEEP_ITEMS, MAX_VIEW_ITEMS, Store, TRIM_AT } from "./store.js";
+import { OVERSCAN, Timeline, appZoom } from "./timeline.js";
 import { TOOL_PREVIEW, asLines, findMark, lineOf, planProgress, row, toolOutputSpec } from "./cards.js";
 import { nextPlanOpen } from "./plan-logic.js";
 import { fileLink, resolveFilePath } from "./paths.js";
@@ -231,6 +231,7 @@ export default class HerdrChat extends View {
     this.ops = [];
     this.logLines = [];
     this.loadingOlder = false;
+    this.autoOlderPaused = false;
     this.editorAcked = null;
     this.hover = null; // the message under the pointer (its action row shows)
     this.copiedAt = new Map(); // copy button id → when (✓ for 1.5 s)
@@ -1289,6 +1290,7 @@ export default class HerdrChat extends View {
       });
     } else if (rec.t === "snapshot") {
       this.store.snapshot(rec);
+      this.autoOlderPaused = false;
       this.loadedAt = Date.now();
       this.textSelection = null;
       this.textSelectionTop = null;
@@ -1307,8 +1309,15 @@ export default class HerdrChat extends View {
       }
       if (rec.state) this.afterState(cx);
       // Bounded while following the newest (store.js trim): not scrolled up, where dropping rows above would move
-      // what's being read, nor while older items are paged in or a find is open.
-      const dropped = this.timeline.sticky && !this.loadingOlder && !this.find ? this.store.trim() : [];
+      // what's being read, nor while older items are paged in or a find is open. Keep enough rows to cover
+      // viewH + OVERSCAN so trimming never shrinks the timeline below the viewport and triggers a trim <-> history loop.
+      let dropped = [];
+      if (this.timeline.sticky && !this.loadingOlder && !this.find && this.store.items.length > TRIM_AT) {
+        const rows = buildRows(this.store.items, this.store.state, { plainMode: this.isPlainMode() });
+        const minIndex = this.timeline.trimFloor(rows, this.store.index);
+        dropped = this.store.trim(KEEP_ITEMS, TRIM_AT, { minIndex });
+        if (dropped.length > 0 && dropped.length > minIndex) this.autoOlderPaused = true;
+      }
       for (const it of dropped) this.full.delete(it.id);
       if (dropped.length || rec.upsert?.some((it) => (it.kind === "assistant" && (it.blocks || it.plain)) || (it.kind === "tool" && this.expanded.has(it.id)))) this.syncCode(cx);
     } else if (rec.t === "toast") {
@@ -2322,9 +2331,15 @@ export default class HerdrChat extends View {
         if (this.view) return this.showFace("terminal", cx);
         return this.flash(`${keyHint("flip") ?? "Ctrl+Shift+J"} flips a Claude Code or Codex terminal and its chat view. This chat runs its own agent: ${keyHint("tui") ?? "/tui"} opens it in a terminal`, cx);
       case "resume": return this.view ? this.viewCommand("resume", cx) : toggle("sessions", () => this.openSessionsPicker(cx));
-      case "pageUp": this.timeline.page(1); break;
+      case "pageUp":
+        this.timeline.page(1);
+        if (this.store.hasOlder && this.timeline.top < 300) this.wantOlder({ manual: true });
+        break;
       case "pageDown": this.timeline.page(-1); break;
-      case "top": this.timeline.toTop(); break;
+      case "top":
+        this.timeline.toTop();
+        if (this.store.hasOlder) this.wantOlder({ manual: true });
+        break;
       case "latest": this.timeline.toBottom(); break;
       case "find": return this.openFind(cx);
       case "focusComposer":
@@ -5204,9 +5219,14 @@ export default class HerdrChat extends View {
     // Find's match: its row, or in a work group, its own step (cards.js, c.findItem).
     const mark = this.find?.rowId?.startsWith("g-") ? null : this.find?.rowId ?? null;
     const timeline = this.timeline.view(rows, (r) => this.column(r.id === mark ? findMark(row(r, c), t) : row(r, c)), {
-      onNearTop: () => this.wantOlder(),
+      onNearTop: (opts) => this.wantOlder(opts),
+      hasOlder: this.store.hasOlder,
+      autoOlder: !this.autoOlderPaused && this.store.items.length < MAX_VIEW_ITEMS,
       thumb: alpha(t.muted, 0.35),
     });
+    if (this.autoOlderPaused && this.timeline.viewH > 0 && this.timeline.total >= this.timeline.viewH + OVERSCAN) {
+      this.autoOlderPaused = false;
+    }
     const recordTimelineBounds = (e, cx) => {
       if (!e?.bounds) return;
       const b = e.bounds;
@@ -5302,7 +5322,8 @@ export default class HerdrChat extends View {
   }
 
   // From render: only notice; tick() fetches.
-  wantOlder() {
+  wantOlder({ manual = false } = {}) {
+    if (manual) this.autoOlderPaused = false;
     if (this.store.hasOlder && !this.loadingOlder && this.store.items.length) this.olderWanted = true;
   }
 
@@ -5332,6 +5353,7 @@ export default class HerdrChat extends View {
         this.flash(`history: ${message(e)}`, cx);
       } finally {
         this.loadingOlder = false;
+    this.autoOlderPaused = false;
         this.debug.mark();
         cx.notify();
       }

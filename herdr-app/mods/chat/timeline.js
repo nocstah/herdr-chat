@@ -16,7 +16,7 @@ import { div } from "gpui-kit";
 import { v_flex } from "gpui-base";
 import { settings } from "herdr";
 
-const OVERSCAN = 400;
+export const OVERSCAN = 400;
 const EST = { user: 80, assistant: 120, thinking: 34, tool: 44, notice: 32, custom: 56, group: 40, footer: 32, activity: 38 };
 const OSC_WINDOW_MS = 1500;
 
@@ -136,9 +136,41 @@ export class Timeline {
     return out;
   }
 
+  // Earliest index in the store that must remain loaded so the newest rows still
+  // fill `viewH + margin`. Prevents `Store.trim()` from dropping visible rows off
+  // the top of a sticky viewport and triggering a trim <-> history ping-pong loop.
+  // Returns `Infinity` before the viewport is measured (`viewH <= 0`), or `0` when
+  // every loaded row is still needed.
+  /** @param {any[]} rows @param {Map<string, number>} itemIndex @param {number} [margin] */
+  trimFloor(rows, itemIndex, margin = OVERSCAN) {
+    if (!(this.viewH > 0) || !rows.length) return Infinity;
+    const need = this.viewH + margin;
+    let used = 0;
+    let floorRow = -1;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      used += this.h(rows[i]);
+      if (used >= need) {
+        floorRow = i;
+        break;
+      }
+    }
+    if (floorRow < 0) return 0;
+    for (let i = floorRow; i >= 0; i--) {
+      const r = rows[i];
+      const firstId = r.kind === "group" ? r.items?.[0]?.id : r.kind === "item" ? r.item?.id : null;
+      if (firstId != null) {
+        const idx = itemIndex.get(firstId);
+        if (idx !== undefined) return idx;
+      }
+    }
+    return 0;
+  }
+
   // items: the rows (rows.js); row(r): its element; onNearTop(): page older
-  // items; thumb: the scrollbar's color (drawn at the pane's edge while scrolled up).
-  view(items, row, { onNearTop, thumb } = {}) {
+  // items; hasOlder: older history exists above items[0]; autoOlder: whether a
+  // sticky viewport shorter than viewH should auto-page older items; thumb: the
+  // scrollbar's color (drawn at the pane's edge while scrolled up).
+  view(items, row, { onNearTop, hasOlder = false, autoOlder = true, thumb } = {}) {
     this.syncZoom();
     let total = 0;
     const offs = new Array(items.length);
@@ -172,7 +204,10 @@ export class Timeline {
       while (i >= 0 && used < this.viewH + OVERSCAN) used += this.h(items[i--]);
       for (let k = i + 1; k < items.length; k++) rows.push(k);
       this.top = Math.max(0, total - this.viewH);
-      place = (e) => (total <= this.viewH ? e.top(0) : e.bottom(0));
+      // Pin to the top only for a genuinely short conversation (no older history above).
+      // While older history exists above items[0], keep the newest rows anchored to the
+      // bottom so paging older items fills the space above without jumping visible text.
+      place = (e) => (total <= this.viewH && !hasOlder ? e.top(0) : e.bottom(0));
     } else {
       this.top = Math.max(0, Math.min(this.top, total - this.viewH));
       let i = 0;
@@ -185,7 +220,7 @@ export class Timeline {
     this.laidOutTop = this.top;
     this.shown = rows.map((i) => items[i].id);
     if (this.top < 300 && onNearTop && !this.sticky) onNearTop();
-    else if (this.sticky && total < this.viewH && onNearTop) onNearTop();
+    else if (this.sticky && autoOlder && total < this.viewH && onNearTop) onNearTop();
     const measured = (it) => div().id(`row-${it.id}`).w_full()
       .child(row(it)).on_size_change((s, cx) => {
       this.syncZoom();
@@ -253,8 +288,10 @@ export class Timeline {
       })
       .on_scroll_wheel((e, cx) => {
         const z = appZoom();
+        const dy = e.delta.y / z;
         const before = [this.top, this.sticky];
-        this.scrollBy(e.delta.y / z);
+        this.scrollBy(dy);
+        if (dy > 0 && hasOlder && onNearTop && this.top < 300) onNearTop({ manual: true });
         if (before[0] !== this.top || before[1] !== this.sticky) cx.notify();
       })
       .child(place(v_flex().absolute().left(0).right(0)).children(rows.map((i) => measured(items[i]))))

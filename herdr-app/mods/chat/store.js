@@ -19,6 +19,9 @@ export const EMPTY_STATE = {
 // items = 31 MB), so 400 a chat let a window's chats reach ~80 MB before any trim.
 export const KEEP_ITEMS = 150;
 export const TRIM_AT = 200; // trims in batches: the index is rebuilt about once per 50 new items
+// Hard ceiling on items held to keep the viewport filled when collapsed work groups pack hundreds of
+// tool calls into one short row; past this, trim anyway so the window's shared mod heap stays bounded.
+export const MAX_VIEW_ITEMS = 600;
 const TRIM_ANYWAY_AT = 2000; // past this, an item still changing doesn't hold the trim back
 
 /** Still changing: its later patches would land at the end if it were dropped. */
@@ -90,12 +93,18 @@ export class Store {
   }
 
   /**
-   * Drops the oldest items past `keep` once there are more than `at`, stopping before the oldest item still
-   * changing (up to TRIM_ANYWAY_AT items). Returns the dropped items.
+   * Drops the oldest items past `keep` once there are more than `at`, stopping before:
+   * - `minIndex` (the earliest item needed to keep the timeline viewport + overscan filled,
+   *   up to `maxView` items so dense collapsed work groups never bounce trim <-> history);
+   * - the oldest item still changing (up to TRIM_ANYWAY_AT items).
+   * Returns the dropped items.
    */
-  trim(keep = KEEP_ITEMS, at = TRIM_AT) {
+  trim(keep = KEEP_ITEMS, at = TRIM_AT, { minIndex = Infinity, maxView = MAX_VIEW_ITEMS } = {}) {
     if (this.items.length <= at) return [];
     let cut = this.items.length - keep;
+    if (this.items.length <= maxView && Number.isFinite(minIndex)) {
+      cut = Math.min(cut, Math.max(0, Math.floor(minIndex)));
+    }
     if (this.items.length <= TRIM_ANYWAY_AT) {
       const open = this.items.findIndex((it, i) => i < cut && unfinished(it));
       if (open >= 0) cut = open;

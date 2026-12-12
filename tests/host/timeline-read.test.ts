@@ -321,3 +321,91 @@ test("codeLine, outputBox, diffView, cards tool fold, and virtualized CodeView o
     h.deregister();
   }
 });
+
+test("Timeline: stays bottom-anchored while hasOlder is true, honors autoOlder pause, and allows manual wheel-up", async () => {
+  const h = makeHarness(1.0);
+  try {
+    const q = "?t=" + Date.now() + "e";
+    const { Timeline } = await import(new URL("../../herdr-app/mods/chat/timeline.js", import.meta.url).href + q);
+    const tl = new Timeline("tl");
+    tl.viewH = 930;
+    tl.viewRaw = 930;
+    const rows = [
+      { id: "a1", kind: "item", item: { id: "a1", kind: "assistant" } },
+      { id: "g1", kind: "group", items: [{ id: "t1" }, { id: "t2" }] },
+      { id: "activity", kind: "activity" },
+    ];
+    tl.heights.set("a1", 560);
+    tl.heights.set("g1", 46);
+    tl.heights.set("activity", 8); // total = 614 < viewH = 930
+
+    // 1. Genuinely short chat (hasOlder: false) anchors to top(0).
+    const shortEl = tl.view(rows, () => ({ kids: [], calls: [] }), { hasOlder: false });
+    const shortList = shortEl.kids[0];
+    assert.ok(hasCall(shortList, "top"), "short conversation without older history uses top(0)");
+    assert.ok(!hasCall(shortList, "bottom"));
+
+    // 2. Truncated chat (hasOlder: true) stays pinned to bottom(0) so paging older items never jumps visible text.
+    const nearTopCalls: any[] = [];
+    const olderEl = tl.view(rows, () => ({ kids: [], calls: [] }), {
+      hasOlder: true,
+      autoOlder: true,
+      onNearTop: (opts: any) => nearTopCalls.push(opts ?? {}),
+    });
+    const olderList = olderEl.kids[0];
+    assert.ok(hasCall(olderList, "bottom"), "sticky timeline with older history above stays bottom-anchored");
+    assert.ok(!hasCall(olderList, "top"));
+    assert.equal(nearTopCalls.length, 1, "autoOlder pages older items when shorter than viewH");
+
+    // 3. When autoOlder is paused (after a hard trim), sticky render does not auto-fetch,
+    //    but manual wheel-up still calls onNearTop({ manual: true }) even while total <= viewH.
+    nearTopCalls.length = 0;
+    const pausedEl = tl.view(rows, () => ({ kids: [], calls: [] }), {
+      hasOlder: true,
+      autoOlder: false,
+      onNearTop: (opts: any) => nearTopCalls.push(opts ?? {}),
+    });
+    assert.equal(nearTopCalls.length, 0, "autoOlder=false prevents trim <-> fetchOlder loop");
+    const cx = { notify: () => {} };
+    pausedEl.handlers.on_scroll_wheel({ delta: { y: 40 } }, cx);
+    assert.deepEqual(nearTopCalls, [{ manual: true }], "manual wheel-up still pages older history");
+  } finally {
+    h.deregister();
+  }
+});
+
+test("Timeline.trimFloor: preserves viewport + overscan rows and walks back over synthetic footers", async () => {
+  const h = makeHarness(1.0);
+  try {
+    const q = "?t=" + Date.now() + "f";
+    const { Timeline } = await import(new URL("../../herdr-app/mods/chat/timeline.js", import.meta.url).href + q);
+    const tl = new Timeline("tl");
+    const rows = [
+      { id: "g-t0", kind: "group", items: [{ id: "t0" }, { id: "t1" }] },
+      { id: "a2", kind: "item", item: { id: "a2", kind: "assistant" } },
+      { id: "f-a2", kind: "footer" },
+      { id: "u3", kind: "item", item: { id: "u3", kind: "user" } },
+      { id: "g-t4", kind: "group", items: [{ id: "t4" }, { id: "t5" }] },
+    ];
+    const index = new Map([["t0", 0], ["t1", 1], ["a2", 2], ["u3", 3], ["t4", 4], ["t5", 5]]);
+    tl.heights.set("g-t0", 40);
+    tl.heights.set("a2", 600);
+    tl.heights.set("f-a2", 24);
+    tl.heights.set("u3", 70);
+    tl.heights.set("g-t4", 46);
+
+    // Before viewport is measured, trimming is unrestricted.
+    assert.equal(tl.trimFloor(rows, index), Infinity);
+
+    // Need = 500 + 400 = 900 -> all rows sum to 780 (< 900), so floor is 0.
+    tl.viewH = 500;
+    assert.equal(tl.trimFloor(rows, index), 0);
+
+    // Need = 100 + 30 = 130 -> g-t4 (46) + u3 (70) + f-a2 (24) = 140 >= 130;
+    // synthetic footer walks back to its owning row a2 (index 2).
+    tl.viewH = 100;
+    assert.equal(tl.trimFloor(rows, index, 30), 2);
+  } finally {
+    h.deregister();
+  }
+});
