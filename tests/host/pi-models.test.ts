@@ -4,6 +4,15 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseListModelsOutput, parseModelSpec, parseTokenCount, piCommandAnswer, piStartingState } from "../../host/providers/pi/models.ts";
+import { pickLivePiModel } from "./pi-live-model.ts";
+
+test("the live Pi checks prefer Basalt regardless of catalog order and require an available model", () => {
+  const haiku = "anthropic  claude-haiku-4-5  200K  64K  yes  yes";
+  const qwen = "inapse-local  qwen4-35b-a3b  65.5K  32.8K  yes  yes";
+  assert.equal(pickLivePiModel(haiku + "\n" + qwen), "inapse-local/qwen4-35b-a3b");
+  assert.equal(pickLivePiModel(haiku), "anthropic/claude-haiku-4-5");
+  assert.throws(() => pickLivePiModel("No models available"), /HERDR_CHAT_TEST_PI_MODEL/);
+});
 
 test("parseTokenCount handles K, M, and raw integer strings", () => {
   assert.equal(parseTokenCount("1.0M"), 1_000_000);

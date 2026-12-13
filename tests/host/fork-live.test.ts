@@ -4,8 +4,8 @@
 // still on the old session, answers with both.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { join } from "node:path";
 import { idle, startHost, Host } from "./harness.ts";
+import { livePiModel } from "./pi-live-model.ts";
 import { codexHost } from "../fake-codex/host.ts";
 
 const LIVE = process.env.LIVE === "1";
@@ -59,11 +59,14 @@ test("live: Codex forks before a message", { skip: !LIVE, timeout: 400_000 }, as
 
 test("live: Pi forks before a message", { skip: !LIVE, timeout: 300_000 }, async () => {
   const h = new Host({ name: "fork-live-pi", pi: process.env.PI_BIN ?? "pi", piArgs: [] });
-  h.opts.piArgs = ["--model", "anthropic/claude-haiku-4-5", "--thinking", "low", "--session-dir", join(h.dir, "sessions")];
+  const model = livePiModel(h.dir);
+  h.opts.piArgs = model.args;
   await h.start();
   try {
     await h.client.waitFor(idle, 60_000, "pi started");
+    model.check(h.client);
     await forkRecall(h);
+    model.check(h.client);
     h.artifact("fork-live-pi");
   } finally {
     await h.stop();

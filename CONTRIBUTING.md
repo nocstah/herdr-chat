@@ -33,7 +33,11 @@ tests/e2e/run.sh            # the mods in a private Herdr app
 - **`npm test`** runs `tests/host/*.test.ts`: the real `herdr-chat-host`
   process against the fake agents (`tests/fake-pi/`, `tests/fake-claude/`,
   `tests/fake-codex/`) and recorded real sessions (`tests/fixtures/`).
-  `LIVE=1 npm test` adds one run on real Pi.
+  `LIVE=1 npm test` adds live Pi, Claude Code and Codex tests. The two Pi tests
+  prefer Basalt's `inapse-local/qwen4-35b-a3b` when Pi lists it and otherwise
+  use `anthropic/claude-haiku-4-5` if available. Set `HERDR_CHAT_TEST_PI_MODEL`
+  to pin another provider/model. Keep the provider extension enabled.
+  Both tests verify the model and provider, including after a resume or fork.
 - **`tests/e2e/run.sh [artifacts dir] [flows…]`** starts a private Herdr app
   with its own app home and its own herdr-core session, installs the mods
   there, and drives them as a person does: the launcher key, typing, Enter,
