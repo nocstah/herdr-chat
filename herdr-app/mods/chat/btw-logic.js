@@ -129,6 +129,60 @@ export function unregisterBtwPane(sharedMap, parentChat, btwId, livePanes) {
   return next;
 }
 
+/** Format a selected text snippet from a `/btw` answer for quoting into the main chat composer. */
+export function formatBtwSelectionQuote(selectionText, question = "") {
+  const snippet = String(selectionText ?? "").trim();
+  if (!snippet) return "";
+  const lines = [];
+  const q = String(question ?? "").replace(/\s+/g, " ").trim();
+  if (q) lines.push(`> **From /btw (${q.length > 64 ? `${q.slice(0, 63).trimEnd()}…` : q}):**`);
+  for (const line of snippet.split("\n")) {
+    lines.push(line.length ? `> ${line}` : ">");
+  }
+  return lines.join("\n");
+}
+
+/** Summarize an exchange's tool steps into a compact ChatView-style work-group label. */
+export function summarizeBtwTools(tools) {
+  const list = Array.isArray(tools) ? tools : [];
+  if (!list.length) return null;
+  let running = 0;
+  let done = 0;
+  let errors = 0;
+  let activeTitle = null;
+  let reads = 0;
+  let searches = 0;
+  let cmds = 0;
+  for (const step of list) {
+    if (!step) continue;
+    if (step.status === "running") {
+      running++;
+      activeTitle = step.title || step.name || activeTitle;
+    } else if (step.status === "error") {
+      errors++;
+    } else {
+      done++;
+    }
+    const n = String(step.name ?? "").toLowerCase();
+    if (/read|view_file/.test(n)) reads++;
+    else if (/grep|find|glob|search|ls|list_dir/.test(n)) searches++;
+    else if (/bash|shell|command/.test(n)) cmds++;
+  }
+  let label;
+  if (running > 0 && activeTitle) {
+    label = list.length > 1 ? `${activeTitle} (${done + errors}/${list.length})` : activeTitle;
+  } else if (reads === list.length) {
+    label = reads === 1 ? "Read 1 file" : `Read ${reads} files`;
+  } else if (searches === list.length) {
+    label = searches === 1 ? "Ran 1 search" : `Ran ${searches} searches`;
+  } else if (cmds === list.length) {
+    label = cmds === 1 ? "Ran 1 command" : `Ran ${cmds} commands`;
+  } else {
+    label = list.length === 1 ? (list[0]?.title || "Ran 1 step") : `Checked ${list.length} steps`;
+  }
+  return { total: list.length, running, done, errors, activeTitle, label };
+}
+
 /** Whether the active `/btw` thread can currently be promoted into a full-tool chat. */
 export function canPromoteBtwThread(thread) {
   if (!thread || thread.promoted) return false;

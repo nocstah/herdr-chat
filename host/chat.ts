@@ -630,7 +630,7 @@ export class Chat {
         terminalView: Boolean(this.opts.view),
       },
       onChange: (btw) => {
-        this.set({ btw });
+        this.set({ btw: this.enrichBtwState(btw) });
         this.urgent();
       },
       log: opts.log,
@@ -1286,7 +1286,7 @@ export class Chat {
         this.set({ artifacts: ev.artifacts });
         return;
       case "btw":
-        this.set({ btw: ev.btw });
+        this.set({ btw: this.enrichBtwState(ev.btw) });
         this.urgent();
         return;
       case "exited":
@@ -2554,7 +2554,25 @@ export class Chat {
     if (!colors || typeof colors !== "object") throw new Error("set_theme needs `colors`");
     if (!this.render.setTheme(colors as Rec, dark !== false)) return;
     for (const it of this.timeline.items) if (this.render.hasMermaid(it)) this.timeline.touch(it.id);
+    if (this.state.btw?.threads?.length) {
+      this.set({ btw: this.enrichBtwState(this.state.btw) });
+    }
     this.schedule();
+  }
+
+  /** Attaches syntax-highlighted/rich blocks (`Renderer.renderBlocks`) onto `/btw` answers so the split pane renders identically to `HerdrChat`. */
+  private enrichBtwState(btw: BtwState | null): BtwState | null {
+    if (!btw || !Array.isArray(btw.threads) || !btw.threads.length) return null;
+    return {
+      ...btw,
+      threads: btw.threads.map((t) => ({
+        ...t,
+        exchanges: t.exchanges.map((ex) => {
+          if (!ex.answer || !ex.answer.trim()) return ex;
+          return { ...ex, blocks: this.render.renderBlocks(ex.answer, ex.state === "asking") };
+        }),
+      })),
+    };
   }
 
   /** The `op` dispatcher used by the server. */

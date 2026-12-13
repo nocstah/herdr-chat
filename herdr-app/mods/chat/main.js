@@ -1929,11 +1929,12 @@ export default class HerdrChat extends View {
           id: btwId,
           parentChat: this.chat,
           parentPane: me.pane,
+          parentName: this.displayName(),
           provider: this.providerId(),
           providerName: this.providerName(),
           cwd: this.cwd ?? this.store.state.cwd ?? null,
           machine: this.place ? machineOf(this.place.pane) : null,
-          composeNew: !q,
+          composeNew: !q && !(this.store.state.btw?.threads?.length),
         },
       },
     });

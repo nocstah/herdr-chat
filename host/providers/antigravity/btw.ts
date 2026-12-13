@@ -16,7 +16,7 @@
 //   streaming live steps from its transcript and falling back to a summary copy if the side
 //   conversation is no longer on disk.
 import { spawn } from "node:child_process";
-import { closeSync, existsSync, lstatSync, openSync, readFileSync, readSync, rmSync, statSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { presentTool } from "../../tools.ts";
@@ -580,6 +580,8 @@ export class AgyBtwManager {
   private lastEtag = "";
   private seq = 0;
   private tuiTurn: Promise<unknown> = Promise.resolve();
+  /** Thread id currently waiting for `annotations/<convId>.pbtxt` to reveal its newly opened native side cascade. */
+  private pendingNativeThreadId: string | null = null;
   private disposed = false;
   private generation = 0;
 
@@ -649,6 +651,7 @@ export class AgyBtwManager {
     this.annStatKey = "";
     this.sideStatKeys.clear();
     this.titles = {};
+    this.pendingNativeThreadId = null;
   }
 
   private publish(force = false): void {
@@ -689,6 +692,22 @@ export class AgyBtwManager {
         if (this.dismissedSideIds.has(sideId)) continue;
         const already = this.threads.find((t) => t.sideId === sideId);
         if (!already) {
+          // If we just sent `/btw` into the TUI and are waiting for its cascade id, bind directly onto
+          // that optimistic thread instead of creating a duplicate second thread!
+          const pending =
+            !opts.initialLoad && !this.knownSideIds.has(sideId)
+              ? ((this.pendingNativeThreadId
+                  ? this.threads.find((t) => t.id === this.pendingNativeThreadId && !t.sideId)
+                  : null) ?? this.threads.find((t) => !t.sideId && this.inflight.get(t.id)?.kind === "tui"))
+              : null;
+          if (pending) {
+            this.knownSideIds.add(sideId);
+            pending.sideId = sideId;
+            pending.via = "agent";
+            if (this.titles[sideId]) pending.title = this.titles[sideId]!;
+            this.syncThreadTranscript(pending, true);
+            continue;
+          }
           const isNewExternal = !opts.initialLoad && !this.knownSideIds.has(sideId);
           this.knownSideIds.add(sideId);
           const parsed = readBtwTranscript(dataDir, sideId, {
@@ -944,39 +963,55 @@ export class AgyBtwManager {
       };
       const before = new Set(readIds());
       const line = `/btw ${exchange.question.replace(/\s+/g, " ").trim()}`;
+      this.pendingNativeThreadId = thread.id;
       try {
-        await this.opts.sendTui(line);
-      } catch (e) {
-        this.opts.log(`btw native send refused, falling back to summary: ${(e as Error).message}`);
-        return "fallback";
-      }
+        try {
+          await this.opts.sendTui(line);
+        } catch (e) {
+          this.opts.log(`btw native send refused, falling back to summary: ${(e as Error).message}`);
+          return "fallback";
+        }
 
-      const deadline = Date.now() + openMs;
-      let checkedScreen = false;
-      while (Date.now() < deadline) {
-        if (signal.aborted || gen !== this.generation || this.disposed) return "aborted";
-        const after = readIds();
-        const found = after.find((id) => !before.has(id) && !this.knownSideIds.has(id));
-        if (found) {
-          this.knownSideIds.add(found);
-          thread.sideId = found;
-          thread.via = "agent";
+        const deadline = Date.now() + openMs;
+        let checkedScreen = false;
+        while (Date.now() < deadline) {
+          if (signal.aborted || gen !== this.generation || this.disposed) return "aborted";
+          // `syncFromDisk()` may have already discovered and bound this thread's sideId while we slept.
+          if (thread.sideId) {
+            this.syncThreadTranscript(thread, true);
+            this.publish(true);
+            return "bound";
+          }
+          const after = readIds();
+          const found = after.find((id) => !before.has(id) && !this.knownSideIds.has(id));
+          if (found) {
+            this.knownSideIds.add(found);
+            thread.sideId = found;
+            thread.via = "agent";
+            this.syncThreadTranscript(thread, true);
+            this.publish(true);
+            return "bound";
+          }
+          if (!checkedScreen && Date.now() > deadline - openMs + Math.min(2000, Math.floor(openMs / 2))) {
+            checkedScreen = true;
+            const screen = await this.opts.readScreen?.().catch(() => null);
+            if (screen && /already in progress/i.test(screen)) {
+              this.opts.log("btw native already in progress on TUI screen, falling back to summary");
+              return "fallback";
+            }
+          }
+          await sleepAbortable(pollMs, signal);
+        }
+        if (thread.sideId) {
           this.syncThreadTranscript(thread, true);
           this.publish(true);
           return "bound";
         }
-        if (!checkedScreen && Date.now() > deadline - openMs + Math.min(2000, Math.floor(openMs / 2))) {
-          checkedScreen = true;
-          const screen = await this.opts.readScreen?.().catch(() => null);
-          if (screen && /already in progress/i.test(screen)) {
-            this.opts.log("btw native already in progress on TUI screen, falling back to summary");
-            return "fallback";
-          }
-        }
-        await sleepAbortable(pollMs, signal);
+        this.opts.log("btw native did not open a side cascade in time, falling back to summary");
+        return "fallback";
+      } finally {
+        if (this.pendingNativeThreadId === thread.id) this.pendingNativeThreadId = null;
       }
-      this.opts.log("btw native did not open a side cascade in time, falling back to summary");
-      return "fallback";
     });
   }
 
@@ -1175,12 +1210,18 @@ export class AgyBtwManager {
       "-p", prompt,
     ];
     const since = Date.now() - CLOCK_SLACK_MS;
-    const res = await this.runner(this.opts.command || "agy", args, {
-      cwd: this.opts.cwd,
-      env: agyDataEnv(this.dataDir),
-      timeoutMs,
-      signal,
-    });
+    const summaryTail = this.startSummaryTail(gen, thread, exchange, since, signal);
+    let res: BtwRunnerResult;
+    try {
+      res = await this.runner(this.opts.command || "agy", args, {
+        cwd: this.opts.cwd,
+        env: agyDataEnv(this.dataDir),
+        timeoutMs,
+        signal,
+      });
+    } finally {
+      summaryTail.stop();
+    }
     if (signal.aborted || res.aborted || gen !== this.generation || this.disposed) {
       const parsedAbort = parseAgyPrintOutput(res.stdout);
       if (parsedAbort.conversationId && this.dataDir && parsedAbort.conversationId !== this.conversationId) {
@@ -1267,6 +1308,79 @@ export class AgyBtwManager {
       if (signal.aborted || gen !== this.generation || this.disposed) return;
       this.syncThreadTranscript(thread);
       this.publish();
+    }, pollMs);
+    timer.unref();
+    return { stop: () => clearInterval(timer) };
+  }
+
+  /**
+   * While `agy -p` summary fallback is running (before it prints final JSON at exit), spot its newly
+   * created `brain/<uuid>` directory by matching our `ASKED_PREAMBLE` + question in `USER_INPUT` and
+   * live-tail its transcript so thinking, tool calls, and progress stream immediately.
+   */
+  private startSummaryTail(
+    gen: number,
+    thread: BtwThread,
+    exchange: BtwExchange,
+    since: number,
+    signal: AbortSignal,
+  ): { stop: () => void } {
+    const dataDir = this.dataDir;
+    if (!dataDir) return { stop: () => {} };
+    const brainRoot = join(dataDir, "brain");
+    const listIds = (): string[] => {
+      try {
+        return readdirSync(brainRoot).filter((name) => UUID_RE.test(name));
+      } catch {
+        return [];
+      }
+    };
+    const before = new Set(listIds());
+    const needle = exchange.question.trim();
+    const pollMs = this.opts.pollMs ?? 250;
+    let boundId: string | null = null;
+
+    const timer = setInterval(() => {
+      if (signal.aborted || gen !== this.generation || this.disposed) return;
+      if (!boundId) {
+        for (const id of listIds()) {
+          if (before.has(id) || this.knownSideIds.has(id) || id === this.conversationId) continue;
+          const tPath = sideTranscriptPath(dataDir, id);
+          if (!existsSync(tPath)) continue;
+          try {
+            const head = readTail(tPath, 64 * 1024);
+            const first = parseJsonLines(head).find((r) => r.type === "USER_INPUT" && typeof r.content === "string");
+            if (!first) continue;
+            const contentStr = first.content as string;
+            const cleaned = cleanSideQuestionText(extractUserText(contentStr));
+            if (cleaned === needle || (contentStr.includes(ASKED_PREAMBLE.slice(0, 32)) && contentStr.includes(needle.slice(0, 80)))) {
+              boundId = id;
+              thread.sideId = id;
+              thread.ephemeral = true;
+              this.knownSideIds.add(id);
+              this.ephemeral.set(id, { id, dataDir, since });
+              break;
+            }
+          } catch {}
+        }
+      }
+      if (boundId) {
+        const read = readBtwTranscript(dataDir, boundId, {
+          cwd: this.opts.cwd,
+          catalog: this.opts.catalog(),
+          via: "summary",
+          fallbackQuestion: exchange.question,
+        });
+        const last = read?.exchanges.at(-1);
+        if (last) {
+          exchange.tools = last.tools;
+          exchange.thinking = last.thinking ?? exchange.thinking ?? null;
+          if (last.model) exchange.model = last.model;
+          if (last.answer.trim()) exchange.answer = last.answer;
+          thread.updatedAt = Math.max(thread.updatedAt, read?.updatedAt ?? Date.now());
+          this.publish();
+        }
+      }
     }, pollMs);
     timer.unref();
     return { stop: () => clearInterval(timer) };

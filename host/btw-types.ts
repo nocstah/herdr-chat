@@ -1,5 +1,6 @@
 // Shared types and prompt/parsing helpers for `/btw` side questions across all
 // Herdr Chat providers (Antigravity, Claude Code, Codex, Pi).
+import type { Block } from "./timeline.ts";
 
 export type BtwToolStep = {
   id: string;
@@ -13,6 +14,7 @@ export type BtwExchange = {
   question: string;
   state: "asking" | "answered" | "error";
   answer: string;
+  blocks?: Block[];
   thinking?: string | null;
   tools: BtwToolStep[];
   via: "agent" | "summary";

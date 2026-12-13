@@ -278,7 +278,7 @@ export class Renderer {
     }
   }
 
-  private renderBlocks(text: string, streaming: boolean): Block[] {
+  renderBlocks(text: string, streaming: boolean): Block[] {
     const blocks = splitBlocks(text, streaming, (src) => this.picture(src)).map((b): Block => {
       if (b.type === "markdown" || b.type === "image") return b;
       if (b.type === "code") {

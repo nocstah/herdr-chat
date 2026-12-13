@@ -25,7 +25,7 @@ import { Chat } from "../../host/chat.ts";
 import { Attachments } from "../../host/attachments.ts";
 import type { ProviderAdapter } from "../../host/providers/types.ts";
 // @ts-ignore — plain JS mod logic tested directly in Node
-import { btwEngineLabel, btwStatusSummary, btwThreadLabel, canPromoteBtwThread, findLiveBtwPane, formatBtwQuote, formatBtwThreadQuote, parseBtwInput, pickActiveBtwThread, registerBtwPane, unregisterBtwPane } from "../../herdr-app/mods/chat/btw-logic.js";
+import { btwEngineLabel, btwStatusSummary, btwThreadLabel, canPromoteBtwThread, findLiveBtwPane, formatBtwQuote, formatBtwSelectionQuote, formatBtwThreadQuote, parseBtwInput, pickActiveBtwThread, registerBtwPane, summarizeBtwTools, unregisterBtwPane } from "../../herdr-app/mods/chat/btw-logic.js";
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function waitUntil(pred: () => boolean, timeoutMs = 4000): Promise<void> {
@@ -86,6 +86,28 @@ test("parseBtwCommand & client btw-logic helpers handle parsing, quoting, and pa
   assert.equal(findLiveBtwPane(map, "c1", []), null);
   map = unregisterBtwPane(map, "c1", "b1", livePanes);
   assert.equal(findLiveBtwPane(map, "c1", livePanes), null);
+
+  assert.equal(
+    formatBtwSelectionQuote("line one\nline two", "What does auth do?"),
+    "> **From /btw (What does auth do?):**\n> line one\n> line two",
+  );
+  assert.equal(formatBtwSelectionQuote("   "), "");
+
+  assert.equal(summarizeBtwTools([]), null);
+  assert.deepEqual(
+    summarizeBtwTools([
+      { id: "1", name: "view_file", title: "Read a.ts", status: "done" },
+      { id: "2", name: "read_file", title: "Read b.ts", status: "done" },
+    ]),
+    { total: 2, running: 0, done: 2, errors: 0, activeTitle: null, label: "Read 2 files" },
+  );
+  assert.deepEqual(
+    summarizeBtwTools([
+      { id: "1", name: "grep", title: "Search foo", status: "done" },
+      { id: "2", name: "bash", title: "Run tests", status: "running" },
+    ]),
+    { total: 2, running: 1, done: 1, errors: 0, activeTitle: "Run tests", label: "Run tests (1/2)" },
+  );
 });
 
 // ---------------------------------------------------------------- Claude Code /btw
@@ -447,6 +469,137 @@ test("AgyBtwManager: native TUI /btw syncs annotations + transcript, supports bl
   }
 });
 
+test("AgyBtwManager: syncFromDisk racing tryNativeTuiBtw binds single thread without duplicate or fallback", async () => {
+  const dir = makeTempDir("herdr-btw-agy-race-");
+  const dataDir = join(dir, "agy-data");
+  const mainConv = "11111111-0000-0000-0000-000000000001";
+  const nativeSide = "22222222-0000-0000-0000-000000000002";
+  const mainTranscript = sideTranscriptPath(dataDir, mainConv);
+  mkdirSync(dirname(mainTranscript), { recursive: true });
+  mkdirSync(dirname(annotationsPath(dataDir, mainConv)), { recursive: true });
+  writeFileSync(mainTranscript, JSON.stringify({ type: "USER_INPUT", content: "Main task" }) + "\n");
+
+  let runnerCalled = 0;
+  let latest: BtwState | null = null;
+  let mgr!: AgyBtwManager;
+
+  mgr = new AgyBtwManager({
+    cwd: dir,
+    command: "agy",
+    log: () => {},
+    catalog: () => [],
+    onChange: (st) => { latest = st; },
+    canSendTui: () => true,
+    sendTui: async () => {
+      // Simulate Antigravity writing annotations AND syncFromDisk() polling BEFORE tryNativeTuiBtw's loop runs!
+      writeFileSync(annotationsPath(dataDir, mainConv), `side_question_cascade_ids: "${nativeSide}"\n`);
+      const sidePath = sideTranscriptPath(dataDir, nativeSide);
+      mkdirSync(dirname(sidePath), { recursive: true });
+      writeFileSync(
+        sidePath,
+        [
+          JSON.stringify({ type: "USER_INPUT", content: "Any new mods?", created_at: "2026-12-13T00:00:01Z" }),
+          JSON.stringify({ type: "PLANNER_RESPONSE", content: "Yes, two new mods.", created_at: "2026-12-13T00:00:02Z" }),
+        ].join("\n") + "\n",
+      );
+      mgr.syncFromDisk();
+    },
+    runner: async () => {
+      runnerCalled++;
+      return { stdout: "", stderr: "", exitCode: 1, timedOut: false, aborted: false };
+    },
+    pollMs: 20,
+    openTimeoutMs: 300,
+  });
+
+  try {
+    mgr.bind(dataDir, mainConv, mainTranscript);
+    await mgr.ask("Any new mods?");
+    await waitUntil(() => latest?.threads[0]?.exchanges[0]?.state === "answered");
+    await wait(80);
+    assert.equal(latest!.threads.length, 1, "must not spawn a duplicate second thread");
+    assert.equal(latest!.threads[0]!.sideId, nativeSide);
+    assert.equal(latest!.threads[0]!.via, "agent");
+    assert.equal(latest!.threads[0]!.exchanges[0]!.answer, "Yes, two new mods.");
+    assert.equal(runnerCalled, 0, "must not fall back to agy -p summary");
+  } finally {
+    mgr.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("AgyBtwManager: summary fallback live-tails new brain transcript for tools & thinking before exit", async () => {
+  const dir = makeTempDir("herdr-btw-agy-tail-");
+  const dataDir = join(dir, "agy-data");
+  const mainConv = "33333333-0000-0000-0000-000000000001";
+  const summarySide = "44444444-0000-0000-0000-000000000002";
+  const mainTranscript = sideTranscriptPath(dataDir, mainConv);
+  mkdirSync(dirname(mainTranscript), { recursive: true });
+  mkdirSync(dirname(annotationsPath(dataDir, mainConv)), { recursive: true });
+  writeFileSync(mainTranscript, JSON.stringify({ type: "USER_INPUT", content: "Main task" }) + "\n");
+
+  const snapshots: BtwState[] = [];
+  let releaseRunner!: () => void;
+  const runnerHold = new Promise<void>((r) => { releaseRunner = r; });
+
+  const mgr = new AgyBtwManager({
+    cwd: dir,
+    command: "agy",
+    log: () => {},
+    catalog: () => [],
+    onChange: (st) => { if (st) snapshots.push(st); },
+    canSendTui: () => false,
+    sendTui: async () => {},
+    runner: async (_cmd, args) => {
+      if (args[0] === "conversations" && args[1] === "clean") {
+        return { stdout: "", stderr: "", exitCode: 0, timedOut: false, aborted: false };
+      }
+      const pIdx = args.indexOf("-p");
+      const prompt = pIdx >= 0 ? args[pIdx + 1]! : "";
+      const sidePath = sideTranscriptPath(dataDir, summarySide);
+      mkdirSync(dirname(sidePath), { recursive: true });
+      writeFileSync(
+        sidePath,
+        [
+          JSON.stringify({ type: "USER_INPUT", content: prompt, created_at: "2026-12-13T00:00:01Z" }),
+          JSON.stringify({
+            type: "PLANNER_RESPONSE",
+            thinking: "Inspecting mods directory",
+            tool_calls: [{ id: "tc1", name: "list_dir", args: JSON.stringify({ DirectoryPath: dir }) }],
+            created_at: "2026-12-13T00:00:02Z",
+          }),
+        ].join("\n") + "\n",
+      );
+      await runnerHold;
+      return {
+        stdout: JSON.stringify({ status: "SUCCESS", conversation_id: summarySide, response: "Found 3 mods." }),
+        stderr: "",
+        exitCode: 0,
+        timedOut: false,
+        aborted: false,
+      };
+    },
+    pollMs: 25,
+  });
+
+  try {
+    mgr.bind(dataDir, mainConv, mainTranscript);
+    await mgr.ask("Which mods exist?");
+    await waitUntil(() => snapshots.some((s) => s.threads[0]?.exchanges[0]?.state === "asking" && s.threads[0].exchanges[0].tools.length > 0));
+    const live = snapshots.find((s) => s.threads[0]?.exchanges[0]?.state === "asking" && s.threads[0].exchanges[0].tools.length > 0)!;
+    assert.equal(live.threads[0]!.exchanges[0]!.thinking, "Inspecting mods directory");
+    assert.equal(live.threads[0]!.exchanges[0]!.tools[0]!.status, "running");
+
+    releaseRunner();
+    await waitUntil(() => snapshots.at(-1)?.threads[0]?.exchanges[0]?.state === "answered");
+    assert.equal(snapshots.at(-1)!.threads[0]!.exchanges[0]!.answer, "Found 3 mods.");
+  } finally {
+    releaseRunner();
+    mgr.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------- Chat WS ops end-to-end
 
 test("Chat.op dispatches btw_ask, btw_select, btw_promote, and btw_pane_closed", async () => {
@@ -500,7 +653,11 @@ test("Chat.op dispatches btw_ask, btw_select, btw_promote, and btw_pane_closed",
     writeFileSync(join(sd, "copy.jsonl"), '{"type":"session","version":3,"id":"c"}\n');
     const line = JSON.stringify({
       type: "message_end",
-      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Quick reply!" }] },
+      message: {
+        role: "assistant",
+        stopReason: "stop",
+        content: [{ type: "text", text: "Quick reply!\n\n```ts\nconst x = 1;\n```" }],
+      },
     });
     opts.onStdoutLine?.(line);
     return { stdout: line, stderr: "", exitCode: 0, timedOut: false, aborted: false };
@@ -522,7 +679,9 @@ test("Chat.op dispatches btw_ask, btw_select, btw_promote, and btw_pane_closed",
     const asked = (await chat.op("btw_ask", { question: "Hello side?" })) as any;
     assert.ok(asked.thread?.id);
     await waitUntil(() => chat.state.btw?.threads[0]?.exchanges[0]?.state === "answered");
-    assert.equal(chat.state.btw!.threads[0]!.exchanges[0]!.answer, "Quick reply!");
+    const ex0 = chat.state.btw!.threads[0]!.exchanges[0]!;
+    assert.equal(ex0.answer, "Quick reply!\n\n```ts\nconst x = 1;\n```");
+    assert.ok(Array.isArray(ex0.blocks) && ex0.blocks.some((b) => b.type === "code" && b.lang === "ts"), "Chat must enrich /btw answers with host-highlighted blocks");
 
     await chat.op("btw_select", { thread: asked.thread.id });
     assert.equal(chat.state.btw!.activeId, asked.thread.id);
