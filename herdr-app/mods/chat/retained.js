@@ -31,6 +31,10 @@ export class RetainedViews {
     /** @type {Map<string, number>} key → how often its view was found released */
     this.deaths = new Map();
     this.dead = 0; // views found released (the debug dump)
+    this.version = 0; // bumps whenever views are added, updated, or released
+    this.batchLimit = Infinity;
+    /** @type {((key: string) => boolean) | null} */
+    this.prioritize = null;
   }
 
   /** @param {string} key */
@@ -65,10 +69,12 @@ export class RetainedViews {
       return;
     }
     cur.props = props;
+    this.version++;
   }
 
   /** Keeps the views of `keys` and releases the rest. @param {Set<string>} keys */
   keep(keys) {
+    let changed = false;
     for (const [k, v] of this.views) {
       if (keys.has(k)) continue;
       try {
@@ -76,7 +82,9 @@ export class RetainedViews {
       } catch {} // released already
       this.views.delete(k);
       this.dropped(k);
+      changed = true;
     }
+    if (changed) this.version++;
     for (const k of this.wanted.keys()) if (!keys.has(k)) this.wanted.delete(k);
     for (const k of this.deaths.keys()) if (!keys.has(k)) this.deaths.delete(k);
   }
@@ -101,7 +109,7 @@ export class RetainedViews {
   /** @param {string} key @param {{props: any, block: any}} [want] its newest props, when they came with the news */
   died(key, want) {
     const cur = this.views.get(key);
-    this.views.delete(key);
+    if (this.views.delete(key)) this.version++;
     this.dropped(key);
     this.dead++;
     const n = (this.deaths.get(key) ?? 0) + 1;
@@ -113,13 +121,33 @@ export class RetainedViews {
 
   /** Makes the views asked for. Only where the running view is the chat: a timer its render started. */
   make(cx) {
+    if (!this.wanted.size) return 0;
+    const limit = this.batchLimit;
+    let keys;
+    if (this.wanted.size <= limit) {
+      keys = [...this.wanted.keys()];
+    } else {
+      const prio = [];
+      const rest = [];
+      const isPrio = typeof this.prioritize === "function" ? this.prioritize : null;
+      for (const k of this.wanted.keys()) {
+        if (isPrio && isPrio(k)) prio.push(k);
+        else rest.push(k);
+      }
+      // Prefer visible rows first, then newest messages (tail of chat) over older off-screen ones.
+      rest.reverse();
+      keys = prio.length >= limit ? prio : prio.concat(rest);
+    }
     let made = 0;
-    for (const [k, w] of this.wanted) {
-      if (this.views.has(k)) continue;
+    for (let i = 0; i < keys.length && made < limit; i++) {
+      const k = keys[i];
+      const w = this.wanted.get(k);
+      this.wanted.delete(k);
+      if (!w || this.views.has(k)) continue;
       this.views.set(k, { entity: this.create(w.props, cx), props: w.props, block: w.block });
       made++;
     }
-    this.wanted.clear();
+    if (made) this.version++;
     return made;
   }
 }

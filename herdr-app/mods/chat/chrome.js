@@ -184,10 +184,11 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
     .cursor_pointer().hover((st) => st.bg(t.hover).text_color(t.foreground)).child(`+${extra}`));
   // The chips are the popover's trigger: a click on any lists them all (and hides some).
   if (chips.length) {
-    left.push(Popover.new("statuses").anchor("bottom_left").open(Boolean(v.statusesOpen))
-      .on_open_change((open, cx) => v.setStatusesOpen(open, cx))
+    const open = Boolean(v.statusesOpen);
+    left.push(Popover.new("statuses").anchor("bottom_left").open(open)
+      .on_open_change((on, cx) => v.setStatusesOpen(on, cx))
       .trigger(h_flex().id("statuses").gap(2).items_center().children(chips))
-      .content(statusesPopover(v, t)));
+      .when(open, (e) => e.content(statusesPopover(v, t))));
   }
   if (hint) {
     left.push(div().id("under-hint").flex_1().min_w(0).px(6).truncate().text_size(11.5).text_color(hintColor ?? t.dim).child(hint));
@@ -201,21 +202,22 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
 // The composer's + (bottom left, as the Claude app has it): what can go into a message: uploaded files
 // (native file picker), a workspace file mention (@), a command (/), or an image from the clipboard.
 export function plusButton(v, t, { side = 30 } = {}) {
+  const open = Boolean(v.plusOpen);
   const item = (id, name, label, hint) => h_flex().id(`plus-${id}`).h(30).px(8).gap(10).items_center().rounded(7).cursor_pointer().text_size(13)
     .hover((s) => s.bg(t.hover)).on_click((_e, cx) => v.control(`plus:${id}`, cx))
     .child(icon(name, 14).text_color(t.muted)).child(div().flex_1().child(label))
     .child(div().text_size(11.5).text_color(t.dim).child(hint));
-  return Popover.new("plus").anchor("bottom_left").open(Boolean(v.plusOpen))
-    .on_open_change((open, cx) => v.setPlusOpen(open, cx))
+  return Popover.new("plus").anchor("bottom_left").open(open)
+    .on_open_change((on, cx) => v.setPlusOpen(on, cx))
     .trigger(h_flex().id("compose-plus").w(side).h(side).flex_none().rounded(side > 26 ? 8 : 6).items_center().justify_center().cursor_pointer()
-      .text_color(v.plusOpen ? t.foreground : t.muted).when(Boolean(v.plusOpen), (e) => e.bg(t.hover))
+      .text_color(open ? t.foreground : t.muted).when(open, (e) => e.bg(t.hover))
       .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Add to the message")
       .child(icon("plus", 16)))
-    .content(surface(t).w(220)
+    .when(open, (e) => e.content(surface(t).w(220)
       .child(item("upload", "file-plus", "Upload files…", ""))
       .child(item("file", "at-sign", "Mention a file", "@"))
       .child(item("command", "square-slash", "Commands", "/"))
-      .child(item("image", "image", "Paste an image", MAC ? "⌘V" : "Ctrl+V")));
+      .child(item("image", "image", "Paste an image", MAC ? "⌘V" : "Ctrl+V"))));
 }
 
 // The mic (where the Claude app has it): starts or stops the desktop's dictation, the toggle Omarchy's
@@ -440,18 +442,31 @@ export function planStrip(v, s, t) {
     .child(head);
 }
 
+const CLOCK_CACHE = new Map();
+const CLOCK_CACHE_MAX = 128;
+
 function clockTime(ts) {
+  const sec = Math.floor(Number(ts) / 1000);
+  if (Number.isFinite(sec)) {
+    const hit = CLOCK_CACHE.get(sec);
+    if (hit !== undefined) return hit;
+  }
   const d = new Date(ts);
   const p = (n) => String(n).padStart(2, "0");
-  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  const out = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  if (Number.isFinite(sec)) {
+    if (CLOCK_CACHE.size >= CLOCK_CACHE_MAX) CLOCK_CACHE.delete(CLOCK_CACHE.keys().next().value);
+    CLOCK_CACHE.set(sec, out);
+  }
+  return out;
 }
 
 // Expandable live activity/info scrollback above the composer (Ctrl+O), preserving
 // every status/thinking update and tool call of the current or most recent run.
-export function activityDrawer(v, s, t) {
+export function activityDrawer(v, s, t, precomputedEntries = null) {
   if (!v.supportsActivity?.() || !v.activityOpen) return null;
   const working = v.store.working();
-  const entries = visibleActivityEntries(s.activityLog, working);
+  const entries = precomputedEntries ?? visibleActivityEntries(s.activityLog, working);
   if (!working && !entries.length) return null;
   const mono = monoFont();
   const hint = keyHint("expandInfo");

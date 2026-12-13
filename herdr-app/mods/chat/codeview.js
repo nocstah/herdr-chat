@@ -49,13 +49,13 @@ export class CodeView extends View {
   init(props, cx) {
     this.p = props ?? {};
     if (this.p.markdown != null) return;
-    if (this.p.output) {
+    if (this.p.output || this.p.diff) {
       this.outTop = 0;
       this.outLeft = 0;
       this.outViewW = 0;
       this.outDrag = null;
       this.outPinned = false;
-      this.initOutputScroll();
+      if (this.p.output) this.initOutputScroll();
       return;
     }
     this.focus = cx.focus_handle();
@@ -80,6 +80,10 @@ export class CodeView extends View {
         this.outTop = clamp(this.outTop ?? 0, 0, m.maxTop);
         this.outLeft = clamp(this.outLeft ?? 0, 0, m.maxLeft);
       }
+    } else if (this.p.diff) {
+      const m = this.diffMetrics();
+      this.outTop = clamp(this.outTop ?? 0, 0, m.maxTop);
+      this.outLeft = clamp(this.outLeft ?? 0, 0, m.maxLeft);
     }
   }
 
@@ -205,6 +209,132 @@ export class CodeView extends View {
         .on_mouse_down("left", (ev, cx) => { this.outDrag = { axis: "x", x: ev.position.x, left: this.outLeft }; cx.stop_propagation(); cx.notify(); })));
   }
 
+  diffMetrics() {
+    const raw = this.p.diffLines ?? owners.get(this.p.owner)?.code?.block(this.p.key)?.diffLines ?? [];
+    let cache = OUT_CACHE.get(this);
+    if (!cache || cache.diffRef !== raw) {
+      const shown = [];
+      let maxN = 9;
+      let maxChars = 0;
+      for (let i = 0; i < raw.length; i++) {
+        const l = raw[i];
+        if (l.kind === "meta") continue;
+        shown.push(l);
+        if (l.old != null && l.old > maxN) maxN = l.old;
+        if (l.new != null && l.new > maxN) maxN = l.new;
+        const len = spansText(l.spans).length;
+        if (len > maxChars) maxChars = len;
+      }
+      cache = { diffRef: raw, lines: shown, maxN, maxChars };
+      OUT_CACHE.set(this, cache);
+    }
+    const lines = cache.lines;
+    const n = lines.length;
+    const nw = String(cache.maxN).length * 7.4 + 8;
+    const gutterW = nw * 2 + 16;
+    const totalH = n * LINE_H + OUT_PAD_TOP;
+    const textMaxH = OUT_MAX_H - OUT_PAD_BOT;
+    const textH = Math.min(textMaxH, Math.max(LINE_H + OUT_PAD_TOP, totalH));
+    const viewH = textH + OUT_PAD_BOT;
+    const maxTop = Math.max(0, totalH - textH);
+    const viewW = this.outViewW > 0 ? this.outViewW : 640;
+    const contentW = gutterW + Math.ceil(cache.maxChars * 7.5) + 20;
+    const maxLeft = Math.max(0, contentW - viewW);
+    const rowW = Math.max(viewW, contentW);
+    return { lines, n, nw, totalH, textH, viewH, maxTop, viewW, contentW, maxLeft, rowW };
+  }
+
+  renderDiff(t) {
+    const m = this.diffMetrics();
+    this.outTop = clamp(this.outTop ?? 0, 0, m.maxTop);
+    this.outLeft = clamp(this.outLeft ?? 0, 0, m.maxLeft);
+    const start = Math.max(0, Math.floor((this.outTop - OUT_PAD_TOP) / LINE_H) - OUT_OVERSCAN);
+    const end = Math.min(m.n, Math.ceil((this.outTop + m.textH - OUT_PAD_TOP) / LINE_H) + OUT_OVERSCAN);
+    const hunkBg = alpha(t.ansi4, 0.07);
+    const addBg = alpha(t.ansi2, 0.13);
+    const delBg = alpha(t.ansi1, 0.13);
+    const rows = [];
+    for (let i = start; i < end; i++) {
+      const l = m.lines[i];
+      if (l.kind === "hunk" || l.kind === "meta") {
+        rows.push(h_flex().flex_none().min_w(m.rowW).h(LINE_H).items_center().px(8).bg(hunkBg).text_color(t.dim)
+          .child(codeLine(l.spans, t, t.dim)));
+        continue;
+      }
+      const add = l.kind === "add", del = l.kind === "del";
+      const tint = add ? addBg : del ? delBg : null;
+      let row = h_flex().flex_none().min_w(m.rowW).h(LINE_H)
+        .child(div().flex_none().w(m.nw).pr(6).flex().justify_end().text_color(t.dim).opacity(0.75).child(l.old != null && !add ? String(l.old) : ""))
+        .child(div().flex_none().w(m.nw).pr(6).flex().justify_end().text_color(t.dim).opacity(0.75).child(l.new != null && !del ? String(l.new) : ""))
+        .child(div().flex_none().w(16).text_color(add ? t.ansi2 : del ? t.ansi1 : t.dim).child(add ? "+" : del ? "−" : " "))
+        .child(codeLine(l.spans, t, t.foreground));
+      if (tint) row = row.bg(tint);
+      rows.push(row);
+    }
+    const overY = m.maxTop > 1;
+    const thumbH = overY ? Math.max(24, (m.textH * m.textH) / m.totalH) : 0;
+    const thumbTop = overY ? ((m.textH - thumbH) * this.outTop) / m.maxTop : 0;
+    const overX = m.maxLeft > 1 && this.outViewW > 0;
+    const thumbW = overX ? Math.max(24, (m.viewW * m.viewW) / m.contentW) : 0;
+    const thumbLeft = overX ? ((m.viewW - thumbW) * this.outLeft) / m.maxLeft : 0;
+    const id = `diff-${this.p.itemId ?? this.p.key}`;
+    return div().id(id).relative().w_full().h(m.viewH).rounded(6).overflow_hidden().bg(t.background)
+      .font_family(monoFont()).text_size(12).line_height(`${LINE_H}px`)
+      .on_size_change((sz, cx) => {
+        const w = sz.width / appZoom();
+        if (w > 0 && Math.abs(w - this.outViewW) > 0.5) {
+          this.outViewW = w;
+          const ml = Math.max(0, m.contentW - w);
+          if (this.outLeft > ml) this.outLeft = ml;
+          cx.notify();
+        }
+      })
+      .on_scroll_wheel((e, cx) => {
+        const z = appZoom();
+        const dx = (e.delta.x ?? 0) / z;
+        const dy = (e.delta.y ?? 0) / z;
+        const sideways = (e.modifiers?.shift && dx === 0) || Math.abs(dx) > Math.abs(dy);
+        if (sideways) {
+          const delta = e.modifiers?.shift && dx === 0 ? dy : dx;
+          const next = clamp(this.outLeft - delta, 0, m.maxLeft);
+          if (next !== this.outLeft) {
+            this.outLeft = next;
+            cx.stop_propagation();
+            cx.notify();
+          }
+          return;
+        }
+        if (m.maxTop <= 0) return;
+        const next = clamp(this.outTop - dy, 0, m.maxTop);
+        if (next !== this.outTop) {
+          this.outTop = next;
+          cx.stop_propagation();
+          cx.notify();
+        }
+      })
+      .when(Boolean(this.outDrag), (el) => el.on_window_mouse_move((e, cx) => {
+        const d = this.outDrag;
+        if (!d) return;
+        const z = appZoom();
+        if (d.axis === "x") {
+          const next = clamp(d.left + (((e.position.x - d.x) / z) * m.maxLeft) / Math.max(1, m.viewW - thumbW), 0, m.maxLeft);
+          if (next !== this.outLeft) { this.outLeft = next; cx.notify(); }
+        } else {
+          const next = clamp(d.top + (((e.position.y - d.y) / z) * m.maxTop) / Math.max(1, m.textH - thumbH), 0, m.maxTop);
+          if (next !== this.outTop) { this.outTop = next; cx.notify(); }
+        }
+      }))
+      .on_window_mouse_up("left", (_e, cx) => { if (this.outDrag) { this.outDrag = null; cx.notify(); } })
+      .child(div().relative().w_full().h(m.textH).overflow_hidden()
+        .child(v_flex().absolute().top(OUT_PAD_TOP + start * LINE_H - this.outTop).left(-this.outLeft).items_start().children(rows)))
+      .when(overY, (e) => e.child(div().id(`${id}-sy`).absolute().right(1).top(thumbTop).w(OUT_BAR).h(thumbH).rounded(3)
+        .bg(alpha(t.muted, 0.35)).hover((s) => s.bg(alpha(t.muted, 0.6)))
+        .on_mouse_down("left", (ev, cx) => { this.outDrag = { axis: "y", y: ev.position.y, top: this.outTop }; cx.stop_propagation(); cx.notify(); })))
+      .when(overX, (e) => e.child(div().id(`${id}-sx`).absolute().bottom(1).left(thumbLeft).h(OUT_BAR).w(thumbW).rounded(3)
+        .bg(alpha(t.muted, 0.35)).hover((s) => s.bg(alpha(t.muted, 0.6)))
+        .on_mouse_down("left", (ev, cx) => { this.outDrag = { axis: "x", x: ev.position.x, left: this.outLeft }; cx.stop_propagation(); cx.notify(); })));
+  }
+
   // The selection as text (null when empty).
   selected(texts) {
     if (!this.sel) return null;
@@ -217,7 +347,7 @@ export class CodeView extends View {
 
   /** Active code selection as text (for right-click Copy), or null when nothing is selected. */
   selectedText() {
-    if (!this.sel || this.p.markdown != null || this.p.output) return null;
+    if (!this.sel || this.p.markdown != null || this.p.output || this.p.diff) return null;
     return this.selected(String(this.p.code ?? "").replace(/\n$/, "").split("\n"));
   }
 
@@ -229,7 +359,7 @@ export class CodeView extends View {
 
   /** Reports this code block's settled or cleared selection to the owning chat view. */
   reportSelection(position, cx) {
-    if (this.p.markdown != null || this.p.output) return;
+    if (this.p.markdown != null || this.p.output || this.p.diff) return;
     const owner = owners.get(this.p.owner);
     if (!owner?.onCodeSelection) return;
     const text = this.selectedText();
@@ -333,6 +463,7 @@ export class CodeView extends View {
     const p = this.p;
     const t = theme();
     if (p.output) return this.renderOutput(t);
+    if (p.diff) return this.renderDiff(t);
     if (p.markdown != null) {
       const owner = owners.get(p.owner);
       const itemId = p.itemId ?? String(p.key ?? "").split(":")[0] ?? null;
@@ -360,7 +491,8 @@ export class CodeView extends View {
       codeBody: (rendered, texts) => this.body(rendered, texts, t),
       codeHover: this.hover,
     };
-    return codeCard(key, p.lang, p.code ?? "", p.lines, false, c).id(`codecard-${p.owner}-${key}`)
+    const lines = p.lines ?? owners.get(p.owner)?.code?.block(key)?.lines ?? null;
+    return codeCard(key, p.lang, p.code ?? "", lines, false, c).id(`codecard-${p.owner}-${key}`)
       .on_hover((on, cx) => { if (on !== this.hover) { this.hover = on; this.changed(cx); } });
   }
 }

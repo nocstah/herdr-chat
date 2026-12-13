@@ -317,6 +317,46 @@ test("codeLine, outputBox, diffView, cards tool fold, and virtualized CodeView o
     vEl.handlers.on_scroll_wheel({ delta: { x: 0, y: -130 }, modifiers: {} }, wcx);
     assert.equal(stopped, 1, "scrolling down inside output box stops propagation");
     assert.ok(Math.abs(cv.outTop - 100) < 0.01);
+
+    // 7. Virtualized CodeView diff mode reads diffLines in-process from owner.code.block(key) and bounds rendered rows.
+    const { owners } = await import(new URL("../../herdr-app/mods/chat/codeview.js", import.meta.url).href + q);
+    const diff500 = [
+      { kind: "meta", spans: [{ text: "--- a.ts" }] },
+      { kind: "hunk", spans: [{ text: "@@ -1,500 +1,500 @@" }] },
+      ...Array.from({ length: 500 }, (_, i) => ({
+        kind: i % 3 === 0 ? "add" : i % 3 === 1 ? "del" : "ctx",
+        old: i % 3 === 0 ? null : i + 1,
+        new: i % 3 === 1 ? null : i + 1,
+        spans: [{ text: `const line_${i} = ${i};` }],
+      })),
+    ];
+    owners.set("vdiff", {
+      code: { block: (k: string) => (k === "diff:e1" ? { diffLines: diff500 } : k === "c1:0" ? { lines: [[{ text: "const x = 1;" }]] } : null) },
+    });
+    try {
+      const dvCv = new CodeView();
+      dvCv.init({ owner: "vdiff", key: "diff:e1", itemId: "e1", diff: true, linesId: 1, themeKey: "dark" }, {});
+      const dEl = dvCv.render();
+      assert.equal(dEl.idVal, "diff-e1");
+      const diffRows = dEl.kids[0].kids[0].kids;
+      assert.ok(diffRows.length > 15 && diffRows.length <= 35, `virtualized diff row count should be bounded (got ${diffRows.length})`);
+      let dStopped = 0, dNotified = 0;
+      const dwcx = { stop_propagation: () => { dStopped++; }, notify: () => { dNotified++; } };
+      // At top edge, wheel UP bubbles to timeline; wheel DOWN scrolls inside diff.
+      dEl.handlers.on_scroll_wheel({ delta: { x: 0, y: 130 }, modifiers: {} }, dwcx);
+      assert.equal(dStopped, 0, "diff scrolling up at top edge bubbles to timeline");
+      dEl.handlers.on_scroll_wheel({ delta: { x: 0, y: -130 }, modifiers: {} }, dwcx);
+      assert.equal(dStopped, 1, "diff scrolling down consumes wheel");
+      assert.ok(Math.abs(dvCv.outTop - 100) < 0.01);
+
+      // 8. CodeView code-card mode reads lines in-process from owner.code.block(key) when props omit `lines`.
+      const codeCv = new CodeView();
+      codeCv.init({ owner: "vdiff", key: "c1:0", itemId: "c1", lang: "ts", code: "const x = 1;", linesId: 2, full: false, copied: false, themeKey: "dark" }, { focus_handle: () => ({ focus: () => {} }) });
+      const cEl = codeCv.render();
+      assert.ok(cEl, "code card rendered with scalar linesId and in-process block lines");
+    } finally {
+      owners.delete("vdiff");
+    }
   } finally {
     h.deregister();
   }

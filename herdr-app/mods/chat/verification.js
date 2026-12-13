@@ -42,6 +42,17 @@ export function verificationHasIssues(text) {
   return VERIF_ISSUE_RE.test(s) || LINE_FAIL_RE.test(s);
 }
 
+const VERIF_CACHE = new WeakMap();
+
+/** True when `trimmed` is a closing fence of at least `len` repeats of `char`. */
+function isClosingFence(trimmed, char, len) {
+  if (trimmed.length < len) return false;
+  for (let i = 0; i < trimmed.length; i++) {
+    if (trimmed[i] !== char) return false;
+  }
+  return true;
+}
+
 /** Counts top-level bullet/numbered items in a markdown string. @param {string} body */
 function countItems(body) {
   let count = 0;
@@ -50,7 +61,7 @@ function countItems(body) {
   for (const line of String(body ?? "").split("\n")) {
     const trimmed = line.trim();
     if (fence) {
-      if (trimmed.startsWith(fence.char.repeat(fence.len)) && trimmed.slice(fence.len).replace(new RegExp(`^\\${fence.char}*`), "").trim() === "") {
+      if (isClosingFence(trimmed, fence.char, fence.len)) {
         fence = null;
       }
       continue;
@@ -87,6 +98,13 @@ function blockText(b) {
  */
 export function groupVerificationBlocks(list) {
   if (!Array.isArray(list) || !list.length) return [];
+  const lastIdx = list.length - 1;
+  const firstB = list[0];
+  const lastB = list[lastIdx];
+  const hit = VERIF_CACHE.get(list);
+  if (hit && hit.len === list.length && hit.first === firstB && hit.last === lastB && hit.firstText === firstB?.text && hit.lastText === lastB?.text) {
+    return hit.out;
+  }
 
   /** @type {Array<any>} */
   const out = [];
@@ -160,7 +178,7 @@ export function groupVerificationBlocks(list) {
 
       if (fence) {
         buf.push(line);
-        if (trimmed.startsWith(fence.char.repeat(fence.len)) && trimmed.slice(fence.len).replace(new RegExp(`^\\${fence.char}*`), "").trim() === "") {
+        if (isClosingFence(trimmed, fence.char, fence.len)) {
           fence = null;
         }
         continue;
@@ -240,6 +258,7 @@ export function groupVerificationBlocks(list) {
   }
 
   pushVerif();
+  VERIF_CACHE.set(list, { len: list.length, first: firstB, last: lastB, firstText: firstB?.text, lastText: lastB?.text, out });
   return out;
 }
 

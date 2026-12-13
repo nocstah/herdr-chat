@@ -329,93 +329,107 @@ function fileHref(path) {
 
 function tokenizeLine(line) {
   if (!line) return [];
+  const hasColon = line.includes(":");
+  const hasAt = line.includes("@");
+  const hasSlash = line.includes("/");
+  if (!hasColon && !hasAt && !hasSlash) return [{ kind: "text", text: line }];
   /** @type {Array<{ start: number, end: number, priority: number, token: any }>} */
   const candidates = [];
 
-  for (const m of line.matchAll(URL_RE)) {
-    const clean = trimUrlCandidate(m[0]);
-    if (!clean) continue;
-    const isFileUrl = /^file:\/\//i.test(clean);
-    candidates.push({
-      start: m.index,
-      end: m.index + clean.length,
-      priority: 1,
-      token: {
-        kind: isFileUrl ? "file" : "url",
-        text: clean,
-        href: encodeMarkdownHref(clean),
-      },
-    });
+  if (hasColon && hasSlash && line.includes("://")) {
+    for (const m of line.matchAll(URL_RE)) {
+      const clean = trimUrlCandidate(m[0]);
+      if (!clean) continue;
+      const isFileUrl = /^file:\/\//i.test(clean);
+      candidates.push({
+        start: m.index,
+        end: m.index + clean.length,
+        priority: 1,
+        token: {
+          kind: isFileUrl ? "file" : "url",
+          text: clean,
+          href: encodeMarkdownHref(clean),
+        },
+      });
+    }
   }
 
-  for (const m of line.matchAll(LOCALHOST_RE)) {
-    if (!isWordBoundaryBefore(line, m.index, "/:@")) continue;
-    const clean = trimUrlCandidate(m[0]);
-    if (!clean) continue;
-    candidates.push({
-      start: m.index,
-      end: m.index + clean.length,
-      priority: 2,
-      token: {
-        kind: "url",
-        text: clean,
-        href: encodeMarkdownHref(`http://${clean}`),
-      },
-    });
+  if (hasColon && (line.includes("localhost:") || line.includes("127.0.0.1:"))) {
+    for (const m of line.matchAll(LOCALHOST_RE)) {
+      if (!isWordBoundaryBefore(line, m.index, "/:@")) continue;
+      const clean = trimUrlCandidate(m[0]);
+      if (!clean) continue;
+      candidates.push({
+        start: m.index,
+        end: m.index + clean.length,
+        priority: 2,
+        token: {
+          kind: "url",
+          text: clean,
+          href: encodeMarkdownHref(`http://${clean}`),
+        },
+      });
+    }
   }
 
-  for (const m of line.matchAll(QUOTED_MENTION_RE)) {
-    if (!isWordBoundaryBefore(line, m.index)) continue;
-    const rawPath = m[1].replace(/\\"/g, '"');
-    if (!rawPath) continue;
-    candidates.push({
-      start: m.index,
-      end: m.index + m[0].length,
-      priority: 3,
-      token: {
-        kind: "file",
-        text: m[0],
-        path: rawPath,
-        href: fileHref(rawPath),
-      },
-    });
+  if (hasAt && line.includes('@"')) {
+    for (const m of line.matchAll(QUOTED_MENTION_RE)) {
+      if (!isWordBoundaryBefore(line, m.index)) continue;
+      const rawPath = m[1].replace(/\\"/g, '"');
+      if (!rawPath) continue;
+      candidates.push({
+        start: m.index,
+        end: m.index + m[0].length,
+        priority: 3,
+        token: {
+          kind: "file",
+          text: m[0],
+          path: rawPath,
+          href: fileHref(rawPath),
+        },
+      });
+    }
   }
 
-  for (const m of line.matchAll(UNQUOTED_MENTION_RE)) {
-    if (!isWordBoundaryBefore(line, m.index, ".:/-")) continue;
-    const raw = trimUrlCandidate(m[1]);
-    if (!raw) continue;
-    // Require a directory separator or a file extension so `@username` isn't linkified.
-    if (!raw.includes("/") && !HAS_EXT_RE.test(raw)) continue;
-    const full = `@${raw}`;
-    candidates.push({
-      start: m.index,
-      end: m.index + full.length,
-      priority: 4,
-      token: {
-        kind: "file",
-        text: full,
-        path: raw,
-        href: fileHref(raw),
-      },
-    });
+  if (hasAt) {
+    for (const m of line.matchAll(UNQUOTED_MENTION_RE)) {
+      if (!isWordBoundaryBefore(line, m.index, ".:/-")) continue;
+      const raw = trimUrlCandidate(m[1]);
+      if (!raw) continue;
+      // Require a directory separator or a file extension so `@username` isn't linkified.
+      if (!raw.includes("/") && !HAS_EXT_RE.test(raw)) continue;
+      const full = `@${raw}`;
+      candidates.push({
+        start: m.index,
+        end: m.index + full.length,
+        priority: 4,
+        token: {
+          kind: "file",
+          text: full,
+          path: raw,
+          href: fileHref(raw),
+        },
+      });
+    }
   }
 
-  for (const m of line.matchAll(BARE_FILE_RE)) {
-    if (!isWordBoundaryBefore(line, m.index, "/.:~@-")) continue;
-    const end = m.index + m[0].length;
-    if (!isWordBoundaryAfter(line, end, "/")) continue;
-    candidates.push({
-      start: m.index,
-      end,
-      priority: 5,
-      token: {
-        kind: "file",
-        text: m[0],
-        path: m[0],
-        href: fileHref(m[0]),
-      },
-    });
+  if (hasSlash && line.includes(".")) {
+    for (const m of line.matchAll(BARE_FILE_RE)) {
+      if (!isWordBoundaryBefore(line, m.index, "/.:~@-")) continue;
+      const end = m.index + m[0].length;
+      if (!isWordBoundaryAfter(line, end, "/")) continue;
+      candidates.push({
+        start: m.index,
+        end,
+        priority: 5,
+        token: {
+          kind: "file",
+          text: m[0],
+          path: m[0],
+          href: fileHref(m[0]),
+        },
+      });
+    }
   }
 
   if (!candidates.length) return [{ kind: "text", text: line }];
@@ -479,6 +493,27 @@ function preserveWhitespace(s, { atLineStart = false, atLineEnd = false } = {}) 
   return out;
 }
 
+const USER_MD_CACHE = new Map();
+const USER_MD_CACHE_MAX = 128;
+const USER_MD_CACHE_MAX_LEN = 16_384;
+const PLAIN_MD_CACHE = new Map();
+const PLAIN_MD_CACHE_MAX = 256;
+const PLAIN_MD_CACHE_MAX_LEN = 4096;
+
+function lruGet(cache, key) {
+  const hit = cache.get(key);
+  if (hit === undefined) return undefined;
+  cache.delete(key);
+  cache.set(key, hit);
+  return hit;
+}
+
+function lruSet(cache, key, val, max) {
+  if (cache.size >= max) cache.delete(cache.keys().next().value);
+  cache.set(key, val);
+  return val;
+}
+
 /**
  * Converts a user message into CommonMark-safe verbatim Markdown for GPUI's
  * `TextView.markdown`:
@@ -490,10 +525,15 @@ function preserveWhitespace(s, { atLineStart = false, atLineEnd = false } = {}) 
  * @returns {string}
  */
 export function verbatimUserMarkdown(text) {
+  const canCache = typeof text === "string" && text.length > 0 && text.length <= USER_MD_CACHE_MAX_LEN;
+  if (canCache) {
+    const hit = lruGet(USER_MD_CACHE, text);
+    if (hit !== undefined) return hit;
+  }
   const normalized = normalizeLineEndings(text);
   if (!normalized) return "";
   const lines = normalized.split("\n");
-  return lines
+  const out = lines
     .map((line, lineIdx) => {
       const isLast = lineIdx === lines.length - 1;
       if (!line) {
@@ -515,6 +555,7 @@ export function verbatimUserMarkdown(text) {
       return isLast ? rendered : `${rendered}  `;
     })
     .join("\n");
+  return canCache ? lruSet(USER_MD_CACHE, text, out, USER_MD_CACHE_MAX) : out;
 }
 
 /**
@@ -526,10 +567,15 @@ export function verbatimUserMarkdown(text) {
  * @returns {string}
  */
 export function verbatimPlainMarkdown(text) {
+  const canCache = typeof text === "string" && text.length > 0 && text.length <= PLAIN_MD_CACHE_MAX_LEN;
+  if (canCache) {
+    const hit = lruGet(PLAIN_MD_CACHE, text);
+    if (hit !== undefined) return hit;
+  }
   const normalized = normalizeLineEndings(text);
   if (!normalized) return "";
   const lines = normalized.split("\n");
-  return lines
+  const out = lines
     .map((line, lineIdx) => {
       const isLast = lineIdx === lines.length - 1;
       if (!line) return isLast ? "\u00a0" : "\u00a0  ";
@@ -539,4 +585,5 @@ export function verbatimPlainMarkdown(text) {
       return isLast ? escaped : `${escaped}  `;
     })
     .join("\n");
+  return canCache ? lruSet(PLAIN_MD_CACHE, text, out, PLAIN_MD_CACHE_MAX) : out;
 }

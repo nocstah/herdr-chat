@@ -43,9 +43,15 @@ export function themeSig(t) {
     ...PROSE_KEYS.map((k) => t[k] ?? "")].join("|");
 }
 
+const PALETTE_CACHE = new Map();
+const PALETTE_CACHE_MAX = 8;
+
 /** Semantic chat colors derived from Herdr's active theme palette. */
 export function flavorPalette(t) {
   const th = t ?? {};
+  const cacheKey = `${th.background ?? ""}|${th.foreground ?? ""}|${th.muted ?? ""}|${th.border ?? ""}|${th.accent ?? ""}|${th.working ?? ""}|${th.blocked ?? ""}|${th.ansi1 ?? ""}|${th.ansi2 ?? ""}|${th.ansi3 ?? ""}|${th.ansi4 ?? ""}|${th.ansi5 ?? ""}|${th.ansi6 ?? ""}|${th.prose_heading ?? ""}|${th.prose_subheading ?? ""}|${th.prose_mark ?? ""}|${th.prose_code ?? ""}|${th.prose_table ?? ""}|${th.prose_thinking ?? ""}`;
+  const cached = PALETTE_CACHE.get(cacheKey);
+  if (cached) return cached;
   const dark = isDarkBg(th.background);
   const red = th.ansi1 ?? th.blocked ?? th.foreground;
   const green = th.ansi2 ?? th.accent ?? th.foreground;
@@ -73,7 +79,7 @@ export function flavorPalette(t) {
   const rule = proseMark ?? blue;
   const thinking = proseThinking ?? magenta;
 
-  return {
+  const palette = {
     dark,
     heading(level) {
       if (level <= 1) return h1;
@@ -147,6 +153,9 @@ export function flavorPalette(t) {
       }
     },
   };
+  if (PALETTE_CACHE.size >= PALETTE_CACHE_MAX) PALETTE_CACHE.delete(PALETTE_CACHE.keys().next().value);
+  PALETTE_CACHE.set(cacheKey, palette);
+  return palette;
 }
 
 // Inline decoration: wraps standalone single-line backtick spans in `<mark color="…">`
@@ -180,6 +189,27 @@ export function decorateInlineCode(text, bgColor) {
   }).join("\n");
 }
 
+const INLINE_CODE_CACHE = new Map();
+const MD_CHUNKS_CACHE = new Map();
+const INLINE_SPANS_CACHE = new Map();
+const PARSE_CACHE_MAX = 256;
+const PARSE_CACHE_MAX_LEN = 32_768;
+
+function lruGet(map, key) {
+  const v = map.get(key);
+  if (v !== undefined) {
+    map.delete(key);
+    map.set(key, v);
+  }
+  return v;
+}
+
+function lruSet(map, key, val, max = PARSE_CACHE_MAX) {
+  map.delete(key);
+  map.set(key, val);
+  if (map.size > max) map.delete(map.keys().next().value);
+}
+
 /**
  * UTF-16 `{ start, end }` offsets of standalone single-line inline code spans in Markdown,
  * for Herdr 0.1.18+'s `TextView.highlight_range()` (replaces `<mark>` HTML injection so
@@ -189,6 +219,10 @@ export function decorateInlineCode(text, bgColor) {
  */
 export function inlineCodeRanges(text) {
   if (!text || !text.includes("`")) return [];
+  if (text.length <= PARSE_CACHE_MAX_LEN) {
+    const hit = lruGet(INLINE_CODE_CACHE, text);
+    if (hit !== undefined) return hit;
+  }
   const ranges = [];
   let fence = null;
   let offset = 0;
@@ -205,9 +239,9 @@ export function inlineCodeRanges(text) {
       continue;
     }
     if (!/^( {4}|\t)/.test(line) && line.includes("`")) {
-      const re = new RegExp(INLINE_TOKEN_RE.source, "g");
+      INLINE_TOKEN_RE.lastIndex = 0;
       let m;
-      while ((m = re.exec(line)) !== null) {
+      while ((m = INLINE_TOKEN_RE.exec(line)) !== null) {
         if (m[1] && m[2] && m[2].trim()) {
           ranges.push({ start: offset + m.index, end: offset + m.index + m[0].length });
         }
@@ -215,6 +249,7 @@ export function inlineCodeRanges(text) {
     }
     offset += line.length + 1;
   }
+  if (text.length <= PARSE_CACHE_MAX_LEN) lruSet(INLINE_CODE_CACHE, text, ranges);
   return ranges;
 }
 
@@ -344,7 +379,15 @@ function parseListBlock(rawLines) {
  */
 export function mdChunks(text) {
   if (!text || !text.trim()) return [{ kind: "prose", text: " ", heading: false }];
-  if (REFDEF_RE.test(text)) return [{ kind: "prose", text, heading: false }];
+  if (text.length <= PARSE_CACHE_MAX_LEN) {
+    const hit = lruGet(MD_CHUNKS_CACHE, text);
+    if (hit !== undefined) return hit;
+  }
+  if (REFDEF_RE.test(text)) {
+    const out = [{ kind: "prose", text, heading: false }];
+    if (text.length <= PARSE_CACHE_MAX_LEN) lruSet(MD_CHUNKS_CACHE, text, out);
+    return out;
+  }
   const lines = text.split("\n");
   const out = [];
   let cur = [];
@@ -465,7 +508,9 @@ export function mdChunks(text) {
     cur.push(line);
   }
   pushProse();
-  return out.length ? out : [{ kind: "prose", text: " ", heading: false }];
+  const result = out.length ? out : [{ kind: "prose", text: " ", heading: false }];
+  if (text.length <= PARSE_CACHE_MAX_LEN) lruSet(MD_CHUNKS_CACHE, text, result);
+  return result;
 }
 
 const TOOL_VERB_RE = /^(\$|REPL|Read|Edit|Write|Grep|Find|List|Fetch|Search|Agent|Task|Question|Message|Schedule|Workflow|Run|Bash|Waiting|Swarm|Post)(\s+[\s\S]*|\s*)$/;
@@ -509,33 +554,50 @@ const INLINE_SPAN_RE = /(`+)(?!`)(.+?)(?<!`)\1(?!`)|\[((?:[^[\]`]|`[^`]*`)+)\]\(
 export function parseInlineSpans(text, style = {}) {
   const src = String(text ?? "");
   if (!src) return [];
+  const plainStyle = !style || (!style.bold && !style.italic && !style.strike && !style.url);
+  if (plainStyle && src.length <= 4096) {
+    const hit = lruGet(INLINE_SPANS_CACHE, src);
+    if (hit !== undefined) return hit;
+  }
+  // Collect regex matches for this level before recursing so the module-level RegExp can be reused safely.
+  INLINE_SPAN_RE.lastIndex = 0;
+  const matches = [];
+  let m;
+  while ((m = INLINE_SPAN_RE.exec(src)) !== null) {
+    matches.push([m.index, INLINE_SPAN_RE.lastIndex, m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]]);
+  }
+  if (!matches.length) {
+    const single = [{ ...style, text: src }];
+    if (plainStyle && src.length <= 4096) lruSet(INLINE_SPANS_CACHE, src, single);
+    return single;
+  }
   const out = [];
   const push = (run) => {
     if (!run.text) return;
     out.push(run);
   };
   let last = 0;
-  const re = new RegExp(INLINE_SPAN_RE.source, "g");
-  let m;
-  while ((m = re.exec(src)) !== null) {
-    if (m.index > last) push({ ...style, text: src.slice(last, m.index) });
-    if (m[1]) {
-      let body = m[2];
-      if (m[1].length > 1 && body.startsWith(" ") && body.endsWith(" ") && body.trim()) body = body.slice(1, -1);
+  for (const [idx, end, m1, m2, m3, m4, m5, m6, m7, m8] of matches) {
+    if (idx > last) push({ ...style, text: src.slice(last, idx) });
+    if (m1) {
+      let body = m2;
+      if (m1.length > 1 && body.startsWith(" ") && body.endsWith(" ") && body.trim()) body = body.slice(1, -1);
       push({ ...style, text: body, code: true });
-    } else if (m[3] != null && m[4] != null) {
-      out.push(...parseInlineSpans(m[3], { ...style, url: m[4] }));
-    } else if (m[5] != null || m[6] != null) {
-      out.push(...parseInlineSpans(m[5] ?? m[6], { ...style, bold: true }));
-    } else if (m[7] != null) {
-      out.push(...parseInlineSpans(m[7], { ...style, italic: true }));
-    } else if (m[8] != null) {
-      out.push(...parseInlineSpans(m[8], { ...style, strike: true }));
+    } else if (m3 != null && m4 != null) {
+      out.push(...parseInlineSpans(m3, { ...style, url: m4 }));
+    } else if (m5 != null || m6 != null) {
+      out.push(...parseInlineSpans(m5 ?? m6, { ...style, bold: true }));
+    } else if (m7 != null) {
+      out.push(...parseInlineSpans(m7, { ...style, italic: true }));
+    } else if (m8 != null) {
+      out.push(...parseInlineSpans(m8, { ...style, strike: true }));
     }
-    last = re.lastIndex;
+    last = end;
   }
   if (last < src.length) push({ ...style, text: src.slice(last) });
-  return out.length ? out : [{ ...style, text: src }];
+  const result = out.length ? out : [{ ...style, text: src }];
+  if (plainStyle && src.length <= 4096) lruSet(INLINE_SPANS_CACHE, src, result);
+  return result;
 }
 
 /** Splits a tool's title into a colored leading verb and the rest, or null if none matches. */

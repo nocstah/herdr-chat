@@ -22,6 +22,44 @@ const SKIP = /(`+)([^`]|[^`][\s\S]*?[^`])\1(?!`)|!?\[[^\]]*\]\([^)]*\)|<[^>\s]+>
 
 const MAX_RECENT = 250;
 const NAME_MAX = 36;
+const EMPTY_TOKENS = Object.freeze([]);
+const TOKEN_CACHE = new Map();
+const TOKEN_CACHE_MAX = 512;
+const TOKEN_CACHE_MAX_LEN = 32_768;
+const SESSION_SCAN_RE = new RegExp(SESSION_TOKEN_RE.source, "g");
+
+/**
+ * Extracts unique candidate session short-code tokens from `text` (LRU-cached).
+ * Returns an empty array immediately when `text` has no candidates so callers skip per-line regex work.
+ * @param {string} text
+ * @returns {readonly string[]}
+ */
+export function extractSessionTokens(text) {
+  const src = String(text ?? "");
+  if (!src || !src.includes("t")) return EMPTY_TOKENS;
+  if (src.length <= TOKEN_CACHE_MAX_LEN) {
+    const hit = TOKEN_CACHE.get(src);
+    if (hit !== undefined) {
+      TOKEN_CACHE.delete(src);
+      TOKEN_CACHE.set(src, hit);
+      return hit;
+    }
+  }
+  SESSION_SCAN_RE.lastIndex = 0;
+  let seen = null;
+  let m;
+  while ((m = SESSION_SCAN_RE.exec(src)) !== null) {
+    if (!seen) seen = new Set();
+    seen.add(m[1]);
+  }
+  const out = seen ? Object.freeze([...seen]) : EMPTY_TOKENS;
+  if (src.length <= TOKEN_CACHE_MAX_LEN) {
+    TOKEN_CACHE.delete(src);
+    TOKEN_CACHE.set(src, out);
+    if (TOKEN_CACHE.size > TOKEN_CACHE_MAX) TOKEN_CACHE.delete(TOKEN_CACHE.keys().next().value);
+  }
+  return out;
+}
 
 /** @param {string} id @returns {string | null} */
 function machineOf(id) {
@@ -356,20 +394,17 @@ export function buildChatSessionIndex({
    * @returns {string}
    */
   const signatureFor = (text) => {
-    const src = String(text ?? "");
-    if (!src) return "";
-    const re = new RegExp(SESSION_TOKEN_RE.source, "g");
-    /** @type {Map<string, string>} */
-    const seen = new Map();
-    let m;
-    while ((m = re.exec(src)) !== null) {
-      const tok = m[1];
-      if (seen.has(tok)) continue;
-      const info = resolve(tok);
-      if (info) seen.set(tok, `${info.address}:${info.alive ? 1 : 0}:${info.isSelf ? 1 : 0}:${info.label}`);
+    const tokens = extractSessionTokens(text);
+    if (!tokens.length) return "";
+    /** @type {string[]} */
+    const parts = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const info = resolve(tokens[i]);
+      if (info) parts.push(`${info.address}:${info.alive ? 1 : 0}:${info.isSelf ? 1 : 0}:${info.label}`);
     }
-    if (!seen.size) return "";
-    return [...seen.values()].sort().join("|");
+    if (!parts.length) return "";
+    if (parts.length > 1) parts.sort();
+    return parts.join("|");
   };
 
   return { resolve, signatureFor };
@@ -386,6 +421,15 @@ export function buildChatSessionIndex({
 export function linkSessions(text, resolve) {
   const src = String(text ?? "");
   if (!src || typeof resolve !== "function") return src;
+  // Fast path: skip line splitting & regex scanning when no candidate session token appears anywhere in `src`,
+  // or when none of the candidate tokens resolves to a known session.
+  const candidates = extractSessionTokens(src);
+  if (!candidates.length) return src;
+  let anyKnown = false;
+  for (let i = 0; i < candidates.length; i++) {
+    if (resolve(candidates[i])) { anyKnown = true; break; }
+  }
+  if (!anyKnown) return src;
   /** @type {string | null} */
   let fence = null;
   const formatMatch = (/** @type {any} */ info, /** @type {boolean} */ inCode) => {

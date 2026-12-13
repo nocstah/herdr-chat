@@ -19,6 +19,8 @@ import type { Span } from "./ansi.ts";
 import type { Item, AssistantItem, ToolItem, Block, DiffLine } from "./timeline.ts";
 
 const CACHE_MAX = 400;
+const PICTURE_STREAM_MEMO_MAX = 64;
+const PICTURE_STREAM_MEMO_MS = 500;
 /** Highlighted spans per item, past which later code blocks go without `lines` (keeps records far below 8 MiB). */
 const MAX_SPANS = 60_000;
 /** Text in an edit's diffLines. */
@@ -228,8 +230,10 @@ export class Renderer {
   theme: Theme = DEFAULT_THEME;
   private themeKey = hash(JSON.stringify(DEFAULT_THEME));
   private code = new Lru<Span[][]>(CACHE_MAX);
+  private lastOpenCode: { lang: string | null; code: string; lines: Span[][] } | null = null;
   private mermaid = new Lru<{ svg?: string; ascii?: Span[][]; error?: string }>(CACHE_MAX);
   private pictures = new Lru<{ path: string; size: ImageSize | null } | null>(CACHE_MAX);
+  private pictureMemo = new Map<string, { at: number; out: { path: string; size: ImageSize | null } | null }>();
   private seen = new WeakMap<Item, Seen>();
   private dir: string | null;
   private cwd: string | null;
@@ -279,10 +283,18 @@ export class Renderer {
   }
 
   renderBlocks(text: string, streaming: boolean): Block[] {
-    const blocks = splitBlocks(text, streaming, (src) => this.picture(src)).map((b): Block => {
+    const blocks = splitBlocks(text, streaming, (src) => this.picture(src, streaming)).map((b): Block => {
       if (b.type === "markdown" || b.type === "image") return b;
       if (b.type === "code") {
-        if (b.open) return { ...b, lines: highlight(b.code, b.lang, false).lines };
+        if (b.open) {
+          const lang = b.lang ?? null;
+          if (this.lastOpenCode && this.lastOpenCode.lang === lang && this.lastOpenCode.code === b.code) {
+            return { ...b, lines: this.lastOpenCode.lines };
+          }
+          const lines = highlight(b.code, b.lang, false).lines;
+          this.lastOpenCode = { lang, code: b.code, lines };
+          return { ...b, lines };
+        }
         const key = hash(b.lang ?? "", b.code);
         let lines = this.code.get(key);
         if (!lines) {
@@ -292,7 +304,7 @@ export class Renderer {
         return { ...b, lines };
       }
       if (b.open) return b;
-      return { ...b, ...this.renderMermaid(b.source) };
+      return { ...b, ...this.renderMermaid(b.source, streaming) };
     });
     let spans = 0;
     for (const b of blocks) {
@@ -323,10 +335,10 @@ export class Renderer {
     }
   }
 
-  private renderMermaid(source: string): { svg?: string; ascii?: Span[][]; error?: string } {
+  private renderMermaid(source: string, streaming = false): { svg?: string; ascii?: Span[][]; error?: string } {
     const key = hash(source, this.themeKey, DIAGRAM_STYLE);
     const hit = this.mermaid.get(key);
-    if (hit && (!hit.svg || existsSync(hit.svg))) return hit;
+    if (hit && (streaming || !hit.svg || existsSync(hit.svg))) return hit;
     const r = renderMermaid(source, this.theme);
     let out: { svg?: string; ascii?: Span[][]; error?: string };
     if ("svg" in r) {
@@ -351,8 +363,21 @@ export class Renderer {
    * (the line stays as written) when no file is found, it isn't a picture image() draws, it is over
    * MAX_PICTURE, or there is no `dir`. A copy is made once per file content (path, size, mtime).
    */
-  private picture(src: string): { path: string; size: ImageSize | null } | null {
+  private picture(src: string, streaming = false): { path: string; size: ImageSize | null } | null {
     if (!this.dir) return null;
+    const now = Date.now();
+    if (streaming) {
+      const memo = this.pictureMemo.get(src);
+      if (memo && now - memo.at < PICTURE_STREAM_MEMO_MS) return memo.out;
+    }
+    const saveMemo = (out: { path: string; size: ImageSize | null } | null) => {
+      this.pictureMemo.delete(src);
+      this.pictureMemo.set(src, { at: now, out });
+      if (this.pictureMemo.size > PICTURE_STREAM_MEMO_MAX) {
+        this.pictureMemo.delete(this.pictureMemo.keys().next().value!);
+      }
+      return out;
+    };
     for (const file of pictureFiles(src, this.cwd)) {
       if (!PICTURE_EXT.test(file)) continue;
       let st;
@@ -361,15 +386,15 @@ export class Renderer {
       } catch {
         continue;
       }
-      if (!st.isFile() || st.size > MAX_PICTURE) return null;
+      if (!st.isFile() || st.size > MAX_PICTURE) return saveMemo(null);
       const key = hash(file, String(st.size), String(st.mtimeMs));
       const hit = this.pictures.get(key);
-      if (hit !== undefined && (!hit || existsSync(hit.path))) return hit;
+      if (hit !== undefined && (!hit || existsSync(hit.path))) return saveMemo(hit);
       const out = this.copyPicture(file, key);
       this.pictures.set(key, out);
-      return out;
+      return saveMemo(out);
     }
-    return null;
+    return saveMemo(null);
   }
 
   private copyPicture(file: string, key: string): { path: string; size: ImageSize | null } | null {

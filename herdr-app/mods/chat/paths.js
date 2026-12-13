@@ -52,17 +52,33 @@ function parseFragment(/** @type {string} */ rawFrag) {
   return { line: null, anchor: frag };
 }
 
+const LINK_PATHS_CACHE = new Map();
+const LINK_PATHS_CACHE_MAX = 256;
+const LINK_PATHS_MAX_LEN = 32_768;
+
 /** @param {string} text markdown @returns {string} */
 export function linkPaths(text) {
+  if (!text || (!text.includes("/") && !text.includes("`"))) return text;
+  if (text.length <= LINK_PATHS_MAX_LEN) {
+    const hit = LINK_PATHS_CACHE.get(text);
+    if (hit !== undefined) {
+      LINK_PATHS_CACHE.delete(text);
+      LINK_PATHS_CACHE.set(text, hit);
+      return hit;
+    }
+  }
   /** @type {string | null} */
   let fence = null;
-  return text.split("\n").map((/** @type {string} */ line) => {
+  const result = text.split("\n").map((/** @type {string} */ line) => {
     const f = FENCE.exec(line);
     if (fence) { if (f && f[1][0] === fence[0] && f[1].length >= fence.length) fence = null; return line; }
     if (f) { fence = f[1]; return line; }
     if (/^( {4}|\t)/.test(line)) return line; // an indented code block's line (or a nested list's: left as written)
+    if (!line.includes("/") && !line.includes("`")) return line;
     let out = "", at = 0;
-    const bare = (/** @type {string} */ s) => s.replace(BARE_PATH, (/** @type {string} */ _m, /** @type {string} */ p) => (isDomainLike(p) ? p : `[${p}](${fileHref(p)})`));
+    const bare = (/** @type {string} */ s) => (s.includes("/")
+      ? s.replace(BARE_PATH, (/** @type {string} */ _m, /** @type {string} */ p) => (isDomainLike(p) ? p : `[${p}](${fileHref(p)})`))
+      : s);
     for (const m of line.matchAll(SKIP)) {
       out += bare(line.slice(at, m.index));
       const code = m[1] ? m[2].trim() : null;
@@ -75,6 +91,12 @@ export function linkPaths(text) {
     }
     return out + bare(line.slice(at));
   }).join("\n");
+  if (text.length <= LINK_PATHS_MAX_LEN) {
+    LINK_PATHS_CACHE.delete(text);
+    LINK_PATHS_CACHE.set(text, result);
+    if (LINK_PATHS_CACHE.size > LINK_PATHS_CACHE_MAX) LINK_PATHS_CACHE.delete(LINK_PATHS_CACHE.keys().next().value);
+  }
+  return result;
 }
 
 // A clickable file link → {path, line (explicit 1-based line or null), anchor (heading anchor or null)};

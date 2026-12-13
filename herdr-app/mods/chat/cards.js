@@ -531,7 +531,12 @@ function toolBody(it, d, c, flat = false) {
     }, c);
   }
   if (d.type === "edit") {
-    if (d.diffLines?.length) parts.push(diffView(it.id, d.diffLines, c));
+    if (d.diffLines?.length) {
+      const el = d.diffLines.length > TOOL_PREVIEW
+        ? c.mountView?.(`diff:${it.id}`, (view) => view) ?? diffView(it.id, d.diffLines, c)
+        : diffView(it.id, d.diffLines, c);
+      parts.push(el);
+    }
     else if (d.diff) parts.push(textDiff(it.id, d.diff, c));
     else parts.push(mono(d.path ?? "", c));
   }

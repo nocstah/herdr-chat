@@ -146,13 +146,17 @@ export function isIntermediateAssistant(items, index, opts = {}) {
     }
   }
   if (!called && it.stopReason !== "toolUse") return false; // still writing, or nothing came of it: maybe the answer
-  for (; i < items.length; i++) {
-    const next = items[i];
-    if (!next || next.parent) continue;
-    if (next.kind === "user") break;
-    if (next.kind === "assistant" && next.text?.trim()) {
-      answered = true;
-      break;
+  if (opts.hasAnswerAtOrAfter) {
+    answered = i < items.length && opts.hasAnswerAtOrAfter[i] === 1;
+  } else {
+    for (; i < items.length; i++) {
+      const next = items[i];
+      if (!next || next.parent) continue;
+      if (next.kind === "user") break;
+      if (next.kind === "assistant" && next.text?.trim()) {
+        answered = true;
+        break;
+      }
     }
   }
   return answered || Boolean(opts.working);
@@ -204,6 +208,20 @@ export function plainProgress(items) {
 export function buildRows(items, state, opts = {}) {
   const plainMode = Boolean(opts?.plainMode);
   const working = state.phase === "working" || state.phase === "compacting";
+  let hasAnswerAtOrAfter = null;
+  if (plainMode && items.length) {
+    hasAnswerAtOrAfter = new Uint8Array(items.length);
+    let seenAnswer = false;
+    for (let k = items.length - 1; k >= 0; k--) {
+      const item = items[k];
+      if (item && !item.parent) {
+        if (item.kind === "user") seenAnswer = false;
+        else if (item.kind === "assistant" && item.text?.trim()) seenAnswer = true;
+      }
+      hasAnswerAtOrAfter[k] = seenAnswer ? 1 : 0;
+    }
+  }
+  const intermediateOpts = hasAnswerAtOrAfter ? { working, hasAnswerAtOrAfter } : { working };
   const rows = [];
   rows.children = childrenOf(items);
   let group = null;
@@ -257,7 +275,7 @@ export function buildRows(items, state, opts = {}) {
       rows.push({ id: it.id, kind: "item", item: it });
       continue;
     }
-    if (plainMode && it.kind === "assistant" && isIntermediateAssistant(items, i, { working })) {
+    if (plainMode && it.kind === "assistant" && isIntermediateAssistant(items, i, intermediateOpts)) {
       (group ??= []).push(it);
       continue;
     }
@@ -298,9 +316,25 @@ const VERB = {
   search: ["searched", "time"], web: ["made", "web lookup"], agent: ["ran", "agent"], generic: ["called", "tool"],
 };
 
+const GROUP_SUMMARY_CACHE = new WeakMap();
+
 // A work group's summary: "Ran 3 commands · read 2 files · edited 1 file", its
 // span of time, its worst status, and how many steps failed or were declined.
 export function groupSummary(items) {
+  if (items && typeof items === "object") {
+    const hit = GROUP_SUMMARY_CACHE.get(items);
+    if (hit && hit.len === items.length) {
+      let same = true;
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        if (it !== hit.items[i] || it.status !== hit.statuses[i] || it.streaming !== hit.streamings[i] || it.durationMs !== hit.durs[i]) {
+          same = false;
+          break;
+        }
+      }
+      if (same) return hit.out;
+    }
+  }
   const n = {};
   const paths = { edit: new Set(), write: new Set(), read: new Set() };
   let thinking = 0, failed = 0, declined = 0, running = false, start = Infinity, end = 0;
@@ -331,5 +365,20 @@ export function groupSummary(items) {
   if (!parts.length && thinking) parts.push("Thought");
   let text = parts.join(" · ");
   text = text.charAt(0).toUpperCase() + text.slice(1);
-  return { text, failed, declined, running, ms: end > start && start !== Infinity ? end - start : null };
+  const out = { text, failed, declined, running, ms: end > start && start !== Infinity ? end - start : null };
+  if (items && typeof items === "object") {
+    const snapItems = new Array(items.length);
+    const statuses = new Array(items.length);
+    const streamings = new Array(items.length);
+    const durs = new Array(items.length);
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      snapItems[i] = it;
+      statuses[i] = it.status;
+      streamings[i] = it.streaming;
+      durs[i] = it.durationMs;
+    }
+    GROUP_SUMMARY_CACHE.set(items, { len: items.length, items: snapItems, statuses, streamings, durs, out });
+  }
+  return out;
 }

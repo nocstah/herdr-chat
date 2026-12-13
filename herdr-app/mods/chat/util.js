@@ -64,8 +64,9 @@ const SYN = {
 // A protocol color ("ansi0".."ansi15", "syn:<token>" or "#rrggbb") as a theme color.
 export function spanColor(c, t) {
   if (!c) return null;
-  if (/^ansi\d+$/.test(c)) return t[c] ?? null;
-  if (c.startsWith("syn:")) return t[SYN[c.slice(4)] ?? "foreground"] ?? null;
+  const ch = c.charCodeAt(0);
+  if (ch === 115 && c.startsWith("syn:")) return t[SYN[c.slice(4)] ?? "foreground"] ?? null;
+  if (ch === 97 && /^ansi\d+$/.test(c)) return t[c] ?? null;
   return c;
 }
 
@@ -94,7 +95,28 @@ function look(s, t, base) {
   return `${spanColor(s.fg, t) ?? base}|${s.bg ?? ""}|${s.bold || s.fg === "syn:strong" || s.fg === "syn:section" ? 1 : 0}|${s.dim ? 1 : 0}|${s.italic || s.fg === "syn:comment" || s.fg === "syn:emphasis" ? 1 : 0}|${s.underline || s.fg === "syn:link" ? 1 : 0}`;
 }
 
+const THEME_SPAN_KEY = new WeakMap();
+const MERGE_SPANS_CACHE = new WeakMap();
+
+function themeSpanKey(t) {
+  if (!t || typeof t !== "object") return "";
+  let key = THEME_SPAN_KEY.get(t);
+  if (key !== undefined) return key;
+  key = `${t.foreground ?? ""}|${t.muted ?? ""}|${t.dim ?? ""}|${t.ansi0 ?? ""}|${t.ansi1 ?? ""}|${t.ansi2 ?? ""}|${t.ansi3 ?? ""}|${t.ansi4 ?? ""}|${t.ansi5 ?? ""}|${t.ansi6 ?? ""}|${t.ansi7 ?? ""}|${t.ansi8 ?? ""}|${t.ansi9 ?? ""}|${t.ansi10 ?? ""}|${t.ansi11 ?? ""}|${t.ansi12 ?? ""}|${t.ansi13 ?? ""}|${t.ansi14 ?? ""}|${t.ansi15 ?? ""}`;
+  THEME_SPAN_KEY.set(t, key);
+  return key;
+}
+
 export function mergeSpans(list, t, base) {
+  const len = list.length;
+  if (!len) return [];
+  const tKey = themeSpanKey(t);
+  const first = list[0];
+  const last = list[len - 1];
+  const hit = MERGE_SPANS_CACHE.get(list);
+  if (hit && hit.tKey === tKey && hit.base === base && hit.len === len && hit.first === first && hit.last === last) {
+    return hit.out;
+  }
   const out = [];
   let lastLook = null;
   for (const s of list) {
@@ -105,6 +127,7 @@ export function mergeSpans(list, t, base) {
     if (out.length && (blank || l === lastLook)) out[out.length - 1] = { ...out[out.length - 1], text: out[out.length - 1].text + text };
     else { out.push(blank ? { text } : s); lastLook = l; }
   }
+  MERGE_SPANS_CACHE.set(list, { tKey, base, len, first, last, out });
   return out;
 }
 

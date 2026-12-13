@@ -46,9 +46,20 @@ function isBangCode(body) {
   return lines.length > 0 && lines.every((l) => /^!\s*[^\s=!]/.test(l));
 }
 
+function isClosingFence(line, char, len) {
+  const tr = line.trim();
+  if (tr.length < len) return false;
+  for (let k = 0; k < tr.length; k++) {
+    if (tr[k] !== char) return false;
+  }
+  return true;
+}
+
 /** Strips file:// links and raw relative code file paths from one prose line without damaging web links. */
 export function scrubInlineTech(line) {
-  let s = String(line ?? "")
+  const raw = String(line ?? "");
+  if (!raw.includes("/")) return raw;
+  let s = raw
     // Parenthetical file:// links: `([foo.js](file:///...#L10-L20))`
     .replace(/\s*\(\s*\[[^\]]*\]\(file:\/\/[^)]+\)(?:\s*[,;]\s*\[[^\]]*\]\(file:\/\/[^)]+\))*\s*\)/gi, "")
     // `in [foo.js](file:///...)` / `see [foo.js](file:///...)`
@@ -165,8 +176,7 @@ export function pruneMarkdown(rawText, hostBlocks = null, opts = {}) {
     let fCode = [];
     for (const ln of foldLines) {
       if (fChar) {
-        const tr = ln.trim();
-        if (tr.startsWith(fChar.repeat(fLen)) && tr.slice(fLen).replace(new RegExp(`^\\${fChar}*`), "").trim() === "") {
+        if (isClosingFence(ln, fChar, fLen)) {
           const inner = fCode.join("\n");
           if (isBangCode(inner)) {
             flushMd();
@@ -236,8 +246,7 @@ export function pruneMarkdown(rawText, hostBlocks = null, opts = {}) {
     if (foldLevel) {
       const fo = FENCE_OPEN_RE.exec(line);
       if (foldFence) {
-        const tr = line.trim();
-        if (tr.startsWith(foldFence.char.repeat(foldFence.len)) && !tr.slice(foldFence.len).replace(new RegExp(`^\\${foldFence.char}*`), "").trim()) foldFence = null;
+        if (isClosingFence(line, foldFence.char, foldFence.len)) foldFence = null;
       } else if (fo) {
         foldFence = { char: fo[2][0], len: fo[2].length };
         foldSawList = true;
@@ -260,8 +269,7 @@ export function pruneMarkdown(rawText, hostBlocks = null, opts = {}) {
       i++;
       while (i < lines.length) {
         const ln = lines[i];
-        const tr = ln.trim();
-        if (tr.startsWith(fChar.repeat(fLen)) && tr.slice(fLen).replace(new RegExp(`^\\${fChar}*`), "").trim() === "") {
+        if (isClosingFence(ln, fChar, fLen)) {
           closed = true;
           i++;
           break;
@@ -330,6 +338,8 @@ export function pruneMarkdown(rawText, hostBlocks = null, opts = {}) {
   return { text: plainText, blocks: finalBlocks, verified, hasIssues, changed: changed || Boolean(verified) };
 }
 
+const PLAIN_DISPLAY_CACHE = new WeakMap();
+
 /**
  * Resolves what to render for an assistant item given Plain mode and per-message `Show full` state.
  * @param {any} it assistant item
@@ -338,12 +348,55 @@ export function pruneMarkdown(rawText, hostBlocks = null, opts = {}) {
 export function plainDisplayOf(it, opts = {}) {
   const plainMode = Boolean(opts.plainMode);
   const showRaw = Boolean(opts.showRaw);
+  const canCache = Boolean(it && typeof it === "object");
+  const p = it?.plain;
+  if (canCache) {
+    const hit = PLAIN_DISPLAY_CACHE.get(it);
+    if (
+      hit &&
+      hit.plainMode === plainMode &&
+      hit.showRaw === showRaw &&
+      hit.text === it.text &&
+      hit.blocks === it.blocks &&
+      hit.streaming === it.streaming &&
+      hit.plain === p &&
+      hit.plainState === p?.state &&
+      hit.plainText === p?.text &&
+      hit.plainBlocks === p?.blocks &&
+      hit.plainVerified === p?.verified &&
+      hit.plainHasIssues === p?.hasIssues &&
+      hit.plainModel === p?.model
+    ) {
+      return hit.out;
+    }
+  }
+  const store = (out) => {
+    if (canCache) {
+      PLAIN_DISPLAY_CACHE.set(it, {
+        plainMode,
+        showRaw,
+        text: it.text,
+        blocks: it.blocks,
+        streaming: it.streaming,
+        plain: p,
+        plainState: p?.state,
+        plainText: p?.text,
+        plainBlocks: p?.blocks,
+        plainVerified: p?.verified,
+        plainHasIssues: p?.hasIssues,
+        plainModel: p?.model,
+        out,
+      });
+    }
+    return out;
+  };
+
   const rawText = String(it?.text ?? "");
   const rawBlocks = it?.blocks?.length ? it.blocks : [{ type: "markdown", text: rawText }];
 
   // Nothing written to prune (a picture only): shown as it is.
   if (!plainMode || showRaw || !rawText.trim()) {
-    return {
+    return store({
       mode: "full",
       blocks: rawBlocks,
       text: rawText,
@@ -353,14 +406,13 @@ export function plainDisplayOf(it, opts = {}) {
       model: null,
       canToggle: plainMode && showRaw && Boolean(rawText.trim()),
       keyPrefix: "",
-    };
+    });
   }
 
-  const p = it?.plain;
   if (p?.state === "ready" && typeof p.text === "string" && p.text.trim()) {
     const blocks = p.blocks?.length ? p.blocks : [{ type: "markdown", text: p.text }];
     const differs = p.text.trim() !== rawText.trim() || Boolean(p.verified);
-    return {
+    return store({
       mode: "plain",
       blocks,
       text: p.text,
@@ -370,14 +422,14 @@ export function plainDisplayOf(it, opts = {}) {
       model: typeof p.model === "string" ? p.model : null,
       canToggle: differs,
       keyPrefix: "plain:",
-    };
+    });
   }
 
   // While streaming, waiting for the Recap model (`pending`), or offline (`fallback`):
   // apply instant Tier 1 deterministic pruning so the user never sees a wall of jargon.
   const pruned = pruneMarkdown(rawText, it?.blocks ?? null);
   const status = it?.streaming ? null : (p?.state ?? null);
-  return {
+  return store({
     mode: "plain",
     blocks: pruned.blocks,
     text: pruned.text,
@@ -387,5 +439,5 @@ export function plainDisplayOf(it, opts = {}) {
     model: null,
     canToggle: pruned.changed || status === "pending",
     keyPrefix: "pruned:",
-  };
+  });
 }

@@ -99,7 +99,7 @@ import { OVERSCAN, Timeline, appZoom } from "./timeline.js";
 import { TOOL_PREVIEW, asLines, findMark, lineOf, planProgress, row, toolOutputSpec } from "./cards.js";
 import { nextPlanOpen } from "./plan-logic.js";
 import { fileLink, resolveFilePath } from "./paths.js";
-import { buildChatSessionIndex, linkSessions, resolveSessionTarget, sessionLink } from "./session-links.js";
+import { buildChatSessionIndex, extractSessionTokens, linkSessions, resolveSessionTarget, sessionLink } from "./session-links.js";
 import { findAutoRan, localFolderCandidates, oneLine as bangLine, pickLocalSpace, runLink, runMarkKey, tabScript } from "./bang.js";
 import { Find, searchLoaded } from "./find.js";
 import { buildRows, cardLive, defaultOpen, groupCards, plainProgress } from "./rows.js";
@@ -168,11 +168,17 @@ const linesIdOf = (lines) => {
   return id;
 };
 
-// Whether a block's view needs new props (main.js setCodeProps / setOutputProps).
-const sameCodeProps = (p, props) =>
-  Boolean(p.output) === Boolean(props.output) && (p.output
-    ? p.linesId === props.linesId && p.first === props.first && p.headFirst === props.headFirst && p.folded === props.folded && p.previewCap === props.previewCap && p.colorKey === props.colorKey && p.themeKey === props.themeKey
-    : p.markdown === props.markdown && p.code === props.code && p.lang === props.lang && p.full === props.full && p.copied === props.copied && p.themeKey === props.themeKey && p.findQuery === props.findQuery && p.sessionKey === props.sessionKey && (p.lines?.length ?? 0) === (props.lines?.length ?? 0));
+// Whether a block's view needs new props (main.js setCodeProps / setOutputProps / setDiffProps).
+const sameCodeProps = (p, props) => {
+  if (Boolean(p.output) !== Boolean(props.output) || Boolean(p.diff) !== Boolean(props.diff)) return false;
+  if (p.output) {
+    return p.linesId === props.linesId && p.first === props.first && p.headFirst === props.headFirst && p.folded === props.folded && p.previewCap === props.previewCap && p.colorKey === props.colorKey && p.themeKey === props.themeKey;
+  }
+  if (p.diff) {
+    return p.linesId === props.linesId && p.itemId === props.itemId && p.themeKey === props.themeKey;
+  }
+  return p.markdown === props.markdown && p.code === props.code && p.lang === props.lang && p.full === props.full && p.copied === props.copied && p.themeKey === props.themeKey && p.findQuery === props.findQuery && p.sessionKey === props.sessionKey && p.linesId === props.linesId;
+};
 
 export default class HerdrChat extends View {
   init(_props, cx) {
@@ -219,6 +225,7 @@ export default class HerdrChat extends View {
     this.modUi = new ModUi(this);
     this.timeline = new Timeline("herdr-chat-timeline");
     this.expanded = new Set();
+    this._expandedVer = 0;
     this.full = new Map();
     this.dialog = new DialogCard((cx) => { this.debug?.mark(); cx?.notify(); }, () => this.composer.focus());
     this.dismissedQuotaId = null;
@@ -252,6 +259,10 @@ export default class HerdrChat extends View {
     this.editorAcked = null;
     this.hover = null; // the message under the pointer (its action row shows)
     this.copiedAt = new Map(); // copy button id → when (✓ for 1.5 s)
+    this._copiedVer = 0;
+    this.sessionIdxGen = 0;
+    this._retainedSessCache = null;
+    this._syncItemCache = new WeakMap();
     this.groups = new Map(); // work group id → open (the person's choice)
     /** @type {Find | null} find in the chat, while its bar is open */
     this.find = null;
@@ -265,6 +276,8 @@ export default class HerdrChat extends View {
         this.codeSelectionTop = null;
       }
     });
+    this.code.batchLimit = 24;
+    this.code.prioritize = (key) => this.isKeyNearViewport(key);
     this.codeViews = this.code.views;
     this.codeHop = null; // the timer that makes the views asked for (makeCodeSoon)
     this.codeSel = new Map(); // code block key → its CodeView (codeview.js registers itself): the E2E's chat.codesel // "<item>:<block>" → {entity, props}: finished code blocks (codeview.js)
@@ -746,6 +759,7 @@ export default class HerdrChat extends View {
     if (visible && (this.store.working() || this.store.state.dialog) && sec !== this.lastSec) { this.lastSec = sec; changed = true; }
     if (this.copiedAt.size) for (const [k, at] of this.copiedAt) if (Date.now() - at > 1500) {
       this.copiedAt.delete(k);
+      this._copiedVer++;
       changed = true;
       if (k.startsWith("code:")) this.setCodeProps(k.slice(5), null, cx);
     }
@@ -1214,20 +1228,90 @@ export default class HerdrChat extends View {
 
   // ---- records ------------------------------------------------------------------
 
+  /** True when a retained block key belongs to a row currently visible in the timeline viewport + overscan. */
+  isKeyNearViewport(key) {
+    const shown = this.timeline?.shown;
+    if (!shown?.length) return false;
+    if (this._prioShown !== shown) {
+      this._prioShown = shown;
+      const ids = new Set(shown);
+      if (this.rows) {
+        for (const r of this.rows) {
+          if (r.kind === "group" && ids.has(r.id)) {
+            for (const m of r.items) ids.add(m.id);
+          }
+        }
+      }
+      this._prioIds = ids;
+    }
+    const clean = String(key).replace(/^(?:plain:|pruned:|out:|script:|diff:)/, "");
+    const colon = clean.indexOf(":");
+    const itemId = colon >= 0 ? clean.slice(0, colon) : clean;
+    return this._prioIds.has(itemId);
+  }
+
   // Finished code blocks become retained views (codeview.js): asked for here, made by makeCodeSoon in the
   // chat's own call (retained.js), updated when their props change.
   syncCode(cx) {
     const seen = new Set();
     const items = this.store.items;
     const plainMode = this.isPlainMode();
+    const themeKey = themeSig(theme());
+    const findQuery = this.find?.query?.trim() || "";
+    const expandedVer = this._expandedVer;
+    const copiedVer = this._copiedVer;
+    let curSessionGen = null;
+    const getSessionGen = () => {
+      if (curSessionGen === null) {
+        if (!this.sharedChat) this.sessionIndex();
+        curSessionGen = this.sessionIdxGen;
+      }
+      return curSessionGen;
+    };
     for (let i = Math.max(0, items.length - 400); i < items.length; i++) {
       const it = items[i];
       if (it.kind !== "assistant") continue;
+      if (!it.streaming) {
+        const hit = this._syncItemCache.get(it);
+        if (
+          hit &&
+          hit.plainMode === plainMode &&
+          hit.findQuery === findQuery &&
+          hit.themeKey === themeKey &&
+          hit.expandedVer === expandedVer &&
+          hit.copiedVer === copiedVer &&
+          hit.text === it.text &&
+          hit.blocks === it.blocks &&
+          hit.plain === it.plain &&
+          (!hit.hasSession || hit.sessionGen === getSessionGen())
+        ) {
+          let ok = true;
+          for (let j = 0; j < hit.keys.length; j++) {
+            const k = hit.keys[j];
+            if (!this.codeViews.has(k) && !this.code.wanted.has(k) && (this.code.deaths.get(k) ?? 0) < 3) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) {
+            for (let j = 0; j < hit.keys.length; j++) seen.add(hit.keys[j]);
+            continue;
+          }
+        }
+      }
       const display = plainDisplayOf(it, { plainMode, showRaw: this.expanded.has(`raw:${it.id}`) });
       const list = display.blocks;
-      if (!list?.length) continue;
+      if (!list?.length) {
+        if (!it.streaming) {
+          this._syncItemCache.set(it, {
+            plainMode, findQuery, themeKey, expandedVer, copiedVer,
+            text: it.text, blocks: it.blocks, plain: it.plain,
+            hasSession: false, sessionGen: -1, keys: [],
+          });
+        }
+        continue;
+      }
       const entries = groupVerificationBlocks(list);
-      const findQuery = this.find?.query?.trim() || "";
       /** @type {Array<{ block: any, keySuffix: string }>} */
       const visible = [];
       for (const entry of entries) {
@@ -1241,15 +1325,29 @@ export default class HerdrChat extends View {
         }
       }
       const last = visible.length - 1;
-      visible.forEach(({ block: b, keySuffix }, k) => {
+      const itemKeys = [];
+      let hasSession = false;
+      for (let k = 0; k < visible.length; k++) {
+        const { block: b, keySuffix } = visible[k];
         // Markdown: once the stream moved past it. Code: once its fence closed.
-        if (b.type === "markdown" ? it.streaming && k === last : b.type !== "code" || b.open) return;
+        if (b.type === "markdown" ? it.streaming && k === last : b.type !== "code" || b.open) continue;
         const key = `${display.keyPrefix}${it.id}:${keySuffix}`;
         seen.add(key);
-        this.setCodeProps(key, b, cx, it.id);
-      });
+        itemKeys.push(key);
+        if (!this.sharedChat && b.type === "markdown" && b.text && extractSessionTokens(b.text).length) {
+          hasSession = true;
+        }
+        this.setCodeProps(key, b, cx, it.id, themeKey, findQuery);
+      }
+      if (!it.streaming) {
+        this._syncItemCache.set(it, {
+          plainMode, findQuery, themeKey, expandedVer, copiedVer,
+          text: it.text, blocks: it.blocks, plain: it.plain,
+          hasSession, sessionGen: hasSession ? getSessionGen() : -1, keys: itemKeys,
+        });
+      }
     }
-    // Expanded long tool outputs (> TOOL_PREVIEW lines): retained CodeViews (folded preview or virtualized full view).
+    // Expanded long tool outputs & Edit diffs (> TOOL_PREVIEW lines): retained CodeViews (folded preview or virtualized full view).
     for (const id of this.expanded) {
       if (id.includes(":")) continue;
       const it = this.store.get(id);
@@ -1258,22 +1356,26 @@ export default class HerdrChat extends View {
       if (spec && spec.lines.length > TOOL_PREVIEW) {
         const key = `out:${id}`;
         seen.add(key);
-        this.setOutputProps(key, spec, !this.expanded.has(key));
+        this.setOutputProps(key, spec, !this.expanded.has(key), themeKey);
       }
       if (it.detail?.type === "script" && it.detail.code) {
         const lines = asLines(it.detail.code);
         if (lines.length > TOOL_PREVIEW) {
           const key = `script:${id}`;
           seen.add(key);
-          this.setOutputProps(key, { lines, first: null, headFirst: true, colorKey: "foreground" }, !this.expanded.has(key));
+          this.setOutputProps(key, { lines, first: null, headFirst: true, colorKey: "foreground" }, !this.expanded.has(key), themeKey);
         }
+      }
+      if (it.detail?.type === "edit" && it.detail.diffLines?.length > TOOL_PREVIEW) {
+        const key = `diff:${id}`;
+        seen.add(key);
+        this.setDiffProps(key, id, it.detail.diffLines, themeKey);
       }
     }
     this.code.keep(seen);
   }
 
-  setOutputProps(key, spec, folded) {
-    const themeKey = themeSig(theme());
+  setOutputProps(key, spec, folded, themeKey = themeSig(theme())) {
     // Pass only small scalar props across Rust FFI; CodeView reads `spec.lines` in-process from `this.code.block(key)`.
     const props = {
       owner: this.uid,
@@ -1290,16 +1392,34 @@ export default class HerdrChat extends View {
     this.code.set(key, props, spec, sameCodeProps);
   }
 
-  setCodeProps(key, b, cx, itemId = null) {
+  setDiffProps(key, itemId, diffLines, themeKey = themeSig(theme())) {
+    // Pass only small scalar props across Rust FFI; CodeView reads `diffLines` in-process from `this.code.block(key)`.
+    const props = {
+      owner: this.uid,
+      key,
+      itemId,
+      diff: true,
+      linesId: linesIdOf(diffLines),
+      themeKey,
+    };
+    this.code.set(key, props, { diffLines }, sameCodeProps);
+  }
+
+  setCodeProps(key, b, cx, itemId = null, themeKey = themeSig(theme()), findQuery = this.find?.query?.trim() || "") {
     const block = b ?? this.code.block(key);
     if (!block) return;
     const cur = this.codeViews.get(key);
-    const themeKey = themeSig(theme());
-    const findQuery = this.find?.query?.trim() || "";
     const resolvedItemId = itemId ?? cur?.props?.itemId ?? this.code.wanted.get(key)?.props?.itemId ?? String(key).replace(/^(?:plain|pruned):/, "").split(":")[0];
-    const props = block.type === "markdown" ? { owner: this.uid, key, itemId: resolvedItemId, markdown: block.text ?? "", id: `md-${key.replace(/[^a-z0-9_-]/gi, "-")}`, themeKey, findQuery, sessionKey: this.sessionSigFor(block.text ?? "") }
-      : { owner: this.uid, key, itemId: resolvedItemId, lang: block.lang ?? null, code: block.code ?? "", lines: block.lines ?? null,
+    let props;
+    if (block.type === "markdown") {
+      const md = block.text ?? "";
+      const sessionKey = !this.sharedChat && md && extractSessionTokens(md).length ? this.sessionIndex().signatureFor(md) : "";
+      props = { owner: this.uid, key, itemId: resolvedItemId, markdown: md, id: `md-${key.replace(/[^a-z0-9_-]/gi, "-")}`, themeKey, findQuery, sessionKey };
+    } else {
+      // Pass scalar linesId across Rust FFI; CodeView reads `block.lines` in-process from `this.code.block(key)`.
+      props = { owner: this.uid, key, itemId: resolvedItemId, lang: block.lang ?? null, code: block.code ?? "", linesId: linesIdOf(block.lines),
         full: this.expanded.has(`code:${key}`), copied: this.copiedAt.has(`code:${key}`), themeKey };
+    }
     this.code.set(key, props, block, sameCodeProps);
   }
 
@@ -1369,7 +1489,7 @@ export default class HerdrChat extends View {
       // viewH + OVERSCAN so trimming never shrinks the timeline below the viewport and triggers a trim <-> history loop.
       let dropped = [];
       if (this.timeline.sticky && !this.loadingOlder && !this.find && this.store.items.length > TRIM_AT) {
-        const rows = buildRows(this.store.items, this.store.state, { plainMode: this.isPlainMode() });
+        const rows = this.cachedRows(this.isPlainMode());
         const minIndex = this.timeline.trimFloor(rows, this.store.index);
         dropped = this.store.trim(KEEP_ITEMS, TRIM_AT, { minIndex });
         if (dropped.length > 0 && dropped.length > minIndex) this.autoOlderPaused = true;
@@ -3016,7 +3136,11 @@ export default class HerdrChat extends View {
       this.expanded.delete(id);
       this.expanded.delete(`out:${id}`);
       this.expanded.delete(`script:${id}`);
-    } else this.expanded.add(id);
+      this._expandedVer++;
+    } else {
+      this.expanded.add(id);
+      this._expandedVer++;
+    }
     if (id.startsWith("code:")) this.setCodeProps(id.slice(5), null, cx);
     else if (!id.startsWith("g-")) this.syncCode(cx);
     this.debug.mark();
@@ -3429,6 +3553,7 @@ export default class HerdrChat extends View {
     cx.write_to_clipboard(text ?? "");
     this.copied = (text ?? "").length;
     this.copiedAt.set(id, Date.now());
+    this._copiedVer++;
     this.lastCopy = { id, len: (text ?? "").length };
     if (id.startsWith("code:")) this.setCodeProps(id.slice(5), null, cx);
     this.debug.mark();
@@ -3684,6 +3809,7 @@ export default class HerdrChat extends View {
       now,
     });
     this.sessionIdx = { at: now, index };
+    this.sessionIdxGen++;
     return index;
   }
 
@@ -3696,23 +3822,35 @@ export default class HerdrChat extends View {
   /** @param {string} text @returns {string} */
   sessionSigFor(text) {
     if (this.sharedChat || !text) return "";
+    if (!extractSessionTokens(text).length) return "";
     return this.sessionIndex().signatureFor(text);
   }
 
   /** Computes a combined signature across retained markdown blocks that reference sessions. */
   retainedSessionSig() {
     if (this.sharedChat || !this.codeViews?.size) return "";
+    const codeVer = this.code.version;
+    const hit = this._retainedSessCache;
+    if (hit && hit.codeVer === codeVer) {
+      if (!hit.hasCandidate) return "";
+      this.sessionIndex();
+      if (hit.gen === this.sessionIdxGen) return hit.sig;
+    }
     let idx = null;
+    let hasCandidate = false;
     const parts = [];
     for (const [key, entry] of this.codeViews.entries()) {
       const md = entry?.props?.markdown;
       if (typeof md !== "string" || !md) continue;
-      if (!entry?.props?.sessionKey && !/(?<![\w/.:~@$-])(?:[A-Za-z0-9][A-Za-z0-9._-]{0,63}\/)?t(?=[0-9a-z]*\d)[0-9a-z]{1,8}(?![\w/-]|\.[A-Za-z])/.test(md)) continue;
+      if (!entry?.props?.sessionKey && !extractSessionTokens(md).length) continue;
+      hasCandidate = true;
       idx ??= this.sessionIndex();
       const sig = idx.signatureFor(md);
       if (sig) parts.push(`${key}=${sig}`);
     }
-    return parts.join(";");
+    const sig = parts.join(";");
+    this._retainedSessCache = { codeVer, hasCandidate, gen: this.sessionIdxGen, sig };
+    return sig;
   }
 
   /** Jumps directly to another Herdr session (`t242`, `omac/t12`), honoring Chat vs Terminal face.
@@ -4243,6 +4381,7 @@ export default class HerdrChat extends View {
     this.fire("tool_output", { item: id }, cx, (d, cx) => {
       this.full.set(id, d?.text ?? "");
       this.expanded.add(`out:${id}`);
+      this._expandedVer++;
       this.timeline.clearOsc();
       this.syncCode(cx);
       this.debug.mark();
@@ -5128,10 +5267,36 @@ export default class HerdrChat extends View {
     return Math.min(p?.rows ? p.rows * 18 + 60 : 300, 360);
   }
 
+  /** Memoized spaced timeline rows; rebuilt only when store version, phase, dialog, or plainMode changes. */
+  cachedRows(plainMode = this.isPlainMode()) {
+    const s = this.store.state;
+    const items = this.store.items;
+    const ver = this.store.version;
+    const phase = s.phase;
+    const hasDialog = Boolean(s.dialog);
+    const hit = this._rowsCache;
+    if (
+      hit &&
+      hit.ver === ver &&
+      hit.items === items &&
+      hit.len === items.length &&
+      hit.plainMode === plainMode &&
+      hit.phase === phase &&
+      hit.hasDialog === hasDialog
+    ) {
+      return hit.rows;
+    }
+    const rows = space(buildRows(items, s, { plainMode }));
+    this._rowsCache = { ver, items, len: items.length, plainMode, phase, hasDialog, rows };
+    return rows;
+  }
+
   /** The chat, and a docked pane at its right. Without one, the chat as it was. */
   withModDock(el, cx) {
+    const frameCtx = this._frameCtx;
+    this._frameCtx = null;
     if (!this.modDocked()) return el;
-    const t = theme();
+    const t = frameCtx?.t ?? theme();
     const w = this.modPaneW();
     return h_flex().id("chat-outer").size_full().min_h(0)
       .on_size_change((sz, cx) => {
@@ -5143,7 +5308,7 @@ export default class HerdrChat extends View {
         }
       })
       .child(div().flex_1().min_w(0).h_full().child(el))
-      .child(div().flex_none().h_full().w(w).child(this.modUi.pane(t, this.ctx(t), { docked: true })));
+      .child(div().flex_none().h_full().w(w).child(this.modUi.pane(t, frameCtx ?? this.ctx(t), { docked: true })));
   }
 
   /** The room the band and the pane have, for the mods' `e.viewport`. */
@@ -5168,12 +5333,14 @@ export default class HerdrChat extends View {
     return Math.min(COL_MAX, this.width || COL_MAX) - 2 * this.pad();
   }
 
-  ctx(t) {
+  ctx(t, precomputedActEntries = null) {
     const hasActivity = this.supportsActivity();
+    const plainMode = this.isPlainMode();
+    const findQuery = this.find?.query?.trim() || null;
     return {
       t, mono: monoFont(), expanded: this.expanded, full: this.full, cwd: this.cwd, colW: this.colW(), now: Date.now(),
       codeBg: t.background, line: alpha(t.border, 0.7), hover: this.hover, activity: this.activity(),
-      activityOpen: hasActivity && this.activityOpen, activityLogCount: this.activityLogEntries().length,
+      activityOpen: hasActivity && this.activityOpen, activityLogCount: (precomputedActEntries ?? this.activityLogEntries()).length,
       activityKey: hasActivity ? keyHint("expandInfo") : null, toggleActivity: hasActivity ? (cx) => this.toggleActivity(cx) : null,
       // A finished block's retained view, mounted by `mount`; null: none yet, or it was released (rich.js draws it inline).
       mountView: (key, mount) => this.code.mount(key, mount),
@@ -5186,11 +5353,11 @@ export default class HerdrChat extends View {
       imageRel: (p) => this.imageRel(p), imagePending: (p) => this.imagePending(p),
       quote: (/** @type {any} */ it, /** @type {import("gpui-kit").Context} */ cx, /** @type {string | null} */ shownText = null) => this.quote(it, cx, shownText),
       messageMenu: (/** @type {any} */ it, /** @type {string} */ text, /** @type {string | null} */ original = null) => this.openMessageMenu({ it, text, original }),
-      plainMode: this.isPlainMode(),
-      plainStep: this.plainStep(),
+      plainMode,
+      plainStep: plainMode ? this.plainStep() : null,
       onSelect: (/** @type {string} */ vid, /** @type {any} */ sel, /** @type {any} */ meta, /** @type {import("gpui-kit").Context} */ cx) => this.onTextSelection(vid, sel, meta, cx),
-      findQuery: this.find?.query?.trim() || null,
-      findColor: this.find?.query?.trim() ? alpha(t.ansi3 ?? t.accent, 0.35) : null,
+      findQuery,
+      findColor: findQuery ? alpha(t.ansi3 ?? t.accent, 0.35) : null,
       runBang: this.sub || this.sharedChat ? null : this.bangTarget(),
       readOnly: this.isSharedReadOnly(),
       viewerName: this.sharedMeta()?.viewerName ?? null,
@@ -5202,7 +5369,7 @@ export default class HerdrChat extends View {
       setSvgHover: (key, on, cx) => this.setSvgHover(key, on, cx), groupOpen: (id) => this.groups.get(id),
       groupAnim: (id) => this.groupAnims.get(id) ?? null, groupMeasured: (id, h, cx) => this.groupMeasured(id, h, cx),
       modelName: (m) => this.modelName(m), showCost: this.caps()?.cost !== false,
-      children: this.children, color: (fg) => (fg?.startsWith("#") ? fg : theme()[fg] ?? null),
+      children: this.children, color: (fg) => (fg?.startsWith("#") ? fg : t[fg] ?? null),
     };
   }
 
@@ -5268,9 +5435,11 @@ export default class HerdrChat extends View {
         });
       }
     }
-    const rows = (this.rows = space(buildRows(this.store.items, s, { plainMode })));
+    this._frameCtx = null;
+    const rows = (this.rows = this.cachedRows(plainMode));
     this.children = rows.children;
-    const c = this.ctx(t);
+    const actEntries = this.activityLogEntries();
+    const c = (this._frameCtx = this.ctx(t, actEntries));
     const preparing = this.isPreparing();
     const empty = this.isEmpty();
     const banner = preparing ? null : this.banner(t);
@@ -5354,7 +5523,6 @@ export default class HerdrChat extends View {
     // A mod's pane where there's no room beside the timeline: above the composer.
     const modInline = !this.modDocked() ? this.modUi.pane(t, c, { docked: false, maxH: this.modInlineH() }) : null;
     // Its height is in the dump: an open menu must not change it (an overlay, not the flow).
-    const actEntries = this.activityLogEntries();
     if (actEntries.length === 0 && this.textSelection?.itemId === "activity") this.textSelection = null;
     const actSelecting = this.activityPointerDown || this.textSelection?.itemId === "activity";
     if (actEntries.length < this.activityScrollCount) this.activityScrollCount = actEntries.length;
@@ -5374,7 +5542,7 @@ export default class HerdrChat extends View {
       .when(Boolean(quotaCard), (e) => e.child(quotaCard))
       .when(Boolean(this.runAsk) && !s.dialog, (e) => e.child(this.runCard(t)))
       .when(Boolean(recapReplyCard), (e) => e.child(recapReplyCard))
-      .children([modInline, widgetTray(this, above, t), btwStrip(this, s, t), artifactStrip(this, s, t), swarmDrawer(this, s, t, c), swarmStrip(this, s, t), backgroundStrip(this, s, t), activityDrawer(this, s, t), queueChips(this, s, t), planStrip(this, s, t), this.modUi.band(t, c)].filter(Boolean))
+      .children([modInline, widgetTray(this, above, t), btwStrip(this, s, t), artifactStrip(this, s, t), swarmDrawer(this, s, t, c), swarmStrip(this, s, t), backgroundStrip(this, s, t), activityDrawer(this, s, t, actEntries), queueChips(this, s, t), planStrip(this, s, t), this.modUi.band(t, c)].filter(Boolean))
       .when(this.failedSends.length > 0, (e) => e.child(this.unsentCard(t)))
       .child(composer)
       .children([widgetTray(this, below, t)].filter(Boolean))
@@ -5410,11 +5578,11 @@ export default class HerdrChat extends View {
 
     if (preparing) {
       if (this.isCoveredByLauncher()) {
-        return this.hud(root.child(v_flex().id("chat-preparing-covered").flex_1().min_h(0)), t, floats);
+        return this.hud(root.child(v_flex().id("chat-preparing-covered").flex_1().min_h(0)), t, floats, c);
       }
       const prep = this.preparingInfo();
       return this.hud(root.child(v_flex().flex_1().min_h(0).justify_center().pb(40)
-        .child(this.column(preparingState(this, t, prep)))), t, floats);
+        .child(this.column(preparingState(this, t, prep)))), t, floats, c);
     }
 
     const petCfg = shared("herdr.pet");
@@ -5534,7 +5702,7 @@ export default class HerdrChat extends View {
       const notes = rows.filter((r) => r.kind === "item" && r.item.kind === "notice").slice(-3);
       return this.hud(root.child(v_flex().flex_1().min_h(0).justify_center().pb(40)
         .child(this.column(v_flex().gap(18).child(emptyState(this, t)).child(bottomWithPet)
-          .when(notes.length > 0, (e) => e.child(v_flex().gap(2).children(notes.map((r) => row(r, c)))))))), t, floats);
+          .when(notes.length > 0, (e) => e.child(v_flex().gap(2).children(notes.map((r) => row(r, c)))))))), t, floats, c);
     }
     // Find's match: its row, or in a work group, its own step (cards.js, c.findItem).
     const mark = this.find?.rowId?.startsWith("g-") ? null : this.find?.rowId ?? null;
@@ -5625,18 +5793,22 @@ export default class HerdrChat extends View {
       // pt: room between the last output and the composer (feedback row 5)
       .child(div().relative().flex_none().pt(20).pb(6).child(this.column(bottomWithPet))
         .when(Boolean(dockedPill || latestPill), (e) => e.child(div().absolute().top(-14).left(0).right(0).flex().justify_center()
-          .child(h_flex().gap(8).items_center().children([dockedPill, latestPill].filter(Boolean)))))), t, floats);
+          .child(h_flex().gap(8).items_center().children([dockedPill, latestPill].filter(Boolean)))))), t, floats, c);
   }
 
   // The terminal view's floating switch, the paste preview modal, and the FPS HUD (debug/fps): on top
   // of the chat, last children of the root.
-  hud(el, t, floats = false) {
+  hud(el, t, floats = false, c = null) {
     if (floats) el = el.relative().child(div().absolute().top(8).right(14).child(this.viewBar(t)));
     const modal = this.pastePreviewModal(t);
     if (modal) el = el.relative().child(modal);
-    const swModal = swarmModal(this, this.store.state, t, this.ctx(t));
+    const swModal = this.swarm?.open && this.swarm.modal && this.store.state.swarm
+      ? swarmModal(this, this.store.state, t, c ?? this.ctx(t))
+      : null;
     if (swModal) el = el.relative().child(swModal);
-    const artModal = artifactModal(this, this.store.state, t, this.ctx(t));
+    const artModal = this.artifacts?.modalOpen
+      ? artifactModal(this, this.store.state, t, c ?? this.ctx(t))
+      : null;
     if (artModal) el = el.relative().child(artModal);
     return this.debug?.fps ? el.relative().child(fps_monitor()) : el;
   }

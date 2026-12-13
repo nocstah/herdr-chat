@@ -106,6 +106,36 @@ test("other errors are not swallowed; blocks gone are released (a released one q
   assert.equal(made[0].released, 0);
 });
 
+test("RetainedViews batches creation with batchLimit, prioritizes visible keys, and tracks version", () => {
+  const { v, made } = views();
+  assert.equal(v.version, 0);
+  v.batchLimit = 2;
+  v.prioritize = (k: string) => k === "m2";
+  v.set("m0", { text: "0" }, {}, same);
+  v.set("m1", { text: "1" }, {}, same);
+  v.set("m2", { text: "2" }, {}, same);
+  v.set("m3", { text: "3" }, {}, same);
+  // First batch makes prioritized key ("m2") and newest remaining key ("m3").
+  assert.equal(v.make({}), 2);
+  assert.equal(v.version, 1);
+  assert.ok(v.entity("m2"), "prioritized key created in first batch");
+  assert.ok(v.entity("m3"), "newest key created next");
+  assert.equal(v.wanted.size, 2);
+  // Second batch finishes remaining keys.
+  assert.equal(v.make({}), 2);
+  assert.equal(v.version, 2);
+  assert.equal(v.wanted.size, 0);
+  assert.equal(made.length, 4);
+  // Updating props bumps version; same props does not.
+  v.set("m0", { text: "0" }, {}, same);
+  assert.equal(v.version, 2);
+  v.set("m0", { text: "0b" }, {}, same);
+  assert.equal(v.version, 3);
+  // Removing via keep bumps version.
+  v.keep(new Set(["m0", "m2"]));
+  assert.equal(v.version, 4);
+});
+
 test("rich.js mounts a live view where the block goes, and draws a released one inline", async () => {
   const gpuiKitSrc = `
     function node(tag) {

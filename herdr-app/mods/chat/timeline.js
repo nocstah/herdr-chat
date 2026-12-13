@@ -20,6 +20,27 @@ export const OVERSCAN = 400;
 const EST = { user: 80, assistant: 120, thinking: 34, tool: 44, notice: 32, custom: 56, group: 40, footer: 32, activity: 38 };
 const OSC_WINDOW_MS = 1500;
 
+/** Map whose `ver` increments on mutating `set`/`delete`/`clear` so prefix-sum offsets cache stays exact even when callers mutate `heights` directly. */
+class TrackedMap extends Map {
+  constructor() {
+    super();
+    this.ver = 0;
+  }
+  set(k, v) {
+    if (super.get(k) !== v || !super.has(k)) this.ver++;
+    return super.set(k, v);
+  }
+  delete(k) {
+    const r = super.delete(k);
+    if (r) this.ver++;
+    return r;
+  }
+  clear() {
+    if (this.size) this.ver++;
+    super.clear();
+  }
+}
+
 /** Current UI zoom factor from Herdr settings (zoomed px per layout px). */
 export function appZoom() {
   const z = Number(settings?.()?.zoom);
@@ -29,7 +50,8 @@ export function appZoom() {
 export class Timeline {
   constructor(id) {
     this.id = id;
-    this.heights = new Map();
+    this.heights = new TrackedMap();
+    this._offsCache = null;
     this.offsets = new Map();
     this.sticky = true;
     this.top = 0;
@@ -172,11 +194,23 @@ export class Timeline {
   // scrollbar's color (drawn at the pane's edge while scrolled up).
   view(items, row, { onNearTop, hasOlder = false, autoOlder = true, thumb } = {}) {
     this.syncZoom();
-    let total = 0;
-    const offs = new Array(items.length);
-    for (let i = 0; i < items.length; i++) {
-      offs[i] = total;
-      total += this.h(items[i]);
+    let total, offs, hs;
+    const hit = this._offsCache;
+    if (hit && hit.items === items && hit.len === items.length && hit.ver === this.heights.ver) {
+      total = hit.total;
+      offs = hit.offs;
+      hs = hit.hs;
+    } else {
+      total = 0;
+      offs = new Array(items.length);
+      hs = new Array(items.length);
+      for (let i = 0; i < items.length; i++) {
+        offs[i] = total;
+        const hi = this.h(items[i]);
+        hs[i] = hi;
+        total += hi;
+      }
+      this._offsCache = { items, len: items.length, ver: this.heights.ver, total, offs, hs };
     }
     this.total = total;
     if (this.anchor) {
@@ -191,7 +225,7 @@ export class Timeline {
       else {
         const w = this.want;
         const top = this.sticky ? Math.max(0, total - this.viewH) : this.top;
-        w.keep ??= offs[i] >= top + 24 && offs[i] + Math.min(this.h(items[i]), this.viewH / 2) <= top + this.viewH - 24;
+        w.keep ??= offs[i] >= top + 24 && offs[i] + Math.min(hs[i], this.viewH / 2) <= top + this.viewH - 24;
         if (!w.keep) { this.sticky = false; this.top = offs[i] - Math.round(this.viewH / 4); }
         if (++w.passes >= 4) this.want = null;
       }
@@ -201,7 +235,7 @@ export class Timeline {
     if (this.sticky || total <= this.viewH) {
       let used = 0;
       let i = items.length - 1;
-      while (i >= 0 && used < this.viewH + OVERSCAN) used += this.h(items[i--]);
+      while (i >= 0 && used < this.viewH + OVERSCAN) used += hs[i--];
       for (let k = i + 1; k < items.length; k++) rows.push(k);
       this.top = Math.max(0, total - this.viewH);
       // Pin to the top only for a genuinely short conversation (no older history above).
@@ -210,10 +244,17 @@ export class Timeline {
       place = (e) => (total <= this.viewH && !hasOlder ? e.top(0) : e.bottom(0));
     } else {
       this.top = Math.max(0, Math.min(this.top, total - this.viewH));
-      let i = 0;
-      while (i < items.length && offs[i] + this.h(items[i]) < this.top - OVERSCAN) i++;
+      const target = this.top - OVERSCAN;
+      let lo = 0, hi = items.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (offs[mid] + hs[mid] < target) lo = mid + 1;
+        else hi = mid;
+      }
+      let i = lo;
       const first = i < items.length ? offs[i] : 0;
-      while (i < items.length && offs[i] < this.top + this.viewH + OVERSCAN) rows.push(i++);
+      const bottomEdge = this.top + this.viewH + OVERSCAN;
+      while (i < items.length && offs[i] < bottomEdge) rows.push(i++);
       place = (e) => e.top(first - this.top);
     }
     this.offsets = new Map(rows.map((i) => [items[i].id, offs[i]]));

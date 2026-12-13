@@ -119,7 +119,7 @@ export function splitBlocks(text: string, streaming: boolean, picture?: PictureO
         continue;
       }
     }
-    if (picture && !(streaming && n === lines.length - 1)) {
+    if (picture && line.includes("![") && !(streaming && n === lines.length - 1)) {
       const indent = width(/^[ \t]*/.exec(line)![0]);
       const placed = indent <= 3 || (listCol >= 0 && indent >= listCol && indent <= listCol + 3);
       const refs = placed ? pictureLine(line) : null;
