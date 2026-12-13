@@ -2,6 +2,7 @@ import { appHome, hc, readTextFile, terminals } from "herdr";
 import { openLink } from "./transport.js";
 import { forget, reach, readRemoteText, remoteInstall } from "./machines.js";
 import { DEFAULT_PROVIDER, MOD, message } from "./util.js";
+import { connectOnce } from "./connection-logic.js";
 
 export const stateDir = () => `${appHome()}/data/herdr-chat`;
 export const registryPath = (chat) => `${stateDir()}/chats/${chat}.json`;
@@ -104,6 +105,7 @@ export class Connection {
     this.closed = false;
     this.attempt = 0;
     this.startedHostAt = 0;
+    this.staleEntryKey = null;
     this.welcome = null;
     this.connects = 0;
     this.openedAt = Date.now();
@@ -116,6 +118,7 @@ export class Connection {
     this.startFailed = false;
     this.autoStart = true;
     this.startedHostAt = 0;
+    this.staleEntryKey = null;
     this.attempt = 0;
   }
 
@@ -167,73 +170,15 @@ export class Connection {
   }
 
   // One connection attempt and, when it works, its whole read loop.
-  async once(cx) {
-    const machine = this.o.machine?.() ?? null;
-    const side = await hostSide(machine);
-    const entry = await readRegistry(this.o.chat, side);
-    if (!(entry?.port || entry?.wsPort) || !entry?.pid) {
-      await this.ensureHost(cx, entry, side);
-      return;
-    }
-    let link;
-    try {
-      link = await this.open(entry, machine);
-    } catch (e) {
-      if (machine) this.o.log?.(`${machine}: ${message(e)}`);
-      await this.ensureHost(cx, entry, side);
-      return;
-    }
-    this.link = link;
-    try {
-      await link.send({ t: "hello", v: 1, token: entry.token, client: "mod" });
-      let welcomed = false;
-      for (let texts; (texts = await link.next()) !== null; ) {
-        const recs = [];
-        let badSnapshot = null;
-        for (const text of texts) {
-          try {
-            recs.push(JSON.parse(text));
-          } catch (e) {
-            const err = message(e);
-            this.o.log?.(`bad record (${err}): ${text.slice(0, 200)}`);
-            if (/^\s*\{\s*"t"\s*:\s*"snapshot"\b/.test(text)) badSnapshot = err;
-          }
-        }
-        for (const rec of recs) {
-          if (rec.t === "welcome") {
-            welcomed = true;
-            this.welcome = rec;
-            this.connects++;
-            // The terminal view's host runs no agent (the TUI is the agent): gone, it just starts again.
-            if (!this.o.attach) this.autoStart = false;
-            this.set("connected", null, cx);
-          } else if (rec.t === "snapshot") {
-            this.attempt = 0;
-          } else if (rec.t === "res") {
-            const p = this.pending.get(rec.id);
-            if (p) {
-              this.pending.delete(rec.id);
-              if (rec.ok) p.resolve(rec.data ?? {});
-              else p.reject(new Error(rec.error ?? "failed"));
-            }
-          }
-          if (welcomed && rec.t !== "ping") this.o.onRecord(rec, cx); // ping: the host's keepalive
-        }
-        if (recs.length) this.o.onFlush?.(cx);
-        if (badSnapshot) {
-          this.set("reconnecting", `snapshot failed: ${badSnapshot}`, cx);
-          break;
-        }
-      }
-      if (!welcomed) {
-        // A wrong token (a newer host wrote the registry) closes without a reply.
-        this.o.log?.("closed before welcome");
-      }
-    } finally {
-      this.link = null;
-      link.close();
-      if (!this.closed) this.set("reconnecting", null, cx);
-    }
+  once(cx) {
+    return connectOnce(this, {
+      hostSide,
+      readRegistry,
+      open: (entry, machine) => this.open(entry, machine),
+      forget,
+      ensureHost: (c, entry, side) => this.ensureHost(c, entry, side),
+      after: (ms, fn) => cx.timer.after(ms, fn),
+    }, cx);
   }
 
   // The link to the host: here, its port; on another machine, a port here that
