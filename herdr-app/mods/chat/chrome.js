@@ -698,3 +698,30 @@ export function emptyState(v, t) {
       .child(div().text_size(28).font_semibold().child(v.providerName())))
     .child(div().text_size(12.5).text_color(t.dim).child(cwd));
 }
+
+// Initial load before the host's first snapshot arrives: centered with emptyState so the
+// composer never flashes at the bottom of the pane and then jumps up to the center.
+export function preparingState(v, t, info) {
+  const cardW = Math.max(200, Math.min(340, v.colW()));
+  const trackW = Math.max(120, cardW - 32);
+  const ratio = Math.max(0, Math.min(1, Number(info?.progress) || 0.25));
+  const fillW = Math.max(12, Math.min(trackW, Math.round(trackW * ratio)));
+  const pct = Math.round(ratio * 100);
+  return v_flex().id("chat-preparing").items_center().gap(18)
+    .child(emptyState(v, t))
+    .child(v_flex().id("chat-preparing-card").w(cardW).px(16).py(14).gap(10).rounded(12)
+      .border_1().border_color(alpha(t.border, 0.85)).bg(t.surface)
+      .child(h_flex().w_full().items_center().gap(8)
+        .child(spinner(13, t.accent))
+        .child(div().id("chat-preparing-label").flex_1().min_w(0).truncate().text_size(13).font_medium().text_color(t.foreground)
+          .child(info?.label ?? "Preparing…"))
+        .child(div().flex_none().text_size(11.5).text_color(t.dim).child(`${pct}%`)))
+      .child(div().id("chat-preparing-track").w(trackW).h(5).rounded(3).bg(alpha(t.border, 0.7)).overflow_hidden()
+        .child(div().id("chat-preparing-bar").h_full().w(fillW).rounded(3).bg(t.accent)))
+      .when(Boolean(info?.detail), (e) => e.child(div().text_size(11.5).text_color(t.dim).whitespace_normal().child(info.detail)))
+      .when(Boolean(info?.showTerminal && v.view), (e) => e.child(h_flex().pt(2).justify_end()
+        .child(h_flex().id("preparing-show-terminal").h(26).px(10).gap(6).items_center().rounded(6).cursor_pointer()
+          .bg(t.raised).border_1().border_color(t.input).text_size(12).text_color(t.foreground)
+          .hover((x) => x.bg(t.hover)).on_click((_e, cx) => v.control("view:terminal", cx))
+          .child(icon("terminal", 12).text_color(t.muted)).child("Show terminal")))));
+}

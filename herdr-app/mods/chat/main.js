@@ -104,7 +104,7 @@ import { findAutoRan, localFolderCandidates, oneLine as bangLine, pickLocalSpace
 import { Find, searchLoaded } from "./find.js";
 import { buildRows, cardLive, defaultOpen, groupCards, plainProgress } from "./rows.js";
 import { space } from "./space.js";
-import { activityDrawer, backgroundStrip, emptyState, micButton, planStrip, plusButton, queueChips, queueLabels, underRow, widgetTray } from "./chrome.js";
+import { activityDrawer, backgroundStrip, emptyState, micButton, planStrip, plusButton, preparingState, queueChips, queueLabels, underRow, widgetTray } from "./chrome.js";
 import { SwarmPanel, swarmDrawer, swarmModal, swarmStrip } from "./swarm.js";
 import { ArtifactReviewPanel, artifactDialogCard, artifactModal, artifactStrip } from "./artifacts.js";
 import { BtwPane, btwStrip } from "./btw.js";
@@ -133,6 +133,7 @@ import { resolveComposerUp, resolveEmptyComposerEnter } from "./queue-logic.js";
 import { GLASS_SHARED, glassTint, resolveChatGlass } from "./glass.js";
 import { ChatPet } from "./pet.js";
 import { DEFAULT_REPLY_STYLE, REPLY_STYLE_SHARED, normalizeReplyStyle, plainDisplayOf } from "./plain-prune.js";
+import { COVER_SHARED, READY_SHARED, isChatPreparing, isCoveredByLauncher, preparingProgress } from "./preparing.js";
 
 const COL_MAX = 800;
 const APP_READ_AFTER_ECHO = 380; // ms from seeing a label echo to just before the app's next read (beforeAppRead)
@@ -422,13 +423,27 @@ export default class HerdrChat extends View {
     if (!this.cwd) this.cwd = p.cwd ?? null;
     this.updater = new Updater({ sub: Boolean(this.sub || this.sharedChat), log: (m) => this.log(m) }); // a host older than the install (update.js)
     cx.spawn(async (cx) => { await this.updater.load(); this.debug.mark(); cx.notify(); });
+    this.openedAt = Date.now();
+    this.preparingBarMax = 0;
     this.conn.start(cx);
     this.commands(cx);
     // Data, not animation: where the host pane is, a TUI that finished, a
     // dialog's countdown. Cheap when nothing changed (no notify).
     cx.timer.every(400, (cx) => this.tick(cx));
+    // Smooth monotonic progress updates only during initial load; exits the instant the first snapshot lands.
+    if (!(typeof herdr.checking === "function" && herdr.checking())) {
+      cx.spawn(async (cx) => {
+        while (!this.closed && !this.store.loaded) {
+          await cx.sleep(120);
+          if (this.closed || this.store.loaded) break;
+          if (!this.isPreparing() || this.isCoveredByLauncher()) continue;
+          if (appWindow()?.visible === false) continue;
+          cx.notify();
+        }
+      });
+    }
     if (!this.isSharedReadOnly()) {
-      this.composer.focus();
+      this.focusInput();
       cx.timer.after(400, () => this.focusInput());
     }
     // The right-click menu's Open as a chat tab (chat-menu): straight on to the tab.
@@ -491,6 +506,7 @@ export default class HerdrChat extends View {
           this.place = { pane: live.pane, tab: live.tab, space: live.space };
           this.placeFrom = "doc";
           this.log(`place: pane ${live.pane} in tab ${live.tab} (layout document${live.machine ? ` of ${live.machine}` : ""})`);
+          if (this.store.loaded) this.publishReady();
           if (this.isPlainMode()) this.syncPlainHost(cx);
           // Its host's install is that machine's: the update check compares with it, and its files
           // (images, diagrams) are under that machine's app home (imageRel).
@@ -611,6 +627,7 @@ export default class HerdrChat extends View {
   focusInput() {
     const me = this.myPane();
     if (me && focused()?.tab !== me.tab) return; // never take the keyboard from another tab
+    if (this.isPreparing()) { this.rootFocus?.focus?.(); return; }
     if (this.picker) this.picker.focus();
     else if (this.pastePreviewId) this.pastePreviewFocus?.focus();
     else if (this.artifacts?.modalOpen) this.artifacts.activeInput()?.focus();
@@ -675,6 +692,7 @@ export default class HerdrChat extends View {
     }
     if (me && !this.sub && !this.sharedChat) this.publishShows(me);
     if (me && this.view) this.publishView(me);
+    if (me && this.store.loaded) this.publishReady(me);
     if (shown && !this.sharedChat) this.markSeen(me, cx);
     if (this.sub && this.subKey() !== this.lastSubKey) { this.lastSubKey = this.subKey(); changed = true; } // the header bar
     // The hand-off's terminal (in its dialog): finished, back to the chat (the
@@ -1011,6 +1029,19 @@ export default class HerdrChat extends View {
     setShared(VIEW_PANES, next);
   }
 
+  /** Broadcasts that this chat pane has received its initial snapshot so launch overlays can reveal it cleanly. */
+  publishReady(me = this.myPane()) {
+    if (!this.store.loaded || !me?.pane) return;
+    const map = /** @type {Record<string, any>} */ (shared(READY_SHARED) ?? {});
+    const cur = map[me.pane];
+    const term = this.view ?? hostTerminal(this.chat)?.address ?? null;
+    if (cur && cur.loaded === true && cur.chat === this.chat && cur.terminal === term) return;
+    const live = new Set(panes().map((p) => p.pane));
+    const next = Object.fromEntries(Object.entries(map).filter(([p]) => live.has(p)));
+    next[me.pane] = { loaded: true, chat: this.chat, terminal: term, at: Date.now() };
+    setShared(READY_SHARED, next);
+  }
+
   /** Live glass settings: shared("herdr.glass") while present, else <appHome>/glass.json read at start. */
   glassCfg() {
     const live = shared(GLASS_SHARED);
@@ -1307,6 +1338,7 @@ export default class HerdrChat extends View {
         cx.notify();
       });
     } else if (rec.t === "snapshot") {
+      const wasLoaded = this.store.loaded;
       this.store.snapshot(rec);
       this.autoOlderPaused = false;
       this.loadedAt = Date.now();
@@ -1319,6 +1351,12 @@ export default class HerdrChat extends View {
       this.afterState(cx);
       this.syncCode(cx);
       this.syncPlainHost(cx);
+      this.publishReady();
+      if (!wasLoaded && !this.isSharedReadOnly()) {
+        this.focusInput();
+        cx.timer.after(40, () => this.focusInput());
+        cx.timer.after(160, () => this.focusInput());
+      }
     } else if (rec.t === "patch") {
       if (!this.store.patch(rec)) {
         this.log(`seq gap at ${rec.seq} (had ${this.store.seq}): resync`);
@@ -4656,6 +4694,16 @@ export default class HerdrChat extends View {
     if (this.btwView) { this.btwView.close(); return; }
     if (this.viewer || this.termbar) return;
     this.closed = true;
+    if (this.place?.pane) {
+      try {
+        const readyMap = /** @type {Record<string, any> | null} */ (shared(READY_SHARED));
+        if (readyMap && this.place.pane in readyMap) {
+          const next = { ...readyMap };
+          delete next[this.place.pane];
+          setShared(READY_SHARED, next);
+        }
+      } catch {}
+    }
     this.wakeRender?.();
     this.rootFocus?.release?.();
     this.activityScroll?.release?.();
@@ -4895,7 +4943,7 @@ export default class HerdrChat extends View {
       ops: this.ops.slice(-20).map((o) => ({ op: o.op, ok: o.ok, error: o.error, data: o.op === "send" || o.op === "abort" || o.op === "handoff" ? o.data : undefined })),
       log: this.logLines.slice(-30),
       // v2 view state
-      width: this.width, colW: this.colW(), empty: this.isEmpty(),
+      width: this.width, colW: this.colW(), empty: this.isEmpty(), preparing: this.isPreparing(),
       rows: space(rows).map((r) => ({ id: r.id, kind: r.kind, gap: r.gap, slot: r.slot, ...(r.kind === "group" ? group(r) : {}),
         ...(r.footer ? { footer: r.footer } : {}), ...(r.kind === "item" ? { item: r.item.kind } : {}) })),
       activity: this.activity(), activityOpen: this.supportsActivity() && this.activityOpen, activityLogCount: this.activityLogEntries().length, failedSends: this.failedSends?.length ?? 0, lastCopy: this.lastCopy ?? null,
@@ -4967,6 +5015,43 @@ export default class HerdrChat extends View {
     const u = this.updater.bar(c.welcome, this.providerName());
     if (u) return row(t.muted, icon("rotate", 13), u.text, u.button ? [["update-restart", "Restart", "update:restart"]] : []);
     return null;
+  }
+
+  // Initial load before the host's first snapshot arrives: holds a centered preparing view so the
+  // composer never flashes at the bottom of the pane and then jumps to the center.
+  isPreparing() {
+    const sharedEnded = Boolean(this.sharedChat && (this.sharedEndedReason || this.sharedMeta()?.endedReason));
+    return isChatPreparing({
+      loaded: this.store.loaded,
+      connStatus: this.conn?.status ?? "connecting",
+      phase: this.store.state.phase,
+      sharedEnded,
+    });
+  }
+
+  /** True while inapse-spaces' ChatPrepare modal is centered over this tab/pane. */
+  isCoveredByLauncher() {
+    const me = this.myPane();
+    return isCoveredByLauncher(shared(COVER_SHARED), {
+      paneId: me?.pane ?? this.place?.pane ?? null,
+      tabId: me?.tab ?? this.place?.tab ?? null,
+      providerId: this.providerId(),
+    });
+  }
+
+  /** Computes strictly monotonic progress and stage label for the centered preparing screen. */
+  preparingInfo() {
+    const info = preparingProgress({
+      connStatus: this.conn?.status ?? "connecting",
+      hasPlace: Boolean(this.place || this.peekMode || this.sharedChat),
+      isView: Boolean(this.view),
+      isShared: Boolean(this.sharedChat),
+      providerName: this.providerName(),
+      elapsedMs: Date.now() - (this.openedAt ?? Date.now()),
+      prevProgress: this.preparingBarMax ?? 0,
+    });
+    this.preparingBarMax = info.progress;
+    return info;
   }
 
   // A new chat: nothing said yet (startup notices don't count).
@@ -5186,8 +5271,9 @@ export default class HerdrChat extends View {
     const rows = (this.rows = space(buildRows(this.store.items, s, { plainMode })));
     this.children = rows.children;
     const c = this.ctx(t);
+    const preparing = this.isPreparing();
     const empty = this.isEmpty();
-    const banner = this.banner(t);
+    const banner = preparing ? null : this.banner(t);
     const widgets = s.capabilities?.extensionUi === false ? [] : s.widgets;
     const above = widgets.filter((w) => w.placement !== "belowEditor");
     const below = widgets.filter((w) => w.placement === "belowEditor");
@@ -5321,6 +5407,15 @@ export default class HerdrChat extends View {
       .on_mouse_down("right", () => this.openPaneMenu())
       .on_mouse_down_out(() => { this.keysElsewhere = true; });
     if (this.rootFocus) root = root.track_focus(this.rootFocus);
+
+    if (preparing) {
+      if (this.isCoveredByLauncher()) {
+        return this.hud(root.child(v_flex().id("chat-preparing-covered").flex_1().min_h(0)), t, floats);
+      }
+      const prep = this.preparingInfo();
+      return this.hud(root.child(v_flex().flex_1().min_h(0).justify_center().pb(40)
+        .child(this.column(preparingState(this, t, prep)))), t, floats);
+    }
 
     const petCfg = shared("herdr.pet");
     const petActiveCfg = Boolean(petCfg && typeof petCfg === "object" && petCfg.enabled !== false && petCfg.chatView !== "off");

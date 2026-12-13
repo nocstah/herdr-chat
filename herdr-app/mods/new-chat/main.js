@@ -357,8 +357,38 @@ class FirstFace {
     /** @type {Set<string>} another machine's terminals pending here that its check let this app flip */
     this.allowed = new Set();
     this.busy = false;
+    this.burstUntil = 0;
+    this.bursting = false;
+    this.burstFlipped = false;
     // The first look after the app has listed its terminals: what runs then keeps its face.
-    cx.timer.after(2000, () => cx.timer.every(1000, () => void this.look(cx)));
+    cx.timer.after(2000, () => {
+      void this.look(cx);
+      cx.timer.every(1000, () => void this.look(cx));
+    });
+  }
+
+  /**
+   * Short high-frequency poll burst triggered by a launcher (`new-chat.wake`) right after `tab.new`
+   * so newly opened ChatView agents flip within ~100 ms instead of waiting for the 1 s poll interval.
+   */
+  wake(cx) {
+    this.burstUntil = Math.max(this.burstUntil, Date.now() + 6000);
+    this.burstFlipped = false;
+    if (this.bursting) return;
+    this.bursting = true;
+    cx.spawn(async (cx) => {
+      try {
+        while (Date.now() < this.burstUntil) {
+          if (this.was) {
+            await this.look(cx);
+            if (this.burstFlipped && !this.pending.size) break;
+          }
+          await cx.sleep(100);
+        }
+      } finally {
+        this.bursting = false;
+      }
+    });
   }
 
   async look(cx) {
@@ -400,6 +430,7 @@ class FirstFace {
           const r = await flip(cx, address, "chat", viewProps(bare(address), t.foreground?.cwd ?? t.cwd ?? null, agentOf(t)));
           this.pending.delete(address);
           this.allowed.delete(address);
+          this.burstFlipped = true;
           if (mine && (!r.created || (await appHas(cx, r.pane, machine ? 8000 : 2000))) && focused()?.terminal === address) run("pane.focus", { pane: r.pane });
         } catch (e) {
           // A tab just made: its pane reaches the document after this look. Else, or out of time: the terminal stays.
@@ -450,6 +481,7 @@ class Commands {
           else if (CHOICES.some((x) => x.id === c)) await openChat(c);
           else if (c === "continue" || c.startsWith("continue:")) await continueAsChat(c.slice(9), cx);
           else if (c === "flip" || c.startsWith("flip:")) await flipFace(c.slice(5), cx);
+          else if (c === "wake" || c.startsWith("wake:")) this.firstFace.wake(cx);
           else if (c === "update-check") await updates(true);
           else if (c.startsWith("first-face:")) await setFirstFace(c.slice(11));
           else if (c.startsWith("reply-style:")) await setReplyStyle(c.slice(12));
