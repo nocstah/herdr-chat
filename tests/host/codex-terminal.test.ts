@@ -519,3 +519,38 @@ test("an async answer waits for the composer instead of typing into an approval"
     assert.equal(r.events.filter(e=>e.type==="ask" && e.ask.id==="tv-async-call_guard").length,2);
   } finally { r.done(); }
 });
+
+test("Astra/Codex 0.177+: live activity polling, regular prompt drops stale async questions, and collapsed queue allows sends when blocked", async () => {
+  const r = rig();
+  try {
+    const home = join(r.d, "codex");
+    writeFileSync(join(home, "models_cache.json"), JSON.stringify({ models: [
+      { slug: "gpt-6-astra", display_name: "GPT-6-Astra", visibility: "list", priority: 1, default_reasoning_level: "xhigh", supported_reasoning_levels: [{ effort: "xhigh" }] },
+    ] }));
+    r.write(A, [
+      ["session_meta", { id: A, cwd: "/proj", source: "cli" }],
+      r.item({ type: "AgentMessage", id: "call_old_q", delivery: "async", content: [{ type: "Text", text: "Old question?" }], phase: "final_answer", questions: [{ title: "Old question?" }] }),
+    ]);
+    r.screen("• Designing preview schema (12s • esc to interrupt)\n  └ MCP workspace.browser_navigate\n\n• Queued follow-up inputs\n  ? 1 question\n    shift+← to answer\n\n› Ask Codex to do anything\n  GPT-6-Astra xhigh fast · ~/proj");
+    r.event({ terminals: [{ address: "t5", state: "live", foreground: { pid: 4242, name: "codex", argv: ["codex"] }, status: { app: "codex", state: "working" } }] });
+    await r.adapter.start(null, r.host);
+    await r.adapter.history();
+    await until("live activity text", () => r.events.some((e) => e.type === "activity_text" && e.text === "Designing preview schema: MCP workspace.browser_navigate · 12s"));
+    await until("model synced from status bar", () => r.events.some((e) => e.type === "model" && (e as any).model.id === "gpt-6-astra"));
+
+    // Terminal marked blocked solely due to collapsed queued async question still allows regular sends with --force.
+    r.status("blocked");
+    await until("blocked status", () => (r.adapter as any).status === "blocked");
+    await r.adapter.prompt({ id: "u-next", text: "go ahead with option A", images: [], mode: "steer", busy: true });
+    assert.deepEqual(r.calls().at(-1), ["send", "--json", "--force", "t5", "go ahead with option A"]);
+
+    // Once that regular UserMessage lands in the rollout, the stale async question closes (and stays closed on reload).
+    r.write(A, [r.user("u-turn2", "go ahead with option A")]);
+    await until("stale async question closed", () => r.events.some((e) => e.type === "ask_closed" && e.id === "tv-async-call_old_q"));
+    r.events.length = 0;
+    await r.adapter.history();
+    assert.ok(!r.events.some((e) => e.type === "ask"), "superseded async question does not resurrect after regular turn");
+  } finally {
+    r.done();
+  }
+});

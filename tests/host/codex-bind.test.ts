@@ -4,12 +4,13 @@
 // another Codex TUI shares the folder. The converter of rollout items (items.ts).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bindRollout, isCodexTui, resumedId, screenScore, historyScreenScore, recordedRollouts } from "../../host/providers/codex/bind.ts";
+import { bindRollout, isCodexBinary, isCodexTui, loadedThreads, resolveCodexHome, resumedId, screenScore, historyScreenScore, recordedRollouts } from "../../host/providers/codex/bind.ts";
+import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BindIO, LoadedThread, RolloutMeta } from "../../host/providers/codex/bind.ts";
-import { commandLine, limitsText, RolloutFollower, threadItem } from "../../host/providers/codex/items.ts";
+import { commandLine, limitsText, localPath, RolloutFollower, threadItem } from "../../host/providers/codex/items.ts";
 
 const A = "019a0000-0000-7000-8000-00000000000a";
 const B = "019a0000-0000-7000-8000-00000000000b";
@@ -55,10 +56,98 @@ test("a TUI's process, not Codex's servers or runs", () => {
   assert.equal(isCodexTui(["node", "/x/bin/codex.js", "--yolo"]), true);
   assert.equal(isCodexTui(["codex", "app-server", "--listen", "unix://"]), false);
   assert.equal(isCodexTui(["/usr/lib/chatgpt/resources/codex", "-c", "features.code_mode_host=true", "app-server"]), false);
+  assert.equal(isCodexTui(["/usr/lib/chatgpt/resources/codex", "-c", 'forced_login_method="chatgpt"', "exec-server", "--remote", "https://example.invalid"]), false);
+  assert.equal(isCodexTui(["/usr/lib/openai-codex/bin/codex-code-mode-host", "--listen", "grpc+stdio://"]), false);
+  assert.equal(isCodexTui(["codex", "review", "--uncommitted"]), false);
+  assert.equal(isCodexTui(["codex", "plugin", "list"]), false);
+  assert.equal(isCodexTui(["codex", "queue", "ls"]), false);
+  assert.equal(isCodexTui(["codex", "agents"]), true);
+  assert.equal(isCodexTui(["codex-x86_64-unknown-linux-gnu", "--no-daemon"]), true);
+  assert.equal(isCodexBinary(["/usr/lib/openai-codex/bin/codex", "--no-daemon"]), true);
+  assert.equal(isCodexBinary(["/usr/lib/openai-codex/bin/codex", "app-server"]), true);
+  assert.equal(isCodexBinary(["/usr/lib/openai-codex/bin/codex-code-mode-host"]), false);
   assert.equal(isCodexTui(["codex", "exec", "hi"]), false);
   assert.equal(isCodexTui(["bash", "-c", "codex"]), false);
   assert.equal(resumedId([["node", "codex.js"], ["codex", "resume", A.toUpperCase()]]), A);
   assert.equal(resumedId([["codex", "resume", "--last"]]), null);
+});
+
+test("non-dumpable Codex (0.177+): binds own flock despite hidden /proc/<tui>/fd, cwd and environ, ignoring guardian review locks", () => {
+  const w: World = {
+    argv: {
+      10: ["/usr/bin/fish", "-ic", "codex --no-daemon"],
+      11: ["/usr/lib/openai-codex/bin/codex", "--no-daemon"],
+      12: ["/usr/lib/chatgpt/resources/cua_node/bin/node_repl"],
+      13: ["node", "vite"],
+    },
+    // TUI pid 11 is non-dumpable (cwd=null); tool child 13 is in a different folder.
+    cwd: { 10: "/proj", 13: "/other-repo" },
+    start: { 11: 1_000_000 },
+    tree: { 10: [10, 11, 12, 13] },
+    open: [],
+    loaded: [
+      { id: A, loadedAt: 1_000_100, holder: 11 }, // user thread locked by TUI 11
+      { id: B, loadedAt: 1_000_200, holder: 11 }, // guardian review thread locked by TUI 11
+      { id: C, loadedAt: 1_000_300, holder: 99 }, // peer TUI's thread in same folder
+    ],
+    meta: {
+      [path(A)]: meta(A, "/proj", true),
+      [path(B)]: meta(B, "/proj", false),
+      [path(C)]: meta(C, "/proj", true),
+    },
+    others: [{ pid: 99, cwd: "/proj" }],
+  };
+  const customIo: BindIO = {
+    ...io(w),
+    // TUI pid 11's environ is unreadable; child 12 inherited CODEX_HOME.
+    env: (p, name) => (p === 12 && name === "CODEX_HOME" ? "/custom/.codex" : null),
+  };
+  assert.equal(resolveCodexHome(10, customIo), "/custom/.codex");
+  // Own writer lock binds directly as "open" even with a peer TUI in the same folder and guardian review lock.
+  assert.deepEqual(bindRollout(10, customIo), { path: path(A), id: A, how: "open" });
+
+  // Shared daemon mode when TUI pid 11 is non-dumpable and shell cwd is unavailable: fallbackCwd saves it.
+  const d: World = {
+    ...w,
+    cwd: { 13: "/other-repo" },
+    loaded: [{ id: A, loadedAt: 1_000_100, holder: 500 }],
+    others: [],
+  };
+  assert.deepEqual(bindRollout(10, io(d), undefined, "/proj"), { path: path(A), id: A, how: "loaded" });
+});
+
+test("loadedThreads detects flock held by a non-dumpable same-UID Codex process on Linux", { skip: process.platform !== "linux" }, async () => {
+  const home = mkdtempSync(join(tmpdir(), "herdr-ndump-"));
+  const locks = join(home, "thread-writer-locks");
+  mkdirSync(locks, { recursive: true });
+  const lockPath = join(locks, `${A}.lock`);
+  // Spawn a child that flocks the lock, sets PR_SET_DUMPABLE=0 (making /proc/<pid>/fd EACCES),
+  // and execs with argv[0] = "/tmp/.../codex" so /proc/<pid>/cmdline identifies a Codex binary.
+  const child = spawn("python3", ["-c", [
+    "import ctypes, fcntl, os, sys",
+    "fd = os.open(sys.argv[1], os.O_WRONLY | os.O_APPEND | os.O_CREAT)",
+    "fcntl.flock(fd, fcntl.LOCK_EX)",
+    "os.set_inheritable(fd, True)",
+    "code = 'import ctypes, sys; ctypes.CDLL(None).prctl(4, 0, 0, 0, 0); print(\"READY\", flush=True); sys.stdin.read()'",
+    "os.execv(sys.executable, ['/usr/local/bin/codex', '-c', code])",
+  ].join("\n"), lockPath], { stdio: ["pipe", "pipe", "pipe"] });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      let buf = "";
+      const timer = setTimeout(() => reject(new Error("child timed out")), 5000);
+      child.stdout.on("data", (chunk) => {
+        buf += chunk;
+        if (buf.includes("READY")) { clearTimeout(timer); resolve(); }
+      });
+      child.on("exit", (c) => { clearTimeout(timer); reject(new Error(`child exited ${c}`)); });
+    });
+    const found = loadedThreads(home);
+    assert.ok(Array.isArray(found));
+    assert.ok(found.some((t) => t.id === A && t.holder === child.pid), `expected lock ${A} held by ${child.pid}, got ${JSON.stringify(found)}`);
+  } finally {
+    child.kill("SIGKILL");
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("the rollout it holds open is its own; else the newest of its folder the daemon loaded since it started", () => {
@@ -182,6 +271,20 @@ test("TurnItems become the ThreadItems map.ts reads", () => {
     { type: "fileChange", id: "f1", status: "completed", changes: [{ path: "/p/a.txt", kind: { type: "add" }, diff: "one\n" }, { path: "/p/b.txt", kind: { type: "update" }, diff: "@@ -1 +1 @@\n-a\n+b\n" }] });
   assert.deepEqual(threadItem({ type: "Extension", id: "w1", kind: "web_search", query: "q", action: { type: "search", query: null, queries: ["q"] }, results: [{ title: "T", url: "u" }] }),
     { type: "webSearch", id: "w1", query: "q", action: { type: "search", query: null, queries: ["q"] }, results: [{ title: "T", url: "u" }] });
+  assert.deepEqual(threadItem({ type: "Extension", id: "w2", kind: "web.search", query: "", action: { type: "search", query: null, queries: ["alpha", "beta"] }, results: [{ title: "T", url: "u" }] }),
+    { type: "webSearch", id: "w2", query: "alpha · beta", action: { type: "search", query: null, queries: ["alpha", "beta"] }, results: [{ title: "T", url: "u" }] });
+  assert.deepEqual(threadItem({ type: "ImageView", id: "img1", path: "file:///tmp/my%20pic.webp" }),
+    { type: "imageView", id: "img1", path: "/tmp/my pic.webp" });
+  assert.equal(localPath("file:///home/user/proj"), "/home/user/proj");
+  assert.equal(localPath("/home/user/proj"), "/home/user/proj");
+  assert.deepEqual(threadItem({
+    type: "CommandExecution", id: "c2", command: ["/bin/bash", "-lc", "cat a.txt"], cwd: "file:///proj", status: "completed",
+    parsed_cmd: [{ type: "read", cmd: "cat a.txt", path: "file:///proj/a.txt" }], aggregated_output: "", exit_code: 0,
+  }), {
+    type: "commandExecution", id: "c2", command: "cat a.txt", cwd: "/proj",
+    commandActions: [{ type: "read", command: "cat a.txt", path: "/proj/a.txt" }],
+    aggregatedOutput: "", exitCode: 0, status: "completed",
+  });
   assert.deepEqual(threadItem({ type: "ContextCompaction", id: "k1" }), { type: "contextCompaction", id: "k1" });
   assert.equal(threadItem({ type: "AgentMessage" }), null);
   assert.equal(commandLine(["git", "commit", "-m", "it's done"]), "git commit -m 'it'\\''s done'");
@@ -214,4 +317,12 @@ test("a turn's records as the chat's events: its message, its command card, its 
   const limits = ev("event_msg", { type: "token_count", info: { total_token_usage: { input_tokens: 10, cached_input_tokens: 0, output_tokens: 1, reasoning_output_tokens: 0, total_tokens: 11 }, last_token_usage: { input_tokens: 10, cached_input_tokens: 0, output_tokens: 1, reasoning_output_tokens: 0, total_tokens: 11 }, model_context_window: 1000 }, rate_limits: { primary: { used_percent: 1, window_minutes: 10080 } } });
   assert.deepEqual(limits, [{ type: "status", key: "codex-limits", text: "limits week 1%" }]);
   assert.deepEqual(f.usage(), { contextTokens: 10, contextWindow: 1000 });
+
+  // Codex 0.177+: thread_settings_applied updates model/effort; empty encrypted Reasoning opens no blank segment.
+  const settings = ev("event_msg", { type: "thread_settings_applied", thread_settings: { model: "gpt-6-astra", reasoning_effort: "xhigh" } });
+  assert.deepEqual(settings.map((e) => e.type), ["model", "thinking"]);
+  assert.equal((settings[0] as any).model.id, "gpt-6-astra");
+  assert.equal((settings[1] as any).level, "xhigh");
+  const emptyThink = ev("event_msg", { type: "item_completed", item: { type: "Reasoning", id: "r-empty", summary_text: [], raw_content: [] } });
+  assert.deepEqual(emptyThink, []);
 });

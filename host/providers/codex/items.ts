@@ -8,6 +8,7 @@
 // counts and its plan updates come from the records around the items.
 //
 // A rollout holds no streaming deltas: an item shows once it's done.
+import { fileURLToPath } from "node:url";
 import { CodexMapper } from "./map.ts";
 import { planCalls, planOf } from "./rollout.ts";
 import type { ImageBlock, ModelInfo, NormalizedEvent } from "../types.ts";
@@ -41,9 +42,21 @@ export function commandLine(argv: unknown): string {
   return a.map((w) => (/^[\w@%+=:,./-]+$/.test(w) ? w : `'${w.replace(/'/g, `'\\''`)}'`)).join(" ");
 }
 
+/** Decode Codex 0.177+ `file://` URIs into local filesystem paths while leaving plain paths as-is. */
+export function localPath(raw: unknown): string {
+  const s = str(raw) ?? "";
+  if (!s.startsWith("file://")) return s;
+  try {
+    return fileURLToPath(s);
+  } catch {
+    return s;
+  }
+}
+
 /** A ParsedCommand (`list_files`, `cmd`) → a CommandAction (`listFiles`, `command`). */
 function commandAction(p: Rec): Rec {
   const { type, cmd, ...rest } = camelKeys(p) as Rec;
+  if (typeof rest.path === "string" && rest.path.startsWith("file://")) rest.path = localPath(rest.path);
   return { ...rest, type: lowerCamel(String(type ?? "unknown")), command: cmd ?? "" };
 }
 
@@ -61,7 +74,7 @@ function userInput(c: Rec): Rec {
   const t = str(c.type) ?? "";
   if (t === "text") return { type: "text", text: str(c.text) ?? "" };
   if (t === "image") return { type: "image", url: str(c.image_url) ?? str(c.url) ?? "" };
-  if (t === "local_image") return { type: "localImage", path: str(c.path) ?? "" };
+  if (t === "local_image") return { type: "localImage", path: localPath(c.path) };
   return { ...(camelKeys(c) as Rec), type: lowerCamel(t) };
 }
 
@@ -84,7 +97,7 @@ export function threadItem(item: unknown): Rec | null {
       return { type: "plan", id, text: str(item.text) ?? "" };
     case "CommandExecution":
       return {
-        type: "commandExecution", id, command: commandLine(item.command), cwd: str(item.cwd) ?? "",
+        type: "commandExecution", id, command: commandLine(item.command), cwd: localPath(item.cwd),
         commandActions: (Array.isArray(item.parsed_cmd) ? item.parsed_cmd : []).filter(isObj).map(commandAction),
         aggregatedOutput: str(item.aggregated_output) ?? "", exitCode: num(item.exit_code) ?? null,
         ...(durationMs(item.duration) !== undefined ? { durationMs: durationMs(item.duration) } : {}),
@@ -93,19 +106,24 @@ export function threadItem(item: unknown): Rec | null {
     case "FileChange": {
       // {path: {type: add|delete, content} | {type: update, unified_diff, move_path}} → [{path, kind, diff}]
       const changes = Object.entries(isObj(item.changes) ? item.changes : {}).map(([path, c]: [string, any]) => ({
-        path,
-        kind: { type: str(c?.type) ?? "update", ...(str(c?.move_path) ? { move_path: c.move_path } : {}) },
+        path: localPath(path),
+        kind: { type: str(c?.type) ?? "update", ...(str(c?.move_path) ? { move_path: localPath(c.move_path) } : {}) },
         diff: str(c?.unified_diff) ?? str(c?.content) ?? "",
       }));
       return { type: "fileChange", id, changes, status: status(item.status) ?? "completed" };
     }
     case "ImageView":
-      return { type: "imageView", id, path: str(item.path) ?? "" };
+      return { type: "imageView", id, path: localPath(item.path) };
     case "WebSearch":
       return { type: "webSearch", id, query: str(item.query) ?? "", ...(isObj(item.action) ? { action: camelKeys(item.action) } : {}) };
     case "Extension":
-      // A built-in tool's extension item; its web search is a webSearch with results.
-      if (item.kind === "web_search") return { type: "webSearch", id, query: str(item.query) ?? "", ...(isObj(item.action) ? { action: camelKeys(item.action) } : {}), results: Array.isArray(item.results) ? item.results : [] };
+      // A built-in tool's extension item; Codex 0.177 spells web search `web.search` (earlier: `web_search`).
+      if (item.kind === "web_search" || item.kind === "web.search") {
+        const action = isObj(item.action) ? (camelKeys(item.action) as Rec) : undefined;
+        const queries = Array.isArray(action?.queries) ? action.queries.filter((q: unknown) => typeof q === "string" && q.trim()).join(" · ") : "";
+        const query = str(item.query) || str(action?.query) || queries;
+        return { type: "webSearch", id, query, ...(action ? { action } : {}), results: Array.isArray(item.results) ? item.results : [] };
+      }
       return { ...(camelKeys(item) as Rec), type: lowerCamel(String(item.kind ?? "extension")) };
     case "McpToolCall": {
       const r = isObj(item.result) ? item.result : null;
@@ -213,6 +231,20 @@ export class RolloutFollower {
         this.turn = "running";
         if (typeof p.model_context_window === "number") this.contextWindow = p.model_context_window;
         return out;
+      case "thread_settings_applied": {
+        const ts_ = isObj(p.thread_settings) ? p.thread_settings : null;
+        const model = str(ts_?.model);
+        const effort = str(ts_?.reasoning_effort) ?? str(ts_?.effort);
+        if (model && model !== this.model) {
+          this.model = model;
+          out.push({ type: "model", model: modelInfo(model, this.contextWindow) });
+        }
+        if (effort && effort !== this.effort) {
+          this.effort = effort;
+          out.push({ type: "thinking", level: effort });
+        }
+        return out;
+      }
       case "item_completed": {
         const item = threadItem(p.item);
         if (!item) return out;

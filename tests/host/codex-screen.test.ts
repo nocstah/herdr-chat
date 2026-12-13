@@ -3,7 +3,7 @@
 // under a bit of conversation and the composer's last lines as a terminal shows them.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { codexMovesTo, codexPromptKey, readCodexPrompt } from "../../host/providers/codex/screen.ts";
+import { codexAtPrompt, codexMovesTo, codexPromptKey, codexQueuedCollapsed, readCodexPrompt, readCodexStatusBar, readCodexWorkingStatus, stripCodexSidebar } from "../../host/providers/codex/screen.ts";
 
 const above = "› run the tests\n\n• I'll run them now.\n\n";
 
@@ -179,4 +179,125 @@ test("a long row wraps onto the next line and stays one row", () => {
   assert.equal(p.rows.length, 3);
   assert.equal(p.rows[1]!.label, "Yes, and don't ask again for commands that start with `npm test -- workspace=packages/one`");
   assert.equal(p.rows[1]!.key, "p");
+});
+
+test("Codex 0.177+ approvals, wrapped titles, sidebar stripping, working status, footer, Ultra prompt, and queued queue", () => {
+  const appTool = readCodexPrompt(`
+  Approve app tool call?
+
+  Server: workspace
+  Tool: browser_navigate
+
+› 1. Yes, proceed (y)
+  2. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel`);
+  assert.ok(appTool?.kind === "approval");
+  assert.equal(appTool.title, "Approve app tool call?");
+  assert.deepEqual(appTool.rows.map((r) => r.key), ["y", "esc"]);
+
+  const wrapped = readCodexPrompt(`
+  Would you like to run the following
+  command?
+
+  $ echo hi
+
+› 1. Yes, proceed (y)
+  2. No, and tell Codex what to do differently (esc)
+
+  Press enter to confirm or esc to cancel`);
+  assert.ok(wrapped?.kind === "approval");
+  assert.equal(wrapped.title, "Would you like to run the following command?");
+
+  // Live working status: headline + elapsed + non-Tip detail (shell-unwrapped), ignoring `└ Tip:`.
+  assert.equal(
+    readCodexWorkingStatus(`
+• Reviewing approval request (1m 17s • esc to interrupt)
+  └ MCP workspace.browser_navigate
+
+› Ask Codex to do anything`),
+    "Reviewing approval request: MCP workspace.browser_navigate · 1m 17s",
+  );
+  assert.equal(
+    readCodexWorkingStatus(`
+• Reviewing approval request (5m 14s • esc to interrupt)
+  └ /usr/sbin/bash -lc 'npm test'
+  └ Tip: Use /status to see the current model.
+
+› Ask Codex to do anything`),
+    "Reviewing approval request: npm test · 5m 14s",
+  );
+  assert.equal(
+    readCodexWorkingStatus(`
+• Preparing generator files (2m 07s • esc to interrupt)
+  └ Tip: Use /status to see the current model.
+
+› Ask Codex to do anything`),
+    "Preparing generator files · 2m 07s",
+  );
+
+  // Right-hand file preview sidebar (`│` at fixed column) is stripped before parsing.
+  const pad = (l: string, r = "") => `${l.padEnd(76, " ")}│${r}`;
+  const withSidebar = [
+    pad("  • Working through the analysis", " demo.mp4 ×"),
+    pad(""),
+    pad("  Would you like to run the following command?", " No preview available"),
+    pad(""),
+    pad("  $ echo ok"),
+    pad(""),
+    pad("› 1. Yes, proceed (y)"),
+    pad("  2. No, and tell Codex what to do differently (esc)"),
+    pad(""),
+    pad("  Press enter to confirm or esc to cancel", " ^x s focus sidebar"),
+  ].join("\n");
+  assert.equal(stripCodexSidebar(withSidebar).includes("│"), false);
+  const sideApproval = readCodexPrompt(withSidebar);
+  assert.ok(sideApproval?.kind === "approval");
+  assert.equal(sideApproval.title, "Would you like to run the following command?");
+  assert.deepEqual(sideApproval.rows.map((r) => [r.label, r.key]), [
+    ["Yes, proceed", "y"],
+    ["No, and tell Codex what to do differently", "esc"],
+  ]);
+
+  // Status bar model/effort and Ultra `»` prompt with sidebar open.
+  const idleSidebar = [
+    pad("  • Done."),
+    pad(""),
+    pad(""),
+    pad(""),
+    pad(""),
+    pad("» Ask Codex to do anything"),
+    pad(""),
+    pad("  GPT-6-Astra ultra fast · ~/code/app · Thread title"),
+    pad("  ← for agents · ? for shortcuts", " ^x s focus sidebar"),
+  ].join("\n");
+  assert.equal(codexAtPrompt(idleSidebar), true);
+  assert.deepEqual(readCodexStatusBar(idleSidebar), { modelLabel: "GPT-6-Astra", effort: "ultra" });
+
+  // Collapsed queued async question allows typing; open async question overlay does not.
+  const collapsedQueue = [
+    "• Working (46s • esc to interrupt)",
+    "",
+    "• Queued follow-up inputs",
+    "  ? 1 question",
+    "    shift+← to answer",
+    "",
+    "› Ask Codex to do anything",
+    "  GPT-6-Astra xhigh fast · ~/code/app",
+  ].join("\n");
+  assert.equal(codexAtPrompt(collapsedQueue), true);
+  assert.equal(codexQueuedCollapsed(collapsedQueue), true);
+  assert.equal(codexQueuedCollapsed("› Ask Codex to do anything"), false);
+
+  const openQueue = [
+    "• Queued follow-up inputs",
+    "  Which color?",
+    "  › 1. Red",
+    "    2. Other",
+    "  enter submit   ctrl+] skip   alt+↓ main prompt",
+  ].join("\n");
+  assert.equal(codexAtPrompt(openQueue), false);
+  assert.equal(codexQueuedCollapsed(openQueue), false);
+  assert.equal(codexAtPrompt("Browsing transcript · ↑↓/jk scroll · esc back"), false);
+  assert.equal(codexAtPrompt("reverse-i-search: test"), false);
 });

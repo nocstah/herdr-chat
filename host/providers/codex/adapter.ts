@@ -7,6 +7,7 @@
 // sessions, and the settle fallback and stall watchdog.
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { basename, extname, join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { CodexProcess, CodexRpcError } from "./rpc.ts";
@@ -113,8 +114,12 @@ function policyLabel(s: Settings): string {
 const IMAGE_EXT: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
 const MIME_EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg", "image/gif": "gif", "image/webp": "webp" };
 
-/** A local image file for the core to show (bounded). */
-export function readImageFile(path: string): ImageBlock | null {
+/** A local image file for the core to show (bounded). Accepts plain paths or `file://` URIs. */
+export function readImageFile(rawPath: string): ImageBlock | null {
+  let path = rawPath;
+  if (path.startsWith("file://")) {
+    try { path = fileURLToPath(path); } catch { return null; }
+  }
   const mimeType = IMAGE_EXT[extname(path).toLowerCase()];
   if (!mimeType) return null;
   try {

@@ -59,16 +59,18 @@ test("tui-session: Pi by its label (with the session's model and thinking), Clau
     const ymd = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map((n) => String(n).padStart(2, "0"));
     const day = join(codex, "sessions", ...ymd);
     mkdirSync(day, { recursive: true });
-    const rollout = (id: string, folder: string, model: string, ageS: number) => {
+    const rollout = (id: string, folder: string, model: string, ageS: number, extra: Record<string, unknown> = {}) => {
       const f = join(day, `rollout-${ymd.join("-")}T10-00-00-${id}.jsonl`);
-      writeFileSync(f, jsonl([{ type: "session_meta", payload: { id, cwd: folder } }, { type: "turn_context", payload: { model, effort: "high" } }]));
+      writeFileSync(f, jsonl([{ type: "session_meta", payload: { id, cwd: folder, ...extra } }, { type: "turn_context", payload: { model, effort: "high" } }]));
       const t = new Date(Date.now() - ageS * 1000);
       utimesSync(f, t, t);
       return f;
     };
     rollout("old", cwd, "gpt-old", 3600); // before the TUI started
     rollout("other", join(d, "elsewhere"), "gpt-other", 0); // another folder
-    const mine = rollout("mine", cwd, "gpt-5.6-luna", 0);
+    const mine = rollout("mine", cwd, "gpt-5.6-luna", 2);
+    // A newer Guardian review subagent rollout in the same folder must be skipped.
+    rollout("guard", cwd, "codex-auto-review", 0, { source: { subagent: { other: "guardian" } }, thread_source: "guardian_review" });
     assert.deepEqual(ask("codex", pid, cwd, { CODEX_HOME: codex }).ok, {
       session: mine, model: "openai/gpt-5.6-luna", thinking: "high", args: ["-c", 'model="gpt-5.6-luna"', "-c", 'model_reasoning_effort="high"'],
     });

@@ -170,7 +170,8 @@ export function presentTool(map: ToolMap, name: string, args: unknown, cwd: stri
         const pattern = str(act.pattern);
         return { title: `${act.type === "findInPage" ? `Find ${pattern ?? ""} in` : "Open"} ${act.url}`.replace(/\s+/g, " "), detail: { type: "web", tool: "fetch", url: act.url, ...(pattern ? { query: pattern } : {}) } };
       }
-      const query = str(a.query) || str(act?.query);
+      const queries = Array.isArray(act?.queries) ? act.queries.map((q: unknown) => str(q)).filter(Boolean).join(" · ") : "";
+      const query = str(a.query) || str(act?.query) || queries;
       return { title: `Search the web${query ? ` for ${firstLine(query, 80)}` : ""}`, detail: { type: "web", tool: "search", ...(query ? { query } : {}) } };
     }
     case "agent": {

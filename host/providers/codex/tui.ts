@@ -6,6 +6,7 @@ import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { openFiles, processStart, processTree, type TuiQuery, type TuiSession } from "../tui.ts";
+import { bindRollout, LINUX_IO, rolloutMeta } from "./bind.ts";
 
 const home = () => process.env.CODEX_HOME || join(homedir(), ".codex");
 const real = (p: string) => {
@@ -52,7 +53,11 @@ function meta(file: string): { cwd: string | null; model: string | null; effort:
 }
 
 export function codexTuiSession(q: TuiQuery): TuiSession {
-  let file = openFiles(processTree(q.pid)).find((f) => /\/rollout-[^/]*\.jsonl$/.test(f)) ?? null;
+  let file = openFiles(processTree(q.pid)).find((f) => /\/rollout-[^/]*\.jsonl$/.test(f) && rolloutMeta(f)?.interactive !== false) ?? null;
+  if (!file) {
+    const b = bindRollout(q.pid, LINUX_IO, undefined, q.cwd);
+    if (b.path) file = b.path;
+  }
   if (!file) {
     const since = (processStart(q.pid) ?? Date.now() - 86_400_000) - 5000;
     const cwd = real(q.cwd);
@@ -60,6 +65,7 @@ export function codexTuiSession(q: TuiQuery): TuiSession {
     for (const f of rollouts(since)) {
       const t = statSync(f).mtimeMs;
       if (t < since || (best && t <= best.t)) continue;
+      if (rolloutMeta(f)?.interactive === false) continue;
       const m = meta(f);
       if (m.cwd && real(m.cwd) === cwd) best = { f, t };
     }

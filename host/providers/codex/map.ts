@@ -321,20 +321,23 @@ export class CodexMapper {
         this.blockIndex(thread, id, kind, out);
         return this.stamp(thread, out);
       }
-      const s = this.segment(thread, out);
-      const i = this.blockIndex(thread, id, kind, out);
+      const existing = this.segments.get(thread);
+      const existingIdx = existing?.index.get(id);
+      const streamedText = existingIdx !== undefined ? existing?.streamed.get(existingIdx) : undefined;
       let text: string;
       if (type === "reasoning") {
         const summary = Array.isArray(item.summary) ? item.summary.map(String).filter(Boolean) : [];
         const raw = Array.isArray(item.content) ? item.content.map(String).filter(Boolean) : [];
-        text = summary.join("\n\n") || raw.join("\n\n") || (s.streamed.get(i) ?? "");
+        text = summary.join("\n\n") || raw.join("\n\n") || (streamedText ?? "");
       } else {
-        text = str(item.text) ?? (s.streamed.get(i) ?? "");
+        text = str(item.text) ?? (streamedText ?? "");
       }
-      if (text || s.streamed.has(i)) {
-        out.push({ type: "assistant_block_end", index: i, kind, text });
-        s.content[i] = kind === "thinking" ? { type: "thinking", text } : { type: "text", text };
-      }
+      // Encrypted/summary-less reasoning items (Codex 0.177+) carry no displayable text: don't open an empty segment.
+      if (!text && streamedText === undefined) return this.stamp(thread, out);
+      const s = this.segment(thread, out);
+      const i = this.blockIndex(thread, id, kind, out);
+      out.push({ type: "assistant_block_end", index: i, kind, text });
+      s.content[i] = kind === "thinking" ? { type: "thinking", text } : { type: "text", text };
       return this.stamp(thread, out);
     }
     switch (type) {

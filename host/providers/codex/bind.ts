@@ -24,17 +24,27 @@ import { closeSync, openSync, readdirSync, readFileSync, readlinkSync, readSync,
 import { basename, join } from "node:path";
 import { homedir } from "node:os";
 import { processTree } from "../tui.ts";
-import { codexAtPrompt } from "./screen.ts";
+import { codexAtPrompt, stripCodexSidebar } from "./screen.ts";
 
 type Rec = Record<string, any>;
 
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 const ROLLOUT = /\/rollout-[^/]*\.jsonl$/;
 const LOCK = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$/i;
-/** Codex subcommands that aren't a TUI (a TUI's first argument is a flag, a prompt, `resume` or `fork`). */
-const NOT_TUI = new Set(["app-server", "exec", "e", "mcp-server", "mcp", "login", "logout", "apply", "a", "cloud", "completion", "sandbox", "debug", "features", "remote-control", "daemon", "proto", "responses-api-proxy", "stdio-to-uds", "help", "doctor", "update", "upgrade"]);
+/** Codex subcommands that aren't a TUI (a TUI's first argument is a flag, a prompt, `resume`, `fork` or `agents`). */
+const NOT_TUI = new Set([
+  "app-server", "exec-server", "exec", "e", "review", "mcp-server", "mcp", "plugin", "login", "logout", "apply", "a",
+  "cloud", "completion", "sandbox", "debug", "features", "remote-control", "daemon", "proto", "responses-api-proxy",
+  "stdio-to-uds", "help", "doctor", "update", "upgrade", "queue", "archive", "unarchive", "delete",
+  "migrate-rollouts", "migrate-nfs-db",
+]);
 /** Codex flags that take the next word as their value. */
-const VALUE_FLAGS = new Set(["-c", "--config", "-m", "--model", "-p", "--profile", "-C", "--cd", "-s", "--sandbox", "-a", "--ask-for-approval", "-i", "--image", "--enable", "--disable", "--remote", "--local-provider", "--add-dir"]);
+const VALUE_FLAGS = new Set([
+  "-c", "--config", "-m", "--model", "-p", "--profile", "-C", "--cd", "-s", "--sandbox", "-a", "--ask-for-approval",
+  "-i", "--image", "--enable", "--disable", "--remote", "--remote-auth-token-env", "--local-provider", "--add-dir", "--env",
+]);
+/** The native Codex binary name (`codex`, or its target triple release binary), never helpers like `codex-code-mode-host`. */
+const NATIVE_CODEX_BIN = /^codex(?:-(?:x86_64|aarch64)-[a-z0-9._-]+)?(?:\.exe|\.opencodex-real)?$/i;
 /** A thread loaded this long before its TUI started is an earlier TUI's. */
 const SLACK_MS = 2000;
 
@@ -81,11 +91,18 @@ const real = (p: string | null) => {
   }
 };
 
+/** Whether this argv is a Codex binary (TUI, app-server, or exec), never a helper like `codex-code-mode-host`. */
+export function isCodexBinary(argv: string[]): boolean {
+  const prog = basename(argv[0] ?? "");
+  if (NATIVE_CODEX_BIN.test(prog)) return true;
+  return /^(?:node|bun)$/.test(prog) && /\/codex(?:\.js)?$/.test(argv[1] ?? "");
+}
+
 /** Whether this argv is a Codex TUI's (the native binary or its npm launcher's script). */
 export function isCodexTui(argv: string[]): boolean {
   const prog = basename(argv[0] ?? "");
   let rest: string[];
-  if (/^codex(?:-[\w.-]+)?$/.test(prog)) rest = argv.slice(1);
+  if (NATIVE_CODEX_BIN.test(prog)) rest = argv.slice(1);
   else if (/^(?:node|bun)$/.test(prog) && /\/codex(?:\.js)?$/.test(argv[1] ?? "")) rest = argv.slice(2);
   else return false;
   // The first word that isn't a flag or a flag's value (`-c key=value app-server` is a server).
@@ -102,7 +119,7 @@ export function isCodexTui(argv: string[]): boolean {
   return sub === null || !NOT_TUI.has(sub);
 }
 
-const isNativeTui = (argv: string[]): boolean => /^codex(?:-[\w.-]+)?$/.test(basename(argv[0] ?? "")) && isCodexTui(argv);
+const isNativeTui = (argv: string[]): boolean => NATIVE_CODEX_BIN.test(basename(argv[0] ?? "")) && isCodexTui(argv);
 
 /** The thread a command line resumes (`codex resume <id>`, `fork <id>` starts another). */
 export function resumedId(argvs: string[][]): string | null {
@@ -116,9 +133,9 @@ export function resumedId(argvs: string[][]): string | null {
 
 const norm = (s: string) => s.replace(/\s+/g, " ").trim();
 
-/** How many of the conversation's last messages show on the screen as Codex draws them (`› text`). */
+/** How many of the conversation's last messages show on the screen as Codex draws them (`› text` or `» text`). */
 export function screenScore(screen: string, prompts: string[]): number {
-  const lines = screen.split("\n").map((l) => norm(l.replace(/^\s*›\s?/, "")));
+  const lines = stripCodexSidebar(screen).split("\n").map((l) => norm(l.replace(/^\s*[›»]\s?/, "")));
   const shown = (p: string) => {
     const head = norm(p).slice(0, 48);
     return head.length >= 4 && lines.some((l) => l.length >= 4 && (l.startsWith(head) || head.startsWith(l)));
@@ -131,10 +148,10 @@ export function screenScore(screen: string, prompts: string[]): number {
 /** Saved history needs a substantial matching line; a folder or a short "yes" isn't an identity. */
 export function historyScreenScore(screen: string, messages: string[]): number {
   if (!codexAtPrompt(screen)) return 0;
-  const clean = (s: string) => norm(s.replace(/^\s*[›•>*#-]\s*/, "").replace(/[`*_]/g, ""));
-  const lines = screen.split("\n");
+  const clean = (s: string) => norm(s.replace(/^\s*[›»•>*#-]\s*/, "").replace(/[`*_]/g, ""));
+  const lines = stripCodexSidebar(screen).split("\n");
   // The last composer line is an unsent draft/placeholder, not transcript evidence.
-  const composer = lines.findLastIndex(l => /^\s*›(?:\s|$)/.test(l));
+  const composer = lines.findLastIndex(l => /^\s*[›»](?:\s|$)/.test(l));
   if (composer >= Math.max(0, lines.length - 14)) lines.splice(composer);
   const shown = lines.map(clean).filter(l => l.length >= 32);
   const anchors = new Set(messages.slice(-6).flatMap(m => m.split("\n")).map(clean).filter(l => l.length >= 32));
@@ -147,13 +164,37 @@ export function historyScreenScore(screen: string, messages: string[]): number {
 }
 
 /**
+ * The CODEX_HOME of the TUI under `pid`. Codex 0.177+ runs non-dumpable (PR_SET_DUMPABLE=0),
+ * so `/proc/<tui>/environ` can return EACCES; its dumpable children (node_repl, MCP servers)
+ * inherit `CODEX_HOME` set by account launchers, and ancestors (the shell) hold exported env.
+ */
+export function resolveCodexHome(pid: number, io: BindIO): string {
+  const tree = io.tree(pid);
+  const tuiIdx = tree.findIndex((p) => isNativeTui(io.argv(p)));
+  const fallbackIdx = tuiIdx >= 0 ? tuiIdx : tree.findIndex((p) => isCodexTui(io.argv(p)));
+  const idx = fallbackIdx >= 0 ? fallbackIdx : 0;
+  const order = [...tree.slice(idx), ...tree.slice(0, idx)];
+  for (const p of order) {
+    const h = io.env(p, "CODEX_HOME");
+    if (h) return h;
+  }
+  if (process.env.CODEX_HOME) return process.env.CODEX_HOME;
+  for (const p of order) {
+    const h = io.env(p, "HOME");
+    if (h) return join(h, ".codex");
+  }
+  return join(homedir(), ".codex");
+}
+
+/**
  * The conversation the Codex TUI under `pid` (the terminal's foreground) shows.
  * `screen`: its screen now, read when the threads alone don't tell.
+ * `fallbackCwd`: the terminal's known folder, used when the TUI process is non-dumpable.
  */
-export function bindRollout(pid: number, io: BindIO, screen?: () => string | null): Binding {
+export function bindRollout(pid: number, io: BindIO, screen?: () => string | null, fallbackCwd?: string | null): Binding {
   const tree = io.tree(pid);
   const tui = tree.find((p) => isNativeTui(io.argv(p))) ?? tree.find((p) => isCodexTui(io.argv(p))) ?? pid;
-  const home = io.env(tui, "CODEX_HOME") ?? join(io.env(tui, "HOME") ?? homedir(), ".codex");
+  const home = resolveCodexHome(pid, io);
   const none = (why: "none" | "ambiguous", candidates: string[] = []): Binding => ({ path: null, why, candidates });
 
   // 1. One it holds open itself.
@@ -163,7 +204,8 @@ export function bindRollout(pid: number, io: BindIO, screen?: () => string | nul
     return { path: open[0]!, id: m?.id ?? UUID.exec(basename(open[0]!))?.[0] ?? "", how: "open" };
   }
 
-  const cwd = real(io.cwd(tui));
+  // Non-dumpable Codex (0.177+) denies /proc/<tui>/cwd; fall back to the foreground shell or tab folder, never tool children.
+  const cwd = real(io.cwd(tui) ?? io.cwd(pid) ?? fallbackCwd ?? null);
   const start = io.start(tui);
   const resumed = resumedId(tree.map((p) => io.argv(p)));
   const loaded = io.loaded(home);
@@ -174,19 +216,34 @@ export function bindRollout(pid: number, io: BindIO, screen?: () => string | nul
 
   // 2. The threads loaded now, of its folder, since it started (or the one it resumed); not one another TUI holds itself.
   const tuiPids = new Set(io.tuis(home).map((t) => t.pid));
-  type Cand = { id: string; path: string; loadedAt: number };
+  type Cand = { id: string; path: string; loadedAt: number; holder: number };
+  const own: Cand[] = [];
   const cands: Cand[] = [];
   const saved = new Map<string, { id: string; path: string }>();
   const other = new Set<string>();
   for (const t of loaded ?? []) {
-    if (tuiPids.has(t.holder) && !tree.includes(t.holder)) { other.add(t.id); continue; } // another TUI's own (--no-daemon)
+    const mineHolder = tree.includes(t.holder);
+    if (tuiPids.has(t.holder) && !mineHolder) { other.add(t.id); continue; } // another TUI's own (--no-daemon)
     const path = io.rolloutOf(home, t.id);
     if (!path) continue;
     const m = io.meta(path);
     if (!m || !m.interactive) continue;
+    if (mineHolder) own.push({ id: t.id, path, loadedAt: t.loadedAt, holder: t.holder });
     if (cwd !== null && real(m.cwd) === cwd) saved.set(path, { id: t.id, path });
-    const mine = t.id === resumed || (cwd !== null && real(m.cwd) === cwd && (start === null || t.loadedAt >= start - SLACK_MS));
-    if (mine) cands.push({ id: t.id, path, loadedAt: t.loadedAt });
+    const mine = mineHolder || t.id === resumed || (cwd !== null && real(m.cwd) === cwd && (start === null || t.loadedAt >= start - SLACK_MS));
+    if (mine) cands.push({ id: t.id, path, loadedAt: t.loadedAt, holder: t.holder });
+  }
+  // A `--no-daemon` TUI holding its own writer flock in /proc/locks (even when non-dumpable hides /proc/<pid>/fd).
+  if (own.length === 1) return { path: own[0]!.path, id: own[0]!.id, how: "open" };
+  if (own.length > 1) {
+    own.sort((a, b) => b.loadedAt - a.loadedAt);
+    if (!screen) return none("ambiguous", own.map((c) => c.path));
+    const text = screen();
+    if (text) {
+      const scored = own.map((c) => ({ c, s: screenScore(text, io.prompts(c.path)) })).filter((x) => x.s > 0).sort((a, b) => b.s - a.s);
+      if (scored.length && (scored.length === 1 || scored[0]!.s > scored[1]!.s)) return { path: scored[0]!.c.path, id: scored[0]!.c.id, how: "screen" };
+    }
+    return { path: own[0]!.path, id: own[0]!.id, how: "loaded" };
   }
   cands.sort((a, b) => b.loadedAt - a.loadedAt);
   const peers = io.tuis(home).filter((t) => !tree.includes(t.pid) && cwd !== null && real(t.cwd) === cwd);
@@ -285,10 +342,36 @@ export function findRollout(home: string, id: string): string | null {
   return null;
 }
 
+/** Whether `pid` runs under our own effective UID (readable via /proc/<pid>/status even when non-dumpable). */
+function sameUid(pid: number): boolean {
+  const me = process.getuid?.();
+  if (me === undefined) return false;
+  try {
+    const m = /^Uid:\s+(\d+)/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"));
+    return m !== null && Number(m[1]) === me;
+  } catch {
+    return false;
+  }
+}
+
+/** Parent PID from /proc/<pid>/stat (readable even when non-dumpable), or null. */
+function ppidOf(pid: number): number | null {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+    const ppid = Number(fields[1]);
+    return Number.isInteger(ppid) && ppid > 0 ? ppid : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * The threads loaded now: each lock file in `thread-writer-locks` the kernel
  * shows a write flock on (/proc/locks) by a process that has that very file
- * open, with when it was made and who holds it. null off Linux.
+ * open (or, when Codex 0.177+ runs non-dumpable and /proc/<pid>/fd denies
+ * EACCES, by one of our own Codex processes holding that lock's inode), with
+ * when it was made and who holds it. null off Linux.
  */
 export function loadedThreads(home: string): LoadedThread[] | null {
   if (process.platform !== "linux") return null;
@@ -317,25 +400,33 @@ export function loadedThreads(home: string): LoadedThread[] | null {
     } catch {
       return null;
     }
-    const openBy = new Map<string, Set<string>>();
+    // `Set<string>` when /proc/<pid>/fd was readable; `"codex"` when EACCES on our own Codex binary; `null` otherwise.
+    const openBy = new Map<string, Set<string> | "codex" | null>();
     for (const line of table.split("\n")) {
       const m = /^\d+:\s+FLOCK\s+\S+\s+WRITE\s+(\d+)\s+[0-9a-f]+:[0-9a-f]+:(\d+)\s/.exec(line);
       const lock = m ? byIno.get(m[2]!) : undefined;
       if (!m || !lock || out.has(lock.id)) continue;
-      let names = openBy.get(m[1]!);
-      if (!names) {
-        names = new Set();
-        openBy.set(m[1]!, names);
+      const pidStr = m[1]!;
+      const pidNum = Number(pidStr);
+      let state = openBy.get(pidStr);
+      if (state === undefined) {
         try {
-          for (const fd of readdirSync(`/proc/${m[1]}/fd`)) {
+          const names = new Set<string>();
+          for (const fd of readdirSync(`/proc/${pidStr}/fd`)) {
             try {
-              const target = readlinkSync(`/proc/${m[1]}/fd/${fd}`);
+              const target = readlinkSync(`/proc/${pidStr}/fd/${fd}`);
               if (target.startsWith(`${folder}/`)) names.add(basename(target));
             } catch {}
           }
-        } catch {}
+          state = names;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          state = (code === "EACCES" || code === "EPERM") && sameUid(pidNum) && isCodexBinary(argvOf(pidNum)) ? "codex" : null;
+        }
+        openBy.set(pidStr, state);
       }
-      if (names.has(`${lock.id}.lock`) || [...names].some((n) => n.toLowerCase() === `${lock.id}.lock`)) out.set(lock.id, { id: lock.id, loadedAt: lock.born, holder: Number(m[1]) });
+      const verified = state === "codex" || (state !== null && (state.has(`${lock.id}.lock`) || [...state].some((n) => n.toLowerCase() === `${lock.id}.lock`)));
+      if (verified) out.set(lock.id, { id: lock.id, loadedAt: lock.born, holder: pidNum });
     }
   }
   return [...out.values()];
@@ -400,12 +491,18 @@ function codexTuis(home: string): CodexTui[] {
     const argv = argvOf(pid);
     // The native binary, not its npm launcher (node codex.js), so each TUI counts once.
     if (!isNativeTui(argv)) continue;
-    const h = envOf(pid, "CODEX_HOME") ?? join(envOf(pid, "HOME") ?? homedir(), ".codex");
+    const ppid = ppidOf(pid);
+    const h = envOf(pid, "CODEX_HOME") ?? (ppid ? envOf(ppid, "CODEX_HOME") : null)
+      ?? join(envOf(pid, "HOME") ?? (ppid ? envOf(ppid, "HOME") : null) ?? homedir(), ".codex");
     if (real(h) !== real(home)) continue;
     let cwd: string | null = null;
     try {
       cwd = readlinkSync(`/proc/${pid}/cwd`);
-    } catch {}
+    } catch {
+      if (ppid) {
+        try { cwd = readlinkSync(`/proc/${ppid}/cwd`); } catch {}
+      }
+    }
     out.push({ pid, cwd, start: startOf(pid) });
   }
   return out;

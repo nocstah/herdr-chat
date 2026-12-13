@@ -35,7 +35,15 @@ export class AsyncQuestions {
     }
     if (item?.type !== "UserMessage") return [];
     const text = (Array.isArray(item.content) ? item.content : []).map((c: any) => typeof c?.text === "string" ? c.text : "").join("\n");
-    const answered = new Set(questionReplies(text).map(r => r.questionItemId));
+    const replies = questionReplies(text);
+    // Sending a regular message in Codex drops any previously queued async questions.
+    if (!replies.length) {
+      if (!this.pending.size) return [];
+      const cleared = [...this.pending.keys()];
+      this.pending.clear();
+      return cleared;
+    }
+    const answered = new Set(replies.map(r => r.questionItemId));
     const changed: string[] = [];
     for (const [id, qs] of this.pending) {
       const left = qs.filter(q => !answered.has(q.id));
