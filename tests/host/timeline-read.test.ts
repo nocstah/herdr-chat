@@ -280,6 +280,11 @@ test("codeLine, outputBox, diffView, cards tool fold, and virtualized CodeView o
     };
     const { toolOutputSpec } = await import(new URL("../../herdr-app/mods/chat/cards.js", import.meta.url).href + q);
     const spec = toolOutputSpec(readItem, null);
+    const failedEdit = { name: "fileChange", status: "error", detail: { type: "edit", diff: "@@ -1 +1 @@\n-a\n+b" }, output: "Patch rejected" };
+    assert.equal(toolOutputSpec(failedEdit).out, "Patch rejected");
+    const report = item({ id: "r1", kind: "tool", name: "collabAgentToolCall", title: "Wait for agent", status: "done",
+      detail: { type: "agent", description: "", agentType: "wait" }, output: "Tests passed" }, c);
+    assert.ok(findNodes(report, (n) => n.idVal === "out-r1").length, "a standalone agent result expands to show its output");
     assert.equal(spec.first, null, "Antigravity 'Showing lines ...\\n1: ...' does not double-number lines");
 
     const folded = item(readItem, c);

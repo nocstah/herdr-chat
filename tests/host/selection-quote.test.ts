@@ -216,7 +216,7 @@ test("HerdrChat renders the floating Ctrl+L pill for agent output, quotes on Ctr
     chat.artifacts = null;
     chat.dialog = { view: () => null };
 
-    const cx = { notify() { notifyCount++; }, stop_propagation() {} };
+    const cx = { notify() { notifyCount++; }, stop_propagation() {}, timer: { after() {} } };
 
     // 1. With no selection, no notification pill is rendered.
     assert.equal(findById(chat.renderChat(cx), "selection-add-chat"), null);
@@ -266,8 +266,31 @@ test("HerdrChat renders the floating Ctrl+L pill for agent output, quotes on Ctr
     assert.equal(focusCount, 3);
 
     // 6. Activity drawer selection docks the pill centered above the composer (no left/top cursor coords) and Esc dismisses it.
-    chat.activityOpen = true;
+    chat.store.state.provider = "codex";
+    chat.store.state.capabilities.extensionUi = false;
+    chat.store.state.statuses = [{ key: "codex-tier", spans: [{ text: "Fast" }] }, { key: "codex-limits", spans: [{ text: "limits 5h 12%" }] }];
+    chat.store.state.background = { tasks: [], at: Date.now(), shells: 2, monitors: 0 };
+    chat.activityScroll = { scroll_to_item() {} };
     chat.store.state.activityLog = [{ ts: 1000, kind: "tool", text: "pytest failed" }];
+    const wasWorking = chat.store.working;
+    chat.store.working = () => true;
+    chat.store.state.activityText = "Working · 18s";
+    assert.deepEqual(chat.activityLogEntries().map((e: any) => e.text), ["pytest failed", "Working · 18s"]);
+    assert.equal(chat.activityLogEntries()[1].ts, undefined);
+    chat.store.working = wasWorking;
+    chat.store.state.activityText = null;
+    assert.equal(chat.activityLogEntries().length, 1);
+    chat.shortcut("expandInfo", cx);
+    const expanded = chat.renderChat(cx);
+    assert.ok(findById(expanded, "activity-drawer"));
+    assert.ok(findById(expanded, "activity-copy-all"));
+    assert.ok(findById(expanded, "act-entry-0"));
+    assert.ok(collectText(findById(expanded, "bg-strip")?.node).includes("2 background terminals"));
+    assert.deepEqual(chat.visibleStatuses().map((entry: any) => entry.key), ["codex-tier", "codex-limits"]);
+    assert.equal(chat.footerStatuses.shown.length + chat.footerStatuses.extra, 2);
+    chat.replyStyleOverride = "plain";
+    assert.equal(findById(chat.renderChat(cx), "activity-drawer"), null);
+    chat.replyStyleOverride = null;
     chat.onTextSelection("act-md-1000-0", { text: "pytest failed" }, { itemId: "activity" }, cx);
     const actPill = findById(chat.renderChat(cx), "selection-add-chat");
     assert.ok(actPill, "expected docked #selection-add-chat for Activity drawer selection");
@@ -285,6 +308,33 @@ test("HerdrChat renders the floating Ctrl+L pill for agent output, quotes on Ctr
     assert.equal(chat.picker, null);
     assert.equal(composerValue, draftBefore);
     assert.equal(focusCount, 5);
+
+    // These are local Codex chat controls. Sending a bare slash command must
+    // open the panel without forwarding an unsupported slash to the terminal.
+    const { SwarmPanel }: any = await import(new URL("../../herdr-app/mods/chat/swarm.js", import.meta.url).href);
+    const { ArtifactReviewPanel }: any = await import(new URL("../../herdr-app/mods/chat/artifacts.js", import.meta.url).href);
+    chat.picker = null;
+    chat.viewAttach = "t5";
+    chat.swarm = new SwarmPanel(chat, cx);
+    chat.artifacts = new ArtifactReviewPanel(chat, cx);
+    chat.composer.message = () => composerValue;
+    chat.composer.clear = () => { composerValue = ""; };
+    chat.composer.pasteChips = () => [];
+    composerValue = "/swarm";
+    chat.send(cx);
+    assert.ok(chat.swarm.startOpen);
+    const startCard = findById(chat.renderChat(cx), "swarm-start-card");
+    assert.ok(startCard);
+    assert.ok(collectText(startCard.node).includes("Request parallel work in Codex"));
+    chat.swarm.close(cx);
+    composerValue = "/artifact";
+    chat.send(cx);
+    assert.ok(chat.artifacts.modalOpen);
+    chat.artifacts.closeModal(cx);
+    chat.store.state.artifacts = [{ name: "Plan", status: "pending", path: "" }];
+    const review = chat.renderChat(cx);
+    assert.ok(findById(review, "artifact-strip-review"));
+    assert.equal(findById(review, "artifact-strip-approve"), null);
   } finally {
     hooks.deregister();
   }

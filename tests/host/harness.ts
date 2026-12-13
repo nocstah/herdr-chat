@@ -187,6 +187,11 @@ export class Host {
 
   /** Writes the run's artifact (final snapshot, transcript, statuses, commands), then checks every client saw `seq` without gaps. */
   artifact(test: string, extra: Record<string, unknown> = {}): string {
+    // Live smoke tests still check delivery, but never save provider output as a fixture.
+    if (process.env.LIVE === "1") {
+      for (const c of this.clients) assert.deepEqual(c.seqErrors, [], `${test}: seq continuity`);
+      return "";
+    }
     mkdirSync(ARTIFACTS, { recursive: true });
     const path = join(ARTIFACTS, `${test}.json`);
     writeFileSync(

@@ -218,6 +218,23 @@ Code gives a status line, with the time they were seen:
 "seven_day": {…}}`. Nothing else goes there; a panel or a status bar can read
 it.
 
+## Codex terminal chat
+
+In Full mode, Ctrl+O toggles the activity log with live commands, elapsed time and
+tool updates. The footer shows the model, effort, context use and available mode,
+tier, usage limits and tips. Use the background terminal count to switch to Codex
+and inspect commands with `/ps`.
+
+Use `/swarm` to open the agent board or request parallel work. `/swarm <goal>`
+sends the request directly. The board, member inspector and replay graph reflect
+the worker events and reports in this conversation. Requests to add, message or
+stop an agent go to Codex. The panel waits for Codex to report a status change.
+
+Use `/artifact` to review a proposed plan, a completed code review or a Markdown
+plan, review, report or walkthrough recorded in a file change. Updates show a
+diff. Feedback and decisions go to Codex as messages about the selected revision.
+Answer native approval prompts on their own cards.
+
 ## Limitations
 
 - **Another machine's spaces need ssh** to that machine, and herdr-chat

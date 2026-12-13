@@ -44,11 +44,22 @@ export const CODEX_TOOLS: ToolMap = {
   },
   present(name, a, rel) {
     if (name === "commandExecution") return commandAction(a.commandActions, rel);
+    if (name === "subAgentActivity") {
+      const path = str(a.agentPath)?.replace(/^\/root\//, "") || "agent";
+      const action = a.kind === "interacted" ? "interaction" : str(a.kind);
+      const title = [`@${path}`, action, str(a.model), str(a.reasoningEffort)].filter(Boolean).join(" · ");
+      return { title, detail: { type: "generic", tool: "agent" } };
+    }
+    if (name === "sleep") {
+      const ms = num(a.durationMs);
+      const title = ms === undefined ? "Wait" : `Wait ${ms < 1000 ? ms + "ms" : ms / 1000 + "s"}`;
+      return { title, detail: { type: "generic", tool: "sleep" } };
+    }
     if (name === "collabAgentToolCall" && str(a.tool) && a.tool !== "spawnAgent") {
       const description = str(a.prompt) ?? "";
       return { title: `${AGENT_VERBS[a.tool] ?? a.tool}${description ? ` ${firstLine(description, 80)}` : ""}`, detail: { type: "agent", description, agentType: a.tool } };
     }
-    if (name === "dynamicToolCall" && str(a.tool)) {
+    if ((name === "dynamicToolCall" || name === "functionCallOutput") && str(a.tool)) {
       const ns = str(a.namespace);
       return { title: `${ns ? `${ns} · ` : ""}${a.tool}`, detail: { type: "generic", ...(ns ? { server: ns } : {}), tool: a.tool } };
     }

@@ -26,7 +26,7 @@ export type MapperOptions = {
 
 const TEXT_ITEMS = new Set(["agentMessage", "reasoning", "plan"]);
 /** Items that are not tool cards. */
-const NON_TOOLS = new Set(["userMessage", "agentMessage", "reasoning", "plan", "contextCompaction", "hookPrompt", "enteredReviewMode", "exitedReviewMode", "subAgentActivity"]);
+const NON_TOOLS = new Set(["userMessage", "agentMessage", "reasoning", "plan", "contextCompaction", "hookPrompt", "enteredReviewMode", "exitedReviewMode"]);
 
 type Segment = {
   next: number;
@@ -86,6 +86,8 @@ export function toolArgs(item: Rec): Rec {
       return { changes: item.changes ?? [] };
     case "mcpToolCall":
       return { server: item.server, tool: item.tool, arguments: item.arguments };
+    case "functionCallOutput":
+      return { tool: item.name, ...(item.namespace ? { namespace: item.namespace } : {}) };
     case "dynamicToolCall":
       return { tool: item.tool, ...(item.namespace ? { namespace: item.namespace } : {}), arguments: item.arguments };
     case "webSearch":
@@ -132,7 +134,7 @@ function toolResult(item: Rec, streamed: string, readImage?: (p: string) => Imag
       return { output, images, isError: failed || declined || (code !== undefined && code !== 0), declined };
     }
     case "fileChange":
-      return { output: failed ? "The patch did not apply." : "", images, isError: failed || declined, declined };
+      return { output: str(item.output) || (failed ? "The patch did not apply." : ""), images, isError: failed || declined, declined };
     case "mcpToolCall": {
       const parts: string[] = [];
       for (const b of (item.result?.content ?? []) as Rec[]) {
@@ -143,9 +145,19 @@ function toolResult(item: Rec, streamed: string, readImage?: (p: string) => Imag
       if (item.error?.message) parts.push(String(item.error.message));
       return { output: parts.join("\n"), images, isError: failed || !!item.error, declined };
     }
+    case "functionCallOutput":
     case "dynamicToolCall": {
+      const body = item.type === "functionCallOutput" ? item.output : item.contentItems;
       const parts: string[] = [];
-      for (const c of (item.contentItems ?? []) as Rec[]) if (c?.type === "inputText") parts.push(String(c.text ?? ""));
+      if (typeof body === "string") parts.push(body);
+      if (Array.isArray(body)) for (const c of body) {
+        if (c?.type === "inputText" || c?.type === "input_text") parts.push(String(c.text ?? ""));
+        if (c?.type === "inputImage" || c?.type === "input_image") {
+          const data = str(c.imageUrl ?? c.image_url) ?? "";
+          const m = /^data:(image\/(?:png|jpe?g|gif|webp));base64,([a-zA-Z0-9+/=\s]+)$/.exec(data);
+          if (m) images.push({ mimeType: m[1]!, data: m[2]! });
+        }
+      }
       return { output: parts.join("\n"), images, isError: failed || item.success === false, declined };
     }
     case "webSearch":
@@ -370,7 +382,6 @@ export class CodexMapper {
         }
         return this.stamp(thread, out);
       case "hookPrompt":
-      case "subAgentActivity":
         return out;
     }
     if (NON_TOOLS.has(type)) return out;

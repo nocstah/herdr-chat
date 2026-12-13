@@ -1552,7 +1552,7 @@ export default class HerdrChat extends View {
     // A permission, questions, or artifact card leaves the keyboard in the composer
     // (number keys, Enter and Esc answer while it's empty).
     this.dialog.sync(s.dialog);
-    this.artifacts?.sync(s);
+    this.artifacts?.sync(s, cx);
     this.composer.dialogKeys = s.dialog?.method === "select" || s.dialog?.method === "confirm";
     this.composer.askCard = s.dialog?.method === "permission" || s.dialog?.method === "questions" || s.dialog?.method === "artifact" ? s.dialog.method : null;
     if (s.editorText != null && s.editorText !== this.editorAcked) {
@@ -1678,16 +1678,24 @@ export default class HerdrChat extends View {
       this.composer.clear();
       return this.openThinkingPicker(cx);
     }
-    if (this.view && m?.[1] === "swarm" && !m[2].trim() && !hasAttachments && this.providerId() === "antigravity") {
+    const codexView = this.view && this.providerId() === "codex";
+    if (codexView && !hasAttachments && m?.[1] === "swarm" && m[2].trim()) {
+      this.pastePreviewId = null;
+      this.composer.clear();
+      this.swarm.openStart(cx);
+      this.swarm.startInput.set_value(m[2].trim());
+      return this.swarm.submitStart(cx);
+    }
+    if (this.view && m?.[1] === "swarm" && !m[2].trim() && !hasAttachments && (codexView || this.providerId() === "antigravity")) {
       this.pastePreviewId = null;
       this.composer.clear();
       if (this.store.state.swarm) return this.swarm.openTab("overview", cx);
       return this.swarm.openStart(cx);
     }
-    if (this.view && m?.[1] === "artifact" && !m[2].trim() && !hasAttachments && this.providerId() === "antigravity") {
+    if (this.view && m?.[1] === "artifact" && (!m[2].trim() || codexView) && !hasAttachments && (codexView || this.providerId() === "antigravity")) {
       this.pastePreviewId = null;
       this.composer.clear();
-      return this.artifacts.openModal(null, cx);
+      return this.artifacts.openModal(m[2].trim() || null, cx);
     }
     const btwCmd = !hasAttachments ? parseBtwInput(rawText) : null;
     if (btwCmd) {
@@ -2640,17 +2648,22 @@ export default class HerdrChat extends View {
     cx.notify();
   }
 
-  /** Claude Code and Codex already render structured work/tool cards inline in the timeline,
-   *  and Plain mode keeps the raw command log hidden so non-technical readers stay uncluttered. */
+  /** Full mode offers the live drawer alongside the persistent work cards. */
   supportsActivity() {
-    if (this.isPlainMode()) return false;
-    const p = this.providerId();
-    return p !== "claude" && p !== "codex";
+    return !this.isPlainMode() && this.providerId() !== "claude";
   }
 
   activityLogEntries() {
     if (!this.supportsActivity()) return [];
-    return visibleActivityEntries(this.store.state.activityLog, this.store.working());
+    const s = this.store.state;
+    const working = this.store.working();
+    const entries = visibleActivityEntries(s.activityLog, working);
+    // The log drops generic spinner ticks after a real entry. Keep Codex's
+    // turn clock visible without marking the last completed tool as running.
+    if (working && this.providerId() === "codex" && entries.length && /^Working · /.test(s.activityText ?? "") && entries.at(-1).text !== s.activityText) {
+      return [...entries, { kind: "status", text: s.activityText }];
+    }
+    return entries;
   }
 
   toggleActivity(cx) {
@@ -4325,13 +4338,15 @@ export default class HerdrChat extends View {
 
   // Extension statuses: the non-empty ones, minus those hidden from the footer.
   visibleStatuses() {
-    if (this.caps()?.extensionUi === false) return []; // this agent has no extension UI
+    // Providers without extension widgets also publish native statuses, e.g. Codex limits.
+    if (this.caps()?.extensionUi === false && this.providerId() !== "codex") return [];
     const hidden = new Set(this.prefs.hiddenStatuses);
     return this.store.state.statuses.map((x) => ({ key: x.key, spans: x.spans, text: spansText(x.spans).trim() }))
       .filter((x) => x.text && !hidden.has(x.key));
   }
 
   hiddenStatuses() {
+    if (this.caps()?.extensionUi === false && this.providerId() !== "codex") return [];
     const hidden = new Set(this.prefs.hiddenStatuses);
     return this.store.state.statuses.filter((x) => hidden.has(x.key) && spansText(x.spans).trim());
   }

@@ -1337,8 +1337,7 @@ export class Chat {
 
   /** Appends a live activity/status or tool line to the current run's scrollback history, collapsing progressive streaming prefixes and timer ticks. */
   private pushActivity(raw: string | null | undefined, kind: "status" | "tool" = "status"): void {
-    // Claude Code and Codex already render structured work/tool cards inline in the timeline.
-    if (this.adapter.id === "claude" || this.adapter.id === "codex") return;
+    if (this.adapter.id === "claude") return;
     const next = mergeActivityLog(this.state.activityLog, raw, kind);
     if (next) this.set({ activityLog: next });
   }
@@ -1514,7 +1513,7 @@ export class Chat {
     this.runSeq++;
     this.lastRunError = null;
     this.clearCommandHint();
-    const activeSwarm = Boolean(this.state.swarm && !this.state.swarm.done);
+    const activeSwarm = Boolean(this.adapter.id === "antigravity" && this.state.swarm && !this.state.swarm.done);
     if (this.expectRun > 0) {
       this.expectRun--;
       this.timeline.autonomous = false;
@@ -1785,7 +1784,7 @@ export class Chat {
   /** `onRejected`: the agent refused the message after it was sent (the timeline item is gone again). */
   /** `echo: false`: no message of the person's on the timeline and no run of the chat's: what the agent writes
    *  for it shows instead (the terminal view's `!command`, a Bash card from Claude Code's own records). */
-  async send(args: { text?: string; images?: string[]; mode?: string; source?: UserSource; from?: string; echo?: boolean; noBang?: boolean; clientSendId?: string }, opts: { onRejected?: () => void } = {}): Promise<{ disposition: string }> {
+  async send(args: { text?: string; images?: string[]; mode?: string; source?: UserSource; from?: string; echo?: boolean; noBang?: boolean; clientSendId?: string }, opts: { onRejected?: () => void; waitForDelivery?: boolean } = {}): Promise<{ disposition: string }> {
     const text = String(args.text ?? "");
     const imagePaths = Array.isArray(args.images) ? args.images.map(String) : [];
     if (!text.trim() && !imagePaths.length) throw new Error("Nothing to send");
@@ -1902,6 +1901,7 @@ export class Chat {
         }
       }
     });
+    if (opts.waitForDelivery) return reply;
     const pending = new Promise<{ disposition: string }>((r) => setTimeout(() => {
       raced = true;
       r({ disposition: "pending" });
@@ -2707,7 +2707,7 @@ export class Chat {
         const agent = this.requireAgent();
         if (!agent.swarmAction) throw new Error(`${this.agent} doesn't support swarm actions from here`);
         const req = parseSwarmAction(a);
-        await agent.swarmAction(req);
+        await agent.swarmAction(req, async text => { await this.send({ text, noBang: true }, { waitForDelivery: true }); });
         return { ok: true, action: req.action };
       }
       case "swarm_graph": {
@@ -2733,7 +2733,7 @@ export class Chat {
         const agent = this.requireAgent();
         if (!agent.artifactReview) throw new Error(`${this.agent} doesn't support artifact review from here`);
         const req = parseArtifactReviewRequest(a);
-        await agent.artifactReview(req);
+        await agent.artifactReview(req, async text => { await this.send({ text, noBang: true }, { waitForDelivery: true }); });
         return { ok: true, action: req.action };
       }
       case "btw_ask":

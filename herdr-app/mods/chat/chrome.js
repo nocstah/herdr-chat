@@ -163,9 +163,16 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
 
   // Statuses: as many chips as fit between the two sides, then "+N".
   const rightW = right.length * 70 + (name ? Math.min(modelLabel(name).length * 7, 160) : 40);
-  // A hint takes the statuses' room (they fold into "+N").
-  let room = small || hint ? 0 : Math.max(0, width - rightW - 120 - (branch ? 100 : 0) - leadEls.length * 26);
-  const list = caps?.extensionUi === false ? [] : v.visibleStatuses();
+  const list = v.visibleStatuses();
+  // The steering hint lasts the whole run. Make room for Codex's short
+  // mode and speed labels beside it. Limits stay in the popover if needed.
+  const codex = s.provider === "codex";
+  if (codex) {
+    const priority = (key) => key === "codex-tip" ? 2 : key === "codex-limits" ? 1 : 0;
+    list.sort((a, b) => priority(a.key) - priority(b.key));
+  }
+  const available = Math.max(0, width - rightW - 120 - (branch ? 100 : 0) - leadEls.length * 26);
+  let room = small ? 0 : !hint ? available : codex && !v.flashText ? Math.min(100, Math.max(0, available - 80)) : 0;
   const shown = [];
   for (const x of list) {
     const w = STATUS_W(x.text);
@@ -173,14 +180,14 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
     room -= w + 4;
     shown.push(x);
   }
-  const extra = list.length - shown.length + (caps?.extensionUi === false ? 0 : v.hiddenStatuses().length);
+  const extra = list.length - shown.length + v.hiddenStatuses().length;
   v.footerStatuses = { shown: shown.map((x) => x.key), extra }; // (the dump)
   const chips = shown.map((x) => {
     const short = [...x.text].length > STATUS_MAX ? [...x.text].slice(0, STATUS_MAX - 1).join("") + "…" : x.text;
-    return chipEl(`status-${x.key}`, t, { tip: `${x.key}: ${x.text}` }).h(24).px(6).text_size(11.5).cursor_pointer().hover((st) => st.bg(t.hover))
+    return chipEl(`status-${x.key}`, t, { tip: `${STATUS_LABELS[x.key] ?? x.key}: ${x.text}` }).h(24).px(6).text_size(11.5).cursor_pointer().hover((st) => st.bg(t.hover))
       .child(spans(short === x.text ? x.spans : [{ text: short }], t, t.dim));
   });
-  if (extra > 0) chips.push(chipEl("status-more", t, { tip: "All extension statuses", active: v.statusesOpen }).h(24).px(6).text_size(11.5)
+  if (extra > 0) chips.push(chipEl("status-more", t, { tip: "All statuses", active: v.statusesOpen }).h(24).px(6).text_size(11.5)
     .cursor_pointer().hover((st) => st.bg(t.hover).text_color(t.foreground)).child(`+${extra}`));
   // The chips are the popover's trigger: a click on any lists them all (and hides some).
   if (chips.length) {
@@ -191,7 +198,7 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
       .when(open, (e) => e.content(statusesPopover(v, t))));
   }
   if (hint) {
-    left.push(div().id("under-hint").flex_1().min_w(0).px(6).truncate().text_size(11.5).text_color(hintColor ?? t.dim).child(hint));
+    left.push(div().id("under-hint").flex_1().min_w(0).px(6).truncate().text_size(11.5).text_color(hintColor ?? t.dim).tooltip(hint).child(hint));
     drawn.push("hint");
   }
   return h_flex().id("under-row").w_full().h(26).gap(8).items_center().overflow_hidden()
@@ -234,6 +241,7 @@ function shortModel(name) {
   return String(name).replace(/^(Claude|Anthropic|OpenAI|Google)\s+/i, "");
 }
 
+const STATUS_LABELS = { "codex-mode": "Mode", "codex-tier": "Service tier", "codex-limits": "Usage limits", "codex-tip": "Codex tip" };
 function statusesPopover(v, t) {
   const all = v.store.state.statuses.filter((x) => spansText(x.spans).trim());
   const hidden = new Set(v.hiddenStatuses().map((x) => x.key));
@@ -241,14 +249,14 @@ function statusesPopover(v, t) {
     const off = hidden.has(x.key);
     return h_flex().id(`st-row-${x.key}`).min_h(30).px(8).py(4).gap(10).items_start().rounded(7).hover((s) => s.bg(t.hover))
       .child(v_flex().flex_1().min_w(0).gap(1)
-        .child(div().text_size(11).text_color(t.dim).child(x.key))
+        .child(div().text_size(11).text_color(t.dim).child(STATUS_LABELS[x.key] ?? x.key))
         .child(div().text_size(12).opacity(off ? 0.5 : 1).child(spans(x.spans, t, t.foreground))))
       .child(div().id(`st-hide-${x.key}`).mt(2).p(3).rounded(5).cursor_pointer().text_color(t.dim).hover((s) => s.text_color(t.foreground).bg(t.raised))
         .tooltip(off ? "Show in the footer" : "Hide from the footer")
         .on_click((_e, cx) => v.control(`status:${off ? "show" : "hide"}:${x.key}`, cx)).child(icon(off ? "eye" : "eye-off", 12)));
   });
   return surface(t).w(340).max_h(360)
-    .child(div().px(8).pt(4).pb(2).text_size(11).text_color(t.dim).child("Extension status"))
+    .child(div().px(8).pt(4).pb(2).text_size(11).text_color(t.dim).child("Status"))
     .children(rows)
     .when(hidden.size > 0, (e) => e.child(h_flex().id("st-show-hidden").h(28).px(8).items_center().rounded(7).cursor_pointer().text_size(11.5).text_color(t.muted)
       .hover((s) => s.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => v.control("status:toggle-hidden", cx))
@@ -403,7 +411,7 @@ export function queueChips(v, s, t) {
 }
 
 // The plan strip, right above the composer: "2/5", a progress bar and the
-// current step. Starts expanded in Antigravity (closed elsewhere); clicking
+// current step. Starts expanded in Antigravity and Codex. Clicking
 // toggles the full list above the strip.
 export function planStrip(v, s, t) {
   const plan = s.plan;
@@ -522,7 +530,7 @@ export function activityDrawer(v, s, t, precomputedEntries = null) {
         : selectableText(vid, e.text, isTool, live);
       return h_flex().id(`act-entry-${i}`).flex_none().w_full().min_w(0).gap(8).items_start().text_size(12).line_height("17px")
         .on_mouse_down("right", (_ev, cx) => { cx.stop_propagation(); v.openActivityMenu?.(e.text, cx); })
-        .child(div().flex_none().font_family(mono).text_size(10.5).pt(1).text_color(t.dim).child(clockTime(e.ts)))
+        .child(div().flex_none().font_family(mono).text_size(10.5).pt(1).text_color(t.dim).child(e.ts == null ? "Now" : clockTime(e.ts)))
         .child(mark)
         .child(body);
     })
@@ -604,6 +612,18 @@ export function activityDrawer(v, s, t, precomputedEntries = null) {
 export function backgroundStrip(v, s, t) {
   const b = s.background;
   if (!b?.tasks?.length && !b?.shells && !b?.monitors) return null;
+  // Codex advertises only a count. Leave its /ps selection and /stop controls in the TUI.
+  if (b.shells && !b.tasks.length && v.providerId() === "codex") {
+    const label = b.shells === 1 ? "1 background terminal" : `${b.shells} background terminals`;
+    return h_flex().id("bg-strip").h(26).px(10).gap(8).items_center().rounded(8).bg(t.surface)
+      .text_size(12).text_color(t.muted)
+      .child(icon("terminal", 12))
+      .child(div().flex_1().min_w(0).truncate().child(label))
+      .when(Boolean(v.view), (e) => e.cursor_pointer().hover((st) => st.bg(t.hover))
+        .tooltip("Open the Codex terminal and use /ps to inspect running commands")
+        .on_click((_e, cx) => v.control("view:terminal", cx))
+        .child(div().text_color(t.accent).child("Open terminal ↗")));
+  }
   // The host's clock: its time when it sent this, moved on by the time since it came.
   if (v.bgSeen !== b) {
     v.bgSeen = b;

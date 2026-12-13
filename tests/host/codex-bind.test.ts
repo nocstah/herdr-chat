@@ -11,6 +11,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BindIO, LoadedThread, RolloutMeta } from "../../host/providers/codex/bind.ts";
 import { commandLine, limitsText, localPath, RolloutFollower, threadItem } from "../../host/providers/codex/items.ts";
+import { CODEX_TOOLS } from "../../host/providers/codex/tools.ts";
+import { presentTool } from "../../host/tools.ts";
 
 const A = "019a0000-0000-7000-8000-00000000000a";
 const B = "019a0000-0000-7000-8000-00000000000b";
@@ -291,6 +293,32 @@ test("TurnItems become the ThreadItems map.ts reads", () => {
   assert.equal(limitsText({ primary: { used_percent: 12.4, window_minutes: 300 }, secondary: { used_percent: 30, window_minutes: 10080 } }), "limits 5h 12% · week 30%");
 });
 
+test("Codex tool cards retain agent events, reports, waits, browser results and inline images", () => {
+  const follower = new RolloutFollower();
+  const card = (item: Record<string, unknown>) => {
+    const events = follower.feed({ type: "event_msg", payload: { type: "item_completed", item } });
+    const end = events.find(e => e.type === "tool_ended");
+    assert.ok(end);
+    return { ...end, ...presentTool(CODEX_TOOLS, end.name, end.args, "/proj") };
+  };
+  assert.equal(card({ id: "1", type: "SubAgentActivity", agent_path: "/root/check", kind: "started", model: "sample", reasoning_effort: "high" }).title, "@check · started · sample · high");
+  assert.equal(card({ id: "2", type: "Sleep", duration_ms: 1200 }).title, "Wait 1.2s");
+  const report = card({ id: "3", type: "CollabAgentToolCall", tool: "send_message", agents_states: { one: { status: "completed", message: "Ready" } } });
+  assert.equal(report.title, "Message agent");
+  assert.equal(report.output, "Ready");
+  const web = card({ id: "4", type: "WebSearch", action: { type: "find_in_page", url: "https://example.org", pattern: "hello" }, results: [{ title: "Example" }] });
+  assert.equal(web.title, "Find hello in https://example.org");
+  assert.equal(web.output, "Example");
+  const api = card({ id: "5", type: "FunctionCallOutput", name: "inspect", namespace: "demo", output: [
+    { type: "input_text", text: "Visible" }, { type: "input_image", image_url: "data:image/png;base64,YWJj" },
+    { type: "input_image", image_url: "https://example.org/image.png" },
+  ] });
+  assert.equal(api.title, "demo · inspect");
+  assert.equal(api.output, "Visible");
+  assert.deepEqual(api.images, [{ mimeType: "image/png", data: "YWJj" }]);
+  assert.ok(!JSON.stringify(api.args).includes("base64"));
+});
+
 test("a turn's records as the chat's events: its message, its command card, its end, the model", () => {
   const f = new RolloutFollower();
   const ev = (type: string, payload: Record<string, unknown>) => f.feed({ timestamp: "2026-11-21T10:00:00Z", type, payload });
@@ -316,7 +344,7 @@ test("a turn's records as the chat's events: its message, its command card, its 
   assert.deepEqual(plan, [{ type: "plan", ts: Date.parse("2026-11-21T10:00:00Z"), steps: [{ text: "Read", status: "completed" }, { text: "Write", status: "in_progress" }] }]);
   const limits = ev("event_msg", { type: "token_count", info: { total_token_usage: { input_tokens: 10, cached_input_tokens: 0, output_tokens: 1, reasoning_output_tokens: 0, total_tokens: 11 }, last_token_usage: { input_tokens: 10, cached_input_tokens: 0, output_tokens: 1, reasoning_output_tokens: 0, total_tokens: 11 }, model_context_window: 1000 }, rate_limits: { primary: { used_percent: 1, window_minutes: 10080 } } });
   assert.deepEqual(limits, [{ type: "status", key: "codex-limits", text: "limits week 1%" }]);
-  assert.deepEqual(f.usage(), { contextTokens: 10, contextWindow: 1000 });
+  assert.deepEqual(f.usage(), { contextTokens: 11, contextWindow: 1000 });
 
   // Codex 0.177+: thread_settings_applied updates model/effort; empty encrypted Reasoning opens no blank segment.
   const settings = ev("event_msg", { type: "thread_settings_applied", thread_settings: { model: "gpt-6-astra", reasoning_effort: "xhigh" } });

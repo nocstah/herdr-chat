@@ -45,7 +45,7 @@ export function toolOutputSpec(it, fullText = null) {
   const d = it.detail ?? { type: "generic", tool: it.name };
   const isDiff = d.type === "edit" && (d.diffLines?.length || d.diff);
   const out = fullText ?? it.output ?? "";
-  if (!out || isDiff) return null;
+  if (!out || (isDiff && it.name !== "fileChange")) return null;
   const lines = fullText == null && it.outputLines?.length ? it.outputLines : asLines(out);
   const headFirst = d.type === "read" || d.type === "script";
   const lineText = (i) => lines[i]?.map?.((s) => s.text).join("") ?? "";
@@ -421,7 +421,8 @@ export function tool(it, c, { flat = false } = {}) {
   const t = c.t;
   const f = flavorPalette(t);
   const d = it.detail ?? { type: "generic", tool: it.name };
-  if (d.type === "agent") return agentCard(it, d, c);
+  // Codex can return a report directly on a wait/message card without a child transcript.
+  if (d.type === "agent" && (!it.output || c.children?.get(it.id)?.length)) return agentCard(it, d, c);
   const open = c.expanded.has(it.id);
   const title = toolTitle(it, d, c);
   const added = d.added ?? null, removed = d.removed ?? null;

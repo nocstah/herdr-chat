@@ -110,16 +110,17 @@ export function threadItem(item: unknown): Rec | null {
         kind: { type: str(c?.type) ?? "update", ...(str(c?.move_path) ? { move_path: localPath(c.move_path) } : {}) },
         diff: str(c?.unified_diff) ?? str(c?.content) ?? "",
       }));
-      return { type: "fileChange", id, changes, status: status(item.status) ?? "completed" };
+      const output = [str(item.stdout), str(item.stderr)].filter(Boolean).join("\n").trim();
+      return { type: "fileChange", id, changes, status: status(item.status) ?? "completed", ...(output ? { output } : {}) };
     }
     case "ImageView":
       return { type: "imageView", id, path: localPath(item.path) };
     case "WebSearch":
-      return { type: "webSearch", id, query: str(item.query) ?? "", ...(isObj(item.action) ? { action: camelKeys(item.action) } : {}) };
     case "Extension":
       // A built-in tool's extension item; Codex 0.177 spells web search `web.search` (earlier: `web_search`).
-      if (item.kind === "web_search" || item.kind === "web.search") {
+      if (item.type === "WebSearch" || item.kind === "web_search" || item.kind === "web.search") {
         const action = isObj(item.action) ? (camelKeys(item.action) as Rec) : undefined;
+        if (action && typeof action.type === "string") action.type = lowerCamel(action.type);
         const queries = Array.isArray(action?.queries) ? action.queries.filter((q: unknown) => typeof q === "string" && q.trim()).join(" · ") : "";
         const query = str(item.query) || str(action?.query) || queries;
         return { type: "webSearch", id, query, ...(action ? { action } : {}), results: Array.isArray(item.results) ? item.results : [] };
@@ -136,6 +137,8 @@ export function threadItem(item: unknown): Rec | null {
     }
     case "ImageGeneration":
       return { ...(camelKeys(item) as Rec), type: "imageGeneration", status: status(item.status) ?? "completed" };
+    case "CollabAgentToolCall":
+      return { ...(camelKeys(item) as Rec), type: "collabAgentToolCall", tool: lowerCamel(str(item.tool) ?? ""), status: status(item.status) ?? "completed" };
     case "ContextCompaction":
       return { type: "contextCompaction", id };
     default: {
@@ -173,6 +176,7 @@ export class RolloutFollower {
   contextWindow: number | null = null;
   /** The last turn record seen: started, ended (done or aborted), or none yet. */
   turn: "running" | "ended" | null = null;
+  aborted = false;
   /** The plan-limit status the last token count gave. */
   limits: string | null = null;
   private history: boolean;
@@ -229,12 +233,21 @@ export class RolloutFollower {
     switch (p.type) {
       case "task_started":
         this.turn = "running";
+        this.aborted = false;
+        if (str(p.collaboration_mode_kind)) out.push({ type: "status", key: "codex-mode", text: p.collaboration_mode_kind === "plan" ? "Plan" : null });
         if (typeof p.model_context_window === "number") this.contextWindow = p.model_context_window;
         return out;
       case "thread_settings_applied": {
         const ts_ = isObj(p.thread_settings) ? p.thread_settings : null;
         const model = str(ts_?.model);
         const effort = str(ts_?.reasoning_effort) ?? str(ts_?.effort);
+        if (ts_ && "service_tier" in ts_) {
+          const tier = ts_.service_tier;
+          const text = tier === "priority" || tier === "fast" ? "Fast" : tier === "flex" ? "Flex" : null;
+          out.push({ type: "status", key: "codex-tier", text });
+        }
+        const mode = str(ts_?.collaboration_mode?.mode);
+        if (mode) out.push({ type: "status", key: "codex-mode", text: mode === "plan" ? "Plan" : null });
         if (model && model !== this.model) {
           this.model = model;
           out.push({ type: "model", model: modelInfo(model, this.contextWindow) });
@@ -256,6 +269,7 @@ export class RolloutFollower {
         return this.mapper.turnCompleted(this.main(), { status: "completed" });
       case "turn_aborted":
         this.turn = "ended";
+        this.aborted = true;
         return this.mapper.turnCompleted(this.main(), { status: "interrupted" });
       case "token_count": {
         const info = isObj(p.info) ? p.info : null;
@@ -272,6 +286,7 @@ export class RolloutFollower {
         }
         return out;
       }
+      case "warning":
       case "error":
       case "stream_error":
         if (str(p.message)) out.push({ type: "notice", level: "warning", source: "notify", text: String(p.message) });
@@ -283,6 +298,6 @@ export class RolloutFollower {
   /** The latest token usage of the conversation. */
   usage(): { contextTokens: number | null; contextWindow: number | null } {
     const u = this.mapper.usage.get(this.main());
-    return { contextTokens: u ? u.last.inputTokens ?? null : null, contextWindow: u?.modelContextWindow ?? this.contextWindow };
+    return { contextTokens: u?.last.totalTokens ?? u?.last.inputTokens ?? null, contextWindow: u?.modelContextWindow ?? this.contextWindow };
   }
 }

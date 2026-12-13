@@ -369,12 +369,13 @@ export class SwarmPanel {
 
   runAction(payload, okNotice, cx, onDone) {
     if (this.busyAction) return;
+    if (this.view.isSharedReadOnly?.()) return this.view.flash("This shared chat is view-only", cx);
     this.busyAction = true;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
         await this.view.req("swarm_action", payload, cx);
-        if (okNotice) this.view.flash(okNotice, cx);
+        if (okNotice) this.view.flash(this.view.providerId?.() === "codex" ? "Request sent to Codex" : okNotice, cx);
         onDone?.(cx);
       } catch (e) {
         this.view.flash(`Swarm: ${message(e)}`, cx);
@@ -777,7 +778,8 @@ export function swarmStrip(v, s, t) {
   const sw = v.swarm;
   const swarm = s.swarm;
 
-  if (!swarm) {
+  const codex = s.provider === "codex";
+  if (!swarm || (codex && sw?.startOpen)) {
     if (!sw?.startOpen) return null;
     const area = sw.startInput;
     if (!area) return null;
@@ -785,7 +787,7 @@ export function swarmStrip(v, s, t) {
       .border_1().border_color(alpha(t.accent, 0.45)).bg(t.popover)
       .child(h_flex().gap(8).items_center()
         .child(icon("sparkles", 13).text_color(t.accent))
-        .child(div().flex_1().min_w(0).text_size(13).font_semibold().text_color(t.foreground).child("Launch Antigravity /swarm"))
+        .child(div().flex_1().min_w(0).text_size(13).font_semibold().text_color(t.foreground).child(codex ? "Request parallel work in Codex" : "Launch Antigravity /swarm"))
         .child(div().id("swarm-start-x").p(3).rounded(5).cursor_pointer().text_color(t.dim)
           .hover((st) => st.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => v.control("swarm:start:close", cx))
@@ -800,9 +802,9 @@ export function swarmStrip(v, s, t) {
         { full: true },
       ))
       .child(h_flex().gap(8).items_center()
-        .child(div().flex_1().text_size(11).text_color(t.dim).child("Spawns coordinated parallel agents in this Antigravity session."))
+        .child(div().flex_1().text_size(11).text_color(t.dim).child(codex ? "Codex will receive the goal and a request to delegate it." : "Spawns coordinated parallel agents in this Antigravity session."))
         .child(smallBtn("swarm-start-cancel", "Cancel", t, { onClick: (_e, cx) => v.control("swarm:start:close", cx) }))
-        .child(smallBtn("swarm-start-go", sw.busyAction ? "Launching…" : "Launch /swarm", t, {
+        .child(smallBtn("swarm-start-go", sw.busyAction ? "Sending…" : codex ? "Send request" : "Launch /swarm", t, {
           primary: true,
           disabled: sw.busyAction,
           onClick: (_e, cx) => v.control("swarm:start:submit", cx),
@@ -857,7 +859,7 @@ export function swarmStrip(v, s, t) {
     ))
     .when(!headDetail, (e) => e.child(div().flex_1().min_w(8)))
     .when(hasBlocked && Boolean(v.view), (e) => e.child(
-      smallBtn("swarm-strip-approve", "Approve · Terminal", t, {
+      smallBtn("swarm-strip-approve", codex ? "Open terminal" : "Approve · Terminal", t, {
         danger: true,
         ic: "terminal",
         onClick: (_e, cx) => { cx.stop_propagation(); v.control("swarm:terminal", cx); },
@@ -967,7 +969,7 @@ function swarmBody(v, swarm, t, c, isModal) {
       .child(tabBtn("graph", "Graph")))
     .child(div().flex_1())
     .child(hdrBtn("swarm-refresh", "rotate", "Refresh swarm state", "swarm:refresh"))
-    .when(Boolean(v.view), (e) => e.child(hdrBtn("swarm-terminal", "terminal", "Open Antigravity terminal (Ctrl+Shift+J)", "swarm:terminal")))
+    .when(Boolean(v.view), (e) => e.child(hdrBtn("swarm-terminal", "terminal", "Open the agent terminal", "swarm:terminal")))
     .child(hdrBtn("swarm-modal-toggle", "maximize", isModal ? "Dock above composer" : "Expand mission control", "swarm:modal"))
     .child(hdrBtn("swarm-close", "x", "Close (Esc)", "swarm:close"));
 
@@ -982,7 +984,10 @@ function swarmBody(v, swarm, t, c, isModal) {
   if (isModal) frame = frame.size_full().min_h(0);
   else frame = frame.max_h(440);
 
-  return shieldTyping(frame.child(header).child(content));
+  return shieldTyping(frame.child(header)
+    .when(v.providerId?.() === "codex", (e) => e.child(div().px(12).py(5).text_size(11.5).text_color(t.muted)
+      .child("Actions send requests to Codex. Status updates when Codex reports back.")))
+    .child(content));
 }
 
 // ---------------------------------------------------------------- Tab 1: Overview
@@ -1289,9 +1294,9 @@ function renderMembersTab(v, swarm, t) {
       .child(h_flex().gap(6).flex_wrap().items_center()
         .child(smallBtn(`mem-insp-${m.name}`, "Inspect", t, { ic: "eye", onClick: (_e, cx) => v.control(`swarm:inspect:${m.name}`, cx) }))
         .when(!m.killed, (e) => e.child(smallBtn(`mem-msg-${m.name}`, "Message", t, { ic: "message", onClick: (_e, cx) => v.control(`swarm:reply:${m.name}`, cx) })))
-        .when(!m.killed, (e) => e.child(smallBtn(`mem-mod-${m.name}`, "Model", t, { active: showingModels, ic: "cpu", onClick: (_e, cx) => v.control(`swarm:model:open:${m.name}`, cx) })))
+        .when(v.providerId?.() !== "codex" && !m.killed, (e) => e.child(smallBtn(`mem-mod-${m.name}`, "Model", t, { active: showingModels, ic: "cpu", onClick: (_e, cx) => v.control(`swarm:model:open:${m.name}`, cx) })))
         .when(!m.killed && m.name !== "coordinator", (e) => e.child(smallBtn(`mem-nudge-${m.name}`, "Nudge", t, { onClick: (_e, cx) => v.control(`swarm:nudge:${m.name}`, cx) })))
-        .when(m.status === "blocked" && Boolean(v.view), (e) => e.child(smallBtn(`mem-term-${m.name}`, "Approve in terminal", t, { danger: true, ic: "terminal", onClick: (_e, cx) => v.control("swarm:terminal", cx) })))
+        .when(m.status === "blocked" && Boolean(v.view), (e) => e.child(smallBtn(`mem-term-${m.name}`, v.providerId?.() === "codex" ? "Open terminal" : "Approve in terminal", t, { danger: true, ic: "terminal", onClick: (_e, cx) => v.control("swarm:terminal", cx) })))
         .when(!m.killed && m.name !== "coordinator" && !confirmingKill, (e) => e.child(smallBtn(`mem-kill-${m.name}`, "Kill", t, { danger: true, onClick: (_e, cx) => v.control(`swarm:kill:ask:${m.name}`, cx) })))
         .when(confirmingKill, (e) => e.child(h_flex().gap(4).items_center()
           .child(smallBtn(`mem-kill-yes-${m.name}`, `Confirm kill @${m.name}`, t, { danger: true, onClick: (_e, cx) => v.control(`swarm:kill:confirm:${m.name}`, cx) }))
@@ -1324,16 +1329,16 @@ function renderMembersTab(v, swarm, t) {
           active: sw.addModel === mod,
           onClick: (_e, cx) => v.control(`swarm:add:model:${mod}`, cx),
         })))))
-      .child(h_flex().gap(5).items_center()
+      .when(v.providerId?.() !== "codex", (e) => e.child(h_flex().gap(5).items_center()
         .child(div().text_size(11).text_color(t.dim).child("Workspace:"))
         .children(WORKSPACES.map((ws) => smallBtn(`swarm-add-ws-${ws}`, ws, t, {
           active: sw.addWorkspace === ws,
           onClick: (_e, cx) => v.control(`swarm:add:ws:${ws}`, cx),
-        }))))
+        })))))
       .child(fieldWrap("swarm-add-brief", sw.addBriefInput, "HerdrChatEditor", (cx) => v.control("swarm:add:submit", cx), (cx) => v.control("swarm:add:close", cx),
         Textarea.new(sw.addBriefInput).w_full().px(8).py(6).rounded(6).border_1().border_color(t.input).bg(t.surface).text_size(12).text_color(t.foreground), { full: true }))
       .child(h_flex().justify_end().gap(6)
-        .child(smallBtn("swarm-add-submit", sw.busyAction ? "Spawning…" : "Spawn worker", t, {
+        .child(smallBtn("swarm-add-submit", sw.busyAction ? "Sending…" : v.providerId?.() === "codex" ? "Request worker" : "Spawn worker", t, {
           primary: true,
           disabled: sw.busyAction,
           onClick: (_e, cx) => v.control("swarm:add:submit", cx),
@@ -1383,9 +1388,9 @@ function renderMemberInspector(v, swarm, t) {
       .when(Boolean(liveMember?.model), (e) => e.child(div().px(5).py(1).rounded(4).bg(t.background).font_family(mono).text_size(10.5).text_color(t.muted).child(liveMember.model)))
       .child(div().flex_1())
       .when(Boolean(liveMember && !liveMember.killed), (e) => e.child(smallBtn("insp-msg", "Message", t, { ic: "message", onClick: (_e, cx) => v.control(`swarm:reply:${name}`, cx) })))
-      .when(Boolean(liveMember && !liveMember.killed), (e) => e.child(smallBtn("insp-mod", "Model", t, { active: showingModels, ic: "cpu", onClick: (_e, cx) => v.control(`swarm:model:open:${name}`, cx) })))
+      .when(v.providerId?.() !== "codex" && Boolean(liveMember && !liveMember.killed), (e) => e.child(smallBtn("insp-mod", "Model", t, { active: showingModels, ic: "cpu", onClick: (_e, cx) => v.control(`swarm:model:open:${name}`, cx) })))
       .when(Boolean(liveMember && !liveMember.killed && name !== "coordinator"), (e) => e.child(smallBtn("insp-nudge", "Nudge", t, { onClick: (_e, cx) => v.control(`swarm:nudge:${name}`, cx) })))
-      .when(Boolean(liveMember?.status === "blocked" && v.view), (e) => e.child(smallBtn("insp-term", "Approve", t, { danger: true, ic: "terminal", onClick: (_e, cx) => v.control("swarm:terminal", cx) })))
+      .when(Boolean(liveMember?.status === "blocked" && v.view), (e) => e.child(smallBtn("insp-term", v.providerId?.() === "codex" ? "Open terminal" : "Approve", t, { danger: true, ic: "terminal", onClick: (_e, cx) => v.control("swarm:terminal", cx) })))
       .when(Boolean(liveMember && !liveMember.killed && name !== "coordinator" && !confirmingKill), (e) => e.child(smallBtn("insp-kill", "Kill", t, { danger: true, onClick: (_e, cx) => v.control(`swarm:kill:ask:${name}`, cx) })))
       .when(confirmingKill, (e) => e.child(h_flex().gap(4)
         .child(smallBtn("insp-kill-yes", "Confirm kill", t, { danger: true, onClick: (_e, cx) => v.control(`swarm:kill:confirm:${name}`, cx) }))

@@ -237,7 +237,9 @@ export function codexQueuedCollapsed(screen: string): boolean {
   return below.slice(qAt + 2).some((l) => COMPOSER_RE.test(l));
 }
 
-const WORKING_LINE_RE = /^[•◦∙⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+(.+?)\s*\(([^()]*?esc to interrupt)\)\s*$/i;
+const WORKING_LINE_RE = /^[•◦∙⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+(.+?)\s*\(([^()]*?esc to interrupt)\)(?:\s*[·•]\s*(.*))?$/i;
+const BACKGROUND_RE = /^(\d+)\s+background terminals? running\b/i;
+const LIVE_TOOL_RE = /^▸\s+(?:(\d+\s+tool calls?)\s+·\s+)?(Running\s+.+|Calling\s+.+|Waiting for\s+.+)$/i;
 const ELAPSED_IN_PAREN_RE = /^((?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)\s*[•·-]/i;
 const DETAIL_LINE_RE = /^└\s+(.+)$/;
 const SHELL_WRAP_RE = /^(?:\/\S*\/)?(?:ba|z|fi|da)?sh\s+-l?c\s+(['"])([\s\S]*)\1\s*$/;
@@ -257,8 +259,14 @@ function cleanWorkingDetail(raw: string): string | null {
  * with trailing ` · <elapsed>` so Chat's activity stem/log deduplicates ticking updates smoothly.
  */
 export function readCodexWorkingStatus(screen: string): string | null {
+  return readCodexActivity(screen).text;
+}
+
+/** The spinner and the /ps counter share a line, or wrap above the composer.
+ * Keep the current tool alongside the progress headline. Finished groups
+ * ("Ran …", "Explored …") are already in the timeline from the rollout. */
+export function readCodexActivity(screen: string): { text: string | null; shells: number; tip?: string } {
   const lines = screenLines(screen);
-  if (!lines.length) return null;
   let end = lines.length;
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - 14); i--) {
     if (COMPOSER_RE.test(lines[i]!.trimStart())) {
@@ -267,27 +275,49 @@ export function readCodexWorkingStatus(screen: string): string | null {
     }
   }
   const start = Math.max(0, end - 18);
+  let shells = 0;
   for (let i = end - 1; i >= start; i--) {
     const trimmed = lines[i]!.trim();
+    if (!trimmed) continue;
+    const counter = BACKGROUND_RE.exec(trimmed.replace(/^[·•]\s*/, ""));
+    // A sentence in the transcript can start with this count too. Require
+    // the actual footer hint or a continuation directly below the spinner.
+    if (!shells && counter && (/\/ps\b/.test(trimmed) || WORKING_LINE_RE.test(lines[i - 1]?.trim() ?? ""))) shells = Number(counter[1]);
     const m = WORKING_LINE_RE.exec(trimmed);
     if (!m) continue;
-    const headline = m[1]!.replace(/\s+/g, " ").trim();
+    if (m[3]) shells = Number(BACKGROUND_RE.exec(m[3])?.[1] ?? shells);
+    let headline = m[1]!.replace(/\s+/g, " ").trim();
     if (!headline) continue;
     const elapsed = ELAPSED_IN_PAREN_RE.exec(m[2]!.trim())?.[1]?.replace(/\s+/g, " ").trim() ?? null;
     let detail: string | null = null;
+    let tip: string | undefined;
     for (let j = i + 1; j < Math.min(end, i + 4); j++) {
       const dm = DETAIL_LINE_RE.exec(lines[j]!.trim());
       if (!dm) break;
-      const cleaned = cleanWorkingDetail(dm[1]!);
-      if (cleaned) {
-        detail = cleaned;
+      const hint = /^Tip:\s*(.+)$/i.exec(dm[1]!);
+      if (hint) tip = hint[1]!.trim();
+      else detail ??= cleanWorkingDetail(dm[1]!);
+    }
+    if (!detail) {
+      // Short transcripts leave many rows of blank space above the spinner.
+      for (let j = i - 1; j >= 0; j--) {
+        const line = lines[j]!.trim();
+        if (!line) continue;
+        const tool = LIVE_TOOL_RE.exec(line);
+        const action = tool && cleanWorkingDetail(tool[2]!);
+        if (action && tool) {
+          const parts = /^Working(?:…|\.{3})?$/i.test(headline) ? [] : [headline];
+          if (tool[1]) parts.push(tool[1]);
+          if (!headline.includes(action)) parts.push(action);
+          headline = parts.join(" · ");
+        }
         break;
       }
     }
     const base = detail ? `${headline}: ${detail}` : headline;
-    return elapsed ? `${base} · ${elapsed}` : base;
+    return { text: elapsed ? `${base} · ${elapsed}` : base, shells, ...(tip ? { tip } : {}) };
   }
-  return null;
+  return { text: null, shells };
 }
 
 const EFFORT_WORDS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "default"]);
@@ -296,7 +326,7 @@ const EFFORT_WORDS = new Set(["none", "minimal", "low", "medium", "high", "xhigh
  * The model label and reasoning effort shown in Codex's footer below the composer
  * (e.g. `GPT-6-Astra xhigh fast · ~/code/inapse-spaces · Explore Astra animation ideas`), or null.
  */
-export function readCodexStatusBar(screen: string): { modelLabel: string; effort: string | null } | null {
+export function readCodexStatusBar(screen: string): { modelLabel: string; effort: string | null; tier: "Fast" | "Flex" | null } | null {
   const lines = screenLines(screen);
   let composer = -1;
   for (let i = lines.length - 1; i >= Math.max(0, lines.length - 12); i--) {
@@ -308,14 +338,16 @@ export function readCodexStatusBar(screen: string): { modelLabel: string; effort
   if (composer < 0) return null;
   for (let i = composer + 1; i < Math.min(lines.length, composer + 5); i++) {
     const line = lines[i]!.trim();
-    if (!line || /^\?|^←\s+for agents|\bcontext left$/i.test(line)) continue;
+    if (!line || /^\?|^←\s+for agents/i.test(line)) continue;
     const head = line.split(/\s+·\s+/)[0]?.trim() ?? "";
     if (!head || /\bfor shortcuts\b|\bfor agents\b/i.test(head)) continue;
     const tokens = head.split(/\s+/);
     if (tokens.length < 2) continue;
     // Strip optional trailing service-tier tag (`fast`, `flex`).
     let end = tokens.length;
-    if (end >= 2 && /^(?:fast|flex)$/i.test(tokens[end - 1]!)) end--;
+    const tag = tokens[end - 1]!.toLowerCase();
+    const tier = tag === "fast" ? "Fast" : tag === "flex" ? "Flex" : null;
+    if (tier) end--;
     let effort: string | null = null;
     if (end >= 2 && EFFORT_WORDS.has(tokens[end - 1]!.toLowerCase())) {
       const e = tokens[end - 1]!.toLowerCase();
@@ -323,8 +355,8 @@ export function readCodexStatusBar(screen: string): { modelLabel: string; effort
       end--;
     }
     const modelLabel = tokens.slice(0, end).join(" ").trim();
-    if (!modelLabel || !/[a-z0-9]/i.test(modelLabel)) continue;
-    return { modelLabel, effort };
+    if (!modelLabel || !/[a-z0-9]/i.test(modelLabel) || end === tokens.length) continue;
+    return { modelLabel, effort, tier };
   }
   return null;
 }

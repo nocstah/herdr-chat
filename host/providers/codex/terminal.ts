@@ -26,10 +26,11 @@ import { homedir } from "node:os";
 import { bindRollout, findRollout, isCodexTui, LINUX_IO, resolveCodexHome } from "./bind.ts";
 import type { BindIO, Binding } from "./bind.ts";
 import { RolloutFollower } from "./items.ts";
+import { CodexPanels } from "./panels.ts";
 import { AsyncQuestions, questionReplies } from "./async-questions.ts";
 import { codexModels, modelAnswer, newLines, startingModel } from "./models.ts";
 import { imageLines, pruneImages, saveImages, withImageLines } from "../sent-images.ts";
-import { codexAtPrompt, codexMovesTo, codexPromptKey, codexQueuedCollapsed, readCodexPrompt, readCodexStatusBar, readCodexWorkingStatus } from "./screen.ts";
+import { codexAtPrompt, codexMovesTo, codexPromptKey, codexQueuedCollapsed, readCodexPrompt, readCodexStatusBar, readCodexActivity } from "./screen.ts";
 import { waitForPrompt } from "../prompt-wait.ts";
 import type { PromptWait } from "../prompt-wait.ts";
 import type { CodexPrompt, CodexRow } from "./screen.ts";
@@ -38,7 +39,7 @@ import { CODEX_TOOLS } from "./tools.ts";
 import { AgentError } from "../types.ts";
 import type {
   AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BtwContext, Capabilities, Disposition, ForkToTabPlan, ImageBlock, NormalizedEvent,
-  PromptMode, ProviderAdapter, SessionSource, StartInfo, UsageInfo,
+  PromptMode, ProviderAdapter, SessionSource, StartInfo, UsageInfo, SwarmActionRequest, ArtifactReviewRequest,
 } from "../types.ts";
 
 type Rec = Record<string, any>;
@@ -82,9 +83,12 @@ const VIEW_COMMANDS: [string, string][] = [
   ["fork", "Fork this conversation"],
   ["compact", "Compact the conversation"],
   ["review", "Review the current changes"],
+  ["swarm", "Inspect Codex agents or request parallel work"],
+  ["artifact", "Review Codex plans and reports"],
   ["diff", "Show the git diff (in the terminal)"],
   ["init", "Write an AGENTS.md for this project"],
   ["status", "Session settings and token usage (in the terminal)"],
+  ["ps", "Inspect background terminals (in the terminal)"],
   ["mcp", "MCP servers (in the terminal)"],
   ["rename", "Rename this conversation"],
   ["usage", "Account usage (in the terminal)"],
@@ -104,24 +108,33 @@ export type CodexTerminalOptions = AdapterOptions & {
 /** The text a user message and a sent one are compared by. */
 const norm = (s: string) => s.replace(/\s+/g, " ").trim();
 
-/** A rollout's records (a fork's file starts after its source's: those first, up to where the fork began). */
-export function rolloutRecords(path: string, home: string, depth = 0): Rec[] {
-  let text: string;
+/** Consume whole lines only. The live cursor must come from the same read as
+ * the history snapshot, or a tool that finishes during parsing can be skipped. */
+function rolloutLines(file: string, from: number): { lines: string[]; next: number } {
   try {
-    const size = statSync(path).size;
-    const buf = Buffer.alloc(size);
-    const fd = openSync(path, "r");
+    const size = statSync(file).size;
+    if (size < from) from = 0;
+    if (size === from) return { lines: [], next: from };
+    const buf = Buffer.alloc(size - from);
+    const fd = openSync(file, "r");
+    let bytes: number;
     try {
-      readSync(fd, buf, 0, size, 0);
+      bytes = readSync(fd, buf, 0, buf.length, from);
     } finally {
       closeSync(fd);
     }
-    text = buf.subarray(0, buf.lastIndexOf(0x0a) + 1).toString("utf8");
+    const end = buf.subarray(0, bytes).lastIndexOf(0x0a);
+    if (end >= 0) return { lines: buf.subarray(0, end).toString("utf8").split("\n"), next: from + end + 1 };
   } catch {
-    return [];
+    // The TUI can move a session between stat and open. Try again on the next tick.
   }
+  return { lines: [], next: from };
+}
+
+/** A fork begins with the source's records up to the fork point. */
+export function rolloutRecords(path: string, home: string, depth = 0, lines = rolloutLines(path, 0).lines): Rec[] {
   const own: Rec[] = [];
-  for (const l of text.split("\n")) {
+  for (const l of lines) {
     if (!l.trim()) continue;
     try {
       const r = JSON.parse(l);
@@ -175,6 +188,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
   private file: string | null = null;
   private thread: string | null = null;
   private follower: RolloutFollower | null = null;
+  private panels = new CodexPanels("");
   private offset = 0;
   private awaitingHistory = false;
   private running = false;
@@ -192,6 +206,9 @@ export class CodexTerminalAdapter implements ProviderAdapter {
   private askSeq = 0;
   private askTimer: NodeJS.Timeout | null = null;
   private workTimer: NodeJS.Timeout | null = null;
+  private shells = 0;
+  private statuses = new Map<string, string>();
+  private warning: string | null = null;
   private activityTextNow: string | null = null;
   private lastScreenModelKey: string | null = null;
   private answering = false;
@@ -215,6 +232,11 @@ export class CodexTerminalAdapter implements ProviderAdapter {
 
   private emit(ev: NormalizedEvent): void {
     if (this.disposed) return;
+    if (ev.type === "status") {
+      if ((this.statuses.get(ev.key) ?? null) === ev.text) return;
+      if (ev.text === null) this.statuses.delete(ev.key);
+      else this.statuses.set(ev.key, ev.text);
+    }
     this.host?.emit(ev);
     // The model and effort it runs with now (the picker's current ones), and the model's levels for the effort chip.
     if (ev.type === "model" && ev.model.id !== this.modelNow) {
@@ -284,9 +306,16 @@ export class CodexTerminalAdapter implements ProviderAdapter {
   private onStatus(s: Rec | null): void {
     const app = typeof s?.app === "string" ? s.app : null;
     const state = s && (!app || AGENT_APPS.has(app)) && typeof s.state === "string" ? s.state : null;
+    if (state === "error") {
+      const reason = s?.message ?? s?.msg;
+      if (typeof reason === "string" && reason.trim()) this.showWarning(reason);
+      else if (!this.warning) this.showWarning("Check the terminal for details.");
+    }
     if (state === this.status) return;
     this.status = state;
-    if (!this.host) return;
+    // start() reports a run already under way via StartInfo.streaming. Replaying
+    // run_started here would announce an autonomous run on every mid-turn attach.
+    if (!this.host || !this.started) return;
     if (state === "working" || state === "blocked") this.runOn();
     else this.settle();
     if (state === "blocked") {
@@ -294,9 +323,17 @@ export class CodexTerminalAdapter implements ProviderAdapter {
       this.watchAsk();
     } else {
       this.closeAsk();
-      if (state === "working" && !this.awaitingHistory) this.watchWorkStatus();
-      else this.stopWorkStatus();
+      if (state !== "working") this.stopWorkStatus();
+      if (!this.awaitingHistory && state !== null) this.watchWorkStatus();
     }
+  }
+
+  private showWarning(message: string | null): void {
+    const text = message?.trim().slice(0, 1000) || null;
+    if (text === this.warning) return;
+    this.warning = text;
+    const title = text && /usage limit|rate limit|quota|out of credits/i.test(text) ? "Codex usage limit" : "Codex stopped with an error";
+    this.emit({ type: "quota_warning", warning: text ? { id: `codex-error-${Date.now()}`, title, message: text } : null });
   }
 
   private publishQueue(): void {
@@ -327,6 +364,8 @@ export class CodexTerminalAdapter implements ProviderAdapter {
 
   private runOn(): void {
     if (this.running) return;
+    this.showWarning(null);
+    if (this.follower) this.follower.aborted = false;
     this.running = true;
     this.emit({ type: "run_started" });
   }
@@ -342,7 +381,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     }
     this.clearQueued();
     this.running = false;
-    this.emit({ type: "run_settled", aborted: false });
+    this.emit({ type: "run_settled", aborted: this.follower?.aborted ?? false });
   }
 
   // ---------------------------------------------------------------- the conversation
@@ -363,7 +402,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
   }
 
   private async screenText(): Promise<string | null> {
-    const r = await this.hc(["read", "--json", this.opts.terminal], 5000);
+    const r = await this.hc(["read", "--json", "--lines", "0", this.opts.terminal], 5000);
     try {
       const text = JSON.parse(r.stdout)?.text;
       return typeof text === "string" ? text : null;
@@ -389,19 +428,42 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     if (this.workTimer) clearTimeout(this.workTimer);
     this.workTimer = null;
     this.setActivityText(null);
+    this.setShells(0);
+    this.emit({ type: "status", key: "codex-tip", text: null });
+  }
+
+  private setShells(shells: number): void {
+    if (shells === this.shells) return;
+    this.shells = shells;
+    this.emit({ type: "background", background: shells ? { at: Date.now(), shells, monitors: 0, tasks: [] } : null });
+  }
+
+  private syncActivity(screen: string): void {
+    const { text, shells, tip } = readCodexActivity(screen);
+    this.setActivityText(text);
+    this.setShells(shells);
+    this.emit({ type: "status", key: "codex-tip", text: tip ?? null });
+    this.syncScreenModel(screen);
   }
 
   private async pollWorkStatus(): Promise<void> {
-    if (!this.disposed && this.status === "working" && !this.awaitingHistory) {
+    // Read once on attach and settle, then only while doing work or tracking /ps.
+    if (!this.disposed && this.live && this.status !== "blocked" && !this.awaitingHistory) {
+      const timer = this.workTimer;
       const screen = await this.screenText();
-      if (!this.disposed && this.status === "working" && !this.awaitingHistory && screen !== null) {
-        this.setActivityText(readCodexWorkingStatus(screen));
-        this.syncScreenModel(screen);
+      if (timer !== this.workTimer) return; // An old read raced a stop, a dialog or a session change.
+      if (!this.disposed && !this.awaitingHistory && screen !== null) {
+        if (this.status === "working") this.syncActivity(screen);
+        else if (codexAtPrompt(screen)) {
+          this.syncScreenModel(screen);
+          const activity = readCodexActivity(screen);
+          this.setShells(activity.text ? 0 : activity.shells);
+        } else this.setShells(0);
       }
     }
     this.workTimer = null;
-    if (!this.disposed && this.status === "working" && !this.awaitingHistory) {
-      this.workTimer = setTimeout(() => void this.pollWorkStatus(), WORK_STATUS_MS());
+    if (!this.disposed && this.live && (this.status === "working" || this.shells) && !this.awaitingHistory) {
+      this.workTimer = setTimeout(() => void this.pollWorkStatus(), this.status === "working" ? WORK_STATUS_MS() : SESSION_MS());
       this.workTimer.unref();
     }
   }
@@ -410,6 +472,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
   private syncScreenModel(screen: string): void {
     const bar = readCodexStatusBar(screen);
     if (!bar) return;
+    this.emit({ type: "status", key: "codex-tier", text: bar.tier });
     const key = `${bar.modelLabel}\0${bar.effort ?? ""}`;
     if (key === this.lastScreenModelKey) return;
     this.lastScreenModelKey = key;
@@ -458,8 +521,16 @@ export class CodexTerminalAdapter implements ProviderAdapter {
       this.log(`conversation ${b.id} (${b.how})`);
       for (const id of this.asyncQuestions.ids()) this.emit({ type: "ask_closed", id });
       this.asyncQuestions = new AsyncQuestions();
+      this.stopWorkStatus();
+      this.lastScreenModelKey = null;
+      if (!first) {
+        for (const key of this.statuses.keys()) this.emit({ type: "status", key, text: null });
+        this.usageNow = { contextTokens: null, contextWindow: null };
+        this.showWarning(null);
+      }
       this.file = b.path;
       this.thread = b.id;
+      this.panels = new CodexPanels(b.id);
       this.follower = null;
       this.offset = 0;
       this.clearQueued();
@@ -480,29 +551,6 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     return process.env.CODEX_HOME ?? join(homedir(), ".codex");
   }
 
-  /** The rollout's whole lines from `from`, and where the next read starts. */
-  private read(from: number): { lines: string[]; next: number } {
-    const file = this.file;
-    if (!file) return { lines: [], next: from };
-    let size: number;
-    try {
-      size = statSync(file).size;
-    } catch {
-      return { lines: [], next: from };
-    }
-    if (size <= from) return { lines: [], next: from };
-    const buf = Buffer.alloc(size - from);
-    const fd = openSync(file, "r");
-    try {
-      readSync(fd, buf, 0, buf.length, from);
-    } finally {
-      closeSync(fd);
-    }
-    const end = buf.lastIndexOf(0x0a);
-    if (end < 0) return { lines: [], next: from };
-    return { lines: buf.subarray(0, end).toString("utf8").split("\n"), next: from + end + 1 };
-  }
-
   private tail(): void {
     if (!this.file || this.disposed || this.awaitingHistory) return;
     if (!this.follower) {
@@ -511,14 +559,11 @@ export class CodexTerminalAdapter implements ProviderAdapter {
       this.follower = new RolloutFollower({ readImage: readImageFile });
       this.offset = 0;
     }
-    try {
-      if (statSync(this.file).size < this.offset) this.offset = 0;
-    } catch {
-      return;
-    }
-    const { lines, next } = this.read(this.offset);
+    const { lines, next } = rolloutLines(this.file, this.offset);
+    if (!lines.length) return;
     this.offset = next;
     // Whether these lines end a turn (not an end read before: settle reads too, and would come back here).
+    const panelsBefore = this.panels.version;
     let ended = false;
     for (const l of lines) {
       if (!l.trim()) continue;
@@ -529,11 +574,21 @@ export class CodexTerminalAdapter implements ProviderAdapter {
         continue;
       }
       for (const id of this.asyncQuestions.feed(r)) this.showAsyncQuestion(id);
+      this.panels.feed(r);
+      const record = r as Rec | null;
+      if (record?.type === "event_msg" && record.payload?.type === "error" && typeof record.payload.message === "string") {
+        this.showWarning(record.payload.message);
+      }
       const before = this.follower.turn;
       for (const ev of this.follower.feed(r)) this.emit(this.matchEcho(withImages(ev)));
       if (this.follower.turn !== before) ended = this.follower.turn === "ended";
     }
-    this.usageNow = this.follower.usage();
+    if (this.panels.version !== panelsBefore) this.publishPanels();
+    const usage = this.follower.usage();
+    if (usage.contextTokens !== null && (usage.contextTokens !== this.usageNow.contextTokens || usage.contextWindow !== this.usageNow.contextWindow)) {
+      this.usageNow = usage;
+      this.emit({ type: "turn_end" });
+    }
     // A turn that ended while the terminal never showed it working (a quick answer).
     if (ended && this.running && this.status !== "working" && this.status !== "blocked") this.settle();
   }
@@ -597,8 +652,13 @@ export class CodexTerminalAdapter implements ProviderAdapter {
 
   private async pollAsk(): Promise<void> {
     if (!this.disposed && this.status === "blocked" && !this.answering && Date.now() >= this.askHold) {
-      const p = await this.screenPrompt();
-      if (this.status === "blocked" && !this.answering && Date.now() >= this.askHold && p !== undefined) this.showAsk(p);
+      const screen = await this.screenText();
+      if (!this.disposed && this.status === "blocked" && !this.answering && Date.now() >= this.askHold && screen !== null) {
+        this.showAsk(readCodexPrompt(screen));
+        // A collapsed async question leaves Codex working under the same "blocked" status.
+        if (!this.ask && !this.awaitingHistory && codexQueuedCollapsed(screen)) this.syncActivity(screen);
+        else this.stopWorkStatus();
+      }
     }
     this.askTimer = null;
     if (!this.disposed && this.status === "blocked") {
@@ -750,7 +810,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     if (this.status === "blocked") this.watchAsk();
     const hasHistory = Boolean(this.file && existsSync(this.file));
     this.awaitingHistory = Boolean(session) || hasHistory;
-    if (this.status === "working" && !this.awaitingHistory) this.watchWorkStatus();
+    if (this.status !== "blocked" && !this.awaitingHistory) this.watchWorkStatus();
     this.started = true;
     return { streaming, hasHistory };
   }
@@ -760,18 +820,23 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     this.activityTextNow = null;
     const file = this.file;
     if (!file || !existsSync(file)) {
-      if (this.status === "working") this.watchWorkStatus();
+      if (this.status !== "blocked") this.watchWorkStatus();
       return [];
     }
-    const records = rolloutRecords(file, this.home());
-    // Where the live tail starts: the end of what this read (the file's own whole lines).
-    this.offset = this.read(0).next;
+    const snapshot = rolloutLines(file, 0);
+    this.offset = snapshot.next;
+    const records = rolloutRecords(file, this.home(), 0, snapshot.lines);
     const past = new RolloutFollower({ history: true, readImage: readImageFile });
     const out: NormalizedEvent[] = [];
     // The model, effort and limits it had last are the chat's state, not its history: sent as they are now.
     const now = new Map<string, NormalizedEvent>();
     this.asyncQuestions = new AsyncQuestions();
-    for (const r of records) this.asyncQuestions.feed(r);
+    this.panels = new CodexPanels(this.thread ?? "");
+    for (const r of records) {
+      this.asyncQuestions.feed(r);
+      this.panels.feed(r);
+    }
+    this.publishPanels();
     for (const r of records) for (const ev of past.feed(r)) {
       if (ev.type === "model" || ev.type === "thinking") now.set(ev.type, ev);
       else if (ev.type === "status") now.set(`status:${ev.key}`, ev);
@@ -784,6 +849,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     // A turn still running stays open for the live follower: its items come as they finish.
     out.push(...past.mapper.turnCompleted(past.thread ?? "", { status: "completed" }).filter((e) => e.type === "assistant_end"));
     this.usageNow = past.usage();
+    if (this.usageNow.contextTokens !== null) this.emit({ type: "turn_end" });
     this.follower = new RolloutFollower({ readImage: readImageFile });
     this.follower.thread = past.thread;
     this.follower.mapper.reset(past.thread);
@@ -792,7 +858,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     this.follower.contextWindow = past.contextWindow;
     this.follower.limits = past.limits;
     for (const id of this.asyncQuestions.ids()) this.showAsyncQuestion(id);
-    if (this.status === "working") this.watchWorkStatus();
+    if (this.status !== "blocked") this.watchWorkStatus();
     return out;
   }
 
@@ -980,6 +1046,37 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     if (m?.efforts.length && !m.efforts.includes(level)) throw new Error(`${m.name} has ${m.efforts.join(", ")}.`);
     await this.typeModelCommand(`/model --reasoning=${level}`);
     this.emit({ type: "thinking", level });
+  }
+
+  private publishPanels() {
+    this.emit({ type: "swarm", swarm: this.panels.snapshot() });
+    this.emit({ type: "artifacts", artifacts: this.panels.artifacts() });
+  }
+
+  swarmRefresh() { return this.panels.snapshot(); }
+  swarmMember(name: string, limit?: number) { return this.panels.member(name, limit); }
+  readArtifact(name: string) { return this.panels.read(name); }
+
+  private readyForPanel() {
+    if (this.awaitingHistory || this.binding) throw new Error("Codex is loading the conversation. Try again in a moment.");
+    this.tail();
+    if (this.ask || this.status === "blocked" || this.asyncQuestions.ids().length) throw new Error(ASKING_CARD);
+  }
+
+  async swarmAction(req: SwarmActionRequest, send: (text: string) => Promise<void>) {
+    this.readyForPanel();
+    await send(this.panels.request(req));
+  }
+
+  async artifactReview(req: ArtifactReviewRequest, send: (text: string) => Promise<void>) {
+    if (req.action === "dismiss") return;
+    this.readyForPanel();
+    const panels = this.panels;
+    const message = panels.review(req);
+    await send(message);
+    if (panels !== this.panels) return;
+    panels.applyReview(message);
+    this.emit({ type: "artifacts", artifacts: panels.artifacts() });
   }
 
   async commands(): Promise<AgentCommand[]> {

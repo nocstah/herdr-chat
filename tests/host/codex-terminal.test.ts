@@ -102,6 +102,134 @@ const until = async (what: string, f: () => boolean, ms = 3000) => {
 };
 const pause = (ms = 150) => new Promise((r) => setTimeout(r, ms));
 
+test("Codex chat follows activity, background terminals, usage, errors and a session switch without sending keys", async () => {
+  const r = rig();
+  const chat = new Chat({ chat: "activity-test", cwd: join(r.d, "proj"), session: null,
+    adapter: r.adapter, terminal: null, view: "t5", attachments: new Attachments(join(r.d, "attachments")), log: m => r.logs.push(m) });
+  const setting = (key: string) => chat.state.statuses.find(s => s.key === key)?.spans.map(s => s.text).join("");
+  const usage = (input: number): [string, Rec] => ["event_msg", { type: "token_count",
+    info: { total_token_usage: { input_tokens: input }, last_token_usage: { input_tokens: input }, model_context_window: 1000 },
+    rate_limits: { primary: { used_percent: 17, window_minutes: 300 } } }];
+  const command = (id: string) => r.item({ type: "CommandExecution", id, command: ["bash", "-lc", "npm test"],
+    parsed_cmd: [], status: "completed", aggregated_output: "passed", exit_code: 0 });
+  const screen = (seconds: number) => r.screen(`• Checking build (${seconds}s • esc to interrupt) · 2 background terminals running · /ps to view
+  └ Tip: Try /status
+
+› Ask Codex
+  GPT-6 high fast · ~/proj`);
+  try {
+    r.write(A, [["session_meta", { id: A }], r.user("old", "previous request"), command("old-cmd"), usage(110),
+      ["event_msg", { type: "task_complete" }],
+      ["event_msg", { type: "thread_settings_applied", thread_settings: { model: "gpt-6", service_tier: "priority" } }]]);
+    r.event({ terminals: [{ address: "t5", state: "live", foreground: { pid: 4242 }, status: { app: "codex", state: "idle" } }] });
+    chat.start();
+    await until("loaded usage", () => chat.state.usage?.percent === 11 && chat.state.phase === "idle");
+    assert.equal(chat.state.activityLog.length, 0);
+    assert.equal(setting("codex-tier"), "Fast");
+    assert.equal(setting("codex-limits"), "limits 5h 17%");
+    screen(5);
+    r.status("working");
+    r.write(A, [["event_msg", { type: "task_started", collaboration_mode_kind: "plan" }], r.user("now", "run the build"), usage(220)]);
+    await until("live activity and usage", () => chat.state.background?.shells === 2 && chat.state.usage?.percent === 22);
+    assert.equal(setting("codex-mode"), "Plan");
+    assert.equal(setting("codex-tip"), "Try /status");
+    screen(6);
+    await until("timer tick", () => chat.state.activityText === "Checking build · 6s");
+    assert.deepEqual(chat.state.activityLog.map(x => x.text), ["Checking build · 6s"]);
+    r.screen("• Working (7s • esc to interrupt)\n\n› Ask Codex\n  GPT-6 high · ~/proj");
+    r.write(A, [command("new-cmd")]);
+    await until("finished tool", () => !chat.state.background && chat.state.activityLog.some(e => e.kind === "tool"));
+    assert.equal(setting("codex-tier"), undefined);
+    assert.equal(setting("codex-tip"), undefined);
+    assert.equal(chat.state.activityLog.filter(e => e.text === "$ npm test").length, 1);
+    assert.equal(chat.state.usage?.contextTokens, 220);
+    r.write(A, [["event_msg", { type: "error", message: "Usage limit reached" }]]);
+    r.status("error");
+    await until("usage warning", () => chat.state.quotaWarning?.title === "Codex usage limit");
+    assert.equal(chat.state.phase, "idle");
+    assert.equal(chat.state.activityText, null);
+    assert.equal(chat.state.activityLog.at(-1)?.text, "$ npm test");
+    r.screen("• Reviewing output (1s • esc to interrupt)\n\n› Ask Codex");
+    r.status("working");
+    await until("new turn", () => chat.state.activityText === "Reviewing output · 1s");
+    assert.equal(chat.state.quotaWarning, null);
+    assert.deepEqual(chat.state.activityLog.map(x => x.text), ["Reviewing output · 1s"]);
+    r.status("idle");
+    r.write(B, [["session_meta", { id: B }], r.user("u-b", "start again")]);
+    r.show(B);
+    await until("switched sessions", () => chat.timeline.items.some(it => it.kind === "user" && it.text === "start again"));
+    assert.deepEqual(chat.state.statuses, []);
+    assert.equal(chat.state.activityLog.length, 0);
+    assert.deepEqual(r.calls(), []);
+  } finally { await chat.shutdown(); r.done(); }
+});
+
+test("Codex panels attach, follow the rollout, send explicit requests, and forget a previous thread", async () => {
+  const r = rig();
+  const chat = new Chat({ chat: "panels-test", cwd: join(r.d, "proj"), session: null,
+    adapter: r.adapter, terminal: null, view: "t5", attachments: new Attachments(join(r.d, "attachments")), log: () => {} });
+  const sendTexts = () => r.calls().filter(call => call[0] === "send").map(call => call.at(-1));
+  try {
+    r.write(A, [["session_meta", { id: A }], r.user("u", "check the project"),
+      r.item({ type: "SubAgentActivity", id: "a", agent_thread_id: B, agent_path: "/root/tests", kind: "started", model: "sample" }),
+      r.item({ type: "Plan", id: "p", text: "# Test plan" })]);
+    r.event({ terminals: [{ address: "t5", state: "live", foreground: { pid: 4242 }, status: { app: "codex", state: "idle" } }] });
+    chat.start();
+    await until("restored worker", () => chat.state.phase === "idle" && chat.state.swarm?.counts.workers_working === 1);
+    assert.equal(chat.state.artifacts.length, 1);
+    const name = chat.state.artifacts[0]!.name;
+    assert.equal(chat.state.artifacts[0]!.content, undefined);
+    assert.equal((await chat.op("artifact_read", { name }) as any).artifact.content, "# Test plan");
+    assert.equal((await chat.op("swarm_member", { member: "tests" }) as any).detail.member.model, "sample");
+    assert.equal(r.calls().length, 0);
+    r.write(A, [r.item({ type: "CollabAgentToolCall", id: "w", tool: "wait", receiver_thread_ids: [B],
+      agents_states: { [B]: { status: "completed", message: "All tests passed" } } })]);
+    await until("worker report", () => chat.state.swarm?.done === true);
+    assert.equal(chat.state.swarm?.latest_post?.text, "All tests passed");
+    assert.equal(chat.state.swarm?.counts.workers_total, 1);
+    assert.equal((await chat.op("swarm_member", { member: "tests", limit: 1 }) as any).detail.events[0].text, "All tests passed");
+    r.status("blocked");
+    await until("blocked", () => chat.state.phase === "working");
+    await assert.rejects(chat.op("artifact_review", { action: "approve", artifact: name }), /asking/);
+    assert.equal(r.calls().length, 0);
+    r.status("idle");
+    await until("open prompt", () => chat.state.phase === "idle");
+    await chat.op("artifact_review", { action: "reject", artifact: name, message: "Include lint" });
+    assert.deepEqual(sendTexts(), ["[Rejected] " + name + "\n\nInclude lint"]);
+    assert.equal(chat.state.artifacts[0]!.status, "rejected");
+    r.write(A, [r.user("feedback", sendTexts()[0]), r.item({ type: "Plan", id: "p2", text: "# Revised plan" })]);
+    await until("new revision", () => chat.state.artifacts[0]?.name !== name);
+    await assert.rejects(chat.op("artifact_review", { action: "approve", artifact: name }), /current/);
+    await chat.op("swarm_action", { action: "start", task: "Check the docs" });
+    assert.match(sendTexts()[1], /^Use parallel Codex subagents.*\n\nCheck the docs$/);
+    assert.equal(sendTexts().length, 2);
+    r.write(B, [["session_meta", { id: B }], r.user("next", "new thread")]);
+    r.show(B);
+    await until("old panels cleared", () => !chat.state.swarm && chat.state.artifacts.length === 0);
+    assert.equal(r.adapter.readArtifact(name), null);
+    assert.equal(r.adapter.swarmMember("tests"), null);
+  } finally { await chat.shutdown(); r.done(); }
+});
+
+test("attach in the middle of a JSON line, finish the tool once, then interrupt", async () => {
+  const r = rig();
+  try {
+    r.write(A, [["session_meta", { id: A }], ["event_msg", { type: "task_started" }]]);
+    const [type, payload] = r.item({ type: "FileChange", id: "edit", status: "failed", changes: {}, stderr: "No matching lines" });
+    const line = JSON.stringify({ type, payload });
+    appendFileSync(r.file(A), line.slice(0, 20));
+    r.event({ terminals: [{ address: "t5", state: "live", foreground: { pid: 4242 }, status: { app: "codex", state: "working" } }] });
+    await r.adapter.start(null, r.host);
+    const events = await r.adapter.history();
+    assert.ok(!events.some(e => e.type === "tool_started"));
+    appendFileSync(r.file(A), line.slice(20) + "\n");
+    r.write(A, [["event_msg", { type: "turn_aborted" }]]);
+    r.status("idle");
+    await until("interruption", () => r.events.some(e => e.type === "run_settled" && e.aborted));
+    assert.equal(r.events.filter(e => e.type === "tool_ended" && e.output === "No matching lines").length, 1);
+  } finally { r.done(); }
+});
+
 const APPROVAL = `› list the files
 
   Would you like to run the following command?
@@ -127,7 +255,7 @@ const QUESTION = `
 
   tab to add notes | enter to submit answer | esc to interrupt`;
 
-for (const [late, working] of [[false, false], [true, false], [true, true]]) test(`history loads without sending a message (late discovery=${late}, working=${working})`, async () => {
+for (const [late, working] of [[false, false], [false, true], [true, false], [true, true]]) test(`history loads without sending a message (late discovery=${late}, working=${working})`, async () => {
   const r = rig({ idleRecorded: !late });
   const chat = new Chat({ chat: "idle-test", cwd: join(r.d, "proj"), session: null,
     adapter: r.adapter, terminal: null, view: "t5", attachments: new Attachments(join(r.d, "attachments")), log: m => r.logs.push(m) });

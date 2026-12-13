@@ -3,7 +3,7 @@
 // under a bit of conversation and the composer's last lines as a terminal shows them.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { codexAtPrompt, codexMovesTo, codexPromptKey, codexQueuedCollapsed, readCodexPrompt, readCodexStatusBar, readCodexWorkingStatus, stripCodexSidebar } from "../../host/providers/codex/screen.ts";
+import { codexAtPrompt, codexMovesTo, codexPromptKey, codexQueuedCollapsed, readCodexActivity, readCodexPrompt, readCodexStatusBar, readCodexWorkingStatus, stripCodexSidebar } from "../../host/providers/codex/screen.ts";
 
 const above = "› run the tests\n\n• I'll run them now.\n\n";
 
@@ -272,7 +272,7 @@ test("Codex 0.177+ approvals, wrapped titles, sidebar stripping, working status,
     pad("  ← for agents · ? for shortcuts", " ^x s focus sidebar"),
   ].join("\n");
   assert.equal(codexAtPrompt(idleSidebar), true);
-  assert.deepEqual(readCodexStatusBar(idleSidebar), { modelLabel: "GPT-6-Astra", effort: "ultra" });
+  assert.deepEqual(readCodexStatusBar(idleSidebar), { modelLabel: "GPT-6-Astra", effort: "ultra", tier: "Fast" });
 
   // Collapsed queued async question allows typing; open async question overlay does not.
   const collapsedQueue = [
@@ -300,4 +300,23 @@ test("Codex 0.177+ approvals, wrapped titles, sidebar stripping, working status,
   assert.equal(codexQueuedCollapsed(openQueue), false);
   assert.equal(codexAtPrompt("Browsing transcript · ↑↓/jk scroll · esc back"), false);
   assert.equal(codexAtPrompt("reverse-i-search: test"), false);
+});
+
+test("the compact live tool, timer, terminal count and tier survive a tall or wrapped composer", () => {
+  const prompt = "› Ask Codex to do anything\n  GPT-6.3-Astra xhigh flex · ~/sample · 60% context left";
+  const status = "• Working (1m 12s • esc to interrupt)";
+  const group = "▸ 3 tool calls · Running npm test" + "\n".repeat(28);
+  const hints = " · 1 background terminal running · /ps to view · /stop to close";
+  const screen = group + status + hints + "\n  └ Tip: Try a shortcut\n\n" + prompt;
+  assert.deepEqual(readCodexActivity(screen), { text: "3 tool calls · Running npm test · 1m 12s", shells: 1, tip: "Try a shortcut" });
+  assert.equal(readCodexWorkingStatus("▸ Calling a tool\n" + status + "\n" + prompt), "Calling a tool · 1m 12s");
+  assert.deepEqual(readCodexStatusBar(screen), { modelLabel: "GPT-6.3-Astra", effort: "xhigh", tier: "Flex" });
+  assert.deepEqual(readCodexActivity(status + "\n  · 2 background terminals running · /ps to view\n" + prompt), { text: "Working · 1m 12s", shells: 2 });
+  assert.deepEqual(readCodexActivity("1 background terminal running · /ps to view\n\n" + prompt), { text: null, shells: 1 });
+  assert.deepEqual(readCodexActivity("• 2 background terminals running earlier.\n\n" + prompt), { text: null, shells: 0 });
+  assert.equal(readCodexActivity(status + "\n  · 2 background terminals running\n" + prompt).shells, 2);
+  assert.equal(readCodexWorkingStatus("▸ 3 tool calls · Ran npm test\n" + status + "\n" + prompt), "Working · 1m 12s");
+  assert.equal(readCodexWorkingStatus(group + "• Checking the layout (8s • esc to interrupt)" + hints + "\n" + prompt), "Checking the layout · 3 tool calls · Running npm test · 8s");
+  assert.equal(readCodexWorkingStatus(group + "• Finished\n" + status + "\n" + prompt), "Working · 1m 12s");
+  assert.equal(readCodexStatusBar("› Ask Codex\n   60% context left"), null);
 });

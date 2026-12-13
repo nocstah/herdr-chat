@@ -439,11 +439,11 @@ export interface ProviderAdapter {
   /** Optional: forces a fresh swarm snapshot read. */
   swarmRefresh?(): SwarmSnapshot | null;
   /** Optional: runs a validated swarm steering/lifecycle action via the attached agent. */
-  swarmAction?(req: SwarmActionRequest): Promise<void>;
+  swarmAction?(req: SwarmActionRequest, send: (text: string) => Promise<void>): Promise<void>;
   /** Optional: reads one conversation artifact's bounded Markdown content safely from disk. */
   readArtifact?(name: string): ArtifactEntry | null;
   /** Optional: submits an artifact review decision (`approve`, `approve_all`, `reject`, `comment`, `dismiss`). */
-  artifactReview?(req: ArtifactReviewRequest): Promise<void>;
+  artifactReview?(req: ArtifactReviewRequest, send: (text: string) => Promise<void>): Promise<void>;
   /** Optional: live provider context so the host's `/btw` manager can fork this conversation read-only. */
   btwContext?(): BtwContext;
   /** Optional: provider-owned `/btw` lifecycle (Antigravity native TUI `/btw` + side-transcript watcher). */

@@ -82,7 +82,7 @@ export class ArtifactReviewPanel {
   }
 
   /** Synchronize local selection and content cache whenever host ChatState updates. */
-  sync(state) {
+  sync(state, cx) {
     const dlg = state?.dialog?.method === "artifact" ? state.dialog : null;
     const list = Array.isArray(state?.artifacts) ? state.artifacts : [];
 
@@ -110,7 +110,7 @@ export class ArtifactReviewPanel {
     const byName = new Map(list.map((a) => [a.name, a]));
     for (const [name, cached] of [...this.cache.entries()]) {
       const fresh = byName.get(name);
-      if (!fresh) continue;
+      if (!fresh) { this.cache.delete(name); continue; }
       if ((fresh.updatedAt ?? null) !== (cached.updatedAt ?? null) || (fresh.sizeBytes ?? null) !== (cached.sizeBytes ?? null)) {
         // Keep fresh dialog content if just seeded above; otherwise drop stale cache.
         const inDialog = dlg?.artifacts?.some((x) => x.name === name && typeof x.content === "string");
@@ -120,10 +120,21 @@ export class ArtifactReviewPanel {
       }
     }
 
+    if (state.provider === "codex" && this.activeName && !byName.has(this.activeName)) {
+      this.activeName = null;
+      this.clearFeedback();
+      if (this.modalOpen) this.closeModal(cx);
+    }
     if (this.modalOpen) {
       const merged = this.allArtifacts(state);
       const picked = pickActiveArtifact(merged, this.activeName);
-      if (picked && picked.name !== this.activeName) this.activeName = picked.name;
+      if (picked && picked.name !== this.activeName) {
+        this.activeName = picked.name;
+        if (state.provider === "codex") {
+          this.clearFeedback();
+          if (typeof picked.content !== "string") this.fetchArtifact(picked.name, cx);
+        }
+      }
     }
   }
 
@@ -180,6 +191,7 @@ export class ArtifactReviewPanel {
 
   select(name, cx) {
     if (!name) return;
+    if (this.view.providerId?.() === "codex" && this.activeName !== name) this.clearFeedback();
     this.activeName = name;
     this.loadError = null;
     const all = this.allArtifacts(this.view.store.state);
@@ -215,6 +227,11 @@ export class ArtifactReviewPanel {
   /** Submit an artifact review action (`approve`, `approve_all`, `reject`, `comment`, `dismiss`). */
   submit(action, artifactName, cx, { fromDialog = false, feedbackOverride = null } = {}) {
     if (this.submitting && action !== "dismiss") return;
+    if (this.view.isSharedReadOnly?.() && action !== "dismiss") return this.view.flash("This shared chat is view-only", cx);
+    if (this.view.providerId?.() === "codex" && action !== "dismiss") {
+      if (this.view.store.state.dialog) return this.view.flash("Answer the Codex question in chat first", cx);
+      if (!this.cache.has(artifactName)) return this.view.flash("Wait for the document to load", cx);
+    }
     const feedback = (feedbackOverride ?? this.feedbackValue()).trim();
     if (action === "comment" && !feedback) {
       this.ensureFeedbackInput().focus();
@@ -299,6 +316,7 @@ export class ArtifactReviewPanel {
     if (cmd === "expand") return this.openModal(this.activeName, cx);
     if (cmd === "open-terminal") {
       this.modalOpen = false;
+      if (this.view.providerId?.() === "codex") return this.view.showFace("terminal", cx);
       return this.view.viewCommand("artifact", cx);
     }
     if (cmd.startsWith("open:")) return this.openModal(cmd.slice(5) || null, cx);
@@ -519,7 +537,7 @@ export function artifactStrip(v, s, t) {
     .child(icon("file-text", 13).text_color(t.blocked))
     .child(div().flex_1().min_w(0).truncate().text_size(12).font_medium().text_color(t.foreground).child(label))
     .child(btn("artifact-strip-review", "Review", false, `artifact:open:${first.name}`))
-    .child(btn("artifact-strip-approve", approveLabel, true, `artifact:action:${approveAct}`));
+    .when(s.provider !== "codex", (e) => e.child(btn("artifact-strip-approve", approveLabel, true, `artifact:action:${approveAct}`)));
 }
 
 /** Spacious full-height Artifact Review Modal rendered inside `hud()` (from Expand, the strip, or `/artifact`). */
@@ -531,7 +549,7 @@ export function artifactModal(v, s, t, c) {
   const pending = pendingArtifactsOf(all);
   const hasFeedback = Boolean(panel.feedbackValue().trim());
   const choices = active
-    ? artifactChoices(pending.length ? pending : [active], active.name, hasFeedback).map((ch) => ({ ...ch, key: null }))
+    ? artifactChoices(s.provider === "codex" ? [active] : pending.length ? pending : [active], active.name, hasFeedback).map((ch) => ({ ...ch, key: null }))
     : [];
   const tabs = artifactTabs(all, active?.name ?? null, t, (name, cx) => panel.select(name, cx), "art-modal");
   const copied = active ? v.copiedAt?.has?.(`artifact:${active.name}`) : false;
@@ -580,7 +598,7 @@ export function artifactModal(v, s, t, c) {
           smallHeaderBtn("art-modal-file", "book", "Open file", `Open ${active.name} in files viewer`, t, (_e, cx) => v.control(`artifact:file:${active.name}`, cx)),
         ))
         .when(Boolean(v.view), (e) => e.child(
-          smallHeaderBtn("art-modal-term", "terminal", "Terminal", "Open Antigravity's terminal /artifact view", t, (_e, cx) => v.control("artifact:open-terminal", cx)),
+          smallHeaderBtn("art-modal-term", "terminal", "Terminal", s.provider === "codex" ? "Open the Codex terminal" : "Open Antigravity's terminal /artifact view", t, (_e, cx) => v.control("artifact:open-terminal", cx)),
         ))
         .child(h_flex().id("art-modal-close").w(26).h(26).items_center().justify_center().rounded(6).cursor_pointer()
           .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Close (Esc)")
@@ -603,7 +621,7 @@ export function artifactModal(v, s, t, c) {
         : v_flex().flex_1().items_center().justify_center().gap(8).p(24).bg(t.background)
             .child(icon("file-text", 24).text_color(t.dim))
             .child(div().text_size(13).text_color(t.muted).child("No artifacts in this conversation yet."))
-            .child(div().text_size(12).text_color(t.dim).child("Plans, walkthroughs, and reports created by Antigravity will appear here for review.")))
+            .child(div().text_size(12).text_color(t.dim).child(s.provider === "codex" ? "Codex plans, reviews and Markdown reports will appear here." : "Plans, walkthroughs, and reports created by Antigravity will appear here for review.")))
       .when(Boolean(active), (e) => e.child(
         v_flex().flex_none().px(14).py(10).gap(8).border_t_1().border_color(t.border).bg(t.surface)
           .when(Boolean(panel.feedbackInput), (f) => f.child(feedbackBox(panel, "art-modal-feedback", t, onEnterFeedback, (cx) => v.control("artifact:close", cx))))

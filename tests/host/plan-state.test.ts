@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 // @ts-expect-error plain JS mod file (no .d.ts)
 import { defaultPlanOpen, nextPlanOpen, planStripState, samePlan } from "../../herdr-app/mods/chat/plan-logic.js";
 
-test("defaultPlanOpen expands by default only for Antigravity", () => {
+test("defaultPlanOpen expands by default for Antigravity and Codex", () => {
   assert.equal(defaultPlanOpen("antigravity"), true);
   assert.equal(defaultPlanOpen("claude"), false);
-  assert.equal(defaultPlanOpen("codex"), false);
+  assert.equal(defaultPlanOpen("codex"), true);
   assert.equal(defaultPlanOpen("pi"), false);
   assert.equal(defaultPlanOpen(null), false);
   assert.equal(defaultPlanOpen(undefined), false);
@@ -88,12 +88,20 @@ test("nextPlanOpen in Antigravity starts expanded, honors collapsing on updates,
   assert.equal(open, true);
 });
 
-test("nextPlanOpen keeps Claude and Codex plans collapsed by default while preserving manual open", () => {
+test("Codex opens each new plan and keeps the user's choice across updates", () => {
+  const plan = { steps: [{ text: "Build" }] };
+  const update = { steps: [{ text: "Build", status: "completed" }] };
+  assert.equal(nextPlanOpen(null, plan, false, "codex"), true);
+  assert.equal(nextPlanOpen(plan, update, false, "codex"), false);
+  assert.equal(nextPlanOpen(update, { steps: [{ text: "Deploy" }] }, false, "codex"), true);
+});
+
+test("nextPlanOpen keeps Claude and Pi plans collapsed by default while preserving manual open", () => {
   const p1 = { steps: [{ text: "Step A", status: "in_progress" }] };
   const p1Done = { steps: [{ text: "Step A", status: "completed" }] };
   const p2 = { steps: [{ text: "Step B", status: "in_progress" }] };
 
-  for (const provider of ["claude", "codex", "pi"]) {
+  for (const provider of ["claude", "pi"]) {
     let open = nextPlanOpen(null, p1, false, provider);
     assert.equal(open, false, `${provider} starts closed`);
 
