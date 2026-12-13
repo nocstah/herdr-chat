@@ -29,8 +29,10 @@ import type { ModUi } from "./modui.ts";
 import { presentTool, prettyArgs } from "./tools.ts";
 import { AgentError } from "./providers/types.ts";
 import type {
-  ProviderAdapter, AdapterHost, NormalizedEvent, EventOf, Capabilities, Ask, AskAnswer, ModelInfo, PermissionChoice, Question, AgentModel, ForkPoint, ForkToTabPlan, PlanLimits, Background, QuotaWarning, SwarmSnapshot, ArtifactEntry,
+  ProviderAdapter, AdapterHost, NormalizedEvent, EventOf, Capabilities, Ask, AskAnswer, ModelInfo, PermissionChoice, Question, AgentModel, ForkPoint, ForkToTabPlan, PlanLimits, Background, QuotaWarning, SwarmSnapshot, ArtifactEntry, BtwState, BtwThread,
 } from "./providers/types.ts";
+import { BtwManager } from "./btw.ts";
+import type { BtwRunner } from "./btw-types.ts";
 import { parseSwarmAction, writeSwarmGraphSvg } from "./providers/antigravity/swarm.ts";
 import { parseArtifactReviewRequest } from "./providers/antigravity/artifacts.ts";
 import { PlainSimplifier, isIntermediateAssistant, type SimplifyRunner } from "./plain.ts";
@@ -172,6 +174,8 @@ export type ChatState = {
   swarm: SwarmSnapshot | null;
   /** Conversation artifacts tracked for review/approval (metadata only; content fetched on demand). */
   artifacts: ArtifactEntry[];
+  /** Live `/btw` side-question threads for this chat; null when none are open. */
+  btw: BtwState | null;
   /** What the agent's mods draw (Claude Code: panes, the band above the prompt; protocol.md v3.10); null: nothing. */
   modUi: ModUi | null;
 };
@@ -483,6 +487,8 @@ export type ChatOptions = {
   appHome?: string | null;
   /** Optional simplifier runner override for tests. */
   plainRunner?: SimplifyRunner;
+  /** Optional `/btw` subprocess runner override for tests. */
+  btwRunner?: BtwRunner;
   /** The `hc` binary that watches the hand-off's terminal. */
   hcCommand?: string;
   /** Hand-off watch: poll interval, and how long to wait for the TUI's terminal before watching processes. */
@@ -588,6 +594,7 @@ export class Chat {
   private plain: PlainSimplifier;
   private plainEnabled = false;
   private plainSpace: string | null = null;
+  private btw: BtwManager;
 
   constructor(opts: ChatOptions) {
     this.opts = opts;
@@ -607,8 +614,28 @@ export class Chat {
       model: null, thinking: null, plan: null, usage: null, queue: { steering: [], followUp: [] }, dialog: null, dialogsPending: 0,
       statuses: [], widgets: [], title: null, editorText: null, commands: [],
       provider: this.adapter.id, providerName: this.adapter.name, capabilities: structuredClone(this.adapter.capabilities), permissionMode: null,
-      handoff: null, conflict: null, git: null, background: null, quotaWarning: null, activityText: null, activityLog: [], swarm: null, artifacts: [], modUi: null,
+      handoff: null, conflict: null, git: null, background: null, quotaWarning: null, activityText: null, activityLog: [], swarm: null, artifacts: [], btw: null, modUi: null,
     };
+    this.btw = new BtwManager({
+      getContext: () => this.adapter.btwContext?.() ?? {
+        provider: this.adapter.id,
+        command: this.adapter.id,
+        cwd: this.opts.cwd,
+        sessionFile: this.state.sessionFile,
+        sessionId: this.sessionId,
+        model: this.state.model
+          ? (this.adapter.id === "pi" && this.state.model.provider ? `${this.state.model.provider}/${this.state.model.id}` : this.state.model.id)
+          : null,
+        thinking: this.state.thinking,
+        terminalView: Boolean(this.opts.view),
+      },
+      onChange: (btw) => {
+        this.set({ btw });
+        this.urgent();
+      },
+      log: opts.log,
+      ...(opts.btwRunner ? { runner: opts.btwRunner } : {}),
+    });
     this.state.commands = this.menu();
     this.git = new GitWatch(opts.cwd, (git) => this.set({ git }), opts.log);
   }
@@ -625,7 +652,7 @@ export class Chat {
       tuiInput: (n) => a.tuiInput?.(n) ?? null,
       forkTask: Boolean(a.agentForkTask),
     });
-    const kept = new Set(["copy", "plain", "full", "fork"]);
+    const kept = new Set(["copy", "plain", "full", "fork", "btw"]);
     return mergeCommands(this.opts.view ? builtin.filter((c) => kept.has(c.name)) : builtin, this.agentCommands);
   }
 
@@ -1257,6 +1284,10 @@ export class Chat {
         return;
       case "artifacts":
         this.set({ artifacts: ev.artifacts });
+        return;
+      case "btw":
+        this.set({ btw: ev.btw });
+        this.urgent();
         return;
       case "exited":
         if (this.state.background || this.state.swarm || this.state.artifacts.length) this.set({ background: null, swarm: null, artifacts: [] });
@@ -1903,6 +1934,12 @@ export class Chat {
       case "thinking":
         if (rest) return this.setThinking(rest);
         break;
+      case "btw":
+        if (rest) {
+          await this.btwAsk(rest);
+          return;
+        }
+        break;
     }
     this.toast("info", `/${name} is available in the chat window.`);
   }
@@ -2151,7 +2188,8 @@ export class Chat {
     t.load(this.historyWithSkills(events));
     // Extension statuses and widgets are UI state; they survive a session change like in the TUI.
     this.replaceTimeline(t);
-    this.set({ usage: null, editorText: null, phase: preserveRun && this.runActive ? "working" : "idle", activityText: null, activityLog: [], swarm: null });
+    this.set({ usage: null, editorText: null, phase: preserveRun && this.runActive ? "working" : "idle", activityText: null, activityLog: [], swarm: null, btw: null });
+    if (!this.adapter.btwAsk) this.btw.reset();
     this.adapter.swarmRefresh?.();
     this.refreshCommands();
     this.refreshStats();
@@ -2463,10 +2501,52 @@ export class Chat {
 
   async shutdown(): Promise<void> {
     this.plain.reset();
+    this.btw.dispose();
     this.stopHandoffWatch();
     for (const s of this.sinks) s.bye("shutdown");
     await this.stopAgent();
     this.opts.onShutdown?.();
+  }
+
+  // ---------------------------------------------------------------- /btw side questions
+
+  async btwAsk(question: string): Promise<{ thread: BtwThread; btw: BtwState | null }> {
+    const thread = this.adapter.btwAsk ? await this.adapter.btwAsk(question) : await this.btw.ask(question);
+    return { thread, btw: this.state.btw };
+  }
+
+  async btwFollow(threadId: string, question: string): Promise<{ thread: BtwThread; btw: BtwState | null }> {
+    const thread = this.adapter.btwFollow ? await this.adapter.btwFollow(threadId, question) : await this.btw.follow(threadId, question);
+    return { thread, btw: this.state.btw };
+  }
+
+  btwSelect(threadId: string | null): { btw: BtwState | null } {
+    if (this.adapter.btwSelect) this.adapter.btwSelect(threadId);
+    else this.btw.select(threadId);
+    return { btw: this.state.btw };
+  }
+
+  async btwCancel(threadId: string): Promise<{ btw: BtwState | null }> {
+    if (this.adapter.btwCancel) await this.adapter.btwCancel(threadId);
+    else await this.btw.cancel(threadId);
+    return { btw: this.state.btw };
+  }
+
+  async btwClose(threadId: string): Promise<{ btw: BtwState | null }> {
+    if (this.adapter.btwClose) await this.adapter.btwClose(threadId);
+    else await this.btw.close(threadId);
+    return { btw: this.state.btw };
+  }
+
+  async btwCloseAll(): Promise<{ btw: BtwState | null }> {
+    if (this.adapter.btwCloseAll) await this.adapter.btwCloseAll();
+    else await this.btw.closeAll();
+    return { btw: this.state.btw };
+  }
+
+  async btwPromote(threadId: string): Promise<ForkToTabPlan> {
+    if (this.adapter.btwPromote) return this.adapter.btwPromote(threadId);
+    return this.btw.promote(threadId);
   }
 
   /** Colors for host-rendered SVGs; the closed mermaid blocks are re-rendered and re-sent. */
@@ -2638,6 +2718,20 @@ export class Chat {
         await agent.artifactReview(req);
         return { ok: true, action: req.action };
       }
+      case "btw_ask":
+        return this.btwAsk(String(a.question ?? ""));
+      case "btw_follow":
+        return this.btwFollow(String(a.thread ?? ""), String(a.question ?? ""));
+      case "btw_select":
+        return this.btwSelect(a.thread === null || a.thread === undefined ? null : String(a.thread));
+      case "btw_cancel":
+        return this.btwCancel(String(a.thread ?? ""));
+      case "btw_close":
+        return this.btwClose(String(a.thread ?? ""));
+      case "btw_pane_closed":
+        return this.btwCloseAll();
+      case "btw_promote":
+        return this.btwPromote(String(a.thread ?? ""));
       case "handoff":
         return this.handoff();
       case "handoff_started":

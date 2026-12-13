@@ -22,7 +22,7 @@ import { mcpFailureNotice } from "../mcp.ts";
 import { agentEnv } from "../env.ts";
 import type { McpFailure } from "../mcp.ts";
 import type {
-  ProviderAdapter, AdapterHost, AdapterOptions, Capabilities, StartInfo, NormalizedEvent, AskAnswer, ImageBlock, Ask,
+  ProviderAdapter, AdapterHost, AdapterOptions, Capabilities, StartInfo, NormalizedEvent, AskAnswer, ImageBlock, Ask, BtwContext,
   ModelInfo, AgentCommand, AgentModel, SessionInfo, SessionScope, SessionSource, UsageInfo, PromptMode, Disposition, PermissionMode, PermissionChoice, Question, ForkPoint, ForkToTabPlan,
 } from "../types.ts";
 
@@ -1438,6 +1438,19 @@ export class CodexAdapter implements ProviderAdapter {
       text: p.text,
       images: p.imagePaths,
       nativeFork: true,
+    };
+  }
+
+  btwContext(): BtwContext {
+    return {
+      provider: "codex",
+      command: this.opts.command,
+      cwd: this.opts.cwd,
+      sessionFile: this.threadFile,
+      sessionId: this.thread,
+      model: this.settings.model,
+      thinking: this.settings.effort,
+      terminalView: false,
     };
   }
 }

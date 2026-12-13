@@ -44,7 +44,7 @@ import { typedText } from "../../skill.ts";
 import type { PromptWait } from "../prompt-wait.ts";
 import { AgentError } from "../types.ts";
 import type {
-  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, Capabilities, Disposition,
+  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BtwContext, Capabilities, Disposition,
   ForkPoint, ForkToTabPlan, ImageBlock, ModelInfo, NormalizedEvent, PromptMode, ProviderAdapter, SessionSource,
   StartInfo, UsageInfo,
 } from "../types.ts";
@@ -887,6 +887,20 @@ export class PiTerminalAdapter implements ProviderAdapter {
     const tail: string[] = [...files.map((f) => `@${f}`), ...(p.text.trim() ? [p.text.trim()] : [])];
     if (tail.length) argv.push("--", ...tail);
     return { kind: "terminal", argv, folder: this.opts.cwd, name: "pi", nativeFork: true };
+  }
+
+  btwContext(): BtwContext {
+    return {
+      provider: "pi",
+      command: this.opts.command,
+      cwd: this.opts.cwd,
+      sessionFile: this.file,
+      sessionId: this.sessionId,
+      configDir: this.agentDir,
+      model: this.modelNow ? `${this.modelNow.provider}/${this.modelNow.id}` : null,
+      thinking: this.thinkingNow,
+      terminalView: true,
+    };
   }
 
   async clearQueue(): Promise<string[]> {

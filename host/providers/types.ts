@@ -9,12 +9,14 @@ import type { ToolDetail, UserSource, StopReason, Usage, NoticeItem, PlanStep } 
 import type { ToolMap } from "../tools.ts";
 import type { SwarmSnapshot, SwarmMemberTranscript, SwarmActionRequest } from "./antigravity/swarm.ts";
 import type { ArtifactEntry, ArtifactReviewAction, ArtifactReviewRequest, ArtifactReviewStatus } from "./antigravity/artifacts.ts";
+import type { BtwContext, BtwExchange, BtwState, BtwThread, BtwToolStep } from "../btw-types.ts";
 import type { ModUi } from "../modui.ts";
 
 export type {
   ToolDetail, UserSource, StopReason, Usage, PlanStep,
   SwarmSnapshot, SwarmMemberTranscript, SwarmActionRequest,
   ArtifactEntry, ArtifactReviewAction, ArtifactReviewRequest, ArtifactReviewStatus,
+  BtwContext, BtwExchange, BtwState, BtwThread, BtwToolStep,
 };
 
 /** Provider ids. The core treats this as an opaque string; these are the known ones. */
@@ -262,6 +264,8 @@ export type NormalizedEvent = Common &
     | { type: "swarm"; swarm: SwarmSnapshot | null }
     /** Conversation artifacts tracked for review/approval (metadata only; content fetched on demand). */
     | { type: "artifacts"; artifacts: ArtifactEntry[] }
+    /** Live `/btw` side-question state; null when no side questions are open. */
+    | { type: "btw"; btw: BtwState | null }
     /** The agent's plan: it replaces the chat's plan. No steps: the plan is gone. */
     | { type: "plan"; parent?: undefined; explanation?: string; steps: PlanStep[] }
     /** A subagent's plan: a card in the group of its `parent`, replaced in place per `key`. */
@@ -440,6 +444,16 @@ export interface ProviderAdapter {
   readArtifact?(name: string): ArtifactEntry | null;
   /** Optional: submits an artifact review decision (`approve`, `approve_all`, `reject`, `comment`, `dismiss`). */
   artifactReview?(req: ArtifactReviewRequest): Promise<void>;
+  /** Optional: live provider context so the host's `/btw` manager can fork this conversation read-only. */
+  btwContext?(): BtwContext;
+  /** Optional: provider-owned `/btw` lifecycle (Antigravity native TUI `/btw` + side-transcript watcher). */
+  btwAsk?(question: string): Promise<BtwThread>;
+  btwFollow?(threadId: string, question: string): Promise<BtwThread>;
+  btwSelect?(threadId: string | null): void;
+  btwCancel?(threadId: string): Promise<void>;
+  btwClose?(threadId: string): Promise<void>;
+  btwCloseAll?(): Promise<void>;
+  btwPromote?(threadId: string): Promise<ForkToTabPlan>;
   answer(askId: string, answer: AskAnswer): void;
 
   // ---- queries

@@ -32,6 +32,8 @@ import { agyAtPrompt, agyComposerDraft, agyComposerHasDraft, agyHasOverlay, agyM
 import type { AgyMode, AgyPrompt, AgyRow, AgyScreenBackground, AgyScreenSwarm } from "./screen.ts";
 import { AgyArtifactTracker, formatArtifactReviewSubmission } from "./artifacts.ts";
 import type { ArtifactEntry, ArtifactReviewRequest } from "./artifacts.ts";
+import { AgyBtwManager, parseBtwCommand } from "./btw.ts";
+import type { BtwRunner, BtwThread } from "./btw.ts";
 import { AgyBackgroundTracker } from "./background.ts";
 import { sendAgyBang } from "./bang.ts";
 import {
@@ -293,6 +295,8 @@ export type AntigravityTerminalOptions = AdapterOptions & {
   imageDir?: string;
   /** Optional model-list fetcher override for tests. */
   fetchModels?: () => Promise<AgyModelGroup[]>;
+  /** Optional `/btw` subprocess runner override for tests. */
+  btwRunner?: BtwRunner;
 };
 
 export class AntigravityTerminalAdapter implements ProviderAdapter {
@@ -395,6 +399,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     exitCode: number | null;
   }>();
   private recentBangs: Array<{ normCmd: string; at: number }> = [];
+  private btw: AgyBtwManager;
   private snapshot: Promise<void>;
   private gotSnapshot: () => void = () => {};
 
@@ -402,6 +407,25 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     this.opts = opts;
     this.io = opts.io ?? LINUX_IO;
     this.snapshot = new Promise((r) => (this.gotSnapshot = r));
+    this.btw = new AgyBtwManager({
+      cwd: opts.cwd,
+      command: opts.command || "agy",
+      log: (m) => this.log(m),
+      catalog: () => this.catalog,
+      onChange: (btw) => this.emit({ type: "btw", btw }),
+      canSendTui: () => this.live && !this.disposed && this.agyRuns() && this.status !== "blocked" && !this.forking,
+      sendTui: async (line) => {
+        const r = await this.hc(["send", "--json", "--force", this.opts.terminal, line], 30_000);
+        if (r.code !== 0) throw new Error(sendError(r.stdout || r.stderr) || `hc exit ${r.code}`);
+      },
+      readScreen: () => this.screenText(80),
+      cancelTui: async () => {
+        if (!this.running && this.status !== "working" && this.status !== "blocked") {
+          await this.hc(["keys", "--json", this.opts.terminal, "esc"], 5_000);
+        }
+      },
+      ...(opts.btwRunner ? { runner: opts.btwRunner } : {}),
+    });
     if (opts.sentDir) pruneImages(opts.sentDir);
   }
 
@@ -791,6 +815,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     this.clearBackground();
     this.clearSwarm();
     this.clearArtifacts();
+    this.btw.reset();
     this.emit({ type: "notice", level: "warning", source: "host", text: "Antigravity's terminal has ended." });
   }
 
@@ -958,6 +983,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
             this.clearBackground();
             this.clearSwarm();
             this.clearArtifacts();
+            this.btw.reset();
             this.emit({ type: "notice", level: "info", source: "host", text: "Antigravity quit in its terminal. Start it there again and this view follows it." });
           }
         } else {
@@ -966,7 +992,10 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
         return;
       }
       this.quitSaid = false;
-      if (b.path === this.file) return;
+      if (b.path === this.file) {
+        this.btw.syncFromDisk();
+        return;
+      }
       const first = this.file === null;
       this.log(`conversation ${b.id} (${b.how})`);
       this.file = b.path;
@@ -1013,6 +1042,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       const reload = !first || lateExisting;
       if (reload) this.awaitingHistory = true;
       this.emit({ type: "session", id: b.id, file: b.path, ...(reload ? { reload: true } : {}) });
+      this.btw.bind(this.dataDir, b.id, b.path);
       this.syncSwarm(true);
       if (first && !reload) this.publishArtifacts(true);
     } catch (e) {
@@ -1080,6 +1110,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
 
   private tail(): void {
     if (!this.file || this.disposed || this.awaitingHistory) return;
+    this.btw.syncFromDisk();
     if (!this.follower) {
       if (!existsSync(this.file)) return;
       this.follower = new AgyTranscriptFollower({ catalog: () => this.catalog });
@@ -2096,6 +2127,13 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     const artifactBypass = this.canBypassArtifactBlock();
     if (this.status === "blocked" && !artifactBypass) throw new Error(this.ask ? ASKING_CARD : ASKING);
     const trimmed = p.text.trim();
+    const btw = parseBtwCommand(trimmed);
+    if (btw) {
+      if (p.images.length) throw new Error("Images go with a message, not /btw.");
+      if (btw.question) await this.btw.ask(btw.question);
+      else this.btw.openLatest();
+      return { disposition: "handled" };
+    }
     const bang = !p.noBang && !/[\r\n]/.test(trimmed) && trimmed.length <= 4000 ? /^!\s*([^\s=!].*)$/.exec(trimmed) : null;
     if (bang && this.status === "working") throw new Error(BUSY);
     const command = Boolean(bang) || /^\/\S/.test(trimmed);
@@ -2442,6 +2480,36 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     }
   }
 
+  async btwAsk(question: string): Promise<BtwThread> {
+    if (!this.live) throw new AgentError("Antigravity's terminal has ended.", true);
+    return this.btw.ask(question);
+  }
+
+  async btwFollow(threadId: string, question: string): Promise<BtwThread> {
+    if (!this.live) throw new AgentError("Antigravity's terminal has ended.", true);
+    return this.btw.follow(threadId, question);
+  }
+
+  btwSelect(threadId: string | null): void {
+    this.btw.select(threadId);
+  }
+
+  async btwCancel(threadId: string): Promise<void> {
+    await this.btw.cancel(threadId);
+  }
+
+  async btwClose(threadId: string): Promise<void> {
+    await this.btw.close(threadId);
+  }
+
+  async btwCloseAll(): Promise<void> {
+    await this.btw.closeAll();
+  }
+
+  async btwPromote(threadId: string): Promise<ForkToTabPlan> {
+    return this.btw.promote(threadId);
+  }
+
   async dispose(): Promise<void> {
     this.kill();
   }
@@ -2652,6 +2720,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
 
   kill(): void {
     this.disposed = true;
+    this.btw.dispose();
     this.abortAllBangRuns();
     for (const c of [...this.sendVerifyControllers]) c.abort();
     this.sendVerifyControllers.clear();

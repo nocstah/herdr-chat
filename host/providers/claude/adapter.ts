@@ -14,7 +14,7 @@ import { sessionPath, sessionIdOf, sessionFiles, describeSession, liveHolder, re
 import { BackgroundPoller } from "./background.ts";
 import type {
   ProviderAdapter, AdapterHost, AdapterOptions, Capabilities, StartInfo, NormalizedEvent, AskAnswer, ImageBlock, ModelInfo,
-  AgentCommand, AgentModel, SessionSource, UsageInfo, PromptMode, Disposition, PermissionMode, PermissionChoice, ForkPoint, ForkToTabPlan, Question,
+  AgentCommand, AgentModel, SessionSource, UsageInfo, PromptMode, Disposition, PermissionMode, PermissionChoice, ForkPoint, ForkToTabPlan, Question, BtwContext,
 } from "../types.ts";
 import { CLAUDE_TOOLS } from "./tools.ts";
 import { ClaudeModSurface, modUiEnabled } from "./modui.ts";
@@ -753,6 +753,19 @@ export class ClaudeAdapter implements ProviderAdapter {
       text: p.text,
       images: p.imagePaths,
       nativeFork: true,
+    };
+  }
+
+  btwContext(): BtwContext {
+    return {
+      provider: "claude",
+      command: this.opts.command,
+      cwd: this.opts.cwd,
+      sessionFile: this.file,
+      sessionId: this.sessionId,
+      model: this.modelValue,
+      thinking: this.effort,
+      terminalView: false,
     };
   }
 }

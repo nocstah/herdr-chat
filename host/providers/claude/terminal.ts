@@ -41,7 +41,7 @@ import { processTree } from "../tui.ts";
 import { CLAUDE_TOOLS } from "./tools.ts";
 import { AgentError } from "../types.ts";
 import type {
-  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BackgroundDetail, Capabilities, Disposition, ForkPoint, ForkToTabPlan, ImageBlock,
+  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BackgroundDetail, BtwContext, Capabilities, Disposition, ForkPoint, ForkToTabPlan, ImageBlock,
   NormalizedEvent, PromptMode, ProviderAdapter, SessionSource, StartInfo, UsageInfo,
 } from "../types.ts";
 
@@ -941,6 +941,19 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     if (this.mode && modes.has(this.mode)) argv.push("--permission-mode", this.mode);
     if (prompt) argv.push(prompt);
     return { kind: "terminal", argv, folder: this.opts.cwd, name: "claude", nativeFork: true };
+  }
+
+  btwContext(): BtwContext {
+    return {
+      provider: "claude",
+      command: this.opts.command,
+      cwd: this.opts.cwd,
+      sessionFile: this.file,
+      configDir: this.registry()?.dir ?? null,
+      model: this.model,
+      thinking: this.effort,
+      terminalView: true,
+    };
   }
 
   // ---------------------------------------------------------------- /fork (from an earlier message)

@@ -107,6 +107,8 @@ import { space } from "./space.js";
 import { activityDrawer, backgroundStrip, emptyState, micButton, planStrip, plusButton, queueChips, queueLabels, underRow, widgetTray } from "./chrome.js";
 import { SwarmPanel, swarmDrawer, swarmModal, swarmStrip } from "./swarm.js";
 import { ArtifactReviewPanel, artifactDialogCard, artifactModal, artifactStrip } from "./artifacts.js";
+import { BtwPane, btwStrip } from "./btw.js";
+import { BTW_PANES_SHARED, BTW_QUOTE_SHARED, findLiveBtwPane, parseBtwInput } from "./btw-logic.js";
 import { pendingArtifactsOf } from "./artifact-logic.js";
 import { RecapReplies } from "./recap-replies.js";
 import { DEFAULT_RECAP_REPLIES, RECAP_REPLIES_SHARED } from "./recap-replies-logic.js";
@@ -187,6 +189,11 @@ export default class HerdrChat extends View {
     if (p.termbar) {
       // The bar over an agent's terminal a chat opened in a dialog (termbar.js).
       this.termbar = new TermBar(p.termbar, cx);
+      return;
+    }
+    if (p.btw) {
+      // Split-right ephemeral `/btw` side-chat pane connected to the parent chat's host (btw.js).
+      this.btwView = new BtwPane(p.btw, cx);
       return;
     }
     this.chat = p.chat ?? "c-unknown";
@@ -287,7 +294,7 @@ export default class HerdrChat extends View {
             this.syncCode(cx);
             dirty = true;
           }
-          const recapOn = parsed?.display?.recapReplies === true;
+          const recapOn = typeof parsed?.display?.recapReplies === "boolean" ? parsed.display.recapReplies : DEFAULT_RECAP_REPLIES;
           if (recapOn !== this.recapRepliesFile) {
             this.recapRepliesFile = recapOn;
             dirty = true;
@@ -648,6 +655,8 @@ export default class HerdrChat extends View {
     }
     if (this.view && this.viewTick(me, cx)) changed = true;
     if (this.swarm?.tick(cx)) changed = true;
+    if (this.consumeBtwQuote(cx)) changed = true;
+    if (this.checkBtwPaneClosed(cx)) changed = true;
     // The background strip's times move on once a second while something runs; an opened row reads its detail again.
     const bgTasks = this.store.state.background?.tasks ?? [];
     if (this.bgOpenId && !bgTasks.some((x) => x.id === this.bgOpenId)) {
@@ -1522,6 +1531,12 @@ export default class HerdrChat extends View {
       this.composer.clear();
       return this.artifacts.openModal(null, cx);
     }
+    const btwCmd = !hasAttachments ? parseBtwInput(rawText) : null;
+    if (btwCmd) {
+      this.pastePreviewId = null;
+      this.composer.clear();
+      return this.openBtw(btwCmd.question, cx);
+    }
     if (m && !hasAttachments) {
       const cmd = this.commandList().find((c) => c.name === m[1]);
       if (cmd?.handler === "client") {
@@ -1849,6 +1864,7 @@ export default class HerdrChat extends View {
       return this.openForkPicker(cx);
     }
     if (name === "transcript") return this.showTranscript(cx);
+    if (name === "btw") return this.openBtw(rest, cx);
     if (name === "plain") return this.setReplyStyle("plain", cx);
     if (name === "full") return this.setReplyStyle("full", cx);
     if (name === "copy") {
@@ -1871,6 +1887,103 @@ export default class HerdrChat extends View {
     if (cmd?.argv?.length) return this.startHandoff("utility", name, cx, cmd.argv, cmd.input);
     if (cmd || name === "tui") return this.startHandoff("session", name, cx, null, cmd?.input);
     this.fire("send", { text: `/${name}${rest ? " " + rest : ""}`, mode: "auto" }, cx);
+  }
+
+  /** Opens (or reuses) the split-right `/btw` side-chat pane and optionally asks `question` immediately. */
+  openBtw(question, cx) {
+    if (this.sharedChat) return this.flash("/btw isn't available in shared guest chats", cx);
+    const q = String(question ?? "").trim();
+    const existing = findLiveBtwPane(shared(BTW_PANES_SHARED), this.chat, panes());
+    if (q) {
+      cx.spawn(async (cx) => {
+        try {
+          await this.req("btw_ask", { question: q }, cx);
+        } catch (e) {
+          this.flash(`/btw: ${message(e)}`, cx);
+        }
+        cx.notify();
+      });
+    }
+    if (existing) {
+      this.knownBtwPane = existing.pane;
+      this.btwPaneGoneAt = 0;
+      run("pane.focus", { pane: existing.pane });
+      this.debug.mark();
+      cx.notify();
+      return;
+    }
+    const me = this.resolvePane() ?? this.myPane();
+    if (!me || this.peekMode) {
+      if (!q) this.flash("Open this chat in a tab to split a /btw pane", cx);
+      return;
+    }
+    const btwId = `btw-${randomBytes(4).toString("hex")}`;
+    this.btwPanePending = { btwId, at: Date.now() };
+    this.btwPaneGoneAt = 0;
+    run("pane.split", {
+      direction: "right",
+      pane: me.pane,
+      mod: MOD,
+      props: {
+        btw: {
+          id: btwId,
+          parentChat: this.chat,
+          parentPane: me.pane,
+          provider: this.providerId(),
+          providerName: this.providerName(),
+          cwd: this.cwd ?? this.store.state.cwd ?? null,
+          machine: this.place ? machineOf(this.place.pane) : null,
+          composeNew: !q,
+        },
+      },
+    });
+    this.debug.mark();
+    cx.notify();
+  }
+
+  /** Picks up a quote sent from the split-right `/btw` pane and appends it into the main composer. */
+  consumeBtwQuote(cx) {
+    if (this.isSharedReadOnly()) return false;
+    const q = /** @type {{ id?: string, chat?: string, text?: string } | null} */ (shared(BTW_QUOTE_SHARED));
+    if (!q || q.chat !== this.chat || !q.id || q.id === this.lastBtwQuoteId) return false;
+    this.lastBtwQuoteId = q.id;
+    setShared(BTW_QUOTE_SHARED, null);
+    const body = String(q.text ?? "").trim();
+    if (!body) return false;
+    if (this.picker) this.picker = null;
+    this.composer.set(appendQuoteToDraft(this.composer.value, body));
+    this.composer.focus();
+    this.flash("Quoted /btw into composer", cx);
+    return true;
+  }
+
+  /** Guarantees ephemeral `/btw` cleanup if the split-right pane is closed via Herdr's pane-close key. */
+  checkBtwPaneClosed(cx) {
+    const live = findLiveBtwPane(shared(BTW_PANES_SHARED), this.chat, panes());
+    if (live) {
+      this.knownBtwPane = live.pane;
+      this.btwPaneGoneAt = 0;
+      this.btwPanePending = null;
+      return false;
+    }
+    if (!this.knownBtwPane) return false;
+    // If the pane still exists in `panes()` (e.g. mid mod hot-reload), keep waiting.
+    if (panes().some((p) => p.pane === this.knownBtwPane)) {
+      this.btwPaneGoneAt = 0;
+      return false;
+    }
+    if (!this.btwPaneGoneAt) {
+      this.btwPaneGoneAt = Date.now();
+      return false;
+    }
+    if (Date.now() - this.btwPaneGoneAt < 1500) return false;
+    this.knownBtwPane = null;
+    this.btwPaneGoneAt = 0;
+    if (this.conn.status === "connected" && this.store.state.btw?.threads?.length) {
+      this.req("btw_pane_closed", {}, cx).catch(() => {});
+      return true;
+    }
+    return false;
   }
 
   pasteImage(cx) {
@@ -4495,6 +4608,7 @@ export default class HerdrChat extends View {
 
   close() {
     if (this.messageMenuView) { this.messageMenuView.close?.(); return; }
+    if (this.btwView) { this.btwView.close(); return; }
     if (this.viewer || this.termbar) return;
     this.closed = true;
     this.wakeRender?.();
@@ -4698,6 +4812,7 @@ export default class HerdrChat extends View {
         opened: this.bgOpenId ?? null, detail: this.bgDetail ? { kind: this.bgDetail.kind ?? null, state: this.bgDetail.state ?? null, lines: bgDetailLines(this.bgDetail).length, stoppable: Boolean(this.bgDetail.stoppable), error: this.bgDetail.error ?? null } : null } : null,
       swarm: this.swarm?.dump(s.swarm) ?? null,
       artifacts: this.artifacts?.dump(s) ?? null,
+      btw: s.btw ? { threads: s.btw.threads.length, activeId: s.btw.activeId } : null,
       dialog: s.dialog ? { id: s.dialog.id, method: s.dialog.method, title: s.dialog.title, value: this.dialog.field ? this.dialog.value() : null,
         ...this.dialog.form?.debugState() } : null,
       quotaWarning: s.quotaWarning ?? null,
@@ -4972,6 +5087,7 @@ export default class HerdrChat extends View {
 
   render(cx) {
     if (this.messageMenuView) return this.messageMenuView.render(cx);
+    if (this.btwView) return this.btwView.render(cx);
     if (this.viewer) return this.viewer.render(cx);
     if (this.termbar) return this.termbar.render(cx);
     // The host's hidden pane took the focus (agent.focus, the agents list, cmd-]): a
@@ -4999,6 +5115,7 @@ export default class HerdrChat extends View {
 
   renderChat(cx) {
     this.renders = (this.renders ?? 0) + 1;
+    this.consumeBtwQuote(cx);
     const t = theme();
     const s = this.store.state;
     const plainMode = this.isPlainMode();
@@ -5123,7 +5240,7 @@ export default class HerdrChat extends View {
       .when(Boolean(quotaCard), (e) => e.child(quotaCard))
       .when(Boolean(this.runAsk) && !s.dialog, (e) => e.child(this.runCard(t)))
       .when(Boolean(recapReplyCard), (e) => e.child(recapReplyCard))
-      .children([modInline, widgetTray(this, above, t), artifactStrip(this, s, t), swarmDrawer(this, s, t, c), swarmStrip(this, s, t), backgroundStrip(this, s, t), activityDrawer(this, s, t), queueChips(this, s, t), planStrip(this, s, t), this.modUi.band(t, c)].filter(Boolean))
+      .children([modInline, widgetTray(this, above, t), btwStrip(this, s, t), artifactStrip(this, s, t), swarmDrawer(this, s, t, c), swarmStrip(this, s, t), backgroundStrip(this, s, t), activityDrawer(this, s, t), queueChips(this, s, t), planStrip(this, s, t), this.modUi.band(t, c)].filter(Boolean))
       .when(this.failedSends.length > 0, (e) => e.child(this.unsentCard(t)))
       .child(composer)
       .children([widgetTray(this, below, t)].filter(Boolean))

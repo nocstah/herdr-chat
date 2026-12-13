@@ -37,7 +37,7 @@ import { readImageFile } from "./adapter.ts";
 import { CODEX_TOOLS } from "./tools.ts";
 import { AgentError } from "../types.ts";
 import type {
-  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, Capabilities, Disposition, ForkToTabPlan, ImageBlock, NormalizedEvent,
+  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BtwContext, Capabilities, Disposition, ForkToTabPlan, ImageBlock, NormalizedEvent,
   PromptMode, ProviderAdapter, SessionSource, StartInfo, UsageInfo,
 } from "../types.ts";
 
@@ -778,6 +778,20 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     argv.push(this.thread);
     if (p.text.trim()) argv.push(p.text.trim());
     return { kind: "terminal", argv, folder: this.opts.cwd, name: "codex", nativeFork: true };
+  }
+
+  btwContext(): BtwContext {
+    return {
+      provider: "codex",
+      command: this.opts.command,
+      cwd: this.opts.cwd,
+      sessionFile: this.file,
+      sessionId: this.thread,
+      configDir: this.home(),
+      model: this.modelNow,
+      thinking: this.effortNow,
+      terminalView: true,
+    };
   }
 
   async clearQueue(): Promise<string[]> {

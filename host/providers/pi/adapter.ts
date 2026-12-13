@@ -13,7 +13,7 @@ import { describeSession, sessionDirs, readSettings } from "./sessions.ts";
 import { jsonlFiles } from "../../jsonl.ts";
 import { newId } from "../../timeline.ts";
 import type {
-  ProviderAdapter, AdapterHost, AdapterOptions, Capabilities, StartInfo, NormalizedEvent, AssistantBlock, AskAnswer, ImageBlock,
+  ProviderAdapter, AdapterHost, AdapterOptions, Capabilities, StartInfo, NormalizedEvent, AssistantBlock, AskAnswer, ImageBlock, BtwContext,
   ModelInfo, AgentCommand, AgentModel, SessionSource, UsageInfo, PromptMode, Disposition, StopReason, Usage, EventOf, ForkPoint, ForkToTabPlan,
 } from "../types.ts";
 import { PI_TOOLS } from "./tools.ts";
@@ -158,6 +158,8 @@ export class PiAdapter implements ProviderAdapter {
   private proc: PiProcess | null = null;
   private host: AdapterHost | null = null;
   private sessionFile: string | null = null;
+  private currentModel: ModelInfo | null = null;
+  private currentThinking: string | null = null;
   private activity = 0;
   private probeTimer: NodeJS.Timeout | null = null;
   /**
@@ -232,12 +234,16 @@ export class PiAdapter implements ProviderAdapter {
   private applyState(st: Rec): void {
     const model = mapModel(st.model);
     if (model) this.emitModel(model);
-    if (typeof st.thinkingLevel === "string") this.emit({ type: "thinking", level: st.thinkingLevel });
+    if (typeof st.thinkingLevel === "string") {
+      this.currentThinking = st.thinkingLevel;
+      this.emit({ type: "thinking", level: st.thinkingLevel });
+    }
     this.sessionFile = typeof st.sessionFile === "string" ? st.sessionFile : null;
     this.emit({ type: "session", file: this.sessionFile, name: typeof st.sessionName === "string" ? st.sessionName : null });
   }
 
   private emitModel(model: ModelInfo): void {
+    this.currentModel = model;
     this.emit({ type: "model", model });
     this.emit({ type: "capabilities", capabilities: { images: model.input.includes("image") } });
   }
@@ -681,6 +687,7 @@ export class PiAdapter implements ProviderAdapter {
 
   async setThinking(level: string): Promise<void> {
     await this.require().request("set_thinking_level", { level }, 15_000);
+    this.currentThinking = level;
     this.emit({ type: "thinking", level });
     await this.refreshState();
   }
@@ -771,6 +778,20 @@ export class PiAdapter implements ProviderAdapter {
       text: p.text,
       images: p.imagePaths,
       nativeFork: true,
+    };
+  }
+
+  btwContext(): BtwContext {
+    return {
+      provider: "pi",
+      command: this.opts.command,
+      cwd: this.opts.cwd,
+      sessionFile: this.sessionFile,
+      model: this.currentModel
+        ? (this.currentModel.provider ? `${this.currentModel.provider}/${this.currentModel.id}` : this.currentModel.id)
+        : null,
+      thinking: this.currentThinking,
+      terminalView: false,
     };
   }
 }
