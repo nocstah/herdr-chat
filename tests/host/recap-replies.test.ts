@@ -77,24 +77,25 @@ test("extractRecapReplyCard parses up to 4 clean predefined answers, drops slash
   );
 });
 
-test("shouldFetchRecapReplies stays off by default, tracks inapse-spaces.recap-heads stamps + seq moves without looping when enabled, and falls back to settled turns", () => {
+test("shouldFetchRecapReplies defaults on, tracks inapse-spaces.recap-heads stamps + seq moves without looping when enabled, respects explicit opt-out, and falls back to settled turns", () => {
   assert.equal(RECAP_HEADS_SHARED, "inapse-spaces.recap-heads");
-  assert.equal(DEFAULT_RECAP_REPLIES, false);
-  assert.equal(FIRST_FACE_DEFAULT_RECAP_REPLIES, false);
+  assert.equal(DEFAULT_RECAP_REPLIES, true);
+  assert.equal(FIRST_FACE_DEFAULT_RECAP_REPLIES, true);
   assert.equal(RECAP_REPLIES_SHARED, "herdr-chat.recap-replies");
   assert.equal(FIRST_FACE_RECAP_REPLIES_SHARED, RECAP_REPLIES_SHARED);
 
-  // Settings helpers default to off and preserve sibling display fields
-  assert.equal(recapRepliesOf(null), false);
-  assert.equal(recapRepliesOf({}), false);
+  // Settings helpers default to on, respect explicit false, and preserve sibling display fields
+  assert.equal(recapRepliesOf(null), true);
+  assert.equal(recapRepliesOf({}), true);
+  assert.equal(recapRepliesOf({ display: { recapReplies: false } }), false);
   assert.equal(recapRepliesOf({ display: { recapReplies: true } }), true);
-  assert.equal(recapRepliesOf({ display: { recapReplies: "yes" } }), false);
-  assert.deepEqual(withRecapReplies({ updates: { check: false }, display: { replyStyle: "plain" } }, true), {
+  assert.equal(recapRepliesOf({ display: { recapReplies: "yes" } }), true);
+  assert.deepEqual(withRecapReplies({ updates: { check: false }, display: { replyStyle: "plain" } }, false), {
     updates: { check: false },
-    display: { replyStyle: "plain", recapReplies: true },
+    display: { replyStyle: "plain", recapReplies: false },
   });
 
-  // Disabled by default (enabled omitted or false): never fetches
+  // Enabled by default when omitted; never fetches when explicitly false
   assert.equal(
     shouldFetchRecapReplies({
       addr: "t9",
@@ -109,7 +110,7 @@ test("shouldFetchRecapReplies stays off by default, tracks inapse-spaces.recap-h
       reading: false,
       triedKey: null,
     }).fetch,
-    false,
+    true,
   );
   assert.equal(
     shouldFetchRecapReplies({
@@ -240,7 +241,7 @@ test("shouldFetchRecapReplies stays off by default, tracks inapse-spaces.recap-h
   assert.equal(fallback.key, "sp1|t9|t:2|q:4");
 });
 
-test("visibleRecapReplyCard stays off by default and steps aside for dialogs, approvals, quota cards, ! run cards, blocked terminals, working turns, dismiss, sent, and user messages", () => {
+test("visibleRecapReplyCard defaults on, respects explicit opt-out, and steps aside for dialogs, approvals, quota cards, ! run cards, blocked terminals, working turns, dismiss, sent, and user messages", () => {
   const card = {
     terminal: "t9",
     recapAt: 1700000012345,
@@ -265,7 +266,7 @@ test("visibleRecapReplyCard stays off by default and steps aside for dialogs, ap
   };
 
   assert.equal(visibleRecapReplyCard({ ...base, enabled: false }), null);
-  assert.equal(visibleRecapReplyCard({ ...base, enabled: undefined }), null);
+  assert.equal(visibleRecapReplyCard({ ...base, enabled: undefined }), card);
   assert.equal(visibleRecapReplyCard(base), card);
   assert.equal(visibleRecapReplyCard({ ...base, card: { ...card, fresh: false } }), null);
   assert.equal(visibleRecapReplyCard({ ...base, working: true }), null);
@@ -324,6 +325,7 @@ test("herdr-chat main.js and recap-replies.js wire RecapReplies above the compos
   assert.match(mainSrc, /this\.recapReplies = new RecapReplies\(this\)/);
   assert.match(mainSrc, /this\.recapReplies\?\.sync\(cx\)/);
   assert.match(mainSrc, /recapRepliesEnabled\(/);
+  assert.match(mainSrc, /typeof parsed\?\.display\?\.recapReplies === "boolean" \? parsed\.display\.recapReplies : DEFAULT_RECAP_REPLIES/);
   assert.match(mainSrc, /sendQuickReply\(/);
   assert.match(mainSrc, /prefillQuickReply\(/);
   assert.match(mainSrc, /what\.startsWith\("recap:"\)/);

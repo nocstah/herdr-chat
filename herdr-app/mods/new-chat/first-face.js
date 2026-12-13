@@ -34,7 +34,7 @@ export const DEFAULT_REPLY_STYLE = "full";
 export const REPLY_STYLE_SHARED = "herdr-chat.reply-style";
 
 /** Default whether Recap predefined-answer buttons show above the Chat composer. Other mods read this line as it is: keep it one line. */
-export const DEFAULT_RECAP_REPLIES = false;
+export const DEFAULT_RECAP_REPLIES = true;
 
 /** Shared state key broadcasting live whether Recap predefined-answer buttons show above the Chat composer. */
 export const RECAP_REPLIES_SHARED = "herdr-chat.recap-replies";

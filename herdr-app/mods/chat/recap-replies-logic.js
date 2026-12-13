@@ -3,7 +3,7 @@
 
 export const RECAP_HEADS_SHARED = "inapse-spaces.recap-heads";
 export const RECAP_REPLIES_SHARED = "herdr-chat.recap-replies";
-export const DEFAULT_RECAP_REPLIES = false;
+export const DEFAULT_RECAP_REPLIES = true;
 export const SPACE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 export const MAX_RECAP_REPLIES = 4;
 
