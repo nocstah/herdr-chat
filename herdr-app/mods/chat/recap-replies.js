@@ -16,6 +16,8 @@ import {
   SPACE_ID_RE,
   extractRecapReplyCard,
   mergeReplyIntoDraft,
+  recapShortcutHint,
+  resolveRecapDigitShortcut,
   shouldFetchRecapReplies,
   visibleRecapReplyCard,
 } from "./recap-replies-logic.js";
@@ -259,6 +261,19 @@ export class RecapReplies {
     });
   }
 
+  /** Handles a 1-based numeric keyboard shortcut (`1`–`4`): sends that quick answer and returns `"sent"`,
+   *  `"busy"` when a send is already in flight, or `"miss"` when out of range / no card is active. */
+  /** @param {number} n @param {{ hasDialog?: boolean, hasSharedApproval?: boolean, hasQuotaCard?: boolean, hasRunAsk?: boolean }} [flags] @param {any} [cx] */
+  digit(n, flags = {}, cx = null) {
+    const card = this.activeCard(flags);
+    const hit = resolveRecapDigitShortcut(card, n, { busy: this.sending !== null });
+    if (hit.kind === "reply") {
+      this.send(hit.reply, cx);
+      return "sent";
+    }
+    return hit.kind;
+  }
+
   /** Programmable `chat.click:recap:...` handler for tests and keyboard/command automation. */
   /** @param {string} sub @param {any} cx */
   control(sub, cx) {
@@ -298,9 +313,10 @@ export class RecapReplies {
     const chips = card.replies.map((reply, idx) => {
       const isSending = sending === reply;
       const busy = sending !== null;
+      const keyNum = idx + 1;
       const tip = isSending
         ? `Sending: ${reply}`
-        : `Send “${reply}”\nShift+click or right-click: edit in composer`;
+        : `Press ${keyNum} or click to send “${reply}”\nShift+click or right-click: edit in composer`;
       return h_flex()
         .id(`recap-reply-chip-${idx}`)
         .min_h(26)
@@ -318,6 +334,7 @@ export class RecapReplies {
             .min_h(26)
             .px(10)
             .py(3)
+            .gap(6)
             .items_center()
             .tooltip(tip)
             .when(!busy, (el) =>
@@ -336,6 +353,9 @@ export class RecapReplies {
                   if (e?.modifiers?.shift) this.edit(reply, cx);
                   else this.send(reply, cx);
                 }),
+            )
+            .when(!isSending, (el) =>
+              el.child(div().id(`recap-reply-key-${idx}`).flex_none().text_size(10.5).font_semibold().text_color(t.dim).child(String(keyNum))),
             )
             .child(div().min_w(0).text_size(12).font_medium().text_color(t.foreground).whitespace_normal().child(isSending ? `… ${reply}` : reply)),
         )
@@ -410,7 +430,8 @@ export class RecapReplies {
               .child(icon("x", 12).text_color(t.dim)),
           ),
       )
-      .child(h_flex().id("recap-reply-chips").w_full().gap(6).flex_wrap().items_center().children(chips));
+      .child(h_flex().id("recap-reply-chips").w_full().gap(6).flex_wrap().items_center().children(chips))
+      .child(div().id("recap-reply-hint").text_size(11).text_color(t.dim).child(recapShortcutHint(card.replies.length)));
 
     return h_flex()
       .id("recap-reply-bar")

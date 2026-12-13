@@ -174,3 +174,32 @@ export function mergeReplyIntoDraft(existingDraft, reply) {
   if (!cur.trim()) return reply;
   return `${cur.trimEnd()} ${reply}`;
 }
+
+/**
+ * Resolves a 1-based numeric shortcut (`1`–`MAX_RECAP_REPLIES`) against an active Recap quick-answer card.
+ * Returns `"busy"` while a reply send is already in flight, `"miss"` when out of range or unavailable,
+ * or `{ kind: "reply", index, reply }` when matched.
+ * @param {{ replies?: string[] } | null | undefined} card
+ * @param {number} digit
+ * @param {{ busy?: boolean }} [opts]
+ */
+export function resolveRecapDigitShortcut(card, digit, { busy = false } = {}) {
+  if (!card || !Array.isArray(card.replies) || !Number.isInteger(digit)) return { kind: "miss" };
+  const limit = Math.min(card.replies.length, MAX_RECAP_REPLIES);
+  if (digit < 1 || digit > limit) return { kind: "miss" };
+  if (busy) return { kind: "busy" };
+  const reply = card.replies[digit - 1];
+  if (typeof reply !== "string" || !reply) return { kind: "miss" };
+  return { kind: "reply", index: digit - 1, reply };
+}
+
+/**
+ * Compact keyboard shortcut hint shown beneath the Recap quick-answer chips (matching DialogCard's footer style).
+ * @param {number} count
+ */
+export function recapShortcutHint(count) {
+  const n = Math.min(Math.max(0, Math.floor(Number(count) || 0)), MAX_RECAP_REPLIES);
+  if (n <= 0) return "";
+  const range = n === 1 ? "1 reply" : `1–${n} reply`;
+  return `${range} · Shift+click edit · Esc dismiss (with the composer empty)`;
+}

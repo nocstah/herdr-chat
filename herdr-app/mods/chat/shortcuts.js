@@ -42,12 +42,12 @@ export const actionName = (a) => `herdrchat_k_${a}`;
 
 // The inputs inside the chat (composer.js, menus.js, dialogs.js): a chord
 // must be bound "<ctx> > Input" too, or the input's own keys win.
-const INPUTS = ["HerdrChatMenu", "HerdrChatEmpty", "HerdrChatComposer", "HerdrChatAsk", "HerdrChatQuestions", "HerdrChatDialog", "HerdrChatEditor", "HerdrChatFind", "HerdrChatModInput"];
+const INPUTS = ["HerdrChatMenu", "HerdrChatEmpty", "HerdrChatComposer", "HerdrChatAsk", "HerdrChatQuestions", "HerdrChatRecap", "HerdrChatDialog", "HerdrChatEditor", "HerdrChatFind", "HerdrChatModInput"];
 // The cycles (Shift+Tab) work only in the composer, and not while a menu is open.
-const COMPOSER = ["HerdrChatEmpty > Input", "HerdrChatComposer > Input", "HerdrChatAsk > Input", "HerdrChatQuestions > Input"];
+const COMPOSER = ["HerdrChatEmpty > Input", "HerdrChatComposer > Input", "HerdrChatAsk > Input", "HerdrChatQuestions > Input", "HerdrChatRecap > Input"];
 // Sending is the composer's with text in it (or images): in a menu Enter picks,
 // on an empty composer with an approval card it answers (composer.js).
-const SENDING = ["HerdrChatEmpty > Input", "HerdrChatComposer > Input"];
+const SENDING = ["HerdrChatEmpty > Input", "HerdrChatComposer > Input", "HerdrChatRecap > Input"];
 // Scrolling works from the composer too (where you are while reading back), but
 // not in a menu, picker or dialog: their lists and fields keep those keys.
 const READING = ["HerdrChat", ...COMPOSER, "HerdrChatFind > Input"];

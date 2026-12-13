@@ -12,6 +12,8 @@
 //   HerdrChatAsk      a permission card is open and nothing is typed: 1–9
 //                  choose, ↑ ↓ move, Enter answers, Esc denies
 //   HerdrChatQuestions the same for a questions card, and Space ticks
+//   HerdrChatRecap    a Recap "Needs you" quick-answer card is open and nothing
+//                  is typed: 1–4 send that reply, Esc dismisses, typing works
 // Esc is ours in all of them.
 
 import { div } from "gpui-kit";
@@ -24,10 +26,11 @@ import { keyHint } from "./shortcuts.js";
 import { MAC, LINUX } from "./platform.js";
 import { exec } from "herdr";
 
-const CONTEXTS = ["HerdrChatMenu", "HerdrChatEmpty", "HerdrChatComposer", "HerdrChatAsk", "HerdrChatQuestions"];
+const CONTEXTS = ["HerdrChatMenu", "HerdrChatEmpty", "HerdrChatComposer", "HerdrChatAsk", "HerdrChatQuestions", "HerdrChatRecap"];
 const EXTRA_INPUTS = ["HerdrChatFind", "HerdrChatDialog", "HerdrChatEditor", "HerdrChatModInput"];
 const CARDS = ["HerdrChatAsk", "HerdrChatQuestions"];
 const DIGITS = ["1", "2", "3", "4", "5", "6", "7", "8", "9"];
+const RECAP_DIGITS = ["1", "2", "3", "4"];
 // Linux: a terminal app's copy/paste keys. Herdr's text fields copy/paste on Ctrl+C/V only there,
 // but desktop terminal-clipboard bindings (Super+C/V -> Ctrl+Shift+C/V), dictation tools and
 // clipboard managers send Ctrl+Shift+C/V (or Ctrl/Shift+Insert) to a terminal app's window,
@@ -70,6 +73,7 @@ export function bindComposerKeys(cx) {
     b.push({ keystroke: "escape", action: "herdrchat_escape", context: `${ctx} > Input` });
   }
   for (const ctx of CARDS) for (const d of DIGITS) b.push({ keystroke: d, action: `herdrchat_digit_${d}`, context: `${ctx} > Input` });
+  for (const d of RECAP_DIGITS) b.push({ keystroke: d, action: `herdrchat_digit_${d}`, context: "HerdrChatRecap > Input" });
   for (const ctx of CONTEXTS) {
     for (const k of COPY_KEYS) b.push({ keystroke: k, action: "herdrchat_copy", context: `${ctx} > Input` });
     for (const k of COMPOSER_PASTE_KEYS) b.push({ keystroke: k, action: "herdrchat_paste", context: `${ctx} > Input` });
@@ -83,7 +87,7 @@ export function bindComposerKeys(cx) {
     for (const k of PASTE_KEYS) b.push({ keystroke: k, action: "herdrchat_paste", context: `${ctx} > Input` });
   }
   b.push({ keystroke: "space", action: "herdrchat_space", context: "HerdrChatQuestions > Input" });
-  for (const ctx of ["HerdrChatMenu", "HerdrChatEmpty", ...CARDS]) {
+  for (const ctx of ["HerdrChatMenu", "HerdrChatEmpty", "HerdrChatRecap", ...CARDS]) {
     b.push({ keystroke: "up", action: "herdrchat_up", context: `${ctx} > Input` });
     b.push({ keystroke: "down", action: "herdrchat_down", context: `${ctx} > Input` });
   }
@@ -144,6 +148,7 @@ export class Composer {
     this.menu = null; // {kind: "slash"|"files", query, items, sel, start}
     this.history = null; // {list, i, text}
     this.focused = false;
+    this.recapCard = false;
     this.suppressPasteCollapse = false;
     this.pasteRevision = 0; // bumped by each edit and blur: a slow wl-paste read checks nothing moved
     this.pasteRequest = 0;
@@ -365,6 +370,7 @@ export class Composer {
     // A menu, or a select/confirm dialog while nothing is typed: ↑ ↓ Enter choose.
     if (this.menu?.items?.length || (this.dialogKeys && empty)) return "HerdrChatMenu";
     if (this.askCard && empty) return this.askCard === "questions" ? "HerdrChatQuestions" : "HerdrChatAsk";
+    if (this.recapCard && empty) return "HerdrChatRecap";
     if (empty || (this.history && this.value === this.history.text && !this.chips.length)) return "HerdrChatEmpty";
     return "HerdrChatComposer";
   }

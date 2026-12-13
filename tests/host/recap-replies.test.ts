@@ -14,6 +14,8 @@ import {
   RECAP_REPLIES_SHARED,
   extractRecapReplyCard,
   mergeReplyIntoDraft,
+  recapShortcutHint,
+  resolveRecapDigitShortcut,
   shouldFetchRecapReplies,
   visibleRecapReplyCard,
   // @ts-expect-error plain JS mod helper tested directly in Node
@@ -29,6 +31,8 @@ import {
 const here = dirname(fileURLToPath(import.meta.url));
 const viewSrcPath = resolve(here, "../../herdr-app/mods/chat/recap-replies.js");
 const mainSrcPath = resolve(here, "../../herdr-app/mods/chat/main.js");
+const composerSrcPath = resolve(here, "../../herdr-app/mods/chat/composer.js");
+const shortcutsSrcPath = resolve(here, "../../herdr-app/mods/chat/shortcuts.js");
 
 test("extractRecapReplyCard parses up to 4 clean predefined answers, drops slash/bang commands and duplicates, and preserves freshness", () => {
   const payload = {
@@ -313,17 +317,51 @@ test("mergeReplyIntoDraft and READ_RECAP_SCRIPT resolve agentctl safely via conf
   }
 });
 
-test("herdr-chat main.js and recap-replies.js wire RecapReplies above the composer with 1-click send, edit-in-composer, and dismiss controls", () => {
+test("resolveRecapDigitShortcut and recapShortcutHint handle 1-4 numeric shortcuts and out-of-range/busy guards", () => {
+  const card = {
+    replies: ["Yes, proceed with both", "Hold off"],
+  };
+  assert.deepEqual(resolveRecapDigitShortcut(card, 1), { kind: "reply", index: 0, reply: "Yes, proceed with both" });
+  assert.deepEqual(resolveRecapDigitShortcut(card, 2), { kind: "reply", index: 1, reply: "Hold off" });
+  assert.deepEqual(resolveRecapDigitShortcut(card, 3), { kind: "miss" });
+  assert.deepEqual(resolveRecapDigitShortcut(card, 0), { kind: "miss" });
+  assert.deepEqual(resolveRecapDigitShortcut(card, 5), { kind: "miss" });
+  assert.deepEqual(resolveRecapDigitShortcut(card, 1, { busy: true }), { kind: "busy" });
+  assert.deepEqual(resolveRecapDigitShortcut(null, 1), { kind: "miss" });
+
+  assert.equal(recapShortcutHint(0), "");
+  assert.equal(recapShortcutHint(1), "1 reply · Shift+click edit · Esc dismiss (with the composer empty)");
+  assert.equal(recapShortcutHint(3), "1–3 reply · Shift+click edit · Esc dismiss (with the composer empty)");
+  assert.equal(recapShortcutHint(9), "1–4 reply · Shift+click edit · Esc dismiss (with the composer empty)");
+});
+
+test("herdr-chat main.js, composer.js, shortcuts.js, and recap-replies.js wire 1-4 numeric shortcuts, badges, and empty-composer guards", () => {
   const viewSrc = readFileSync(viewSrcPath, "utf8");
   const mainSrc = readFileSync(mainSrcPath, "utf8");
+  const composerSrc = readFileSync(composerSrcPath, "utf8");
+  const shortcutsSrc = readFileSync(shortcutsSrcPath, "utf8");
   assert.match(viewSrc, /recap-reply-bar/);
   assert.match(viewSrc, /\.rounded\(9\)\s*\n\s*\.border_l_3\(\)\s*\n\s*\.border_color\(t\.blocked\)/);
   assert.doesNotMatch(viewSrc, /div\(\)\.w\(3\)\.flex_none\(\)\.bg\(t\.blocked\)/);
   assert.match(viewSrc, /recap-reply-send-/);
+  assert.match(viewSrc, /recap-reply-key-/);
+  assert.match(viewSrc, /recap-reply-hint/);
   assert.match(viewSrc, /recap-reply-edit-/);
   assert.match(viewSrc, /recap-reply-dismiss/);
+  assert.match(composerSrc, /"HerdrChatRecap"/);
+  assert.match(composerSrc, /context:\s*"HerdrChatRecap > Input"/);
+  assert.match(composerSrc, /if \(this\.recapCard && empty\) return "HerdrChatRecap";/);
+  assert.match(shortcutsSrc, /"HerdrChatRecap"/);
+  assert.match(shortcutsSrc, /"HerdrChatRecap > Input"/);
   assert.match(mainSrc, /this\.recapReplies = new RecapReplies\(this\)/);
   assert.match(mainSrc, /this\.recapReplies\?\.sync\(cx\)/);
+  assert.match(mainSrc, /this\.composer\.recapCard = Boolean\(recapReplyCard && !this\.recapReplies\?\.sending\)/);
+  assert.ok(
+    mainSrc.indexOf("this.composer.recapCard = Boolean(") < mainSrc.indexOf("this.composer.view("),
+    "composer.recapCard must be updated before composer.view() computes key_context()",
+  );
+  assert.match(mainSrc, /if \(hit === "miss"\) this\.composer\.typeText\(String\(n\)\);/);
+  assert.match(mainSrc, /this\.recapReplies\?\.activeCard\(this\.recapFlags\(\)\)/);
   assert.match(mainSrc, /recapRepliesEnabled\(/);
   assert.match(mainSrc, /typeof parsed\?\.display\?\.recapReplies === "boolean" \? parsed\.display\.recapReplies : DEFAULT_RECAP_REPLIES/);
   assert.match(mainSrc, /sendQuickReply\(/);

@@ -2853,6 +2853,18 @@ export default class HerdrChat extends View {
       cx.notify();
       return;
     }
+    // A Recap "Needs you" quick-answer card above an empty composer: 1–4 send that reply; out-of-range digits type into the composer.
+    if (!pk && !m && !dlg && this.composer.recapCard && !this.composer.value.trim() && !this.composer.chips.length) {
+      const digit = /^herdrchat_digit_(\d)$/.exec(a);
+      if (digit) {
+        const n = Number(digit[1]);
+        const hit = this.recapReplies?.digit(n, this.recapFlags(), cx) ?? "miss";
+        if (hit === "miss") this.composer.typeText(String(n));
+        this.debug.mark();
+        cx.notify();
+        return;
+      }
+    }
     if (!pk && !m && dlg && this.composer.dialogKeys && !this.composer.value.trim() && ["herdrchat_up", "herdrchat_down", "herdrchat_enter"].includes(a)) {
       const n = dlg.method === "select" ? (dlg.options ?? []).length : 2;
       if (a === "herdrchat_enter") {
@@ -2894,6 +2906,7 @@ export default class HerdrChat extends View {
       else if (this.runAsk) this.runAsk = null;
       else if (this.store.working()) this.abort(cx);
       else if (this.clearSelections(cx)) this.composer.focus();
+      else if (this.recapReplies?.activeCard(this.recapFlags())) this.recapReplies.dismiss(cx);
       else if (this.activityOpen && this.activityLogEntries().length > 0) {
         this.activityOpen = false;
         this.activityPointerDown = false;
@@ -3161,6 +3174,17 @@ export default class HerdrChat extends View {
     });
   }
 
+  /** Current guard flags for `RecapReplies` visibility and keyboard shortcuts (kept in sync with `renderChat`). */
+  recapFlags() {
+    const prev = this.recapRenderFlags ?? {};
+    return {
+      hasDialog: Boolean(this.store?.state?.dialog),
+      hasSharedApproval: Boolean(prev.hasSharedApproval),
+      hasQuotaCard: Boolean(prev.hasQuotaCard && !this.store?.state?.dialog),
+      hasRunAsk: Boolean(this.runAsk),
+    };
+  }
+
   // A character typed while the chat has the keyboard outside its inputs (the conversation clicked, text selected in
   // it): the composer takes the keyboard and the character, as in Claude's app (claim.js).
   /** @param {import("gpui-kit").KeyEvent} e @param {import("gpui-kit").Context} cx */
@@ -3168,8 +3192,28 @@ export default class HerdrChat extends View {
     if (this.isSharedReadOnly()) return;
     const shielded = consumeShieldedTyping(e);
     if (shielded || this.composer.focused || this.keysBusy()) return;
+    const m = e?.modifiers ?? {};
+    if (!m.control && !m.alt && !m.platform && !m.shift && (e?.key === "escape" || e?.keystroke === "escape")) {
+      if (this.recapReplies?.activeCard(this.recapFlags())) {
+        this.recapReplies.dismiss(cx);
+        this.debug.mark();
+        cx.stop_propagation();
+        cx.notify();
+      }
+      return;
+    }
     const ch = typedChar(e);
     if (ch == null) return;
+    if (!this.composer.value.trim() && !this.composer.chips.length && !m.shift && /^[1-4]$/.test(ch)) {
+      const hit = this.recapReplies?.digit(Number(ch), this.recapFlags(), cx) ?? "miss";
+      if (hit !== "miss") {
+        this.clearSelections(cx);
+        this.debug.mark();
+        cx.stop_propagation();
+        cx.notify();
+        return;
+      }
+    }
     this.clearSelections(cx);
     this.composer.focus();
     this.composer.typeText(ch);
@@ -5192,6 +5236,22 @@ export default class HerdrChat extends View {
     const sharedReadOnly = this.isSharedReadOnly();
     const sharedMeta = this.sharedMeta();
     const sharedApproval = this.sharedApprovalCard(t);
+    const quotaCard = !s.dialog ? this.quotaCard(t) : null;
+    const dialogEl = s.dialog
+      ? (s.dialog.method === "artifact"
+        ? artifactDialogCard(this, s.dialog, s.dialogsPending, t, c)
+        : this.dialog.view(s.dialog, s.dialogsPending, t, (k, v, cx) => this.answer(k, v, cx), c))
+      : null;
+    this.recapReplies?.sync(cx);
+    const recapFlags = {
+      hasDialog: Boolean(dialogEl),
+      hasSharedApproval: Boolean(sharedApproval),
+      hasQuotaCard: Boolean(quotaCard),
+      hasRunAsk: Boolean(this.runAsk),
+    };
+    this.recapRenderFlags = recapFlags;
+    const recapReplyCard = this.recapReplies?.view(t, recapFlags) ?? null;
+    this.composer.recapCard = Boolean(recapReplyCard && !this.recapReplies?.sending);
     const plus = this.sharedChat ? null : plusButton(this, t, { side: compact ? 26 : 30 });
     const mic = sharedReadOnly ? null : micButton(this, t, { side: compact ? 26 : 30 });
     const composer = sharedReadOnly
@@ -5204,7 +5264,6 @@ export default class HerdrChat extends View {
           hint: compact ? null : hintText, hintColor, action: (a, cx) => this.action(a, cx) }))
           .anchor("bottom_left").w_full()
           .when(Boolean(menu), (e) => e.content(div().w(this.colW()).pb(8).child(menu)));
-    const quotaCard = !s.dialog ? this.quotaCard(t) : null;
     // A mod's pane where there's no room beside the timeline: above the composer.
     const modInline = !this.modDocked() ? this.modUi.pane(t, c, { docked: false, maxH: this.modInlineH() }) : null;
     // Its height is in the dump: an open menu must not change it (an overlay, not the flow).
@@ -5221,18 +5280,6 @@ export default class HerdrChat extends View {
       const ct = this.activityScroll.content_size();
       if (ct.height > 0 && off.y + vp.height >= ct.height - 2) this.activityFollow = true;
     }
-    const dialogEl = s.dialog
-      ? (s.dialog.method === "artifact"
-        ? artifactDialogCard(this, s.dialog, s.dialogsPending, t, c)
-        : this.dialog.view(s.dialog, s.dialogsPending, t, (k, v, cx) => this.answer(k, v, cx), c))
-      : null;
-    this.recapReplies?.sync(cx);
-    const recapReplyCard = this.recapReplies?.view(t, {
-      hasDialog: Boolean(dialogEl),
-      hasSharedApproval: Boolean(sharedApproval),
-      hasQuotaCard: Boolean(quotaCard),
-      hasRunAsk: Boolean(this.runAsk),
-    }) ?? null;
     const bottom = v_flex().id("chat-bottom").w_full().gap(8)
       .on_size_change((sz, cx) => { if (sz.height !== this.bottomH) { this.bottomH = sz.height; this.debug.mark(); } })
       .when(Boolean(dialogEl), (e) => e.child(dialogEl))
