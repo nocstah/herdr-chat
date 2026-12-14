@@ -499,9 +499,10 @@ export class Composer {
       }
       return fileChip(`chip-${i}`, ch.label, t).pr(6).bg(t.raised).on_mouse_down("left", stopDown).child(x);
     });
-    // A reply (`c.compact`: the chat has a conversation), as the Claude app draws it: one row, the text and
-    // the send / stop button, growing with the text. The +, the mic and the hint are under the card then
-    // (chrome.js underRow `lead`).
+    // A reply (`c.compact`: the chat has a conversation), as the Claude app draws it: one row, the text,
+    // the mic (when present) and the send / stop button, growing with the text. The + and the hint are
+    // under the card then (chrome.js underRow `lead`). Keeping the mic beside send matches the empty
+    // state's card so dictation stays in the same place once messages arrive.
     const compact = Boolean(c.compact);
     let wrap = div().id("composer-box").w_full().min_w(0).cursor_text().key_context(this.context());
     if (compact) wrap = wrap.flex_1();
@@ -526,11 +527,12 @@ export class Composer {
     const card = v_flex().id("composer-card").w_full().rounded(compact ? 14 : 18).border_1().border_color(this.focused ? alpha(t.foreground, 0.2) : t.input).bg(t.surface).shadow_sm()
       .cursor_text().on_mouse_down("left", focusCard);
     if (compact) {
-      // The chips above the text; the button stays beside the text's last line.
+      // The chips above the text; the mic and send / stop button stay beside the text's last line.
       return card
         .when(chips.length > 0, (e) => e.child(h_flex().id("composer-chips").px(14).pt(8).gap(6).flex_wrap().cursor_text().on_mouse_down("left", focusBar).children(chips)))
         .child(h_flex().id("composer-row").w_full().min_w(0).items_end().cursor_text()
           .child(wrap)
+          .when(Boolean(c.mic), (e) => e.child(div().id("composer-mic-wrap").flex_none().mr(6).pb(6).on_mouse_down("left", stopDown).child(c.mic)))
           .child(div().id("composer-send-wrap").flex_none().pr(6).pb(6).on_mouse_down("left", stopDown).child(btn)));
     }
     return card

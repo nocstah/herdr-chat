@@ -212,8 +212,9 @@ test("composer card focuses textarea on click anywhere outside buttons and chips
       assert.equal(composer.ta._focusCount, 4, `#${controlId} must not trigger card focus`);
     }
 
-    // 6. A reply (the chat has a conversation): one row, the text and the send button; no +, mic or hint in the
-    //    card (they're under it), the chips above the text, and the card still focuses on a click.
+    // 6. A reply (the chat has a conversation): one row with the text, the mic (when present) and the send
+    //    button; no + or hint in the card (they're under it), the chips above the text, and the card still
+    //    focuses on a click outside the buttons.
     const compact = composer.view(theme, {
       t: theme,
       working: false,
@@ -224,15 +225,40 @@ test("composer card focuses textarea on click anywhere outside buttons and chips
       action: () => {},
       previewPaste: () => {},
     });
-    for (const id of ["composer-card", "composer-row", "composer-box", "composer-chips", "send"]) assert.ok(findPathById(compact, id), `reply: missing #${id}`);
-    for (const id of ["composer-bar", "composer-hint", "compose-plus", "compose-mic"]) assert.equal(findPathById(compact, id), null, `reply: #${id} belongs under the card`);
+    for (const id of ["composer-card", "composer-row", "composer-box", "composer-chips", "composer-mic-wrap", "compose-mic", "composer-send-wrap", "send"]) {
+      assert.ok(findPathById(compact, id), `reply: missing #${id}`);
+    }
+    for (const id of ["composer-bar", "composer-hint", "compose-plus"]) {
+      assert.equal(findPathById(compact, id), null, `reply: #${id} belongs under the card`);
+    }
     const card = findPathById(compact, "composer-card")!.at(-1);
     assert.deepEqual(card._children.map((ch: any) => ch._id), ["composer-chips", "composer-row"]);
+    const compactRow = findPathById(compact, "composer-row")!.at(-1);
+    assert.deepEqual(compactRow._children.map((ch: any) => ch._id), ["composer-box", "composer-mic-wrap", "composer-send-wrap"]);
     const before = composer.ta._focusCount;
     bubbleLeftMouseDown(compact, "composer-row");
     assert.equal(composer.ta._focusCount, before + 1);
+    assert.equal(bubbleLeftMouseDown(compact, "compose-mic").stopped, true);
+    assert.equal(composer.ta._focusCount, before + 1, "the mic button must not trigger card focus");
     assert.equal(bubbleLeftMouseDown(compact, "send").stopped, true);
     assert.equal(composer.ta._focusCount, before + 1, "the send button must not trigger card focus");
+
+    // Without dictation, compact mode omits the mic wrapper and keeps only box + send.
+    const compactNoMic = composer.view(theme, {
+      t: theme,
+      working: false,
+      compact: true,
+      plus: div().id("compose-plus"),
+      mic: null,
+      hint: "Enter sends",
+      action: () => {},
+      previewPaste: () => {},
+    });
+    assert.equal(findPathById(compactNoMic, "composer-mic-wrap"), null);
+    assert.deepEqual(
+      findPathById(compactNoMic, "composer-row")!.at(-1)._children.map((ch: any) => ch._id),
+      ["composer-box", "composer-send-wrap"],
+    );
   } finally {
     hooks.deregister();
   }

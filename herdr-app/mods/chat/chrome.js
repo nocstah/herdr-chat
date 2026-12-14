@@ -72,7 +72,7 @@ function underChip(id, t, { tip, onClick, color } = {}) {
   return el;
 }
 
-// `lead`: the composer's + and mic, drawn here first when the card is a reply's (composer.js `compact`), and
+// `lead`: the composer's +, drawn here first when the card is a reply's (composer.js `compact`), and
 // `hint` (what the keys do now, or a flash) between the left and the right, where the Claude app has its line.
 export function underRow(v, t, { width, lead = [], hint = null, hintColor = null }) {
   const s = v.store.state;
@@ -82,7 +82,7 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
   const tiny = tier === "xs", small = tiny || tier === "sm";
   const drawn = []; // what it draws, by name (the dump: footerChips)
 
-  // Left: the +, the mic (a reply), the folder (a click copies its path), its branch, the statuses.
+  // Left: the + (a reply), the folder (a click copies its path), its branch, the statuses.
   const left = [];
   const leadEls = lead.filter(Boolean);
   if (leadEls.length) {

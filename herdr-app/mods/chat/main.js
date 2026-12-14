@@ -5506,8 +5506,8 @@ export default class HerdrChat extends View {
       : upQueued || (sendNowOnEnter && sendKey)
       ? [upQueued && "↑ edits queued", sendNowOnEnter && sendKey && `${sendKey} sends now`].filter(Boolean).join(" · ")
       : this.peekMode && this.composer.focused && !this.composer.value ? "Esc closes" : null);
-    // A new chat's card is the full one (+, hint and mic in it); once there's a conversation it's a reply's, one
-    // row as in the Claude app, and those go under it.
+    // A new chat's card is the full one (+, hint, mic and send in it); once there's a conversation it's a
+    // reply's, one row as in the Claude app, with the mic kept beside send and + and the hint moving under it.
     // (Before the history loads it's the full card: a new chat's stays so, without a flash.)
     const compact = (this.composerCompact = this.store.loaded && !empty);
     const hintColor = this.flashText ? t.blocked : t.dim;
@@ -5531,14 +5531,14 @@ export default class HerdrChat extends View {
     const recapReplyCard = this.recapReplies?.view(t, recapFlags) ?? null;
     this.composer.recapCard = Boolean(recapReplyCard && !this.recapReplies?.sending);
     const plus = this.sharedChat ? null : plusButton(this, t, { side: compact ? 26 : 30 });
-    const mic = sharedReadOnly ? null : micButton(this, t, { side: compact ? 26 : 30 });
+    const mic = sharedReadOnly ? null : micButton(this, t);
     const composer = sharedReadOnly
       ? h_flex().id("shared-readonly-bar").w_full().min_h(40).px(12).py(8).gap(8).items_center().rounded(10)
           .border_1().border_color(t.border).bg(t.surface).text_size(12.5).text_color(t.muted)
           .child(icon("eye", 13.5).text_color(t.dim))
           .child(div().flex_1().min_w(0).whitespace_normal()
             .child(`View-only shared chat · Ask ${sharedMeta?.hostName || "the host"} to switch to Collaborate to send messages.`))
-      : Popup.new("composer-anchor", this.composer.view(t, { ...c, working, compact, plus: compact ? null : plus, mic: compact ? null : mic,
+      : Popup.new("composer-anchor", this.composer.view(t, { ...c, working, compact, plus: compact ? null : plus, mic,
           hint: compact ? null : hintText, hintColor, action: (a, cx) => this.action(a, cx) }))
           .anchor("bottom_left").w_full()
           .when(Boolean(menu), (e) => e.content(div().w(this.colW()).pb(8).child(menu)));
@@ -5569,7 +5569,7 @@ export default class HerdrChat extends View {
       .child(composer)
       .children([widgetTray(this, below, t)].filter(Boolean))
       // Under the card, as the Claude app has it: the folder and its branch; the model, its effort and the mode.
-      .child(div().px(4).child(underRow(this, t, { width: this.colW() - 8, ...(compact ? { lead: [plus, mic], hint: hintText, hintColor } : {}) })));
+      .child(div().px(4).child(underRow(this, t, { width: this.colW() - 8, ...(compact ? { lead: [plus], hint: hintText, hintColor } : {}) })));
     // The terminal view's own Chat | Terminal pill, unless the top bar has the switch: at the top right, or in a slim row.
     const pill = Boolean(this.view) && !this.sub && !this.barSwitch();
     const floats = pill && this.viewFloats();
