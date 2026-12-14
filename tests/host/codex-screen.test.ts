@@ -320,3 +320,28 @@ test("the compact live tool, timer, terminal count and tier survive a tall or wr
   assert.equal(readCodexWorkingStatus(group + "• Finished\n" + status + "\n" + prompt), "Working · 1m 12s");
   assert.equal(readCodexStatusBar("› Ask Codex\n   60% context left"), null);
 });
+
+test("Codex 0.177.4 Folder access / Trust this folder dialog parses as an approval and blocks prompt detection", () => {
+  const trust = [
+    "  Folder access",
+    "  /tmp/sample/work",
+    "",
+    "  Trust this folder? Codex can read, edit, and run files here, subject to your permission settings.",
+    "  Your trust decision will be saved.",
+    "",
+    "› 1. Trust and continue",
+    "  2. Back to Agent Command Center",
+    "",
+    "  enter continue · esc back · ^c quit",
+  ].join("\n");
+  const p = readCodexPrompt(trust);
+  assert.ok(p && p.kind === "approval", `parsed: ${JSON.stringify(p)}`);
+  assert.equal(p.title, "Folder access");
+  assert.match(p.body, /\/tmp\/sample\/work/);
+  assert.match(p.body, /Trust this folder\?/);
+  assert.deepEqual(p.rows.map((r) => [r.n, r.label, r.selected]), [
+    [1, "Trust and continue", true],
+    [2, "Back to Agent Command Center", false],
+  ]);
+  assert.equal(codexAtPrompt(trust), false);
+});

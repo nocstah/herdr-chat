@@ -36,13 +36,13 @@ export type CodexPrompt =
 
 const ROW_RE = /^(\s*)(›\s*)?(\d+)\.\s+(.*)$/;
 const FREEFORM_RE = /^(\s*)(›\s*)?(Type your answer.*)$/;
-const FOOTER_RE = /(?:Press enter to confirm or esc to cancel|enter to submit answer|esc to interrupt|enter select\s*·\s*esc back|enter to submit\s*\|\s*esc to cancel|enter to confirm)/i;
-const TITLE_RE = /^\s*(Would you like to .+\?|Do you want to .+\?|Approve .+\?|Allow Codex to .+\?|Do you trust .+\?|Trust this folder\?|Enable full access\??|.+ needs your approval\.|Question \d+\/\d+.*|Implement this plan\?|Field \d+\/\d+|Submit with unanswered questions\?)\s*$/;
+const FOOTER_RE = /(?:Press enter to confirm or esc to cancel|enter to submit answer|esc to interrupt|enter (?:select|continue)\s*·\s*esc back|enter to submit\s*\|\s*esc to cancel|enter to confirm)/i;
+const TITLE_RE = /^\s*(Would you like to .+\?|Do you want to .+\?|Approve .+\?|Allow Codex to .+\?|Do you trust .+\?|Folder access|Trust this folder\?|Enable full access\??|.+ needs your approval\.|Question \d+\/\d+.*|Implement this plan\?|Field \d+\/\d+|Submit with unanswered questions\?)\s*$/;
 const WRAPPED_TITLE_LEAD_RE = /^\s*(?:Would you like to|Do you want to|Approve |Allow Codex to|Do you trust)\b/i;
 const SHORTCUT_RE = /\s+\(([a-z0-9]|esc|enter|tab|ctrl\+[a-z]|alt\+[a-z]|shift\+[a-z])\)$/i;
 const QUESTION_RE = /^\s*(Question \d+\/\d+.*)$/;
 const OTHER_RE = /^None of the above$/i;
-const APPROVAL_TITLE_RE = /^(?:Would you like|Do you want|Approve |Allow Codex|Do you trust|Trust this folder\?|Enable full access|.+ needs your approval\.)/i;
+const APPROVAL_TITLE_RE = /^(?:Would you like|Do you want|Approve |Allow Codex|Do you trust|Folder access|Trust this folder\?|Enable full access|.+ needs your approval\.)/i;
 
 const blank = (l: string) => !l.trim();
 const indent = (l: string) => /^\s*/.exec(l)![0].length;

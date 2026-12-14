@@ -152,6 +152,33 @@ export function rolloutRecords(path: string, home: string, depth = 0, lines = ro
   return own;
 }
 
+const STATUS_PRIORITY: Record<string, number> = { blocked: 4, error: 3, working: 2, idle: 1, done: 1 };
+
+function agentStatusOf(s: unknown): { state: string; rec: Rec } | null {
+  if (!s || typeof s !== "object" || Array.isArray(s)) return null;
+  const rec = s as Rec;
+  const app = typeof rec.app === "string" ? rec.app : null;
+  if (app && !AGENT_APPS.has(app)) return null;
+  if (typeof rec.state !== "string" || !rec.state) return null;
+  return { state: rec.state, rec };
+}
+
+/**
+ * Effective terminal status from hc's root OSC 7501 `status` and keyed `records`
+ * (e.g. Codex 0.177+'s `records["startup/trust"]` = `{ app: "codex", state: "blocked" }` while root `status` is null).
+ */
+function effectiveCodexStatus(status: Rec | null, records: unknown): { state: string; rec: Rec } | null {
+  let best = agentStatusOf(status);
+  if (records && typeof records === "object" && !Array.isArray(records)) {
+    for (const v of Object.values(records as Rec)) {
+      const cand = agentStatusOf(v);
+      if (!cand) continue;
+      if (!best || (STATUS_PRIORITY[cand.state] ?? 0) > (STATUS_PRIORITY[best.state] ?? 0)) best = cand;
+    }
+  }
+  return best;
+}
+
 /** A message's images, named in it as sent-images.ts writes them: shown as its images, without those lines. */
 function withImages(ev: NormalizedEvent): NormalizedEvent {
   if (ev.type !== "user_message") return ev;
@@ -185,6 +212,8 @@ export class CodexTerminalAdapter implements ProviderAdapter {
   private live = true;
   private status: string | null = null;
   private fg: Fg | null = null;
+  private root: Fg | null = null;
+  private fgExplicit = false;
   private file: string | null = null;
   private thread: string | null = null;
   private follower: RolloutFollower | null = null;
@@ -282,8 +311,11 @@ export class CodexTerminalAdapter implements ProviderAdapter {
       if (!t) this.gone("isn't in the core");
       else {
         if (t.state && t.state !== "live") this.gone(`ended (${t.state})`);
+        this.root = Number(t.pid) > 0
+          ? { pid: Number(t.pid), name: typeof t.name === "string" ? t.name : null, argv: Array.isArray(t.argv) ? t.argv.map(String) : [] }
+          : null;
         this.foreground(t.foreground ?? null);
-        this.onStatus(t.status ?? null);
+        this.onStatus(t.status ?? null, t.records ?? null);
       }
       this.gotSnapshot();
       return;
@@ -291,23 +323,29 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     const p: Rec = m.params ?? {};
     if (m.method !== "event" || p.terminal !== this.opts.terminal) return;
     const d: Rec = p.data ?? {};
-    if (p.type === "status") this.onStatus(d.status ?? null);
+    if (p.type === "status") this.onStatus(d.status ?? null, d.records ?? null);
     else if (p.type === "foreground") this.foreground(d);
     else if (p.type === "finished" || p.type === "removed") this.gone(`${p.type} (${d.reason ?? d.exit_code ?? "-"})`);
   }
 
   private foreground(f: Rec | null): void {
-    const fg: Fg | null = f && Number(f.pid) > 0 ? { pid: Number(f.pid), name: typeof f.name === "string" ? f.name : null, argv: Array.isArray(f.argv) ? f.argv.map(String) : [] } : null;
-    if (fg?.pid === this.fg?.pid) return;
+    const explicit = Boolean(f && Number(f.pid) > 0);
+    // Non-dumpable Codex 0.177+ (PR_SET_DUMPABLE=0) prevents herdr-core from resolving /proc/<fg>/cwd,
+    // so hc may report `foreground: null` even while Codex is live as the terminal's root process or child.
+    const fg: Fg | null = explicit
+      ? { pid: Number(f!.pid), name: typeof f!.name === "string" ? f!.name : null, argv: Array.isArray(f!.argv) ? f!.argv.map(String) : [] }
+      : this.root;
+    if (fg?.pid === this.fg?.pid && explicit === this.fgExplicit) return;
     this.fg = fg;
+    this.fgExplicit = explicit;
     if (this.host) void this.checkSession();
   }
 
-  private onStatus(s: Rec | null): void {
-    const app = typeof s?.app === "string" ? s.app : null;
-    const state = s && (!app || AGENT_APPS.has(app)) && typeof s.state === "string" ? s.state : null;
+  private onStatus(s: Rec | null, records?: unknown): void {
+    const eff = effectiveCodexStatus(s, records);
+    const state = eff?.state ?? null;
     if (state === "error") {
-      const reason = s?.message ?? s?.msg;
+      const reason = eff?.rec.message ?? eff?.rec.msg;
       if (typeof reason === "string" && reason.trim()) this.showWarning(reason);
       else if (!this.warning) this.showWarning("Check the terminal for details.");
     }
@@ -699,8 +737,8 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     }
     let firstYes = true;
     const choice = (r: CodexRow) => {
-      const yes = /^(Yes|Allow)\b/i.test(r.label);
-      const kind = /^(No|Cancel)\b/i.test(r.label) ? "deny" as const
+      const yes = /^(Yes|Allow|Trust)\b/i.test(r.label);
+      const kind = /^(No|Cancel|Back to)\b/i.test(r.label) ? "deny" as const
         : yes && firstYes ? "allow" as const
           : /^Yes, and (?:don't ask again|allow)|for this (?:session|conversation)|in the future/i.test(r.label) ? "allow_always" as const : "other" as const;
       if (yes) firstYes = false;

@@ -682,3 +682,65 @@ test("Astra/Codex 0.177+: live activity polling, regular prompt drops stale asyn
     r.done();
   }
 });
+
+test("Codex 0.177.4 startup: falls back to terminal root pid when foreground is null and surfaces keyed startup/trust record", async () => {
+  const r = rig();
+  try {
+    const trustScreen = [
+      "  Folder access",
+      "  /proj",
+      "",
+      "  Trust this folder? Codex can read, edit, and run files here.",
+      "",
+      "› 1. Trust and continue",
+      "  2. Back to Agent Command Center",
+      "",
+      "  enter continue · esc back · ^c quit",
+    ].join("\n");
+    r.screen(trustScreen);
+    // Direct non-dumpable Codex terminal: hc reports foreground=null with root pid, and startup/trust under keyed records.
+    r.event({
+      terminals: [{
+        address: "t5",
+        state: "live",
+        pid: 4242,
+        argv: ["codex"],
+        foreground: null,
+        status: null,
+        records: { "startup/trust": { app: "codex", kind: "permission", state: "blocked" } },
+      }],
+    });
+    const info = await r.adapter.start(null, r.host);
+    assert.equal(info.streaming, true);
+    await until("Folder access ask opened", () => r.events.some((e) => e.type === "ask" && e.ask.title === "Folder access"));
+    const ask = (r.events.find((e) => e.type === "ask") as any).ask;
+    assert.equal(ask.kind, "permission");
+    assert.deepEqual(ask.choices.map((c: any) => [c.label, c.kind]), [
+      ["Trust and continue", "allow"],
+      ["Back to Agent Command Center", "deny"],
+    ]);
+
+    // Answering Trust and continue presses enter, and clearing keyed records settles the run.
+    r.adapter.answer(ask.id, { choice: ask.choices[0].id });
+    await until("enter sent", () => r.calls().some((c) => c[0] === "keys" && c.at(-1) === "enter"));
+    r.screen("› Ask Codex to do anything\n  GPT-6-Astra xhigh fast · /proj");
+    r.event({ method: "event", params: { type: "status", terminal: "t5", data: { status: null, records: {} } } });
+    r.event({ method: "event", params: { type: "status", terminal: "t5", data: { status: { app: "codex", state: "idle" }, records: {} } } });
+    await until("settled", () => r.events.some((e) => e.type === "run_settled"));
+
+    // A keyed blocked record cleared externally in the TUI emits ask_closed.
+    r.screen(trustScreen);
+    r.event({ method: "event", params: { type: "status", terminal: "t5", data: { status: { app: "codex", state: "idle" }, records: { "startup/trust": { app: "codex", kind: "permission", state: "blocked" } } } } });
+    await until("second Folder access ask opened", () => r.events.filter((e) => e.type === "ask").length === 2);
+    const ask2 = (r.events.filter((e) => e.type === "ask")[1] as any).ask;
+    r.event({ method: "event", params: { type: "status", terminal: "t5", data: { status: { app: "codex", state: "idle" }, records: {} } } });
+    await until("ask closed", () => r.events.some((e) => e.type === "ask_closed" && e.id === ask2.id));
+
+    // Prompting still succeeds via root pid fallback even when hc emits another foreground: null update.
+    r.event({ method: "event", params: { type: "foreground", terminal: "t5", data: {} } });
+    await r.adapter.prompt({ id: "u-after-trust", text: "hello", images: [], mode: "auto", busy: false });
+    assert.deepEqual(r.calls().at(-1), ["send", "--json", "t5", "hello"]);
+  } finally {
+    r.done();
+  }
+});
