@@ -48,16 +48,39 @@ export class RecapReplies {
     this.wasWorking = false;
     this.settledTurns = 0;
     this.rightAt = 0;
+    /** @type {{ key: string, addr: string } | null} */
+    this._cachedHost = null;
+    /** @type {{ enabled: boolean, working: boolean, tgt: any } | null} */
+    this._frameSync = null;
+  }
+
+  /** Resolves this chat's terminal address without calling `terminals()` on every render. */
+  resolveAddr() {
+    if (this.chat.view) return this.chat.view;
+    const chatId = this.chat.chat;
+    if (!chatId) return null;
+    const key = `${chatId}:${this.chat.conn?.connects ?? 0}`;
+    if (this._cachedHost && this._cachedHost.key === key) return this._cachedHost.addr;
+    const addr = hostTerminal(chatId)?.address ?? null;
+    if (addr) this._cachedHost = { key, addr };
+    return addr;
   }
 
   /** Resolves `{ addr, space, bareAddr, bareSpace, machine, agent }` for this chat view, or `null`. */
-  target() {
+  target({ needAgent = true, allowResolvePane = true } = {}) {
     if (this.chat.sub || this.chat.sharedChat) return null;
-    const addr = this.chat.view ?? hostTerminal(this.chat.chat)?.address ?? null;
+    const addr = this.resolveAddr();
     if (!addr) return null;
-    const list = typeof agents === "function" ? agents() : [];
-    const agent = list.find((/** @type {any} */ a) => a.address === addr) ?? null;
-    const space = agent?.space ?? this.chat.resolvePane?.()?.space ?? null;
+    let space = this.chat.place?.space ?? null;
+    let agent = null;
+    if (needAgent || !space) {
+      const list = typeof agents === "function" ? agents() : [];
+      agent = list.find((/** @type {any} */ a) => a.address === addr) ?? null;
+      space = agent?.space ?? space;
+    }
+    if (!space && allowResolvePane) {
+      space = this.chat.resolvePane?.()?.space ?? null;
+    }
     if (!space) return null;
     const bareSpace = bare(space);
     if (!SPACE_ID_RE.test(bareSpace)) return null;
@@ -93,6 +116,7 @@ export class RecapReplies {
   /** Synchronizes with `inapse-spaces.recap-heads` and turn settlements during render (spawning async reads off-render). */
   /** @param {any} cx */
   sync(cx) {
+    this._frameSync = null;
     if (isChecking()) return;
     const working = Boolean(this.chat.store?.working?.());
     const justSettled = this.wasWorking && !working;
@@ -100,13 +124,23 @@ export class RecapReplies {
     if (justSettled) this.settledTurns += 1;
 
     const enabled = Boolean(this.chat.recapRepliesEnabled?.());
-    if (!enabled) return;
-
-    const tgt = this.target();
-    if (!tgt) return;
+    if (!enabled) {
+      this._frameSync = { enabled: false, working, tgt: null };
+      return;
+    }
+    if (working) {
+      // Quick-answer bars never fetch or display mid-turn: avoid subscribing ChatView to global agents()/terminals() while streaming.
+      this._frameSync = { enabled: true, working: true, tgt: null };
+      return;
+    }
 
     const rawHeads = shared(RECAP_HEADS_SHARED);
     const hasInapseHeads = Boolean(rawHeads && typeof rawHeads === "object");
+    const loadedHasReplies = Boolean(this.loaded?.card?.replies?.length);
+    const tgt = this.target({ needAgent: !hasInapseHeads || loadedHasReplies });
+    this._frameSync = { enabled: true, working: false, tgt };
+    if (!tgt) return;
+
     const stamp = hasInapseHeads && typeof rawHeads[tgt.addr] === "number" ? rawHeads[tgt.addr] : null;
     const seq = Number(tgt.agent?.seq) || 0;
 
@@ -180,15 +214,20 @@ export class RecapReplies {
   /** Current actionable card when all UI/safety guards hold, else `null`. */
   /** @param {{ hasDialog?: boolean, hasSharedApproval?: boolean, hasQuotaCard?: boolean, hasRunAsk?: boolean }} [flags] */
   activeCard(flags = {}) {
-    const enabled = Boolean(this.chat.recapRepliesEnabled?.());
+    const frame = this._frameSync;
+    this._frameSync = null;
+    const enabled = frame ? frame.enabled : Boolean(this.chat.recapRepliesEnabled?.());
     if (!enabled) return null;
-    const tgt = this.target();
-    if (!tgt || !this.loaded || this.loaded.addr !== tgt.addr || this.loaded.space !== tgt.space) return null;
+    const working = frame ? frame.working : Boolean(this.chat.store?.working?.());
+    if (working) return null;
+    if (!this.loaded || !this.loaded.card?.replies?.length) return null;
+    const tgt = frame?.tgt && frame.tgt.agent !== null ? frame.tgt : this.target({ needAgent: true });
+    if (!tgt || this.loaded.addr !== tgt.addr || this.loaded.space !== tgt.space) return null;
     const userMovedOn = this.chat.userItemCount() > this.loaded.userCount;
     return visibleRecapReplyCard({
       enabled,
       card: this.loaded.card,
-      working: Boolean(this.chat.store?.working?.()),
+      working,
       hasDialog: Boolean(flags.hasDialog),
       hasSharedApproval: Boolean(flags.hasSharedApproval),
       hasQuotaCard: Boolean(flags.hasQuotaCard),

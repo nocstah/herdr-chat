@@ -123,14 +123,14 @@ import { CodeView, owners } from "./codeview.js";
 import { Viewer, readSvgSize } from "./viewer.js";
 import { TermBar } from "./termbar.js";
 import { DOCK_MIN, ModUi } from "./modui.js";
-import { DEFAULT_PROVIDER, MOD, PROVIDERS, PROVIDER_NAMES, alpha, homeRel, icon, message, monoFont, plural, relTime, spansText, spinner, tildePath, typedText, unwrapHc, unwrapTeammate } from "./util.js";
+import { DEFAULT_PROVIDER, MOD, PROVIDERS, PROVIDER_NAMES, alpha, beginChatFrame, endChatFrame, frameWindow, homeRel, icon, message, monoFont, plural, relTime, spansText, spinner, tildePath, typedText, unwrapHc, unwrapTeammate } from "./util.js";
 import { themeSig } from "./flavor.js";
 import { MAC } from "./platform.js";
 import { pickFiles } from "./file-picker.js";
 import { assembleMessageWithPastes, canUnpackInline, createPastedChip, findMatchingPasteChip, formatCount, pasteChipTitle, rebalancePasteModes } from "./paste.js";
 import { failedSendSummary, mergeDraftIntoComposer, removeFailedSend, retainFailedSend } from "./unsent.js";
 import { resolveComposerUp, resolveEmptyComposerEnter } from "./queue-logic.js";
-import { GLASS_SHARED, glassTint, resolveChatGlass } from "./glass.js";
+import { GLASS_SHARED, glassColumnPalette, glassTint, resolveChatGlass } from "./glass.js";
 import { ChatPet } from "./pet.js";
 import { DEFAULT_REPLY_STYLE, REPLY_STYLE_SHARED, normalizeReplyStyle, plainDisplayOf } from "./plain-prune.js";
 import { COVER_SHARED, READY_SHARED, isChatPreparing, isCoveredByLauncher, preparingProgress } from "./preparing.js";
@@ -1076,7 +1076,10 @@ export default class HerdrChat extends View {
 
   /** Effective reply style for this chat tab (per-chat override wins over global default). */
   isPlainMode() {
-    return (this.replyStyleOverride ?? this.defaultReplyStyle()) === "plain";
+    if (this._inFrame && this._framePlainMode !== undefined) return this._framePlainMode;
+    const res = (this.replyStyleOverride ?? this.defaultReplyStyle()) === "plain";
+    if (this._inFrame) this._framePlainMode = res;
+    return res;
   }
 
   /** Active plain-English plan step title (from Antigravity's update_steps / plan), or null. */
@@ -1089,6 +1092,7 @@ export default class HerdrChat extends View {
   setReplyStyle(style, cx) {
     const next = normalizeReplyStyle(style);
     this.replyStyleOverride = next;
+    this._framePlainMode = undefined;
     this.seenPlainMode = this.isPlainMode();
     this.clearSelections(cx);
     this.syncPlainHost(cx);
@@ -1136,22 +1140,17 @@ export default class HerdrChat extends View {
   glassColumn(t, plan = this.glassPlan(t)) {
     if (!plan.active || plan.columnAdd <= 0) return null;
     const { rgb, columnAdd: add, fadePx } = plan;
-    /** @param {number} a @returns {`#${string}`} */
-    const hex = (a) => /** @type {`#${string}`} */ (rgb + Math.round(a * 255).toString(16).padStart(2, "0"));
     // The fade: 4 px strips easing out (smoothstep). Not a gradient: a path's alpha adds to the window's
     // instead of blending (a fade to the column came out opaque at its inner edge).
     const STRIP_PX = 4;
-    const n = Math.floor(fadePx / STRIP_PX);
-    const strip = (i) => {
-      const x = (i + 0.5) / n;
-      return div().flex_none().w(STRIP_PX).h_full().bg(hex(add * x * x * (3 - 2 * x)));
-    };
-    const fade = (out) => (n > 0 ? Array.from({ length: n }, (_, i) => strip(out ? n - 1 - i : i)) : []);
+    const pal = glassColumnPalette(rgb, add, fadePx, STRIP_PX);
+    const left = pal.left.map((bg) => div().flex_none().w(STRIP_PX).h_full().bg(bg));
+    const right = pal.right.map((bg) => div().flex_none().w(STRIP_PX).h_full().bg(bg));
     return div().absolute().top(0).bottom(0).left(0).right(0).overflow_hidden().flex().justify_center()
       .child(h_flex().flex_none().h_full()
-        .children(fade(false))
-        .child(div().flex_none().h_full().w(Math.min(COL_MAX, this.width || COL_MAX)).bg(hex(add)))
-        .children(fade(true)));
+        .children(left)
+        .child(div().flex_none().h_full().w(Math.min(COL_MAX, this.width || COL_MAX)).bg(pal.center))
+        .children(right));
   }
 
   // The layout's top bar has the switch (the installer's, mods/chat-switch): the view leaves out its own.
@@ -5407,6 +5406,9 @@ export default class HerdrChat extends View {
     const fp = focused()?.pane;
     if (fp && fp === this.hide?.pane && !this.handoff) cx.spawn(async (cx) => { await cx.sleep(1); if (this.redirectFocus(cx)) { this.redirectsFromRender = (this.redirectsFromRender ?? 0) + 1; this.debug.mark(); cx.notify(); } });
     const t0 = Date.now();
+    const prevFrame = beginChatFrame();
+    this._inFrame = true;
+    this._frameFocusedPane = fp ?? null;
     let el;
     try {
       el = this.withModDock(this.renderChat(cx), cx);
@@ -5416,6 +5418,11 @@ export default class HerdrChat extends View {
       this.debug.mark();
       this.makeCodeSoon(cx);
       return div().p(16).text_color(theme().ansi1).child(`render failed: ${this.renderError}`);
+    } finally {
+      this._inFrame = false;
+      this._framePlainMode = undefined;
+      this._frameFocusedPane = undefined;
+      endChatFrame(prevFrame);
     }
     this.makeCodeSoon(cx);
     this.renderError = null;
@@ -5606,7 +5613,7 @@ export default class HerdrChat extends View {
     if (!petActiveCfg) {
       this.lastPetInput = null;
       this.lastPetSig = "";
-      this.chatPet?.disable?.(this.place?.pane ?? null);
+      this.chatPet?.disable?.(this.place?.pane ?? null, Date.now(), this._frameFocusedPane ?? null);
     } else {
       let lastAssistantStop = null;
       const chatItems = this.store.items;
@@ -5664,6 +5671,7 @@ export default class HerdrChat extends View {
       const commSig = commEdge
         ? `${commEdge.key ?? ""}:${commEdge.state}:${commEdge.kind}:${commEdge.at}:${commIsSender ? "s" : "r"}:${commGaze}`
         : "";
+      const winNow = frameWindow();
       const petSig = [
         petInput.working ? 1 : 0,
         petInput.hasDialog ? 1 : 0,
@@ -5686,7 +5694,7 @@ export default class HerdrChat extends View {
         swarmSig,
         commSig,
         petInput.paneId ?? "",
-        appWindow()?.active !== false ? 1 : 0,
+        winNow?.active !== false ? 1 : 0,
         t.background ?? "",
         t.accent ?? "",
       ].join("|");
@@ -5702,7 +5710,17 @@ export default class HerdrChat extends View {
           this.petView = null;
         }
       }
-      chatPet = petOverlayEl ? { overlay: petOverlayEl } : (this.chatPet?.render({ ...petInput, cx }) ?? null);
+      // Pass per-frame host snapshots ONLY to the inline fallback (never into lastPetInput, so ChatPetView stays independently reactive).
+      chatPet = petOverlayEl
+        ? { overlay: petOverlayEl }
+        : (this.chatPet?.render({
+            ...petInput,
+            cfg: petCfg ?? null,
+            rawPaneComm: rawPaneComm ?? null,
+            focusedPane: this._frameFocusedPane ?? null,
+            win: winNow ?? null,
+            cx,
+          }) ?? null);
     }
     const petOffsetTop = chatPet && !chatPet.overlay ? (chatPet.top ?? -(chatPet.height - 6)) : 0;
     const bottomWithPet = chatPet

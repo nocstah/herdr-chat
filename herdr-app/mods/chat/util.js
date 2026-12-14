@@ -7,15 +7,64 @@ import { appHome, settings } from "herdr";
 
 export const MOD = "chat"; // the folder: mods/chat (also the pane title)
 export const icon = (name, size = 14) => svg(`mods/${MOD}/icons/${name}.svg`).size(size).flex_none();
+
+let _activeFrame = null;
+
+/** Opens a per-render host-read memo scope for one View.render(cx) pass. */
+export function beginChatFrame() {
+  const prev = _activeFrame;
+  _activeFrame = {
+    settings: undefined,
+    hasSettings: false,
+    window: undefined,
+    hasWindow: false,
+    motionPaused: undefined,
+    monoFont: undefined,
+  };
+  return prev;
+}
+
+/** Restores the enclosing per-render host-read scope (call from `finally`). */
+export function endChatFrame(prev = null) {
+  _activeFrame = prev;
+}
+
+/** Per-frame cached `herdr.settings()` read (falls back to direct read outside render). */
+export function frameSettings() {
+  if (_activeFrame) {
+    if (!_activeFrame.hasSettings) {
+      _activeFrame.settings = typeof settings === "function" ? (settings() ?? {}) : {};
+      _activeFrame.hasSettings = true;
+    }
+    return _activeFrame.settings;
+  }
+  return typeof settings === "function" ? (settings() ?? {}) : {};
+}
+
+/** Per-frame cached `herdr.window()` read (falls back to direct read outside render). */
+export function frameWindow() {
+  if (_activeFrame) {
+    if (!_activeFrame.hasWindow) {
+      _activeFrame.window = typeof herdr.window === "function" ? herdr.window() : null;
+      _activeFrame.hasWindow = true;
+    }
+    return _activeFrame.window;
+  }
+  return typeof herdr.window === "function" ? herdr.window() : null;
+}
+
 /** True when window motion should hold still (hidden, or unfocused with Paddock's pauseInactiveMotion enabled). */
 export function motionPaused() {
-  const w = typeof herdr.window === "function" ? herdr.window() : null;
-  if (w?.visible === false) return true;
-  if (w?.active === false) {
+  if (_activeFrame && _activeFrame.motionPaused !== undefined) return _activeFrame.motionPaused;
+  const w = frameWindow();
+  let paused = false;
+  if (w?.visible === false) paused = true;
+  else if (w?.active === false) {
     const prefs = typeof herdr.shared === "function" ? herdr.shared("paddock.prefs") : null;
-    if (prefs?.pauseInactiveMotion) return true;
+    if (prefs?.pauseInactiveMotion) paused = true;
   }
-  return false;
+  if (_activeFrame) _activeFrame.motionPaused = paused;
+  return paused;
 }
 // Herdr's native spinner (`spin(900)`). Avoid tacking on an invisible opacity `.loop(...)`,
 // which triggers continuous VSync full-window repaints (240 Hz on high-refresh displays).
@@ -39,8 +88,11 @@ export function providerIcon(provider, size = 14) {
 }
 
 export function monoFont() {
-  const s = settings() ?? {};
-  return s.font_family ?? s.font ?? "JetBrains Mono";
+  if (_activeFrame && _activeFrame.monoFont !== undefined) return _activeFrame.monoFont;
+  const s = frameSettings();
+  const font = s.font_family ?? s.font ?? "JetBrains Mono";
+  if (_activeFrame) _activeFrame.monoFont = font;
+  return font;
 }
 
 // "#rrggbb" + alpha (0..1) → "#rrggbbaa".

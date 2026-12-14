@@ -480,7 +480,26 @@ export function activityDrawer(v, s, t, precomputedEntries = null) {
   const hint = keyHint("expandInfo");
   const f = flavorPalette(t);
   const rowIds = activityRowIds(entries);
-  const selectableText = (vid, text, isMono, live) => {
+  // While streaming and following the bottom of a long activity log, mount full selectable
+  // TextView.markdown widgets on the newest 20 rows (well past the 240px scroll viewport)
+  // and render older off-screen rows as lightweight plain divs. Scrolling up, pressing inside
+  // the log, active text selection, or finishing the turn restores TextView.markdown everywhere.
+  const markdownFrom =
+    entries.length > 24
+    && working
+    && v.activityFollow
+    && !v.activityPointerDown
+    && v.textSelection?.itemId !== "activity"
+      ? entries.length - 20
+      : 0;
+  const selectableText = (vid, text, isMono, live, lightweight = false) => {
+    if (lightweight) {
+      return div().flex_1().min_w(0).cursor_text()
+        .when(isMono, (el) => el.font_family(mono).text_size(11.5))
+        .text_color(live ? t.foreground : t.muted)
+        .when(!live, (el) => el.opacity(0.78))
+        .child(text || " ");
+    }
     const md = verbatimPlainMarkdown(text) || " ";
     let view = TextView.markdown(vid, md).selectable(true);
     if (typeof view.raw_html === "function") view = view.raw_html(false);
@@ -513,6 +532,7 @@ export function activityDrawer(v, s, t, precomputedEntries = null) {
     ? entries.map((e, i) => {
       const newest = i === entries.length - 1;
       const live = newest && working;
+      const lightweight = i < markdownFrom;
       const isTool = e.kind === "tool";
       const sp = isTool ? toolVerb(e.text) : null;
       const kind = sp?.kind ?? "generic";
@@ -526,8 +546,8 @@ export function activityDrawer(v, s, t, precomputedEntries = null) {
       const body = sp && sp.rest
         ? h_flex().flex_1().min_w(0).gap(5).items_start().font_family(mono).text_size(11.5)
             .child(div().flex_none().font_medium().text_color(verbCol).child(sp.verb))
-            .child(selectableText(vid, sp.rest, true, live))
-        : selectableText(vid, e.text, isTool, live);
+            .child(selectableText(vid, sp.rest, true, live, lightweight))
+        : selectableText(vid, e.text, isTool, live, lightweight);
       return h_flex().id(`act-entry-${i}`).flex_none().w_full().min_w(0).gap(8).items_start().text_size(12).line_height("17px")
         .on_mouse_down("right", (_ev, cx) => { cx.stop_propagation(); v.openActivityMenu?.(e.text, cx); })
         .child(div().flex_none().font_family(mono).text_size(10.5).pt(1).text_color(t.dim).child(e.ts == null ? "Now" : clockTime(e.ts)))

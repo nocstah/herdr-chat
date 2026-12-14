@@ -77,3 +77,31 @@ export function resolveChatGlass(background, cfg = null) {
     : clamp((column - sides) / (1 - sides), 0, 1);
   return { active: sides < 0.995, chatBg, columnAdd, fadePx, rgb };
 }
+
+const GLASS_PALETTE_CACHE = new Map();
+const GLASS_PALETTE_MAX = 16;
+
+/**
+ * Memoizes the smoothstep fade strip hex colors and center column color for `glassColumn()`
+ * so steady-state renders avoid recomputing ~60 alpha strings every frame.
+ */
+export function glassColumnPalette(rgb, add, fadePx, stripPx = 4) {
+  const key = `${rgb}|${add.toFixed(4)}|${fadePx}|${stripPx}`;
+  const hit = GLASS_PALETTE_CACHE.get(key);
+  if (hit) return hit;
+  /** @param {number} a @returns {`#${string}`} */
+  const hex = (a) => /** @type {`#${string}`} */ (rgb + Math.round(a * 255).toString(16).padStart(2, "0"));
+  const n = Math.floor(fadePx / stripPx);
+  const left = [];
+  const right = [];
+  for (let i = 0; i < n; i++) {
+    const x = (i + 0.5) / n;
+    const c = hex(add * x * x * (3 - 2 * x));
+    left.push(c);
+  }
+  for (let i = n - 1; i >= 0; i--) right.push(left[i]);
+  const entry = { center: hex(add), left, right };
+  if (GLASS_PALETTE_CACHE.size >= GLASS_PALETTE_MAX) GLASS_PALETTE_CACHE.clear();
+  GLASS_PALETTE_CACHE.set(key, entry);
+  return entry;
+}

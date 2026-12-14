@@ -32,8 +32,8 @@ import { LINUX, MAC } from "./platform.js";
 import { fileLink, resolveFilePath } from "./paths.js";
 import { openFile } from "./files.js";
 import { copyField } from "./composer.js";
-import { resolveChatGlass, GLASS_SHARED } from "./glass.js";
-import { MOD, PROVIDER_NAMES, absTime, alpha, homeRel, icon, message, monoFont, plural, providerIcon, relTime, spinner } from "./util.js";
+import { resolveChatGlass, GLASS_SHARED, glassColumnPalette } from "./glass.js";
+import { MOD, PROVIDER_NAMES, absTime, alpha, beginChatFrame, endChatFrame, homeRel, icon, message, monoFont, plural, providerIcon, relTime, spinner } from "./util.js";
 import {
   BTW_PANES_SHARED,
   BTW_QUOTE_SHARED,
@@ -224,19 +224,15 @@ export class BtwPane {
   glassColumn(t, plan = this.glassPlan(t)) {
     if (!plan.active || plan.columnAdd <= 0) return null;
     const { rgb, columnAdd: add, fadePx } = plan;
-    const hex = (a) => /** @type {`#${string}`} */ (rgb + Math.round(a * 255).toString(16).padStart(2, "0"));
     const STRIP_PX = 4;
-    const n = Math.floor(fadePx / STRIP_PX);
-    const strip = (i) => {
-      const x = (i + 0.5) / n;
-      return div().flex_none().w(STRIP_PX).h_full().bg(hex(add * x * x * (3 - 2 * x)));
-    };
-    const fade = (out) => (n > 0 ? Array.from({ length: n }, (_, i) => strip(out ? n - 1 - i : i)) : []);
+    const pal = glassColumnPalette(rgb, add, fadePx, STRIP_PX);
+    const left = pal.left.map((bg) => div().flex_none().w(STRIP_PX).h_full().bg(bg));
+    const right = pal.right.map((bg) => div().flex_none().w(STRIP_PX).h_full().bg(bg));
     return div().absolute().top(0).bottom(0).left(0).right(0).overflow_hidden().flex().justify_center()
       .child(h_flex().flex_none().h_full()
-        .children(fade(false))
-        .child(div().flex_none().h_full().w(Math.min(COL_MAX, this.width || COL_MAX)).bg(hex(add)))
-        .children(fade(true)));
+        .children(left)
+        .child(div().flex_none().h_full().w(Math.min(COL_MAX, this.width || COL_MAX)).bg(pal.center))
+        .children(right));
   }
 
   pad() {
@@ -857,6 +853,15 @@ export class BtwPane {
   // ---------------------------------------------------------------- render
 
   render(cx) {
+    const prevFrame = beginChatFrame();
+    try {
+      return this.renderPane(cx);
+    } finally {
+      endChatFrame(prevFrame);
+    }
+  }
+
+  renderPane(cx) {
     const t = theme();
     const gPlan = this.glassPlan(t);
     const glass = this.glassColumn(t, gPlan);
@@ -906,7 +911,8 @@ export class BtwPane {
         .when(Boolean(ic), (e) => e.child(icon(ic, 12)))
         .when(Boolean(label), (e) => e.child(label));
 
-    const parentClickable = Boolean(this.parentName && this.parentPane && panes().some((p) => p.pane === this.parentPane));
+    // Avoid subscribing BtwPane.render to global panes(); focusParent() verifies live existence on click.
+    const parentClickable = Boolean(this.parentName && this.parentPane && this.conn.status !== "stopped" && this.conn.status !== "failed");
     const header = h_flex()
       .id("btw-header")
       .flex_none()

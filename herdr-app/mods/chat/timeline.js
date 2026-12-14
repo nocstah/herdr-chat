@@ -14,7 +14,7 @@
 
 import { div } from "gpui-kit";
 import { v_flex } from "gpui-base";
-import { settings } from "herdr";
+import { frameSettings } from "./util.js";
 
 export const OVERSCAN = 400;
 const EST = { user: 80, assistant: 120, thinking: 34, tool: 44, notice: 32, custom: 56, group: 40, footer: 32, activity: 38 };
@@ -43,7 +43,7 @@ class TrackedMap extends Map {
 
 /** Current UI zoom factor from Herdr settings (zoomed px per layout px). */
 export function appZoom() {
-  const z = Number(settings?.()?.zoom);
+  const z = Number(frameSettings()?.zoom);
   return Number.isFinite(z) && z > 0 ? z : 1;
 }
 

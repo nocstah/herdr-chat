@@ -414,9 +414,11 @@ function gazeDirFromVector(dx, dy) {
 }
 
 /** Reads the highest-priority active same-tab HC comm link touching `paneId` from `shared("herdr.pane.comm")`. */
-export function readPaneCommForPane(paneId, now = Date.now()) {
-  if (!paneId || typeof herdr.shared !== "function") return null;
-  const raw = herdr.shared(PANE_COMM_SHARED);
+export function readPaneCommForPane(paneId, now = Date.now(), rawOverride = undefined) {
+  if (!paneId) return null;
+  const raw = rawOverride !== undefined
+    ? rawOverride
+    : (typeof herdr.shared === "function" ? herdr.shared(PANE_COMM_SHARED) : null);
   if (!raw || typeof raw !== "object" || !Array.isArray(raw.edges) || !raw.edges.length) return null;
   const snapAt = Number(raw.at) || 0;
   if (snapAt > 0 && now - snapAt > COMM_SNAP_TTL_MS) return null;
@@ -1372,11 +1374,11 @@ export class ChatPet {
     }
   }
 
-  disable(paneId = null, now = Date.now()) {
+  disable(paneId = null, now = Date.now(), focusedPaneOverride = undefined) {
     this._clearTransientState(now);
     this.tuckedForTurn = false;
     if (paneId && this.lastReportedVisible === true) {
-      this._reportVisibility(paneId, false, now);
+      this._reportVisibility(paneId, false, now, null, { focusedPane: focusedPaneOverride });
     }
   }
 
@@ -1440,10 +1442,12 @@ export class ChatPet {
     });
   }
 
-  _reportVisibility(paneId, visible, now, anchor = null, { trackAnchor = false } = {}) {
+  _reportVisibility(paneId, visible, now, anchor = null, { trackAnchor = false, focusedPane: focusedPaneOverride = undefined } = {}) {
     if (!paneId || typeof herdr.setShared !== "function") return;
     const vis = Boolean(visible);
-    const focusedPane = typeof herdr.focused === "function" ? herdr.focused()?.pane : null;
+    const focusedPane = focusedPaneOverride !== undefined
+      ? focusedPaneOverride
+      : (typeof herdr.focused === "function" ? herdr.focused()?.pane : null);
     const isFocused = Boolean(focusedPane && focusedPane === paneId);
     const gainedFocus = isFocused && !this.wasFocused;
     this.wasFocused = isFocused;
@@ -1528,13 +1532,19 @@ export class ChatPet {
     paneId,
     cx,
     isClosed,
+    cfg: cfgOverride = undefined,
+    rawPaneComm = undefined,
+    focusedPane = undefined,
+    win: winOverride = undefined,
   }) {
     const now = Date.now();
-    const cfg = typeof herdr.shared === "function" ? herdr.shared(PET_SHARED) : null;
+    const cfg = cfgOverride !== undefined
+      ? cfgOverride
+      : (typeof herdr.shared === "function" ? herdr.shared(PET_SHARED) : null);
     if (!cfg || typeof cfg !== "object" || cfg.enabled === false) {
       this._clearTransientState(now);
       this.tuckedForTurn = false;
-      this._reportVisibility(paneId, false, now);
+      this._reportVisibility(paneId, false, now, null, { focusedPane });
       return null;
     }
     const mode = cfg.chatView ?? "working";
@@ -1546,14 +1556,14 @@ export class ChatPet {
     if (mode === "off") {
       this._clearTransientState(now);
       this.tuckedForTurn = false;
-      this._reportVisibility(paneId, false, now);
+      this._reportVisibility(paneId, false, now, null, { focusedPane });
       return null;
     }
 
     const asset = resolveChatPetAsset(cfg, { providerId: providerId || provider, chatKey });
     if (!asset?.ready || !asset?.cacheBase) {
       this._clearTransientState(now);
-      this._reportVisibility(paneId, false, now);
+      this._reportVisibility(paneId, false, now, null, { focusedPane });
       return null;
     }
 
@@ -1573,7 +1583,7 @@ export class ChatPet {
 
     this.anim.sync(raw, transitions, now);
 
-    const paneComm = readPaneCommForPane(paneId, now);
+    const paneComm = readPaneCommForPane(paneId, now, rawPaneComm);
     if (paneComm?.isBurst && paneComm.at !== this.lastCommBurstAt) {
       this.lastCommBurstAt = paneComm.at;
       if (transitions && !this.dragging && !this.fall && (this.anim.state === "idle" || this.anim.state === "done")) {
@@ -1589,7 +1599,7 @@ export class ChatPet {
       if (!activeNow) {
         this._clearTransientState(now, spotKey);
         this.tuckedForTurn = false;
-        this._reportVisibility(paneId, false, now);
+        this._reportVisibility(paneId, false, now, null, { focusedPane });
         return null;
       }
     }
@@ -1597,7 +1607,7 @@ export class ChatPet {
     if (this.tuckedForTurn) {
       // Keep Floating Pet yielded while user explicitly tucked this Chat pane's pet away
       this._clearTransientState(now, spotKey);
-      this._reportVisibility(paneId, true, now);
+      this._reportVisibility(paneId, true, now, null, { focusedPane });
       return null;
     }
 
@@ -1649,7 +1659,8 @@ export class ChatPet {
     const roamOn = cfg.roam !== false;
 
     if (!this.dragging && this.fall) {
-      const hidden = herdr.window?.()?.visible === false;
+      const winNow = winOverride !== undefined ? winOverride : herdr.window?.();
+      const hidden = winNow?.visible === false;
       const step = hidden ? this.fall.snapToRest(fallBounds) : this.fall.step(now, fallBounds);
       this.parkedPos = { x: step.x, y: step.y };
       if (step.settled) {
@@ -1696,7 +1707,8 @@ export class ChatPet {
         currentX: this.donePark ? this.donePark.x : startX,
         preferredSide,
       });
-      const hiddenNow = herdr.window?.()?.visible === false;
+      const winNow = winOverride !== undefined ? winOverride : herdr.window?.();
+      const hiddenNow = winNow?.visible === false;
       if (!this.donePark) {
         const instant = !roamOn || isChecking() || hiddenNow || (Math.abs(spot.x - startX) < 12 && spot.y === 0);
         this.donePark = {
@@ -1924,7 +1936,7 @@ export class ChatPet {
         paneW: Math.round(effPaneW),
         paneH: Math.round(effPaneH),
       },
-      { trackAnchor: Boolean(paneComm) },
+      { trackAnchor: Boolean(paneComm), focusedPane },
     );
     const onRightHalf = spriteLeftInPane + width / 2 > effPaneW * 0.54;
 
