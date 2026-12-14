@@ -14,7 +14,17 @@
 
 import { View, div, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { focused, keys, run, shared, terminals, theme, window as appWindow } from "herdr";
+import { focused, keys, layout, run, shared, terminals, theme, window as appWindow } from "herdr";
+
+function findNode(node, id) {
+  if (!node || typeof node !== "object") return null;
+  if (node.id === id) return node;
+  for (const child of node.children ?? []) {
+    const found = findNode(child, id);
+    if (found) return found;
+  }
+  return null;
+}
 
 const VIEWS = "herdr-chat.views";
 const GLASS = "herdr.glass";
@@ -101,7 +111,11 @@ export default class ChatSwitch extends View {
 
   render() {
     const t = theme();
-    const bar = h_flex().id("chat-switch").size_full().pl(2).pr(6).items_center().justify_start().bg(barGlassBg(t)).border_b(1).border_color(t.border);
+    const isSheet = Boolean(typeof layout === "function" && findNode(layout(), "sheet"));
+    const bar = h_flex().id("chat-switch").size_full().pl(2).pr(6)
+      .when(isSheet, (el) => el.pt(11))
+      .items_center().justify_start().bg(barGlassBg(t))
+      .when(!isSheet, (el) => el.border_b(1).border_color(t.border));
     const it = this.target();
     if (!it) return bar;
     const live = it.term.state === "live";
