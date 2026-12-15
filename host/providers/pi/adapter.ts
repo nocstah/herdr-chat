@@ -14,7 +14,7 @@ import { jsonlFiles } from "../../jsonl.ts";
 import { newId } from "../../timeline.ts";
 import type {
   ProviderAdapter, AdapterHost, AdapterOptions, Capabilities, StartInfo, NormalizedEvent, AssistantBlock, AskAnswer, ImageBlock, BtwContext,
-  ModelInfo, AgentCommand, AgentModel, SessionSource, UsageInfo, PromptMode, Disposition, StopReason, Usage, EventOf, ForkPoint, ForkToTabPlan,
+  ModelInfo, AgentCommand, AgentModel, SessionSource, UsageInfo, PromptMode, Disposition, StopReason, Usage, EventOf, ForkOriginalPlan, ForkPoint, ForkResult, ForkToTabPlan,
 } from "../types.ts";
 import { PI_TOOLS } from "./tools.ts";
 import { userText } from "./skill.ts";
@@ -728,11 +728,15 @@ export class PiAdapter implements ProviderAdapter {
   }
 
   /** Pi's own fork: a new session file up to that entry; Pi switches to it. */
-  async fork(point: string): Promise<{ text: string }> {
+  async fork(point: string): Promise<ForkResult> {
+    const from = this.sessionFile && existsSync(this.sessionFile) ? this.sessionFile : null;
+    const originalPlan: ForkOriginalPlan | undefined = from
+      ? { kind: "chat", provider: "pi", cwd: this.opts.cwd, session: from }
+      : undefined;
     const d = (await this.require().request("fork", { entryId: point }, 30_000)) as Rec;
     if (d?.cancelled) throw new Error("An extension cancelled the fork");
     await this.afterSessionChange();
-    return { text: typed(String(d?.text ?? "")) };
+    return { text: typed(String(d?.text ?? "")), ...(originalPlan ? { original: originalPlan } : {}) };
   }
 
   readonly nativeForkToTab = true;

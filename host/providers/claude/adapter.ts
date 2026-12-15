@@ -14,7 +14,7 @@ import { sessionPath, sessionIdOf, sessionFiles, describeSession, liveHolder, re
 import { BackgroundPoller } from "./background.ts";
 import type {
   ProviderAdapter, AdapterHost, AdapterOptions, Capabilities, StartInfo, NormalizedEvent, AskAnswer, ImageBlock, ModelInfo,
-  AgentCommand, AgentModel, SessionSource, UsageInfo, PromptMode, Disposition, PermissionMode, PermissionChoice, ForkPoint, ForkToTabPlan, Question, BtwContext,
+  AgentCommand, AgentModel, SessionSource, UsageInfo, PromptMode, Disposition, PermissionMode, PermissionChoice, ForkOriginalPlan, ForkPoint, ForkResult, ForkToTabPlan, Question, BtwContext,
 } from "../types.ts";
 import { CLAUDE_TOOLS } from "./tools.ts";
 import { ClaudeModSurface, modUiEnabled } from "./modui.ts";
@@ -729,13 +729,14 @@ export class ClaudeAdapter implements ProviderAdapter {
    * --resume-session-at <the answer before that prompt>` (a new session id; the
    * original stays). Before the first prompt there is nothing to keep: a new session.
    */
-  async fork(point: string): Promise<{ text: string }> {
+  async fork(point: string): Promise<ForkResult> {
     const from = this.file && existsSync(this.file) ? this.file : null;
     const p = from ? forkPoints(from).find((x) => x.id === point) : undefined;
     if (!from || !p || !this.sessionId) throw new Error("That message isn't in this session any more");
+    const originalPlan: ForkOriginalPlan = { kind: "chat", provider: "claude", cwd: this.opts.cwd, session: from };
     if (p.at) this.forked = { from: this.sessionId, fromFile: from, at: p.at, file: sessionPath(this.opts.cwd, randomUUID()) };
     await this.restart(p.at ? this.forked!.file : null);
-    return { text: p.text };
+    return { text: p.text, original: originalPlan };
   }
   readonly nativeForkToTab = true;
 

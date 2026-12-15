@@ -41,7 +41,7 @@ import { processTree } from "../tui.ts";
 import { CLAUDE_TOOLS } from "./tools.ts";
 import { AgentError } from "../types.ts";
 import type {
-  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BackgroundDetail, BtwContext, Capabilities, Disposition, ForkPoint, ForkToTabPlan, ImageBlock,
+  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BackgroundDetail, BtwContext, Capabilities, Disposition, ForkOriginalPlan, ForkPoint, ForkResult, ForkToTabPlan, ImageBlock,
   NormalizedEvent, PromptMode, ProviderAdapter, SessionSource, StartInfo, UsageInfo,
 } from "../types.ts";
 
@@ -977,7 +977,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     return forkPointsOf(records, this.cutOf(file, records)).filter((p) => !/^\/\S/.test(p.text));
   }
 
-  async fork(point: string): Promise<{ text: string }> {
+  async fork(point: string): Promise<ForkResult> {
     const found = this.registry();
     refuseFork({ agent: "Claude Code", live: this.live, runs: Boolean(found && this.file), forking: this.forking, status: this.status, asking: this.ask ? ASKING_CARD : ASKING });
     const reg = found!; // (refused above without one)
@@ -986,6 +986,12 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     if (i < 0) throw new Error("That message isn't in this session any more");
     const p = points[i]!;
     const original = reg.id;
+    const originalPlan: ForkOriginalPlan = {
+      kind: "terminal",
+      argv: [this.opts.command, "--resume", original],
+      folder: this.opts.cwd,
+      name: "claude",
+    };
     this.forking = true;
     try {
       const screen = await this.screenText();
@@ -995,7 +1001,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
         await this.typeCommand("/clear");
         await this.movedFrom(original);
         this.checkSession(true);
-        return { text: p.text };
+        return { text: p.text, original: originalPlan };
       }
       await this.typeCommand("/branch");
       const copy = await this.movedFrom(original);
@@ -1016,7 +1022,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
         throw new Error(forkFailed("Claude Code", (e as Error).message, "It's on this session as before (/rewind there forks by hand)."));
       }
       await this.clearInput(p.text);
-      return { text: p.text };
+      return { text: p.text, original: originalPlan };
     } finally {
       this.forking = false;
     }

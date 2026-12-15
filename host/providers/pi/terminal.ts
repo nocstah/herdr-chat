@@ -45,7 +45,7 @@ import type { PromptWait } from "../prompt-wait.ts";
 import { AgentError } from "../types.ts";
 import type {
   AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BtwContext, Capabilities, Disposition,
-  ForkPoint, ForkToTabPlan, ImageBlock, ModelInfo, NormalizedEvent, PromptMode, ProviderAdapter, SessionSource,
+  ForkOriginalPlan, ForkPoint, ForkResult, ForkToTabPlan, ImageBlock, ModelInfo, NormalizedEvent, PromptMode, ProviderAdapter, SessionSource,
   StartInfo, UsageInfo,
 } from "../types.ts";
 
@@ -812,7 +812,7 @@ export class PiTerminalAdapter implements ProviderAdapter {
     return this.points();
   }
 
-  async fork(point: string): Promise<{ text: string }> {
+  async fork(point: string): Promise<ForkResult> {
     refuseFork({ agent: "Pi", live: this.live, runs: this.piRuns(), forking: this.forking, status: this.status, asking: this.ask ? ASKING_CARD : ASKING });
     if (!this.file) throw new Error("Pi has no session in its terminal yet.");
     await this.refreshTerminalLabel();
@@ -822,6 +822,12 @@ export class PiTerminalAdapter implements ProviderAdapter {
     const p = this.points().find((x) => x.id === point);
     if (!p) throw new Error("That message isn't in this session any more");
     const before = this.file;
+    const originalPlan: ForkOriginalPlan = {
+      kind: "terminal",
+      argv: [this.opts.command, "--session", before],
+      folder: this.opts.cwd,
+      name: "pi",
+    };
     this.forking = true;
     try {
       const screen = await this.screenText();
@@ -838,7 +844,7 @@ export class PiTerminalAdapter implements ProviderAdapter {
           ? "Pi didn't move to a new session (if an extension cancelled the fork, Pi says so in its terminal: Ctrl+Shift+J shows it)"
           : `Couldn't fork in Pi's terminal: ${e.message}`);
       });
-      return { text: p.text };
+      return { text: p.text, original: originalPlan };
     } finally {
       this.forking = false;
     }

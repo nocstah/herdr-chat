@@ -234,7 +234,10 @@ test("/fork in the terminal view: /branch, /rewind to before the message (a same
 
     // The first "Try again" (the second is the same row: stepped over).
     const out = await r.adapter.fork!(c.p[1]!.uuid);
-    assert.deepEqual(out, { text: "Try again" });
+    assert.deepEqual(out, {
+      text: "Try again",
+      original: { kind: "terminal", argv: ["claude", "--resume", S1], folder: r.cwd, name: "claude" },
+    });
     assert.deepEqual(sent(r.calls()), ["/branch"], "/rewind opened with Esc Esc");
     const tui = r.tuiState();
     assert.equal(tui.session, BRANCH);
@@ -273,7 +276,10 @@ test("/fork in the terminal view: a many-line message, and one that only starts 
   try {
     r.write(S1, c.recs);
     await r.startIdle();
-    assert.deepEqual(await r.adapter.fork!(c.p[1]!.uuid), { text: a });
+    assert.deepEqual(await r.adapter.fork!(c.p[1]!.uuid), {
+      text: a,
+      original: { kind: "terminal", argv: ["claude", "--resume", S1], folder: r.cwd, name: "claude" },
+    });
     const tui = r.tuiState();
     assert.equal(tui.restored, a, "b's row looks the same; its quote doesn't match, so on up to a");
     assert.equal(tui.input, "", "two lines cleared");
@@ -303,7 +309,10 @@ test("/fork in the terminal view: before the first message is /clear; refused wh
     await assert.rejects(r.adapter.fork!(c.p[0]!.uuid), /Claude Code's input has text in its terminal: send or clear it there first/);
     assert.deepEqual(sent(r.calls()), []);
     writeFileSync(join(r.d, "tui.json"), JSON.stringify({ ...r.tuiState(), input: "" }));
-    assert.deepEqual(await r.adapter.fork!(c.p[0]!.uuid), { text: "Fix the bug" });
+    assert.deepEqual(await r.adapter.fork!(c.p[0]!.uuid), {
+      text: "Fix the bug",
+      original: { kind: "terminal", argv: ["claude", "--resume", S1], folder: r.cwd, name: "claude" },
+    });
     assert.deepEqual(sent(r.calls()), ["/clear"]);
     assert.equal(r.tuiState().session, CLEAR);
     assert.equal((r.events.filter((e) => e.type === "session").at(-1) as any).file, r.transcript(CLEAR));

@@ -54,7 +54,7 @@ import type { RewindList } from "../terminal-fork.ts";
 import type { PromptWait } from "../prompt-wait.ts";
 import { AgentError } from "../types.ts";
 import type {
-  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BackgroundDetail, Capabilities, Disposition, ForkPoint, ForkToTabPlan, ImageBlock,
+  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BackgroundDetail, Capabilities, Disposition, ForkOriginalPlan, ForkPoint, ForkResult, ForkToTabPlan, ImageBlock,
   NormalizedEvent, PermissionChoice, PermissionMode, PromptMode, ProviderAdapter, QuotaWarning, SessionSource, StartInfo, UsageInfo,
 } from "../types.ts";
 
@@ -2230,7 +2230,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     return this.points().map(({ id, text }) => ({ id, text }));
   }
 
-  async fork(point: string): Promise<{ text: string }> {
+  async fork(point: string): Promise<ForkResult> {
     refuseFork({ agent: "Antigravity", live: this.live, runs: this.agyRuns(), forking: this.forking, status: this.status, asking: this.ask ? ASKING_CARD : ASKING });
     if (!this.file || !this.conversationId) throw new Error("Antigravity has no conversation in its terminal yet.");
     const points = this.points();
@@ -2238,6 +2238,12 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     if (i < 0) throw new Error("That message isn't in this conversation any more");
     const p = points[i]!;
     const original = this.conversationId;
+    const originalPlan: ForkOriginalPlan = {
+      kind: "terminal",
+      argv: [this.opts.command, "--conversation", original],
+      folder: this.opts.cwd,
+      name: "antigravity",
+    };
     this.forking = true;
     try {
       // Typing goes after what's in its input: it's empty, at the prompt.
@@ -2251,7 +2257,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       if (i === 0) {
         await this.typeCommand("/clear", moved);
         await this.bindNow();
-        return { text: p.text };
+        return { text: p.text, original: originalPlan };
       }
       await this.typeCommand("/fork", moved);
       const copy = this.boundId()!;
@@ -2265,7 +2271,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       }
       await this.clearInput(p.raw);
       await this.bindNow();
-      return { text: p.text };
+      return { text: p.text, original: originalPlan };
     } finally {
       this.forking = false;
     }

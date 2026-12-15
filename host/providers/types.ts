@@ -531,9 +531,10 @@ export interface ProviderAdapter {
   /**
    * Switches to a new session holding everything before that message (the
    * one it was forked from stays as it was), and resolves with the message's
-   * text for the composer. Emits the `session` events, like `switchSession`.
+   * text for the composer plus how to reopen the pre-fork session in a sibling
+   * tab when available. Emits the `session` events, like `switchSession`.
    */
-  fork?(point: string): Promise<{ text: string }>;
+  fork?(point: string): Promise<ForkResult>;
   /**
    * Optional: `/fork <task>` is the agent's own command, typed to it as it is (Claude Code's: a copy of the
    * conversation works on the task in the background); `/fork` with nothing after it is still the chat's.
@@ -568,6 +569,14 @@ export type ForkToTabPlan =
 
 /** A message the session can be forked before: the agent's id for it, and its text as typed. */
 export type ForkPoint = { id: string; text: string };
+
+/** Launch plan for reopening the pre-fork (original) session in a sibling Herdr tab. */
+export type ForkOriginalPlan =
+  | { kind: "terminal"; argv: string[]; folder: string; name: string }
+  | { kind: "chat"; provider: string; cwd: string; session: string };
+
+/** Reply of `fork`: the message to put back in the composer, and how to reopen the original session in a sibling tab. */
+export type ForkResult = { text: string; original?: ForkOriginalPlan };
 
 export type AdapterOptions = {
   cwd: string;
