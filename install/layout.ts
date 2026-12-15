@@ -54,7 +54,7 @@ export type Patched = {
   agentsHolder?: string;
   menuHolder?: string;
   commands: "changed" | "already" | "skipped";
-  switch: "changed" | "resized" | "already" | "noslot" | "skipped";
+  switch: "changed" | "resized" | "already" | "pane" | "pane-removed" | "noslot" | "skipped";
   menuWas?: string | null;
   /** The tabs block's keys in their order, to put it back exactly. */
   tabsKeys?: string[];
@@ -92,8 +92,20 @@ function unwrapped(block: Json, row: Json, keys?: string[]): Json {
   return Object.fromEntries(order.map((k) => [k, all[k]]));
 }
 
+/** True when the layout shows an always-visible `inapse-pane` header and `inapse-pane` carries `pane-chat-switch.js`. */
+export function hasAlwaysPaneSwitch(layout: Json, home?: string): boolean {
+  let found = false;
+  walk(layout, (n) => {
+    const p = n?.content?.pane;
+    const h = p?.header;
+    if (h?.content?.mod === "inapse-pane" && (p?.lone === true || h?.reveal === "always")) found = true;
+  });
+  if (!found) return false;
+  return !home || existsSync(join(home, "mods", "inapse-pane", "pane-chat-switch.js"));
+}
+
 /** Pure: point the agents slot and terminal_menu at ours; another plugin's only with `take`. `menuWas`: terminal_menu before (null: unset). */
-export function patchLayout(layout: Json, want: { agents: boolean; menu: boolean; commands?: boolean; switch?: boolean; take?: { agents?: boolean; menu?: boolean } }): Patched {
+export function patchLayout(layout: Json, want: { agents: boolean; menu: boolean; commands?: boolean; switch?: boolean; paneSwitch?: boolean; take?: { agents?: boolean; menu?: boolean } }): Patched {
   const out: Patched = { agents: "skipped", menu: "skipped", commands: "skipped", switch: "skipped" };
   if (want.agents) {
     // The agents slot: Herdr's list, else a block another plugin put in its place
@@ -141,27 +153,39 @@ export function patchLayout(layout: Json, want: { agents: boolean; menu: boolean
   if (want.switch) {
     let ours: Json = null;
     walk(layout, (n) => { if (isSwitch(n) && !ours) ours = n; });
-    const slot = ours ? null : tabsSlot(layout);
-    if (ours && OLD_SWITCH_PX.includes(ours.size?.px)) {
-      ours.size = { ...ours.size, px: SWITCH_PX };
-      out.switch = "resized";
-    } else if (ours) out.switch = "already";
-    // A top bar across a column: a row of the bar and the switch takes its place there.
-    else if (!slot || !Array.isArray(slot.parent?.children) || !["column", "row"].includes(slot.parent.type)) out.switch = "noslot";
-    // Tabs already in a row (another plugin's, such as Inapse Spaces' recap line beside them): the switch joins its end.
-    else if (slot.parent.type === "row") {
-      slot.parent.children.push(structuredClone(SWITCH));
-      out.switch = "changed";
-    }
-    else {
-      const tabs = slot.node;
-      out.tabsKeys = Object.keys(tabs);
-      const row: Json = { id: SWITCH_ROW, type: "row" };
-      for (const k of SIZING) if (k in tabs) { row[k] = tabs[k]; delete tabs[k]; }
-      row.resizable = false;
-      row.children = [tabs, structuredClone(SWITCH)];
-      slot.parent.children[slot.parent.children.indexOf(tabs)] = row;
-      out.switch = "changed";
+    if (want.paneSwitch) {
+      if (ours) {
+        walk(layout, (n, parent) => {
+          if (n === ours && Array.isArray(parent?.children)) {
+            const idx = parent.children.indexOf(n);
+            if (idx >= 0) parent.children.splice(idx, 1);
+          }
+        });
+        out.switch = "pane-removed";
+      } else out.switch = "pane";
+    } else {
+      const slot = ours ? null : tabsSlot(layout);
+      if (ours && OLD_SWITCH_PX.includes(ours.size?.px)) {
+        ours.size = { ...ours.size, px: SWITCH_PX };
+        out.switch = "resized";
+      } else if (ours) out.switch = "already";
+      // A top bar across a column: a row of the bar and the switch takes its place there.
+      else if (!slot || !Array.isArray(slot.parent?.children) || !["column", "row"].includes(slot.parent.type)) out.switch = "noslot";
+      // Tabs already in a row (another plugin's, such as Inapse Spaces' recap line beside them): the switch joins its end.
+      else if (slot.parent.type === "row") {
+        slot.parent.children.push(structuredClone(SWITCH));
+        out.switch = "changed";
+      }
+      else {
+        const tabs = slot.node;
+        out.tabsKeys = Object.keys(tabs);
+        const row: Json = { id: SWITCH_ROW, type: "row" };
+        for (const k of SIZING) if (k in tabs) { row[k] = tabs[k]; delete tabs[k]; }
+        row.resizable = false;
+        row.children = [tabs, structuredClone(SWITCH)];
+        slot.parent.children[slot.parent.children.indexOf(tabs)] = row;
+        out.switch = "changed";
+      }
     }
   }
   return out;
@@ -277,8 +301,8 @@ export function install(home: string, o: { app: string | null; agents: boolean; 
   }
   let r: Patched = { agents: "skipped", menu: "skipped", commands: "skipped", switch: "skipped" };
   editJson(join(home, "layouts", `${name}.json`), (l) => {
-    r = patchLayout(l, { agents: o.agents, menu: o.menu, commands: o.commands ?? true, switch: o.switch ?? true, take: o.take });
-    return r.agents === "changed" || r.menu === "changed" || r.commands === "changed" || r.switch === "changed" || r.switch === "resized";
+    r = patchLayout(l, { agents: o.agents, menu: o.menu, commands: o.commands ?? true, switch: o.switch ?? true, paneSwitch: hasAlwaysPaneSwitch(l, home), take: o.take });
+    return r.agents === "changed" || r.menu === "changed" || r.commands === "changed" || r.switch === "changed" || r.switch === "resized" || r.switch === "pane-removed";
   });
   if (r.menu === "changed" || r.commands === "changed" || r.switch === "changed") {
     const rec = readRecord(o.record);
@@ -310,6 +334,8 @@ export function install(home: string, o: { app: string | null; agents: boolean; 
     changed: "the top bar has the chat view's Chat/Terminal switch",
     resized: `the top bar's Chat/Terminal switch is narrower (${SWITCH_PX} px), beside the tabs`,
     already: "the top bar already has the Chat/Terminal switch",
+    pane: "the pane header already carries the Chat/Terminal switch",
+    "pane-removed": "removed duplicate top-bar Chat/Terminal switch (carried by the pane header)",
     noslot: "no top bar block (id tabs) in a column or a row: the chat view keeps its own Chat/Terminal switch",
     skipped: "",
   }[r.switch];

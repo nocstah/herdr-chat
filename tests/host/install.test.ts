@@ -171,6 +171,31 @@ test("layout: no top bar block: the chat view keeps its own switch", () => {
   assert.ok(!read(h, "main-mods").includes("chat-switch"));
 });
 
+test("layout: an always-visible inapse-pane header carrying pane-chat-switch.js keeps chat-switch out of the top bar", () => {
+  const bar = withBar();
+  const main = find(bar, "work").children.find((c: any) => c.id === "main");
+  main.content = { tab: "active", pane: { header: { content: { mod: "inapse-pane" }, reveal: "always", height: 30 } } };
+  const h = home("bar", { bar });
+  mkdirSync(join(h, "mods", "inapse-pane"), { recursive: true });
+  writeFileSync(join(h, "mods", "inapse-pane", "pane-chat-switch.js"), "export function appendPaneChatSwitch(el) { return el; }\n");
+  assert.match(run("install", h), /the pane header already carries the Chat\/Terminal switch/);
+  assert.ok(!read(h, "bar").includes('"mod": "chat-switch"'));
+  // And if a duplicate chat-switch block existed in the top bar, install removes it while keeping the row
+  const dup = JSON.parse(read(h, "bar"));
+  const work = find(dup, "work");
+  const tabs = find(dup, "tabs");
+  work.children[work.children.indexOf(tabs)] = {
+    id: "chat-switch-row",
+    type: "row",
+    size: { px: 42 },
+    resizable: false,
+    children: [tabs, { id: "chat-switch", type: "block", size: { px: 64 }, content: { mod: "chat-switch" } }],
+  };
+  writeFileSync(join(h, "layouts", "bar.json"), JSON.stringify(dup, null, 2) + "\n");
+  assert.match(run("install", h), /removed duplicate top-bar Chat\/Terminal switch/);
+  assert.deepEqual(find(JSON.parse(read(h, "bar")), "chat-switch-row").children.map((c: any) => c.id), ["tabs"]);
+});
+
 test("layout: another mod in the agents block (found by its id) and another terminal_menu stay theirs, through install and uninstall", () => {
   const mine = personal();
   (mine as any).terminal_menu = "my-menu";

@@ -1153,17 +1153,28 @@ export default class HerdrChat extends View {
         .children(right));
   }
 
-  // The layout's top bar has the switch (the installer's, mods/chat-switch): the view leaves out its own.
+  // The layout's top bar has the switch (mods/chat-switch), or an always-visible pane header carries it (inapse-pane):
+  // the view then leaves out its own floating pill.
   barSwitch() {
     let found = false;
+    let hasPaneHeader = false;
     /** @param {any} n */
     const walk = (n) => {
       if (found || !n || n.hidden) return;
-      if (n.content?.mod === "chat-switch") found = true;
-      else for (const c of n.children ?? []) walk(c);
+      if (n.content?.mod === "chat-switch") { found = true; return; }
+      const p = n.content?.pane;
+      const h = p?.header;
+      if (h?.content?.mod === "inapse-pane" && (p?.lone === true || h?.reveal === "always")) {
+        hasPaneHeader = true;
+      }
+      for (const c of n.children ?? []) walk(c);
     };
     try { walk(layout()); } catch {}
-    return found;
+    if (found) return true;
+    if (hasPaneHeader) {
+      try { if (shared("inapse-pane.chat-switch") === true) return true; } catch {}
+    }
+    return false;
   }
 
   // Herdr marks an agent seen only when its terminal is drawn, and the host
