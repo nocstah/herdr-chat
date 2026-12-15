@@ -292,6 +292,70 @@ export function resolvePlanAutoCollapse({
 }
 
 /**
+ * Captures a stable baseline of the latest live user turn when a Recap loads so `hasUserMovedOn`
+ * detects genuine new user messages (local sends, live `patch` appends, or post-reconnect `snapshot`
+ * additions) without false-triggering when scrolling up prepends older history (`store.prepend`) or
+ * when `store.trim` drops old items from the front.
+ * @param {any} store
+ */
+export function captureUserBaseline(store) {
+  const items = Array.isArray(store?.items) ? store.items : [];
+  const tailId = items.length > 0 && items[items.length - 1]?.id != null ? items[items.length - 1].id : null;
+  let lastUserId = null;
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i]?.kind === "user" && items[i]?.id != null) {
+      lastUserId = items[i].id;
+      break;
+    }
+  }
+  return {
+    loaded: Boolean(store?.loaded),
+    liveUserSeq: Number(store?.liveUserSeq) || 0,
+    snapshots: Number(store?.snapshots) || 0,
+    tailId,
+    lastUserId,
+  };
+}
+
+/**
+ * True only when the user actually sent a new message after `baseline` was captured:
+ * - an inflight local send is pending (`inflightCount > 0`), OR
+ * - `store.patch()` appended a brand-new `kind === "user"` item (`liveUserSeq > baseline.liveUserSeq`), OR
+ * - a subsequent `store.snapshot()` after initial load contains a `kind === "user"` item newer than `baseline`.
+ * Never returns `true` for older history prepended on scroll-up (`store.prepend`) or front-trimmed (`store.trim`).
+ * @param {ReturnType<typeof captureUserBaseline> | null | undefined} baseline
+ * @param {any} store
+ * @param {number} [inflightCount]
+ */
+export function hasUserMovedOn(baseline, store, inflightCount = 0) {
+  if (Number(inflightCount) > 0) return true;
+  if (!baseline || !store) return false;
+  if ((Number(store.liveUserSeq) || 0) > baseline.liveUserSeq) return true;
+  if (!baseline.loaded) return false;
+  if ((Number(store.snapshots) || 0) <= baseline.snapshots) return false;
+  const items = Array.isArray(store.items) ? store.items : [];
+  const index = store.index instanceof Map ? store.index : new Map(items.map((/** @type {any} */ it, i) => [it?.id, i]));
+  const hasUserAfter = (/** @type {number} */ idx) => {
+    for (let i = idx + 1; i < items.length; i++) {
+      if (items[i]?.kind === "user") return true;
+    }
+    return false;
+  };
+  if (baseline.tailId != null && index.has(baseline.tailId)) {
+    return hasUserAfter(index.get(baseline.tailId));
+  }
+  if (baseline.lastUserId != null && index.has(baseline.lastUserId)) {
+    return hasUserAfter(index.get(baseline.lastUserId));
+  }
+  if (baseline.lastUserId != null) {
+    for (let i = items.length - 1; i >= 0; i--) {
+      if (items[i]?.kind === "user") return items[i]?.id !== baseline.lastUserId;
+    }
+  }
+  return false;
+}
+
+/**
  * Shell snippet run via `exec("/bin/sh", ["-c", READ_RECAP_SCRIPT, "sh", bareSpace], machine ? { on: machine } : {})`.
  * Resolves `agentctl` from `<HERDR_APP_HOME>/mods/inapse-spaces/config.json`, `~/.local/bin/agentctl`, or `PATH`,
  * and prints `agentctl recap list --space <bareSpace> --json` without logging or writing shared state.

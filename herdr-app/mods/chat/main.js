@@ -5893,6 +5893,12 @@ export default class HerdrChat extends View {
     // Find's match: its row, or in a work group, its own step (cards.js, c.findItem).
     const mark = this.find?.rowId?.startsWith("g-") ? null : this.find?.rowId ?? null;
     const recapRowId = recapFooter?.el ? `recap-footer-${recapFooter.layout}` : null;
+    if (recapRowId && this._lastRecapEmbedded !== embeddedInFooter) {
+      this._lastRecapEmbedded = embeddedInFooter;
+      this.timeline.clearOsc(recapRowId);
+    } else if (!recapRowId) {
+      this._lastRecapEmbedded = false;
+    }
     let timelineRows = rows;
     if (recapRowId) {
       if (this._timelineRowsCache?.rows === rows && this._timelineRowsCache.rowId === recapRowId) {

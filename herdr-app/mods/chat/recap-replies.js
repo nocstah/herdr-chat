@@ -28,6 +28,7 @@ import {
   REENTRY_LOADING_TIMEOUT_MS,
   SNOOZE_SHARED,
   SPACE_ID_RE,
+  captureUserBaseline,
   computeRecapDelta,
   effectiveReentryOf,
   extractRecapBrief,
@@ -35,6 +36,7 @@ import {
   footerDismissKeyOf,
   formatRecapAge,
   formatReentryBadge,
+  hasUserMovedOn,
   isAgedOrReentryBrief,
   isAgentOrSpaceSnoozed,
   mergeReplyIntoDraft,
@@ -87,7 +89,7 @@ export class RecapReplies {
   /** @param {any} chat */
   constructor(chat) {
     this.chat = chat;
-    /** @type {{ addr: string, space: string, stamp: number | null, seq: number, settledTurns: number, userCount: number, card: any, brief: any } | null} */
+    /** @type {{ addr: string, space: string, stamp: number | null, seq: number, settledTurns: number, userBaseline: ReturnType<typeof captureUserBaseline>, card: any, brief: any } | null} */
     this.loaded = null;
     this.reading = false;
     /** @type {string | null} */
@@ -226,18 +228,19 @@ export class RecapReplies {
    * @param {string} bareAddr
    */
   async fetchPayload(machine, bareSpace, bareAddr) {
-    if (!SPACE_ID_RE.test(bareSpace)) return { card: null, brief: null };
+    if (!SPACE_ID_RE.test(bareSpace)) return { ok: false, card: null, brief: null };
     try {
       const opts = machine ? { on: machine, timeout: 15000 } : { timeout: 15000 };
       const res = await exec("/bin/sh", ["-c", READ_RECAP_SCRIPT, "sh", bareSpace], opts);
-      if (!res || res.code !== 0 || !res.stdout?.trim()) return { card: null, brief: null };
+      if (!res || res.code !== 0 || !res.stdout?.trim()) return { ok: false, card: null, brief: null };
       const parsed = JSON.parse(res.stdout);
       return {
+        ok: true,
         card: extractRecapReplyCard(parsed, bareAddr),
         brief: extractRecapBrief(parsed, bareAddr),
       };
     } catch {
-      return { card: null, brief: null };
+      return { ok: false, card: null, brief: null };
     }
   }
 
@@ -428,19 +431,22 @@ export class RecapReplies {
   startRead(tgt, stamp, seq, settledTurns, key, cx) {
     this.reading = true;
     this.triedKey = key;
-    const userCount = this.chat.userItemCount();
+    const userBaseline = captureUserBaseline(this.chat.store);
     cx.spawn(async (/** @type {any} */ cx2) => {
-      const { card, brief } = await this.fetchPayload(tgt.machine, tgt.bareSpace, tgt.bareAddr);
-      this.loaded = {
-        addr: tgt.addr,
-        space: tgt.space,
-        stamp,
-        seq,
-        settledTurns,
-        userCount,
-        card,
-        brief,
-      };
+      const { ok, card, brief } = await this.fetchPayload(tgt.machine, tgt.bareSpace, tgt.bareAddr);
+      const keepExisting = !ok && Boolean(this.loaded && this.loaded.addr === tgt.addr && this.loaded.space === tgt.space && (this.loaded.brief || this.loaded.card));
+      if (!keepExisting) {
+        this.loaded = {
+          addr: tgt.addr,
+          space: tgt.space,
+          stamp,
+          seq,
+          settledTurns,
+          userBaseline,
+          card,
+          brief,
+        };
+      }
       if (brief) this.loadingReentryAt = 0;
       if (this.refreshRequestedAt > 0 && Number(brief?.recapAt || 0) >= this.refreshRequestedAt) {
         this.refreshRequestedAt = 0;
@@ -449,6 +455,19 @@ export class RecapReplies {
       this.chat.debug?.mark?.();
       cx2.notify();
     });
+  }
+
+  /** True when the user has actually sent a new message since `this.loaded` was read (never tripped by scrolling up / `store.prepend` or `store.trim`). */
+  userMovedOn() {
+    if (!this.loaded) return false;
+    const inflight = this.chat.inflightSends?.size ?? 0;
+    const store = this.chat.store;
+    if (this.loaded.userBaseline && !this.loaded.userBaseline.loaded && store?.loaded) {
+      if (inflight === 0 && (Number(store.liveUserSeq) || 0) === this.loaded.userBaseline.liveUserSeq) {
+        this.loaded.userBaseline = captureUserBaseline(store);
+      }
+    }
+    return hasUserMovedOn(this.loaded.userBaseline, store, inflight);
   }
 
   /** Requests a forced model re-recap from Inapse Spaces (and clears local read cache so the new recap displays immediately). */
@@ -515,7 +534,7 @@ export class RecapReplies {
     if (!this.loaded || !this.loaded.card?.replies?.length) return null;
     const tgt = frame?.tgt && frame.tgt.agent !== null ? frame.tgt : this.target({ needAgent: true });
     if (!tgt || this.loaded.addr !== tgt.addr || this.loaded.space !== tgt.space) return null;
-    const userMovedOn = this.chat.userItemCount() > this.loaded.userCount;
+    const userMovedOn = this.userMovedOn();
     const brief = this.loaded.brief ?? null;
     const agedOrReentry = isAgedOrReentryBrief(brief, this.clientReentry);
     const footerDismissed = this.isFooterDismissed(brief);
@@ -765,7 +784,7 @@ export class RecapReplies {
 
     const reentry = effectiveReentryOf(brief, this.clientReentry);
     const dismissed = this.isFooterDismissed(brief, reentry);
-    const userMovedOn = sameLoaded && this.loaded ? this.chat.userItemCount() > this.loaded.userCount : false;
+    const userMovedOn = sameLoaded && this.loaded ? this.userMovedOn() : false;
     const replyCard = brief ? this.activeCard(flags) : null;
     const delta = brief ? computeRecapDelta(brief, this.seenBrief) : { nowNew: false, newDone: new Set(), newCount: 0 };
     const colW = Number(this.chat.colW?.() ?? 0);

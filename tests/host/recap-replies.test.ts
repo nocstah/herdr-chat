@@ -18,6 +18,7 @@ import {
   RECAP_REFRESH_REQ_SHARED,
   RECAP_REPLIES_SHARED,
   STALE_REPLY_AGE_MS,
+  captureUserBaseline,
   computeRecapDelta,
   effectiveReentryOf,
   extractRecapBrief,
@@ -26,6 +27,7 @@ import {
   formatGitDiff,
   formatGitSummary,
   formatReentryBadge,
+  hasUserMovedOn,
   isAgedOrReentryBrief,
   isAgentOrSpaceSnoozed,
   mergeReplyIntoDraft,
@@ -59,6 +61,7 @@ const cardsSrcPath = resolve(here, "../../herdr-app/mods/chat/cards.js");
 const timelineSrcPath = resolve(here, "../../herdr-app/mods/chat/timeline.js");
 const composerSrcPath = resolve(here, "../../herdr-app/mods/chat/composer.js");
 const shortcutsSrcPath = resolve(here, "../../herdr-app/mods/chat/shortcuts.js");
+const storeSrcPath = resolve(here, "../../herdr-app/mods/chat/store.js");
 
 test("extractRecapReplyCard parses up to 4 clean predefined answers, drops slash/bang commands and duplicates, and preserves freshness", () => {
   const payload = {
@@ -832,4 +835,124 @@ test("cold re-entry parsing, stale-reply safety guard, snooze helper, and Ctrl+O
     }),
     { planOpen: true, pinnedForRecap: true, restoreOnWork: false, changed: false },
   );
+});
+
+test("captureUserBaseline / hasUserMovedOn ignore scroll-up older history prepends and front trims while detecting real new user turns", () => {
+  const mkStore = (items: Array<{ id: string; kind: string }>, loaded = true) => {
+    const store = {
+      loaded,
+      snapshots: loaded ? 1 : 0,
+      liveUserSeq: 0,
+      items: [...items],
+      index: new Map(items.map((it, i) => [it.id, i])),
+      prepend(older: Array<{ id: string; kind: string }>) {
+        const known = new Set(this.items.map((it) => it.id));
+        this.items = [...older.filter((it) => !known.has(it.id)), ...this.items];
+        this.index = new Map(this.items.map((it, i) => [it.id, i]));
+      },
+      trim(dropCount: number) {
+        this.items = this.items.slice(dropCount);
+        this.index = new Map(this.items.map((it, i) => [it.id, i]));
+      },
+      patch(upsert: Array<{ id: string; kind: string }>) {
+        for (const it of upsert) {
+          const i = this.index.get(it.id);
+          if (i === undefined) {
+            this.index.set(it.id, this.items.length);
+            this.items.push(it);
+            if (it.kind === "user") this.liveUserSeq++;
+          } else {
+            this.items[i] = it;
+          }
+        }
+      },
+      snapshot(nextItems: Array<{ id: string; kind: string }>) {
+        this.items = [...nextItems];
+        this.index = new Map(this.items.map((it, i) => [it.id, i]));
+        this.snapshots++;
+        this.loaded = true;
+      },
+    };
+    return store;
+  };
+
+  // 1. Scrolling up pages older history containing earlier user turns -> Recap + NEEDS YOU must NOT disappear
+  const store = mkStore([
+    { id: "u-3", kind: "user" },
+    { id: "a-3", kind: "assistant" },
+  ]);
+  const base = captureUserBaseline(store);
+  assert.equal(hasUserMovedOn(base, store, 0), false);
+  store.prepend([
+    { id: "u-1", kind: "user" },
+    { id: "a-1", kind: "assistant" },
+    { id: "u-2", kind: "user" },
+    { id: "a-2", kind: "assistant" },
+  ]);
+  assert.equal(hasUserMovedOn(base, store, 0), false);
+
+  // 2. Huge tool run where all prior user messages were trimmed before recap loaded, then scrolling up prepends them back
+  const trimmedStore = mkStore([
+    { id: "t-201", kind: "tool" },
+    { id: "a-last", kind: "assistant" },
+  ]);
+  const trimmedBase = captureUserBaseline(trimmedStore);
+  assert.equal(trimmedBase.lastUserId, null);
+  trimmedStore.prepend([
+    { id: "u-1", kind: "user" },
+    { id: "t-1", kind: "tool" },
+  ]);
+  assert.equal(hasUserMovedOn(trimmedBase, trimmedStore, 0), false);
+
+  // 3. Scrolling back down trims oldest items; updating an existing user or assistant item does not trigger,
+  //    but a real new user message appended via patch DOES trigger even when total count is lower than before
+  store.trim(3);
+  assert.equal(hasUserMovedOn(base, store, 0), false);
+  store.patch([{ id: "a-3", kind: "assistant" }]);
+  store.patch([{ id: "u-3", kind: "user" }]);
+  assert.equal(hasUserMovedOn(base, store, 0), false);
+  assert.equal(hasUserMovedOn(base, store, 1), true); // inflight send hides immediately
+  assert.equal(hasUserMovedOn(base, store, 0), false); // rejected send restores visibility
+  store.patch([{ id: "u-4", kind: "user" }]);
+  assert.equal(hasUserMovedOn(base, store, 0), true); // real new user turn hides recap
+
+  // 4. Reconnect snapshot with identical tail stays visible; snapshot with a newer user message after tail hides recap
+  const reconStore = mkStore([
+    { id: "u-3", kind: "user" },
+    { id: "a-3", kind: "assistant" },
+  ]);
+  const reconBase = captureUserBaseline(reconStore);
+  reconStore.snapshot([
+    { id: "u-2", kind: "user" },
+    { id: "a-2", kind: "assistant" },
+    { id: "u-3", kind: "user" },
+    { id: "a-3", kind: "assistant" },
+  ]);
+  assert.equal(hasUserMovedOn(reconBase, reconStore, 0), false);
+  reconStore.snapshot([
+    { id: "u-3", kind: "user" },
+    { id: "a-3", kind: "assistant" },
+    { id: "u-4", kind: "user" },
+  ]);
+  assert.equal(hasUserMovedOn(reconBase, reconStore, 0), true);
+
+  // 5. Cold-tab baseline captured before store.loaded does not false-trigger when initial snapshot arrives
+  const coldStore = mkStore([], false);
+  const coldBase = captureUserBaseline(coldStore);
+  coldStore.snapshot([
+    { id: "u-1", kind: "user" },
+    { id: "a-1", kind: "assistant" },
+  ]);
+  assert.equal(hasUserMovedOn(coldBase, coldStore, 0), false);
+
+  // 6. Static wiring checks across store.js, recap-replies.js, and main.js
+  const storeSrc = readFileSync(storeSrcPath, "utf8");
+  const viewSrc = readFileSync(viewSrcPath, "utf8");
+  const mainSrc = readFileSync(mainSrcPath, "utf8");
+  assert.match(storeSrc, /this\.liveUserSeq = 0/);
+  assert.match(storeSrc, /if \(it\?\.kind === "user"\) this\.liveUserSeq\+\+/);
+  assert.match(viewSrc, /captureUserBaseline\(/);
+  assert.match(viewSrc, /hasUserMovedOn\(/);
+  assert.match(viewSrc, /keepExisting/);
+  assert.match(mainSrc, /clearOsc\(recapRowId\)/);
 });

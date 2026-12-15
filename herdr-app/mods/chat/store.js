@@ -36,6 +36,7 @@ export class Store {
     this.seq = null;
     this.version = 0; // bumps on every change
     this.snapshots = 0;
+    this.liveUserSeq = 0; // bumps only when patch() appends a brand-new live user item (never on prepend/trim)
     this.loaded = false;
     /** Chronological arrival order of editable queued ids (for Arrow Up). @type {string[]} */
     this.queueOrder = [];
@@ -72,6 +73,7 @@ export class Store {
       if (i === undefined) {
         this.index.set(it.id, this.items.length);
         this.items.push(it);
+        if (it?.kind === "user") this.liveUserSeq++;
       } else this.items[i] = it;
     }
     if (rec.remove?.length) {
