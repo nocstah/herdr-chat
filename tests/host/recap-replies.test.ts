@@ -7,23 +7,37 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  DEFAULT_RECAP_FOOTER,
   DEFAULT_RECAP_REPLIES,
   MAX_RECAP_REPLIES,
   READ_RECAP_SCRIPT,
+  RECAP_FOOTER_SHARED,
   RECAP_HEADS_SHARED,
+  RECAP_REFRESH_REQ_SHARED,
   RECAP_REPLIES_SHARED,
+  computeRecapDelta,
+  extractRecapBrief,
   extractRecapReplyCard,
+  formatGitDiff,
+  formatGitSummary,
   mergeReplyIntoDraft,
+  normalizeRecapFooterMode,
   recapShortcutHint,
   resolveRecapDigitShortcut,
+  resolveRecapFooterState,
+  seenSnapshotOf,
   shouldFetchRecapReplies,
   visibleRecapReplyCard,
   // @ts-expect-error plain JS mod helper tested directly in Node
 } from "../../herdr-app/mods/chat/recap-replies-logic.js";
 import {
+  DEFAULT_RECAP_FOOTER as FIRST_FACE_DEFAULT_RECAP_FOOTER,
   DEFAULT_RECAP_REPLIES as FIRST_FACE_DEFAULT_RECAP_REPLIES,
+  RECAP_FOOTER_SHARED as FIRST_FACE_RECAP_FOOTER_SHARED,
   RECAP_REPLIES_SHARED as FIRST_FACE_RECAP_REPLIES_SHARED,
+  recapFooterOf,
   recapRepliesOf,
+  withRecapFooter,
   withRecapReplies,
   // @ts-expect-error plain JS mod helper tested directly in Node
 } from "../../herdr-app/mods/new-chat/first-face.js";
@@ -31,6 +45,8 @@ import {
 const here = dirname(fileURLToPath(import.meta.url));
 const viewSrcPath = resolve(here, "../../herdr-app/mods/chat/recap-replies.js");
 const mainSrcPath = resolve(here, "../../herdr-app/mods/chat/main.js");
+const cardsSrcPath = resolve(here, "../../herdr-app/mods/chat/cards.js");
+const timelineSrcPath = resolve(here, "../../herdr-app/mods/chat/timeline.js");
 const composerSrcPath = resolve(here, "../../herdr-app/mods/chat/composer.js");
 const shortcutsSrcPath = resolve(here, "../../herdr-app/mods/chat/shortcuts.js");
 
@@ -355,7 +371,7 @@ test("herdr-chat main.js, composer.js, shortcuts.js, and recap-replies.js wire 1
   assert.match(shortcutsSrc, /"HerdrChatRecap > Input"/);
   assert.match(mainSrc, /this\.recapReplies = new RecapReplies\(this\)/);
   assert.match(mainSrc, /this\.recapReplies\?\.sync\(cx\)/);
-  assert.match(mainSrc, /this\.composer\.recapCard = Boolean\(recapReplyCard && !this\.recapReplies\?\.sending\)/);
+  assert.match(mainSrc, /this\.composer\.recapCard = Boolean\(\(recapReplyCard \|\| embeddedInFooter\) && !this\.recapReplies\?\.sending\)/);
   assert.ok(
     mainSrc.indexOf("this.composer.recapCard = Boolean(") < mainSrc.indexOf("this.composer.view("),
     "composer.recapCard must be updated before composer.view() computes key_context()",
@@ -363,8 +379,201 @@ test("herdr-chat main.js, composer.js, shortcuts.js, and recap-replies.js wire 1
   assert.match(mainSrc, /if \(hit === "miss"\) this\.composer\.typeText\(String\(n\)\);/);
   assert.match(mainSrc, /this\.recapReplies\?\.activeCard\(this\.recapFlags\(\)\)/);
   assert.match(mainSrc, /recapRepliesEnabled\(/);
+  assert.match(mainSrc, /recapFooterMode\(/);
+  assert.match(mainSrc, /this\.recapReplies\?\.footerView\(/);
   assert.match(mainSrc, /typeof parsed\?\.display\?\.recapReplies === "boolean" \? parsed\.display\.recapReplies : DEFAULT_RECAP_REPLIES/);
+  assert.match(mainSrc, /normalizeRecapFooterMode\(parsed\?\.display\?\.recapFooter\)/);
   assert.match(mainSrc, /sendQuickReply\(/);
   assert.match(mainSrc, /prefillQuickReply\(/);
   assert.match(mainSrc, /what\.startsWith\("recap:"\)/);
+
+  const cardsSrc = readFileSync(cardsSrcPath, "utf8");
+  const timelineSrc = readFileSync(timelineSrcPath, "utf8");
+  assert.match(cardsSrc, /if \(r\.kind === "recap"\) return c\.recapFooterEl \?\? null;/);
+  assert.match(timelineSrc, /recap:\s*\d+/);
+  assert.match(viewSrc, /recap-footer-compact/);
+  assert.match(viewSrc, /recap-footer-card/);
+  assert.match(viewSrc, /recap-footer-refresh/);
+  assert.match(viewSrc, /recap-footer-dock-btn/);
+  assert.match(viewSrc, /inapse-spaces\.recap-panel/);
+});
+
+test("recapFooter settings helpers and extractRecapBrief parse full recaps, git stats, wrap-up readiness, and early fallbacks", () => {
+  assert.equal(DEFAULT_RECAP_FOOTER, "smart");
+  assert.equal(FIRST_FACE_DEFAULT_RECAP_FOOTER, "smart");
+  assert.equal(RECAP_FOOTER_SHARED, "herdr-chat.recap-footer");
+  assert.equal(FIRST_FACE_RECAP_FOOTER_SHARED, RECAP_FOOTER_SHARED);
+  assert.equal(RECAP_REFRESH_REQ_SHARED, "inapse-spaces.recap-refresh-req");
+
+  assert.equal(normalizeRecapFooterMode(undefined), "smart");
+  assert.equal(normalizeRecapFooterMode("invalid"), "smart");
+  assert.equal(normalizeRecapFooterMode("compact"), "compact");
+  assert.equal(recapFooterOf(null), "smart");
+  assert.equal(recapFooterOf({ display: { recapFooter: "expanded" } }), "expanded");
+  assert.equal(recapFooterOf({ display: { recapFooter: "bogus" } }), "smart");
+  assert.deepEqual(withRecapFooter({ display: { recapReplies: true } }, "compact"), {
+    display: { recapReplies: true, recapFooter: "compact" },
+  });
+
+  assert.equal(formatGitSummary({ branch: "main", ahead: 2, changed: 3 }), "main +2 · 3 changed");
+  assert.deepEqual(formatGitDiff({ added: 42, deleted: 7 }), { added: 42, deleted: 7, text: "+42 −7" });
+
+  const fullPayload = {
+    tabs: [
+      {
+        terminal: "t9",
+        recapAt: 1700000099000,
+        fresh: true,
+        busy: false,
+        pending: false,
+        model: "qwen3-coder:30b",
+        git: { branch: "feat/recap", ahead: 1, changed: 2, added: 55, deleted: 12 },
+        tasksDone: 3,
+        tasksTotal: 4,
+        askedPending: 1,
+        recap: {
+          title: "In-stream End-of-Turn Recap prototype",
+          kind: "build",
+          origin: "Prototype end-of-turn recap inside Chat view",
+          goal: "Show a calm recap card when a turn finishes",
+          done: ["Added footerView()", "Wired timeline synthetic row", "Added Smart density"],
+          now: "Ready to run tests and install live.",
+          needsYou: "Should we enable Smart mode by default?",
+          next: "Run test suite and install into Herdr",
+          wrapStatus: "commit",
+          wrapUp: "2 files uncommitted on feat/recap",
+        },
+      },
+    ],
+  };
+
+  const brief = extractRecapBrief(fullPayload, "t9");
+  assert.ok(brief);
+  assert.equal(brief.title, "In-stream End-of-Turn Recap prototype");
+  assert.equal(brief.kind, "build");
+  assert.equal(brief.hasModelRecap, true);
+  assert.deepEqual(brief.done, ["Added footerView()", "Wired timeline synthetic row", "Added Smart density"]);
+  assert.equal(brief.now, "Ready to run tests and install live.");
+  assert.equal(brief.needsYou, "Should we enable Smart mode by default?");
+  assert.equal(brief.gitText, "feat/recap +1 · 2 changed");
+  assert.deepEqual(brief.gitDiff, { added: 55, deleted: 12, text: "+55 −12" });
+  assert.equal(brief.wrapStatus, "commit");
+  assert.equal(brief.tasksDone, 3);
+  assert.equal(brief.tasksTotal, 4);
+  assert.equal(brief.askedPending, 1);
+
+  // Early-only fallback without model recap yet
+  const earlyBrief = extractRecapBrief(
+    {
+      tabs: [
+        {
+          terminal: "t2",
+          early: { title: "Fix crash on startup", kind: "fix", at: 5000 },
+          first: "Why is startup crashing?",
+        },
+      ],
+    },
+    "t2",
+  );
+  assert.ok(earlyBrief);
+  assert.equal(earlyBrief.title, "Fix crash on startup");
+  assert.equal(earlyBrief.kind, "fix");
+  assert.equal(earlyBrief.hasModelRecap, false);
+  assert.equal(extractRecapBrief(fullPayload, "missing"), null);
+});
+
+test("seenSnapshotOf, computeRecapDelta, and resolveRecapFooterState implement Smart away-vs-live density, manual toggle, and single-surface reply embedding", () => {
+  const prevBrief = {
+    title: "Build recap card",
+    done: ["Added settings"],
+    now: "Working on footer.",
+    needsYou: null,
+    next: null,
+    fresh: true,
+    stale: false,
+    hasModelRecap: true,
+    busy: false,
+  };
+  const nextBrief = {
+    ...prevBrief,
+    done: ["Added settings", "Wired timeline row", "Added unit tests"],
+    now: "Waiting for your go-ahead.",
+    needsYou: "Install live now?",
+  };
+  const seen = seenSnapshotOf(prevBrief);
+  assert.deepEqual(computeRecapDelta(nextBrief, null), { newCount: 0, newDone: new Set(), nowNew: false });
+  const delta = computeRecapDelta(nextBrief, seen);
+  assert.equal(delta.newCount, 2); // 2 new done items (does not double-count nowNew when newDone already exists)
+  assert.equal(delta.newDone.has("Wired timeline row"), true);
+  assert.equal(delta.newDone.has("Added settings"), false);
+  assert.equal(delta.nowNew, true);
+  const nowOnlyDelta = computeRecapDelta({ ...prevBrief, now: "Waiting on you now." }, seen);
+  assert.equal(nowOnlyDelta.newCount, 1);
+  assert.equal(nowOnlyDelta.nowNew, true);
+
+  const replyCard = {
+    terminal: "t9",
+    recapAt: 1000,
+    fresh: true,
+    needsYou: "Install live now?",
+    replies: ["Yes, install", "Hold off"],
+  };
+  const base = {
+    mode: /** @type {"smart" | "expanded" | "compact" | "off"} */ ("smart"),
+    brief: nextBrief,
+    replyCard,
+    working: false,
+    sub: false,
+    readOnly: false,
+    userMovedOn: false,
+    awayDuringTurn: false,
+    openedIdle: false,
+    plainMode: false,
+    colW: 720,
+    viewH: 640,
+    newCount: 0,
+    manualState: /** @type {"expanded" | "compact" | null} */ (null),
+    updating: false,
+  };
+
+  // Hidden when off, working, subagent, readOnly, or userMovedOn
+  assert.equal(resolveRecapFooterState({ ...base, mode: "off" }).visible, false);
+  assert.equal(resolveRecapFooterState({ ...base, working: true }).visible, false);
+  assert.equal(resolveRecapFooterState({ ...base, sub: true }).visible, false);
+  assert.equal(resolveRecapFooterState({ ...base, readOnly: true }).visible, false);
+  assert.equal(resolveRecapFooterState({ ...base, userMovedOn: true }).visible, false);
+
+  // Smart mode: watched finish live -> 1-line compact bar (does not embed replies so sticky bar takes over)
+  const live = resolveRecapFooterState(base);
+  assert.deepEqual(live, { visible: true, layout: "compact", embedsReplies: false, showNow: true, updating: false });
+
+  // Smart mode: away during turn -> expanded Briefing Card, embedding replies cleanly
+  const away = resolveRecapFooterState({ ...base, awayDuringTurn: true });
+  assert.equal(away.layout, "expanded");
+  assert.equal(away.embedsReplies, true);
+  assert.equal(away.showNow, true);
+
+  // Smart mode: returned to idle tab (openedIdle) or new progress -> expanded
+  assert.equal(resolveRecapFooterState({ ...base, openedIdle: true }).layout, "expanded");
+  assert.equal(resolveRecapFooterState({ ...base, newCount: 2 }).layout, "expanded");
+
+  // Smart mode: Plain mode or narrow/short split pane stays compact even if away
+  assert.equal(resolveRecapFooterState({ ...base, awayDuringTurn: true, plainMode: true }).layout, "compact");
+  assert.equal(resolveRecapFooterState({ ...base, awayDuringTurn: true, colW: 360 }).layout, "compact");
+  assert.equal(resolveRecapFooterState({ ...base, awayDuringTurn: true, viewH: 300 }).layout, "compact");
+
+  // Explicit modes and manual toggle
+  assert.equal(resolveRecapFooterState({ ...base, mode: "expanded" }).layout, "expanded");
+  assert.equal(resolveRecapFooterState({ ...base, mode: "compact", awayDuringTurn: true }).layout, "compact");
+  assert.equal(resolveRecapFooterState({ ...base, mode: "compact", manualState: "expanded" }).layout, "expanded");
+  assert.equal(resolveRecapFooterState({ ...base, mode: "expanded", manualState: "compact" }).layout, "compact");
+
+  // Deduplicates `now` when identical to embedded `needsYou`
+  const sameNow = resolveRecapFooterState({
+    ...base,
+    awayDuringTurn: true,
+    brief: { ...nextBrief, now: "Install live now?" },
+  });
+  assert.equal(sameNow.embedsReplies, true);
+  assert.equal(sameNow.showNow, false);
 });

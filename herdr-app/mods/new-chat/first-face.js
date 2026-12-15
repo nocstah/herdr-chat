@@ -39,6 +39,15 @@ export const DEFAULT_RECAP_REPLIES = true;
 /** Shared state key broadcasting live whether Recap predefined-answer buttons show above the Chat composer. */
 export const RECAP_REPLIES_SHARED = "herdr-chat.recap-replies";
 
+/** Default in-stream end-of-turn Recap card mode in Chat view ("smart" | "expanded" | "compact" | "off"). Other mods read this line as it is: keep it one line. */
+export const DEFAULT_RECAP_FOOTER = "smart";
+
+/** Shared state key broadcasting live the in-stream end-of-turn Recap card mode across open chat panes. */
+export const RECAP_FOOTER_SHARED = "herdr-chat.recap-footer";
+
+/** Valid display.recapFooter values. */
+export const RECAP_FOOTER_MODES = ["smart", "expanded", "compact", "off"];
+
 /** @param {any} settings data/herdr-chat/settings.json, null when it can't be read @returns {"full" | "plain"} */
 export function replyStyleOf(settings) {
   const style = settings?.display?.replyStyle;
@@ -63,6 +72,20 @@ export function withRecapReplies(settings, on) {
   const s = settings && typeof settings === "object" && !Array.isArray(settings) ? settings : {};
   const display = s.display && typeof s.display === "object" && !Array.isArray(s.display) ? s.display : {};
   return { ...s, display: { ...display, recapReplies: Boolean(on) } };
+}
+
+/** @param {any} settings data/herdr-chat/settings.json, null when it can't be read @returns {"smart" | "expanded" | "compact" | "off"} */
+export function recapFooterOf(settings) {
+  const mode = settings?.display?.recapFooter;
+  return RECAP_FOOTER_MODES.includes(mode) ? mode : DEFAULT_RECAP_FOOTER;
+}
+
+/** settings.json with `display.recapFooter` set, the rest as it was. @param {any} settings @param {"smart" | "expanded" | "compact" | "off"} mode */
+export function withRecapFooter(settings, mode) {
+  const s = settings && typeof settings === "object" && !Array.isArray(settings) ? settings : {};
+  const display = s.display && typeof s.display === "object" && !Array.isArray(s.display) ? s.display : {};
+  const valid = RECAP_FOOTER_MODES.includes(mode) ? mode : DEFAULT_RECAP_FOOTER;
+  return { ...s, display: { ...display, recapFooter: valid } };
 }
 
 /** @param {any} settings data/herdr-chat/settings.json, null when it can't be read @param {string} [agent] @returns {"chat" | "terminal"} */

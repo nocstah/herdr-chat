@@ -72,6 +72,7 @@ function rowBody(r, c) {
   if (r.kind === "group") return group(r, c);
   if (r.kind === "footer") return actions(null, r.footer, c);
   if (r.kind === "activity") return activity(c);
+  if (r.kind === "recap") return c.recapFooterEl ?? null;
   return item(r.item, c, r.footer, r.slot);
 }
 

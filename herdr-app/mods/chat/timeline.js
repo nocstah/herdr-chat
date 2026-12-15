@@ -17,7 +17,7 @@ import { v_flex } from "gpui-base";
 import { frameSettings } from "./util.js";
 
 export const OVERSCAN = 400;
-const EST = { user: 80, assistant: 120, thinking: 34, tool: 44, notice: 32, custom: 56, group: 40, footer: 32, activity: 38 };
+const EST = { user: 80, assistant: 120, thinking: 34, tool: 44, notice: 32, custom: 56, group: 40, footer: 32, activity: 38, recap: 48 };
 const OSC_WINDOW_MS = 1500;
 
 /** Map whose `ver` increments on mutating `set`/`delete`/`clear` so prefix-sum offsets cache stays exact even when callers mutate `heights` directly. */

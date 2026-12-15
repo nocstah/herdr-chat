@@ -112,7 +112,7 @@ import { BtwPane, btwStrip } from "./btw.js";
 import { BTW_PANES_SHARED, BTW_QUOTE_SHARED, findLiveBtwPane, parseBtwInput } from "./btw-logic.js";
 import { pendingArtifactsOf } from "./artifact-logic.js";
 import { RecapReplies } from "./recap-replies.js";
-import { DEFAULT_RECAP_REPLIES, RECAP_REPLIES_SHARED } from "./recap-replies-logic.js";
+import { DEFAULT_RECAP_FOOTER, DEFAULT_RECAP_REPLIES, RECAP_FOOTER_SHARED, RECAP_REPLIES_SHARED, normalizeRecapFooterMode } from "./recap-replies-logic.js";
 import { bgDetailLines, bgTicking } from "./background.js";
 import { openExternalFolder, openFile, openFolder, resolveRelativeFallback } from "./files.js";
 import { Composer } from "./composer.js";
@@ -293,9 +293,11 @@ export default class HerdrChat extends View {
     this.replyStyleFile = DEFAULT_REPLY_STYLE;
     this.replyStyleOverride = null; // null: follow global default; "full" | "plain": per-chat override
     this.recapRepliesFile = DEFAULT_RECAP_REPLIES;
+    this.recapFooterFile = DEFAULT_RECAP_FOOTER;
+    this._timelineRowsCache = null;
     this.plainSent = null;
     this.seenPlainMode = this.isPlainMode();
-    if (shared(REPLY_STYLE_SHARED) === undefined || shared(RECAP_REPLIES_SHARED) === undefined) {
+    if (shared(REPLY_STYLE_SHARED) === undefined || shared(RECAP_REPLIES_SHARED) === undefined || shared(RECAP_FOOTER_SHARED) === undefined) {
       cx.spawn(async (cx) => {
         try {
           const text = await fs.readFile(`${appHome()}/data/herdr-chat/settings.json`, "utf8");
@@ -312,6 +314,11 @@ export default class HerdrChat extends View {
           const recapOn = typeof parsed?.display?.recapReplies === "boolean" ? parsed.display.recapReplies : DEFAULT_RECAP_REPLIES;
           if (recapOn !== this.recapRepliesFile) {
             this.recapRepliesFile = recapOn;
+            dirty = true;
+          }
+          const footerMode = normalizeRecapFooterMode(parsed?.display?.recapFooter);
+          if (footerMode !== this.recapFooterFile) {
+            this.recapFooterFile = footerMode;
             dirty = true;
           }
           if (dirty) cx.notify();
@@ -1069,10 +1076,16 @@ export default class HerdrChat extends View {
     return live === "plain" || live === "full" ? live : this.replyStyleFile;
   }
 
-  /** Whether Recap predefined-answer buttons show above the Chat composer (off by default). */
+  /** Whether Recap predefined-answer buttons show above the Chat composer. */
   recapRepliesEnabled() {
     const live = shared(RECAP_REPLIES_SHARED);
     return typeof live === "boolean" ? live : this.recapRepliesFile;
+  }
+
+  /** In-stream End-of-Turn Recap mode ("smart" | "expanded" | "compact" | "off"). */
+  recapFooterMode() {
+    const live = shared(RECAP_FOOTER_SHARED);
+    return typeof live === "string" ? normalizeRecapFooterMode(live) : this.recapFooterFile;
   }
 
   /** Effective reply style for this chat tab (per-chat override wins over global default). */
@@ -5597,8 +5610,14 @@ export default class HerdrChat extends View {
       hasRunAsk: Boolean(this.runAsk),
     };
     this.recapRenderFlags = recapFlags;
-    const recapReplyCard = this.recapReplies?.view(t, recapFlags) ?? null;
-    this.composer.recapCard = Boolean(recapReplyCard && !this.recapReplies?.sending);
+    const footerAtBottom = this.timeline.sticky || (this.timeline.viewH > 0 && this.timeline.total <= this.timeline.viewH);
+    const recapFooter = !empty && !preparing
+      ? (this.recapReplies?.footerView(t, { ...recapFlags, canEmbedReplies: footerAtBottom }) ?? null)
+      : null;
+    const embeddedInFooter = Boolean(recapFooter?.embedsReplies);
+    const recapReplyCard = this.recapReplies?.view(t, { ...recapFlags, embeddedInFooter }) ?? null;
+    this.composer.recapCard = Boolean((recapReplyCard || embeddedInFooter) && !this.recapReplies?.sending);
+    c.recapFooterEl = recapFooter?.el ?? null;
     const plus = this.sharedChat ? null : plusButton(this, t, { side: compact ? 26 : 30 });
     const mic = sharedReadOnly ? null : micButton(this, t);
     const composer = sharedReadOnly
@@ -5808,7 +5827,17 @@ export default class HerdrChat extends View {
     }
     // Find's match: its row, or in a work group, its own step (cards.js, c.findItem).
     const mark = this.find?.rowId?.startsWith("g-") ? null : this.find?.rowId ?? null;
-    const timeline = this.timeline.view(rows, (r) => this.column(r.id === mark ? findMark(row(r, c), t) : row(r, c)), {
+    const recapRowId = recapFooter?.el ? `recap-footer-${recapFooter.layout}` : null;
+    let timelineRows = rows;
+    if (recapRowId) {
+      if (this._timelineRowsCache?.rows === rows && this._timelineRowsCache.rowId === recapRowId) {
+        timelineRows = this._timelineRowsCache.out;
+      } else {
+        timelineRows = [...rows, { id: recapRowId, kind: "recap", gap: 14 }];
+        this._timelineRowsCache = { rows, rowId: recapRowId, out: timelineRows };
+      }
+    }
+    const timeline = this.timeline.view(timelineRows, (r) => this.column(r.id === mark ? findMark(row(r, c), t) : row(r, c)), {
       onNearTop: (opts) => this.wantOlder(opts),
       hasOlder: this.store.hasOlder,
       autoOlder: !this.autoOlderPaused && this.store.items.length < MAX_VIEW_ITEMS,
