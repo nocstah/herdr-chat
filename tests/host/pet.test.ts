@@ -96,6 +96,11 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     writeFileSync(join(tmp, "mock.mjs"), `
       export const store = new Map();
       export const ran = [];
+      export const execCalls = [];
+      export let execImpl = null;
+      export const setExecImpl = (fn) => { execImpl = fn; };
+      export let mockLayout = null;
+      export const setMockLayout = (v) => { mockLayout = v; };
       const makeEl = (kind) => (...made) => {
         const calls = [["made", ...made]];
         const el = new Proxy({ kind, calls }, {
@@ -114,11 +119,17 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
       export const shared = (k) => store.get(k);
       export const setShared = (k, v) => { store.set(k, v); return null; };
       export const focused = () => ({ pane: "p-chat" });
+      export const layout = () => mockLayout;
       export const settings = () => ({ zoom: 1 });
       export const checking = () => false;
       export const window = () => ({ visible: true });
       export const theme = () => ({ popover: "#182425", surface: "#192526", border: "#344443", hover: "#2a3d3b", foreground: "#ffffff", muted: "#aaaaaa" });
       export const run = (cmd) => { ran.push(cmd); return null; };
+      export const exec = async (cmd, args = [], opts = {}) => {
+        execCalls.push({ cmd, args, opts });
+        if (execImpl) return await execImpl(cmd, args, opts);
+        return { code: 1, stdout: "", stderr: "" };
+      };
       export const toolVerb = (title) => ({ kind: "edit", rest: title });
     `);
 
@@ -725,6 +736,328 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     assert.equal(mockMod.store.get(petMod.PET_CHAT_VISIBLE_SHARED), firstVisRef, "unsettled donePark must not spam setShared");
 
     mockMod.store.delete(petMod.PANE_COMM_SHARED);
+
+    // 16. Team Chat message previews in ChatPet: fetches once in memory via agentctl (never writes bodies to shared state),
+    //     renders 2-line preview bubbles across scales/tails, waves without corrupting done state, opens Team Chat on click,
+    //     suppresses only the currently viewed docked channel, and wakes idle working-mode ChatPet only when floating pet is off.
+    const collectText = (node: any, out: string[] = []): string[] => {
+      if (typeof node === "string") { out.push(node); return out; }
+      if (!node || typeof node !== "object" || !Array.isArray(node.calls)) return out;
+      for (const call of node.calls) {
+        if (call[0] === "child" || call[0] === "content") collectText(call[1], out);
+        else if (call[0] === "children" && Array.isArray(call[1])) {
+          for (const ch of call[1]) collectText(ch, out);
+        }
+      }
+      return out;
+    };
+
+    assert.equal(
+      petMod.formatTeamPreviewText("**Hey** `knut`, check [PR #42](https://example.com/42)\n> ready!"),
+      "Hey knut, check PR #42 ready!",
+    );
+    assert.deepEqual(
+      petMod.deriveChatBubble({
+        state: "blocked",
+        teamAlerts: 1,
+        teamSender: "Noc",
+        teamChannelKind: "channel",
+        teamChannelLabel: "#general",
+        teamPreview: "Hold deploys on `main`!",
+      }),
+      { text: "Noc · alert!", preview: "Hold deploys on main!", tone: "blocked", kind: "speech" },
+    );
+    assert.deepEqual(
+      petMod.deriveChatBubble({
+        state: "working",
+        teamUnread: 1,
+        teamSender: "Knut",
+        teamChannelKind: "channel",
+        teamChannelLabel: "#general",
+        teamPreview: "Shipped the fix!",
+      }),
+      { text: "Knut · #general", preview: "Shipped the fix!", tone: "team", kind: "speech" },
+    );
+    assert.deepEqual(
+      petMod.deriveChatBubble({
+        state: "blocked",
+        teamAttention: 1,
+        teamSender: "Noc",
+        teamChannelKind: "dm",
+        teamPreview: "Got a sec?",
+      }),
+      { text: "need you!", tone: "blocked", kind: "speech" },
+    );
+
+    // 2-line preview balloon renders sender + preview body with intact 5-layer geometry across scales & tails
+    for (const scale of [0.8, 1.0, 1.8, 3.0]) {
+      for (const opts of [
+        { tail: "bottom", align: "start", anchorX: 36 },
+        { tail: "bottom", align: "end", anchorRight: 36 },
+        { tail: "left" },
+        { tail: "right" },
+      ]) {
+        const prevBbl = petMod.renderBubble({}, "chat-tm", {
+          text: "Knut · #general",
+          preview: "Can we ship this before lunch?",
+          tone: "team",
+          kind: "speech",
+        }, scale, opts);
+        assert.ok(prevBbl.width > 0 && prevBbl.height > 0);
+        const kids = prevBbl.el.calls.filter((c: any) => c[0] === "child").map((c: any) => c[1]);
+        assert.equal(kids.length, 5);
+        assert.deepEqual(collectText(findById(prevBbl.el, "chat-tm-sender")), ["Knut · #general"]);
+        assert.deepEqual(collectText(findById(prevBbl.el, "chat-tm-preview")), ["Can we ship this before lunch?"]);
+      }
+    }
+
+    petMod.resetTeamPreviewCacheForTests();
+    mockMod.execCalls.length = 0;
+    const tasks: Promise<unknown>[] = [];
+    const teamCx = {
+      notified: 0,
+      notify() { this.notified += 1; },
+      stop_propagation() {},
+      timer: { after() {} },
+      spawn(fn: (c: any) => Promise<unknown>) {
+        const p = Promise.resolve().then(() => fn(teamCx));
+        tasks.push(p);
+        return p;
+      },
+      async flush() {
+        for (let i = 0; i < 6; i++) {
+          await Promise.all(tasks.splice(0));
+          await Promise.resolve();
+        }
+      },
+    };
+
+    const teamStatus: any = {
+      rev: 12,
+      connected: true,
+      status: "live",
+      machine: "cypherpunk",
+      displayName: "Ronny",
+      teamMachines: ["cypherpunk", "knut"],
+      channels: [
+        {
+          id: "general",
+          kind: "channel",
+          name: "general",
+          dmMembers: null,
+          lastSeq: 8,
+          readSeq: 7,
+          updatedAt: Date.now(),
+          unread: 1,
+          unreadMentions: 0,
+          attentionCount: 0,
+          notifyLevel: "all",
+          lastPreview: "SECRET-CHATPET-CHANNEL-MSG",
+          lastAuthor: "Knut",
+        },
+        {
+          id: "dm-cypherpunk-knut",
+          kind: "dm",
+          name: "cypherpunk & knut",
+          dmMembers: ["cypherpunk", "knut"],
+          lastSeq: 2,
+          readSeq: 2,
+          updatedAt: Date.now() - 5000,
+          unread: 0,
+          unreadMentions: 0,
+          attentionCount: 0,
+          notifyLevel: "all",
+          lastPreview: "earlier dm",
+          lastAuthor: "Knut",
+        },
+      ],
+      peers: [{ clientId: "p1", machine: "knut", client: "herdr", displayName: "Knut", status: "online", connectedAt: Date.now() }],
+      openAsks: [],
+      pendingAlerts: [],
+      totalUnread: 1,
+      totalMentions: 0,
+      totalAttention: 0,
+    };
+    mockMod.setExecImpl(async () => ({
+      code: 0,
+      stdout: JSON.stringify({ ok: true, running: true, status: teamStatus }),
+      stderr: "",
+    }));
+
+    mockMod.store.set(petMod.PET_SHARED, {
+      ...mockMod.store.get(petMod.PET_SHARED),
+      chatView: "working",
+      floating: true,
+      roam: false,
+      bubbles: true,
+      bubbleScale: 1.5,
+      active: fox,
+      pets: { fox },
+    });
+    const teamOpts = { ...baseOpts, chatKey: "chat-team", paneId: "p-chat-team", cx: teamCx };
+
+    // Two ChatPet tabs render while working -> initial render shows pointer-only header, fetches ONCE across both tabs
+    const cpTeam1 = new petMod.ChatPet();
+    const cpTeam2 = new petMod.ChatPet();
+    cpTeam1.render({ ...teamOpts, working: true }); // baseline before message
+    mockMod.store.set(petMod.TEAM_ROOM_SUMMARY_KEY, {
+      connected: true,
+      running: true,
+      rev: 12,
+      totalUnread: 1,
+      totalMentions: 0,
+      totalAttention: 0,
+      openAsks: 0,
+      pendingAlerts: 0,
+      topChannelId: "general",
+      topChannelLabel: "#general",
+      topChannelKind: "channel",
+      topSender: "Knut",
+      topLastSeq: 8,
+      topUpdatedAt: teamStatus.channels[0].updatedAt,
+      topAlertSeq: 0,
+    });
+    const rTeamBefore = cpTeam1.render({ ...teamOpts, working: true });
+    assert.ok(rTeamBefore);
+    assert.equal(rTeamBefore.row, "waving", "new Team Chat message triggers waving reaction on ChatPet");
+    cpTeam2.render({ ...teamOpts, chatKey: "chat-team-2", paneId: "p-chat-team-2", working: true });
+    await teamCx.flush();
+    assert.equal(mockMod.execCalls.length, 1, "preview fetch deduplicates across all open ChatPet tabs");
+
+    const rTeamAfter = cpTeam1.render({ ...teamOpts, working: true });
+    assert.ok(rTeamAfter);
+    assert.deepEqual(collectText(findById(rTeamAfter.el, "chat-pet-bubble-sender")), ["Knut · #general"]);
+    assert.deepEqual(collectText(findById(rTeamAfter.el, "chat-pet-bubble-preview")), ["SECRET-CHATPET-CHANNEL-MSG"]);
+    assert.equal(mockMod.execCalls.length, 1, "cached preview does not re-fetch on re-render");
+    assert.equal(JSON.stringify([...mockMod.store.entries()]).includes("SECRET-CHATPET-CHANNEL-MSG"), false, "never leaks message body into shared state");
+
+    // Clicking ChatPet while previewing Team Chat opens that channel via inapse-spaces.team-room-open
+    mockMod.ran.length = 0;
+    rTeamAfter.el.calls.find((c: any) => c[0] === "on_mouse_down" && c[1] === "left")[2]({ position: { x: 400, y: 600 } }, teamCx);
+    rTeamAfter.el.calls.find((c: any) => c[0] === "on_window_mouse_up" && c[1] === "left")[2]({ position: { x: 400, y: 600 } }, teamCx);
+    assert.equal(mockMod.store.get(petMod.TEAM_ROOM_CHANNEL_KEY), "general");
+    assert.ok(mockMod.ran.includes("inapse-spaces.team-room-open"));
+
+    // Docked Team Chat panel open to #general suppresses #general preview, while a DM in another channel still previews
+    mockMod.setMockLayout({
+      id: "root",
+      type: "row",
+      children: [{
+        id: "panel",
+        hidden: false,
+        children: [{
+          id: "panel-body",
+          active: "team-chat",
+          children: [{ id: "team-chat", type: "block", content: { mod: "inapse-spaces", props: { view: "team-panel" } } }],
+        }],
+      }],
+    });
+    const rSuppressed = cpTeam1.render({ ...teamOpts, working: true });
+    assert.equal(findById(rSuppressed.el, "chat-pet-bubble-preview"), null);
+    assert.deepEqual(collectText(findById(rSuppressed.el, "chat-pet-bubble")), ["thinking…"]);
+    // Closing the docked panel restores the cached preview immediately without re-fetching
+    const execCountWhileSuppressed = mockMod.execCalls.length;
+    mockMod.setMockLayout(null);
+    const rTeamRestored = cpTeam1.render({ ...teamOpts, working: true });
+    assert.equal(mockMod.execCalls.length, execCountWhileSuppressed, "temporary docked-panel suppression keeps RAM preview cache warm");
+    assert.deepEqual(collectText(findById(rTeamRestored.el, "chat-pet-bubble-preview")), ["SECRET-CHATPET-CHANNEL-MSG"]);
+    // Re-open docked panel on #general: a DM in another channel still previews
+    mockMod.setMockLayout({
+      id: "root",
+      type: "row",
+      children: [{
+        id: "panel",
+        hidden: false,
+        children: [{
+          id: "panel-body",
+          active: "team-chat",
+          children: [{ id: "team-chat", type: "block", content: { mod: "inapse-spaces", props: { view: "team-panel" } } }],
+        }],
+      }],
+    });
+    mockMod.setExecImpl(async () => ({
+      code: 0,
+      stdout: JSON.stringify({
+        ok: true,
+        status: {
+          connected: true,
+          rev: 13,
+          ownMachine: "cypherpunk",
+          totalUnread: 2,
+          totalMentions: 0,
+          totalAttention: 1,
+          openAsks: [],
+          pendingAlerts: [],
+          peers: [{ machine: "omac", displayName: "Knut" }],
+          channels: [
+            { id: "dm:cypherpunk:omac", kind: "dm", name: "Knut", dmMembers: ["cypherpunk", "omac"], unread: 1, attentionCount: 1, lastAuthor: "Knut", lastPreview: "SECRET-OTHER-DM", lastSeq: 8, updatedAt: 2200 },
+            { id: "general", kind: "channel", name: "general", unread: 1, attentionCount: 0, lastAuthor: "Knut", lastPreview: "SECRET-CHATPET-CHANNEL-MSG", lastSeq: 5, updatedAt: 1000 },
+          ],
+        },
+      }),
+    }));
+    const prevSummary = mockMod.store.get(petMod.TEAM_ROOM_SUMMARY_KEY);
+    mockMod.store.set(petMod.TEAM_ROOM_SUMMARY_KEY, {
+      connected: true, running: true, rev: 13, totalUnread: 2, totalMentions: 0, totalAttention: 1,
+      openAsks: 0, pendingAlerts: 0, topChannelId: "dm:cypherpunk:omac", topChannelLabel: "Knut",
+      topChannelKind: "dm", topSender: "Knut", topLastSeq: 8, topUpdatedAt: 2200, topAlertSeq: 0,
+    });
+    cpTeam1.render({ ...teamOpts, working: true });
+    await teamCx.flush();
+    const rOtherCh = cpTeam1.render({ ...teamOpts, working: true });
+    assert.deepEqual(collectText(findById(rOtherCh.el, "chat-pet-bubble-sender")), ["Knut · DM"]);
+    assert.deepEqual(collectText(findById(rOtherCh.el, "chat-pet-bubble-preview")), ["SECRET-OTHER-DM"]);
+    mockMod.store.set(petMod.TEAM_ROOM_SUMMARY_KEY, prevSummary);
+    mockMod.setExecImpl(async () => ({
+      code: 0,
+      stdout: JSON.stringify({
+        ok: true,
+        status: {
+          connected: true,
+          rev: 12,
+          ownMachine: "cypherpunk",
+          totalUnread: 1,
+          totalMentions: 0,
+          totalAttention: 0,
+          openAsks: [],
+          pendingAlerts: [],
+          peers: [{ machine: "omac", displayName: "Knut" }],
+          channels: [{
+            id: "general",
+            kind: "channel",
+            name: "general",
+            unread: 1,
+            attentionCount: 0,
+            lastAuthor: "Knut",
+            lastPreview: "SECRET-CHATPET-CHANNEL-MSG",
+            lastSeq: 5,
+            updatedAt: 1000,
+          }],
+        },
+      }),
+    }));
+    mockMod.setMockLayout(null);
+    cpTeam1.render({ ...teamOpts, working: true });
+    await teamCx.flush();
+
+    // Idle in "working" mode: stays tucked while floating pet is enabled, wakes when floating pet is disabled
+    const cpIdleTeam = new petMod.ChatPet();
+    assert.equal(cpIdleTeam.render({ ...teamOpts, chatKey: "chat-team-idle", working: false }), null);
+    mockMod.store.set(petMod.PET_SHARED, { ...mockMod.store.get(petMod.PET_SHARED), floating: false });
+    const rIdleAwake = cpIdleTeam.render({ ...teamOpts, chatKey: "chat-team-idle", working: false });
+    assert.ok(rIdleAwake, "idle working-mode ChatPet wakes for Team Chat preview when floating pet is disabled");
+    assert.deepEqual(collectText(findById(rIdleAwake.el, "chat-pet-bubble-preview")), ["SECRET-CHATPET-CHANNEL-MSG"]);
+    assert.equal(cpIdleTeam.anim.doneAt, null, "Team Chat waving must not trigger fake agent done state");
+    assert.equal(cpIdleTeam.donePark, null, "Team Chat waving must not trigger donePark scurry");
+
+    // Clearing unread restores normal agent bubble immediately
+    mockMod.store.set(petMod.TEAM_ROOM_SUMMARY_KEY, { connected: true, running: true, rev: 13, totalUnread: 0, totalMentions: 0, totalAttention: 0, openAsks: 0, pendingAlerts: 0 });
+    const rCleared = cpTeam1.render({ ...teamOpts, working: true });
+    assert.equal(findById(rCleared.el, "chat-pet-bubble-preview"), null);
+    assert.deepEqual(collectText(findById(rCleared.el, "chat-pet-bubble")), ["thinking…"]);
+
+    mockMod.store.delete(petMod.TEAM_ROOM_SUMMARY_KEY);
+    mockMod.setExecImpl(null);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

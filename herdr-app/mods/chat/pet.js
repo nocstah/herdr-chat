@@ -16,6 +16,27 @@ export const PET_SHARED = "herdr.pet";
 export const PET_CHAT_VISIBLE_SHARED = "herdr.pet.chatVisible";
 export const PET_CHAT_SPOTS_SHARED = "herdr.pet.chatSpots";
 export const PANE_COMM_SHARED = "herdr.pane.comm";
+export const TEAM_ROOM_SUMMARY_KEY = "inapse-spaces.teamRoomSummary";
+export const TEAM_ROOM_CHANNEL_KEY = "inapse-spaces.teamRoomChannel";
+
+const READ_TEAM_STATUS_SCRIPT = [
+  'app_home="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"',
+  'cfg="$app_home/mods/inapse-spaces/config.json"',
+  'ctl=""',
+  'if [ -f "$cfg" ]; then',
+  '  ctl=$(sed -nE \'s/.*"agentctl"[[:space:]]*:[[:space:]]*"([^"]+)".*/\\1/p\' "$cfg" | head -n 1)',
+  'fi',
+  'if [ -z "$ctl" ] || [ ! -x "$ctl" ]; then',
+  '  if [ -x "$HOME/.local/bin/agentctl" ]; then ctl="$HOME/.local/bin/agentctl"',
+  '  elif command -v agentctl >/dev/null 2>&1; then ctl="agentctl"',
+  '  else exit 3; fi',
+  'fi',
+  'exec "$ctl" team-room status --json',
+].join("\n");
+
+const GENERIC_DISPLAY_NAMES = new Set([
+  "default", "user", "admin", "root", "ubuntu", "arch", "linux", "owner", "guest", "teammate", "local", "localhost",
+]);
 
 const COMM_BURST_MS = 4_500;
 const COMM_SNAP_TTL_MS = 60_000;
@@ -460,11 +481,385 @@ export function readPaneCommForPane(paneId, now = Date.now(), rawOverride = unde
   return null;
 }
 
-/** Derives a compact 1-3 word cartoon speech or thinking bubble for the chat pet. */
-export function deriveChatBubble({ state, tool, hasRunAsk = false, poked = false, pokeCount = 0, paneComm = null } = {}) {
+/** Sanitizes a Team Chat message body into a concise comic-bubble preview (kept strictly in memory). */
+export function formatTeamPreviewText(raw, maxChars = 64) {
+  let s = String(raw ?? "").replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\u200b-\u200d\ufeff]/g, "");
+  if (!s.trim()) return "";
+  const hadFence = /```/.test(s);
+  s = s
+    .replace(/```[a-zA-Z0-9_+-]*\r?\n?/g, " ")
+    .replace(/```/g, " ")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, (_m, alt) => (String(alt || "").trim() ? `[${String(alt).trim()}]` : "[image]"))
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/~~([^~]+)~~/g, "$1")
+    .replace(/(^|\s)\*([^*\n]+)\*(?=\s|[.,!?;:]|$)/g, "$1$2")
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\s*(?:#{1,6}\s+|>\s*|[-*+]\s+)/, "").trim())
+    .filter(Boolean)
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!s) return hadFence ? "[code]" : "";
+  const limit = Math.max(16, Math.round(Number(maxChars) || 64));
+  if (s.length <= limit) return s;
+  let cut = s.slice(0, limit - 1);
+  const lastSpace = cut.lastIndexOf(" ");
+  if (lastSpace >= Math.floor(limit * 0.55)) cut = cut.slice(0, lastSpace);
+  cut = cut.replace(/[,;:\-\s]+$/, "");
+  return `${cut || s.slice(0, limit - 1).trim()}…`;
+}
+
+function friendlyTeamName(raw, machine = "") {
+  const cleanMachine = String(machine ?? "").trim();
+  const titled = cleanMachine ? cleanMachine.charAt(0).toUpperCase() + cleanMachine.slice(1) : "Teammate";
+  const cleaned = String(raw ?? "").trim();
+  if (!cleaned || GENERIC_DISPLAY_NAMES.has(cleaned.toLowerCase())) return titled;
+  return cleaned;
+}
+
+function findLayoutNode(node, id) {
+  if (!node || typeof node !== "object") return null;
+  if (node.id === id) return node;
+  for (const ch of node.children ?? []) {
+    const hit = findLayoutNode(ch, id);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function showsTeamPanelContent(content) {
+  for (let cur = content; cur && typeof cur === "object"; cur = cur.props?.replaces) {
+    if (cur.mod === "inapse-spaces" && cur.props?.view === "team-panel") return true;
+  }
+  return false;
+}
+
+function findTeamPanelNode(node) {
+  if (!node || typeof node !== "object") return null;
+  if (showsTeamPanelContent(node.content)) return node;
+  for (const ch of node.children ?? []) {
+    const hit = findTeamPanelNode(ch);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function isDockedTeamPanelVisible(layoutOverride = undefined) {
+  const tree = layoutOverride !== undefined
+    ? layoutOverride
+    : (typeof herdr.layout === "function" ? herdr.layout() : null);
+  if (!tree || typeof tree !== "object") return false;
+  const panel = findLayoutNode(tree, "panel");
+  const body = findLayoutNode(tree, "panel-body");
+  const inPanel = body ? findTeamPanelNode(body) : null;
+  if (inPanel) return Boolean(panel && !panel.hidden && body.active === inPanel.id);
+  const standalone = findTeamPanelNode(tree);
+  return Boolean(standalone && !standalone.hidden);
+}
+
+/** Deterministic pointer-only change signature for `inapse-spaces.teamRoomSummary`, or null when caught up. */
+export function teamSummarySignature(summary) {
+  if (!summary || typeof summary !== "object") return null;
+  const alerts = Math.max(0, Number(summary.pendingAlerts || 0));
+  const attn = Math.max(0, Number(summary.totalAttention || summary.totalMentions || 0));
+  const unread = Math.max(0, Number(summary.totalUnread || 0));
+  if (alerts <= 0 && attn <= 0 && unread <= 0) return null;
+  return [
+    Number(summary.rev || 0),
+    alerts,
+    attn,
+    unread,
+    Math.max(0, Number(summary.openAsks || 0)),
+    String(summary.topChannelId || ""),
+    Number(summary.topLastSeq || 0),
+    Number(summary.topUpdatedAt || 0),
+    Number(summary.topAlertSeq || 0),
+    String(summary.topSender || ""),
+  ].join(":");
+}
+
+/** Extracts the highest-priority unread Team Chat message preview from `agentctl team-room status --json` (RAM only). */
+export function extractTeamPreviewFromStatus(status) {
+  if (!status || typeof status !== "object") return null;
+  const channels = Array.isArray(status.channels) ? status.channels : [];
+  const alerts = Array.isArray(status.pendingAlerts) ? status.pendingAlerts.filter(Boolean) : [];
+  const asks = Array.isArray(status.openAsks) ? status.openAsks.filter(Boolean) : [];
+  const totalUnread = Number(status.totalUnread || 0);
+  const totalAttention = Number(status.totalAttention || status.totalMentions || 0);
+  if (alerts.length === 0 && totalAttention <= 0 && totalUnread <= 0) return null;
+
+  const alertChIds = new Set(alerts.map((a) => a?.channelId).filter(Boolean));
+  const candidates = channels.filter(
+    (c) => c && (alertChIds.has(c.id) || Number(c.attentionCount || 0) > 0 || (c.notifyLevel !== "none" && c.notifyLevel !== "mentions" && Number(c.unread || 0) > 0)),
+  );
+  candidates.sort((a, b) => {
+    const aAlert = alertChIds.has(a.id) ? 1 : 0;
+    const bAlert = alertChIds.has(b.id) ? 1 : 0;
+    if (aAlert !== bAlert) return bAlert - aAlert;
+    const aAttn = Number(a.attentionCount || 0);
+    const bAttn = Number(b.attentionCount || 0);
+    if ((aAttn > 0) !== (bAttn > 0)) return bAttn > 0 ? 1 : -1;
+    if (aAttn !== bAttn) return bAttn - aAttn;
+    return Number(b.updatedAt || 0) - Number(a.updatedAt || 0);
+  });
+  const topCh = candidates[0] ?? null;
+  const ownMachine = String(status.machine || "");
+  const peers = Array.isArray(status.peers) ? status.peers : [];
+  const labelForChannel = (ch) => {
+    if (!ch) return "";
+    if (ch.kind === "dm") {
+      const other = Array.isArray(ch.dmMembers) ? ch.dmMembers.find((m) => m && m !== ownMachine) : null;
+      const peer = other ? peers.find((p) => p?.machine === other) : null;
+      return peer?.displayName
+        || (ch.lastAuthor && ch.lastAuthor !== status.displayName ? ch.lastAuthor : null)
+        || (other ? friendlyTeamName("", other) : (ch.name || "DM"));
+    }
+    return `#${ch.name || ch.id}`;
+  };
+  const topSender = topCh ? (String(topCh.lastAuthor || "").trim() || (topCh.kind === "dm" ? labelForChannel(topCh) : "")) : "";
+  const liveSig = teamSummarySignature({
+    rev: Number(status.rev || 0),
+    pendingAlerts: alerts.length,
+    totalAttention,
+    totalUnread,
+    openAsks: asks.length,
+    topChannelId: topCh?.id ?? null,
+    topLastSeq: Number(topCh?.lastSeq || 0),
+    topUpdatedAt: Number(topCh?.updatedAt || 0),
+    topAlertSeq: alerts[0] ? Number(alerts[0].seq || 0) : 0,
+    topSender,
+  });
+
+  if (alerts.length > 0) {
+    const a = alerts[0];
+    const sender = friendlyTeamName(a.authorName, a.senderMachine || "");
+    const chKind = a.channelKind === "dm" ? "dm" : "channel";
+    const chLabel = chKind === "dm" ? sender : `#${a.channelName || a.channelId || "general"}`;
+    const meetTitle = a.meet?.title ? `Google Meet: ${a.meet.title}` : (a.meet ? "Google Meet invite" : "");
+    const body = String(a.text ?? "").trim();
+    const attachCount = Number(a.attachmentsCount || 0);
+    const attachFallback = attachCount > 0 ? (attachCount === 1 ? "[file attachment]" : `[${attachCount} files]`) : "";
+    return {
+      sig: liveSig,
+      channelId: a.channelId || topCh?.id || null,
+      channelLabel: chLabel,
+      channelKind: chKind,
+      sender,
+      text: meetTitle || body || attachFallback,
+      kind: "alert",
+    };
+  }
+
+  if (!topCh) {
+    if (asks.length > 0) {
+      const ask = asks[0];
+      return {
+        sig: liveSig,
+        channelId: ask.channelId || null,
+        channelLabel: `#${ask.channelName || ask.channelId || "general"}`,
+        channelKind: "channel",
+        sender: String(ask.fromLabel || "").trim() || "Agent",
+        text: String(ask.text ?? "").trim(),
+        kind: "ask",
+      };
+    }
+    return null;
+  }
+
+  const chLabel = labelForChannel(topCh);
+  const ask = asks.find((a) => a?.channelId === topCh.id) ?? null;
+  const hasUnread = Number(topCh.unread || 0) > 0 || Number(topCh.unreadMentions || 0) > 0;
+  const previewText = hasUnread
+    ? String(topCh.lastPreview ?? "").trim() || String(ask?.text ?? "").trim()
+    : String(ask?.text ?? "").trim() || String(topCh.lastPreview ?? "").trim();
+  const sender = hasUnread
+    ? String(topSender || ask?.fromLabel || "").trim()
+    : String(ask?.fromLabel || topSender || "").trim();
+  const kind = topCh.kind === "dm"
+    ? "dm"
+    : !hasUnread && ask
+      ? "ask"
+      : Number(topCh.unreadMentions || 0) > 0
+        ? "mention"
+        : "channel";
+  return {
+    sig: liveSig,
+    channelId: topCh.id,
+    channelLabel: chLabel,
+    channelKind: topCh.kind === "dm" ? "dm" : "channel",
+    sender,
+    text: previewText,
+    kind,
+  };
+}
+
+let memTeamPreview = null;
+let memTeamPreviewInFlight = null;
+let memTeamRetrySig = null;
+let memTeamRetryAt = 0;
+
+export function resetTeamPreviewCacheForTests() {
+  memTeamPreview = null;
+  memTeamPreviewInFlight = null;
+  memTeamRetrySig = null;
+  memTeamRetryAt = 0;
+}
+
+async function fetchLocalTeamStatus(fetchOverride = null) {
+  if (typeof fetchOverride === "function") return await fetchOverride();
+  if (typeof herdr.exec !== "function") return null;
+  try {
+    const res = await herdr.exec("/bin/sh", ["-c", READ_TEAM_STATUS_SCRIPT], { timeout: 6000 });
+    if (!res || res.code !== 0 || !res.stdout?.trim()) return null;
+    const parsed = JSON.parse(res.stdout);
+    if (!parsed || parsed.ok === false || !parsed.status) return null;
+    return parsed.status;
+  } catch {
+    return null;
+  }
+}
+
+function resolveChatTeamPreview(summary, { cx = null, isClosed = null, now = Date.now(), fetchTeamStatus = null, clearCache = true } = {}) {
+  const sig = teamSummarySignature(summary);
+  if (!sig) {
+    if (clearCache) {
+      memTeamPreview = null;
+      memTeamRetrySig = null;
+      memTeamRetryAt = 0;
+    }
+    return { sig: null, preview: null };
+  }
+  if (memTeamPreview && (memTeamPreview.sig === sig || memTeamPreview.requestedSig === sig)) {
+    return { sig, preview: memTeamPreview };
+  }
+  const retryReady = memTeamRetrySig !== sig || (now - memTeamRetryAt >= 5_000);
+  if (!isChecking() && retryReady && typeof cx?.spawn === "function") {
+    const canExec = typeof fetchTeamStatus === "function" || typeof herdr.exec === "function";
+    if (canExec) {
+      let promise;
+      if (memTeamPreviewInFlight && memTeamPreviewInFlight.sig === sig && !fetchTeamStatus) {
+        promise = memTeamPreviewInFlight.promise;
+      } else {
+        const wantedSig = sig;
+        promise = (async () => {
+          const st = await fetchLocalTeamStatus(fetchTeamStatus);
+          const extracted = st ? extractTeamPreviewFromStatus(st) : null;
+          if (extracted) {
+            memTeamPreview = { ...extracted, sig: extracted.sig || wantedSig, requestedSig: wantedSig, at: Date.now() };
+            memTeamRetrySig = null;
+            return memTeamPreview;
+          }
+          memTeamRetrySig = wantedSig;
+          memTeamRetryAt = Date.now();
+          return null;
+        })();
+        if (!fetchTeamStatus) {
+          memTeamPreviewInFlight = { sig: wantedSig, promise };
+          promise.finally(() => {
+            if (memTeamPreviewInFlight?.promise === promise) memTeamPreviewInFlight = null;
+          });
+        }
+      }
+      cx.spawn(async (spawnCx) => {
+        try { await promise; } catch {}
+        if (!isClosed?.()) (spawnCx ?? cx)?.notify?.();
+      });
+    }
+  }
+  const usable = memTeamPreview
+    && (!summary?.topChannelId || memTeamPreview.channelId === summary.topChannelId)
+    ? memTeamPreview
+    : null;
+  return { sig, preview: usable };
+}
+
+/** Derives a compact cartoon speech or thinking bubble (or Team Chat message preview) for the chat pet. */
+export function deriveChatBubble({
+  state,
+  tool,
+  hasRunAsk = false,
+  poked = false,
+  pokeCount = 0,
+  paneComm = null,
+  teamAttention = 0,
+  teamAlerts = 0,
+  teamUnread = 0,
+  teamSender = "",
+  teamChannelKind = null,
+  teamChannelLabel = "",
+  teamPreview = "",
+} = {}) {
   if (poked) return { text: POKE_QUIPS[Math.abs(pokeCount) % POKE_QUIPS.length], tone: "accent", kind: "speech" };
+  const cleanTeamWho = (() => {
+    const raw = String(teamSender ?? "").trim();
+    if (!raw) return "";
+    return raw.length > 12 ? `${raw.slice(0, 11)}…` : raw;
+  })();
+  const cleanTeamChannel = (() => {
+    const raw = String(teamChannelLabel ?? "").trim();
+    if (!raw) return "";
+    return raw.length > 16 ? `${raw.slice(0, 15)}…` : raw;
+  })();
+  const cleanTeamPreview = formatTeamPreviewText(teamPreview, 64);
+  const alertN = Math.max(0, Number(teamAlerts) || 0);
+  const attnN = Math.max(0, Number(teamAttention) || 0);
+  const unreadN = Math.max(0, Number(teamUnread) || 0);
+  if (alertN > 0) {
+    return {
+      text: cleanTeamWho ? `${cleanTeamWho} · alert!` : "team alert!",
+      ...(cleanTeamPreview ? { preview: cleanTeamPreview } : {}),
+      tone: "blocked",
+      kind: "speech",
+    };
+  }
   if (state === "blocked") return { text: hasRunAsk ? "run this?" : "need you!", tone: "blocked", kind: "speech" };
   if (state === "failed") return { text: "uh oh!", tone: "failed", kind: "speech" };
+  if (attnN > 0) {
+    if (cleanTeamPreview) {
+      let header;
+      if (teamChannelKind === "dm") {
+        header = cleanTeamWho ? `${cleanTeamWho} · DM` : "Team DM";
+      } else if (cleanTeamWho && cleanTeamChannel && cleanTeamChannel.toLowerCase() !== cleanTeamWho.toLowerCase()) {
+        header = `${cleanTeamWho} · ${cleanTeamChannel}`;
+      } else if (cleanTeamWho) {
+        header = `${cleanTeamWho} · ping!`;
+      } else if (cleanTeamChannel) {
+        header = cleanTeamChannel;
+      } else {
+        header = attnN === 1 ? "Team ping" : `Team · ${attnN}`;
+      }
+      return { text: header, preview: cleanTeamPreview, tone: "blocked", kind: "speech" };
+    }
+    const label = cleanTeamWho
+      ? `${cleanTeamWho} · ${teamChannelKind === "dm" ? "DM!" : "ping!"}`
+      : attnN === 1
+        ? "team DM!"
+        : `team · ${attnN}!`;
+    return { text: label, tone: "blocked", kind: "speech" };
+  }
+  if (unreadN > 0) {
+    let header;
+    if (teamChannelKind === "dm") {
+      header = cleanTeamWho ? `${cleanTeamWho} · DM` : "Team DM";
+    } else if (cleanTeamWho && cleanTeamChannel && cleanTeamChannel.toLowerCase() !== cleanTeamWho.toLowerCase()) {
+      header = `${cleanTeamWho} · ${cleanTeamChannel}`;
+    } else if (cleanTeamWho) {
+      header = `${cleanTeamWho} · team`;
+    } else if (cleanTeamChannel) {
+      header = unreadN > 1 ? `${cleanTeamChannel} · ${unreadN}` : cleanTeamChannel;
+    } else {
+      header = unreadN === 1 ? "Team chat" : `Team · ${unreadN}`;
+    }
+    return {
+      text: header,
+      ...(cleanTeamPreview ? { preview: cleanTeamPreview } : {}),
+      tone: "team",
+      kind: "speech",
+    };
+  }
   if (paneComm?.isBurst && !(state === "working" && tool)) {
     return {
       text: paneComm.isSender ? `→ ${paneComm.peerLabel}!` : `from ${paneComm.peerLabel}!`,
@@ -775,6 +1170,8 @@ function cartoonPalette(bubble, kind) {
       return { paper: "#eefdf3", ink: "#176937", text: "#14532d" };
     case "working":
       return { paper: "#fffbeb", ink: "#8a3610", text: "#6f290a" };
+    case "team":
+      return { paper: "#eef6ff", ink: "#1d4ed8", text: "#162447" };
     default:
       return { paper: "#fffdf5", ink: "#241f2d", text: "#1a1624" };
   }
@@ -841,14 +1238,28 @@ function estimateBubbleDims(bubble, scale = 1, { tail = "bottom" } = {}) {
   }
 
   const px = Math.max(12, Math.round(15 * s));
-  const bodyH = Math.max(24, Math.round(28 * s));
+  const previewTxt = typeof bubble.preview === "string" ? bubble.preview.trim() : "";
+  const metaFs = Math.max(8.5, Math.round(9.2 * s * 10) / 10);
+  const maxPreviewW = Math.max(150, Math.round(215 * s));
+  const previewLineHNum = Math.max(12, Math.round(fs * 1.28));
+  const metaLineHNum = Math.max(11, Math.round(metaFs * 1.25));
+  const bodyPadY = Math.max(5, Math.round(6.5 * s));
+  const bodyGap = Math.max(2, Math.round(2.5 * s));
+  const rawPreviewW = previewTxt ? estimateTextWidth(previewTxt, fs) : 0;
+  const previewLines = previewTxt ? Math.max(1, Math.min(3, Math.ceil(rawPreviewW / Math.max(1, maxPreviewW)))) : 0;
+  const estContentW = previewTxt
+    ? Math.max(estimateTextWidth(txt, metaFs), Math.min(maxPreviewW, rawPreviewW))
+    : estTextW;
+  const bodyH = previewTxt
+    ? Math.max(Math.max(24, Math.round(28 * s)), bodyPadY * 2 + metaLineHNum + bodyGap + previewLines * previewLineHNum)
+    : Math.max(24, Math.round(28 * s));
   const rad = sideMode ? Math.max(8, Math.round(9.5 * s)) : Math.max(12, Math.round(14.5 * s));
   if (sideMode) {
     const tailH = Math.max(15, Math.round(17.5 * s));
     const tailW = Math.round((tailH * 20) / 26);
     const overlap = Math.max(borderW + 2, Math.round(tailW * 0.21 + borderW / 2));
     const tailPad = Math.max(6, tailW - overlap);
-    const estBodyW = estTextW + px * 2;
+    const estBodyW = estContentW + px * 2;
     return { width: estBodyW + tailPad + borderW * 2 + shX, height: bodyH + borderW * 2 + shY };
   }
   const tailH = Math.max(15, Math.round(18 * s));
@@ -858,7 +1269,7 @@ function estimateBubbleDims(bubble, scale = 1, { tail = "bottom" } = {}) {
   const stemBaseW = Math.ceil((18.8 / 28) * tailW);
   const minOuterW = rad * 2 + stemBaseW + 6;
   const minBodyW = Math.max(0, minOuterW - borderW * 2);
-  const estBodyW = Math.max(minBodyW, estTextW + px * 2);
+  const estBodyW = Math.max(minBodyW, estContentW + px * 2);
   return { width: estBodyW + borderW * 2 + shX, height: bodyH + borderW * 2 + tailDrop + shY };
 }
 
@@ -1019,37 +1430,88 @@ export function renderBubble(_t, id, bubble, scale = 1, { tail = "bottom", align
   // Painting `body` last cleanly masks tail inner stubs at the exact border edge across all scales & DPIs,
   // while corner-radius clamping + `min_w`/`h` guarantee the tail always sits on a flat pill edge.
   const px = Math.max(12, Math.round(15 * s));
-  const bodyH = Math.max(24, Math.round(28 * s));
+  const previewTxt = typeof bubble.preview === "string" ? bubble.preview.trim() : "";
+  const metaFs = Math.max(8.5, Math.round(9.2 * s * 10) / 10);
+  const maxPreviewW = Math.max(150, Math.round(215 * s));
+  const previewLineHNum = Math.max(12, Math.round(fs * 1.28));
+  const metaLineHNum = Math.max(11, Math.round(metaFs * 1.25));
+  const bodyPadY = Math.max(5, Math.round(6.5 * s));
+  const bodyGap = Math.max(2, Math.round(2.5 * s));
+  const rawPreviewW = previewTxt ? estimateTextWidth(previewTxt, fs) : 0;
+  const previewLines = previewTxt ? Math.max(1, Math.min(3, Math.ceil(rawPreviewW / Math.max(1, maxPreviewW)))) : 0;
+  const estContentW = previewTxt
+    ? Math.max(estimateTextWidth(txt, metaFs), Math.min(maxPreviewW, rawPreviewW))
+    : estTextW;
+  const bodyH = previewTxt
+    ? Math.max(Math.max(24, Math.round(28 * s)), bodyPadY * 2 + metaLineHNum + bodyGap + previewLines * previewLineHNum)
+    : Math.max(24, Math.round(28 * s));
   const sideMode = leftTail || rightTail;
   const rad = sideMode ? Math.max(8, Math.round(9.5 * s)) : Math.max(12, Math.round(14.5 * s));
   const innerRad = Math.max(5, rad - borderW);
-  const makeBody = (minBodyW = 0) => h_flex()
-    .id(`${id}-body`)
-    .relative()
-    .flex_none()
-    .h(bodyH)
-    .when(minBodyW > 0, (el) => el.min_w(minBodyW))
-    .px(px)
-    .items_center()
-    .justify_center()
-    .rounded(innerRad)
-    .bg(pal.paper)
-    .child(
-      div()
-        .whitespace_nowrap()
-        .text_size(fs)
-        .when(urgent, (el) => el.font_bold())
-        .when(!urgent, (el) => el.font_semibold())
-        .text_color(pal.text)
-        .child(txt),
-    );
+  const makeBody = (minBodyW = 0) => {
+    if (previewTxt) {
+      return v_flex()
+        .id(`${id}-body`)
+        .relative()
+        .flex_none()
+        .min_h(bodyH)
+        .when(minBodyW > 0, (el) => el.min_w(minBodyW))
+        .px(px)
+        .py(bodyPadY)
+        .gap(bodyGap)
+        .items_start()
+        .justify_center()
+        .rounded(innerRad)
+        .bg(pal.paper)
+        .child(
+          div()
+            .id(`${id}-sender`)
+            .whitespace_nowrap()
+            .text_size(metaFs)
+            .font_bold()
+            .text_color(pal.ink)
+            .child(txt),
+        )
+        .child(
+          div()
+            .id(`${id}-preview`)
+            .max_w(maxPreviewW)
+            .text_size(fs)
+            .line_height(`${previewLineHNum}px`)
+            .when(urgent, (el) => el.font_bold())
+            .when(!urgent, (el) => el.font_semibold())
+            .text_color(pal.text)
+            .child(previewTxt),
+        );
+    }
+    return h_flex()
+      .id(`${id}-body`)
+      .relative()
+      .flex_none()
+      .h(bodyH)
+      .when(minBodyW > 0, (el) => el.min_w(minBodyW))
+      .px(px)
+      .items_center()
+      .justify_center()
+      .rounded(innerRad)
+      .bg(pal.paper)
+      .child(
+        div()
+          .whitespace_nowrap()
+          .text_size(fs)
+          .when(urgent, (el) => el.font_bold())
+          .when(!urgent, (el) => el.font_semibold())
+          .text_color(pal.text)
+          .child(txt),
+      );
+  };
 
   if (leftTail) {
     const tailH = Math.max(15, Math.round(17.5 * s));
     const tailW = Math.round((tailH * 20) / 26);
     const overlap = Math.max(borderW + 2, Math.round(tailW * 0.21 + borderW / 2));
     const tailPad = Math.max(6, tailW - overlap);
-    const estBodyW = estTextW + px * 2;
+    const estBodyW = estContentW + px * 2;
     const tailShadow = v_flex()
       .absolute()
       .top(shY)
@@ -1105,7 +1567,7 @@ export function renderBubble(_t, id, bubble, scale = 1, { tail = "bottom", align
     const tailW = Math.round((tailH * 20) / 26);
     const overlap = Math.max(borderW + 2, Math.round(tailW * 0.21 + borderW / 2));
     const tailPad = Math.max(6, tailW - overlap);
-    const estBodyW = estTextW + px * 2;
+    const estBodyW = estContentW + px * 2;
     const tailShadow = v_flex()
       .absolute()
       .top(shY)
@@ -1166,8 +1628,8 @@ export function renderBubble(_t, id, bubble, scale = 1, { tail = "bottom", align
   const stemBaseW = Math.ceil(stemR - stemL);
   const minOuterW = rad * 2 + stemBaseW + 6;
   const minBodyW = Math.max(0, minOuterW - borderW * 2);
-  const estBodyW = Math.max(minBodyW, estTextW + px * 2);
-  const conservativePillW = Math.max(minOuterW, Math.round(estTextW * 0.72) + px * 2 + borderW * 2);
+  const estBodyW = Math.max(minBodyW, estContentW + px * 2);
+  const conservativePillW = Math.max(minOuterW, Math.round(estContentW * 0.72) + px * 2 + borderW * 2);
   const body = makeBody(minBodyW);
 
   if (alignEnd) {
@@ -1340,6 +1802,8 @@ export class ChatPet {
     this.tuckedForTurn = false;
     this.wasActiveTurn = false;
     this.lastCfgWakeSig = null;
+    this.lastTeamSig = null;
+    this.hasRenderedTeam = false;
   }
 
   get state() { return this.anim.state; }
@@ -1534,8 +1998,11 @@ export class ChatPet {
     isClosed,
     cfg: cfgOverride = undefined,
     rawPaneComm = undefined,
+    rawTeamSummary = undefined,
     focusedPane = undefined,
     win: winOverride = undefined,
+    layout: layoutOverride = undefined,
+    fetchTeamStatus = null,
   }) {
     const now = Date.now();
     const cfg = cfgOverride !== undefined
@@ -1591,12 +2058,46 @@ export class ChatPet {
       }
     }
 
+    const teamSummary = rawTeamSummary !== undefined
+      ? rawTeamSummary
+      : (typeof herdr.shared === "function" ? herdr.shared(TEAM_ROOM_SUMMARY_KEY) : null);
+    const rawTeamAlerts = Number(teamSummary?.pendingAlerts || 0);
+    const rawTeamAttn = Number(teamSummary?.totalAttention || teamSummary?.totalMentions || 0);
+    const rawTeamUnread = Number(teamSummary?.totalUnread || 0);
+    const rawHasTeam = rawTeamAlerts > 0 || rawTeamAttn > 0 || rawTeamUnread > 0;
+    if (!rawHasTeam) {
+      memTeamPreview = null;
+      memTeamRetrySig = null;
+      memTeamRetryAt = 0;
+    }
+    let teamVisibleOnPet = false;
+    if (rawHasTeam) {
+      const teamPanelVisible = isDockedTeamPanelVisible(layoutOverride);
+      const activeTeamCh = teamPanelVisible
+        ? ((typeof herdr.shared === "function" ? herdr.shared(TEAM_ROOM_CHANNEL_KEY) : null) || "general")
+        : null;
+      const viewingTopTeamChannel = Boolean(
+        teamPanelVisible
+        && teamSummary?.topChannelId
+        && teamSummary.topChannelId === activeTeamCh,
+      );
+      teamVisibleOnPet = !teamPanelVisible || (Boolean(teamSummary?.topChannelId) && !viewingTopTeamChannel);
+    }
+    const teamAlerts = teamVisibleOnPet ? rawTeamAlerts : 0;
+    const teamAttn = teamVisibleOnPet ? rawTeamAttn : 0;
+    const teamUnread = teamVisibleOnPet ? rawTeamUnread : 0;
+    const teamHasMessage = teamAlerts > 0 || teamAttn > 0 || teamUnread > 0;
+    const teamPreviewActive = teamAlerts > 0 || ((teamAttn > 0 || teamUnread > 0) && this.anim.state !== "blocked" && this.anim.state !== "failed");
+
     const partyWorkers = cfg.swarmParty !== false ? collectPartyWorkers(swarm, items) : [];
 
     if (mode === "working") {
       const lingeringDone = this.anim.state === "done" && this.anim.doneAt !== null && now - this.anim.doneAt < DONE_LINGER_MS;
-      const activeNow = this.dragging || Boolean(this.fall) || this.anim.state === "working" || this.anim.state === "blocked" || this.anim.state === "failed" || lingeringDone || partyWorkers.length > 0 || Boolean(paneComm);
+      const teamWakesIdle = cfg.floating === false && teamPreviewActive;
+      const activeNow = this.dragging || Boolean(this.fall) || this.anim.state === "working" || this.anim.state === "blocked" || this.anim.state === "failed" || lingeringDone || partyWorkers.length > 0 || Boolean(paneComm) || teamWakesIdle;
       if (!activeNow) {
+        this.hasRenderedTeam = true;
+        this.lastTeamSig = teamHasMessage ? teamSummarySignature(teamSummary) : null;
         this._clearTransientState(now, spotKey);
         this.tuckedForTurn = false;
         this._reportVisibility(paneId, false, now, null, { focusedPane });
@@ -1610,6 +2111,16 @@ export class ChatPet {
       this._reportVisibility(paneId, true, now, null, { focusedPane });
       return null;
     }
+
+    const { sig: teamSig, preview: teamPreview } = resolveChatTeamPreview(
+      teamHasMessage ? teamSummary : null,
+      { cx, isClosed, now, fetchTeamStatus, clearCache: !rawHasTeam },
+    );
+    if (this.hasRenderedTeam && teamSig && teamSig !== this.lastTeamSig && teamPreviewActive && transitions && !this.dragging && !this.fall) {
+      this.anim._enter("waving", now, this.anim._steady(now));
+    }
+    this.hasRenderedTeam = true;
+    this.lastTeamSig = teamSig;
 
     // Track live tool for busyTool (park while typing) + micro speech bubble
     const liveTool = this.anim.state === "working" ? extractLiveTool(activityLog, items) : null;
@@ -1879,7 +2390,7 @@ export class ChatPet {
     const overTextColumn = !inRightMargin && !inLeftMargin;
     const movingToClearDone = Boolean(this.anim.state === "done" && this.donePark && !this.donePark.settled && overTextColumn);
     const pokedNow = now < this.pokedUntil;
-    const bubble = cfg.bubbles !== false && (!movingToClearDone || pokedNow)
+    const bubble = cfg.bubbles !== false && (!movingToClearDone || pokedNow || teamAlerts > 0 || teamAttn > 0)
       ? deriveChatBubble({
         state: this.anim.state,
         tool: showToolBubble ? liveTool : null,
@@ -1887,8 +2398,16 @@ export class ChatPet {
         poked: pokedNow,
         pokeCount: this.pokeCount,
         paneComm,
+        teamAttention: teamAttn,
+        teamAlerts,
+        teamUnread,
+        teamSender: teamPreview?.sender || teamSummary?.topSender || teamSummary?.topChannelLabel || "",
+        teamChannelKind: teamPreview?.channelKind || teamSummary?.topChannelKind || null,
+        teamChannelLabel: teamPreview?.channelLabel || teamSummary?.topChannelLabel || "",
+        teamPreview: teamPreview?.text || "",
       })
       : null;
+    const teamTargetChannel = teamPreview?.channelId || teamSummary?.topChannelId || null;
 
     // Subtle idle look-around glances (or locked peer-pet gaze during active same-tab HC comm!) for Codex V2 sprites
     let idleGaze = null;
@@ -2116,9 +2635,10 @@ export class ChatPet {
       : null;
 
     const resetHint = this.parkedPos !== null ? " · Double-click to reset spot" : "";
+    const clickHint = teamPreviewActive ? "Click to open Team Chat" : "Click to play";
     const tip = this.menuOpen
       ? null
-      : `${asset.label || asset.id}${provider ? ` · ${provider}` : ""} · ${frame.label}\nDrag anywhere in chat${resetHint} · Click to play · Right-click for preferences`;
+      : `${asset.label || asset.id}${provider ? ` · ${provider}` : ""} · ${frame.label}\nDrag anywhere in chat${resetHint} · ${clickHint} · Right-click for preferences`;
     const mainSprite = spriteBox("chat-pet-companion", asset, frame.row, frame.frame, height, {
       preload: true,
       gazeIndex: idleGaze,
@@ -2188,6 +2708,12 @@ export class ChatPet {
           this.lastTapY = tapY;
           if (partyId && this.partyAnims.has(partyId)) {
             this.partyAnims.get(partyId).poke(ts);
+          } else if (teamPreviewActive) {
+            if (teamTargetChannel) {
+              try { herdr.setShared?.(TEAM_ROOM_CHANNEL_KEY, teamTargetChannel); } catch {}
+            }
+            try { herdr.run?.("inapse-spaces.team-room-open"); } catch {}
+            this.anim.poke(ts);
           } else {
             this.poke(ts);
           }
