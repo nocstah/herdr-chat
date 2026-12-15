@@ -5,12 +5,18 @@ export const RECAP_HEADS_SHARED = "inapse-spaces.recap-heads";
 export const RECAP_REPLIES_SHARED = "herdr-chat.recap-replies";
 export const RECAP_FOOTER_SHARED = "herdr-chat.recap-footer";
 export const RECAP_REFRESH_REQ_SHARED = "inapse-spaces.recap-refresh-req";
+export const PADDOCK_AGENT_CHANGED_SHARED = "paddock.agentChanged";
+export const SNOOZE_SHARED = "inapse.snooze";
 export const DEFAULT_RECAP_REPLIES = true;
 export const DEFAULT_RECAP_FOOTER = "smart";
 export const RECAP_FOOTER_MODES = ["smart", "expanded", "compact", "off"];
 export const SPACE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 export const MAX_RECAP_REPLIES = 4;
 export const MAX_RECAP_DONE = 5;
+export const LONG_AWAY_MS = 30 * 60_000;
+export const FROZEN_IDLE_MS = 24 * 3600_000;
+export const STALE_REPLY_AGE_MS = 6 * 3600_000;
+export const REENTRY_LOADING_TIMEOUT_MS = 25_000;
 
 /** Normalizes `display.recapFooter` to one of the four valid modes (defaults to `"smart"`). */
 /** @param {any} raw @returns {"smart" | "expanded" | "compact" | "off"} */
@@ -85,6 +91,204 @@ export function formatRecapAge(at, now = Date.now()) {
   const hr = Math.round(min / 60);
   if (hr < 24) return `${hr}h ago`;
   return `${Math.round(hr / 24)}d ago`;
+}
+
+/** Compact duration without "ago" (`30m`, `3h`, `2d`), used inside re-entry chips (`Thawed · idle 2d`, `Welcome back · 3h`). */
+/** @param {number} at @param {number} [now] */
+export function formatCompactElapsed(at, now = Date.now()) {
+  if (!Number.isFinite(at) || at <= 0) return "";
+  const sec = Math.max(0, Math.round((now - at) / 1000));
+  if (sec < 60) return "";
+  const min = Math.round(sec / 60);
+  if (min < 60) return `${min}m`;
+  const hr = Math.round(min / 60);
+  if (hr < 24) return `${hr}h`;
+  return `${Math.round(hr / 24)}d`;
+}
+
+const REENTRY_BADGE_WORDS = {
+  unarchived: "Unarchived",
+  resumed: "Resumed",
+  restored: "Restored",
+  wrapup: "Wrapped up",
+  thawed: "Thawed",
+  unsnoozed: "Unsnoozed",
+  away: "Welcome back",
+};
+
+/**
+ * Merges backend `brief.reentry` (unarchived / dossier / resumed / restored) with client-side
+ * re-entry signals (`thawed`, `unsnoozed`, `away`, `resumed`). Backend provenance wins when present.
+ * @param {any} brief
+ * @param {{ kind?: string, at?: number } | null | undefined} clientReentry
+ */
+export function effectiveReentryOf(brief, clientReentry = null) {
+  if (brief?.reentry && typeof brief.reentry.kind === "string" && brief.reentry.kind) {
+    return brief.reentry;
+  }
+  if (clientReentry && typeof clientReentry.kind === "string" && clientReentry.kind) {
+    return {
+      kind: clientReentry.kind,
+      at: typeof clientReentry.at === "number" && Number.isFinite(clientReentry.at) ? clientReentry.at : 0,
+      dossierId: null,
+      looseEnds: [],
+      decisionsCount: 0,
+      wasBranch: null,
+    };
+  }
+  return null;
+}
+
+/** Formats the calm context badge for a cold re-entry card (`Unarchived · 12d ago`, `Thawed · idle 2d`, `Welcome back · 3h`). */
+/** @param {{ kind?: string, at?: number } | null | undefined} reentry @param {number} [now] */
+export function formatReentryBadge(reentry, now = Date.now()) {
+  if (!reentry || typeof reentry.kind !== "string") return null;
+  const word = REENTRY_BADGE_WORDS[/** @type {keyof typeof REENTRY_BADGE_WORDS} */ (reentry.kind)];
+  if (!word) return null;
+  const at = typeof reentry.at === "number" && Number.isFinite(reentry.at) && reentry.at > 0 ? reentry.at : 0;
+  if (!at || now - at < 60_000) return word;
+  if (reentry.kind === "thawed") {
+    const dur = formatCompactElapsed(at, now);
+    return dur ? `${word} · idle ${dur}` : word;
+  }
+  if (reentry.kind === "away") {
+    const dur = formatCompactElapsed(at, now);
+    return dur ? `${word} · ${dur}` : word;
+  }
+  const age = formatRecapAge(at, now);
+  return age && age !== "just now" ? `${word} · ${age}` : word;
+}
+
+/** True when `brief` is a cold re-entry or aged past `STALE_REPLY_AGE_MS`, so 1–4 instant-send quick replies must stay disarmed. */
+/** @param {any} brief @param {{ kind?: string, at?: number } | null | undefined} [clientReentry] @param {number} [now] */
+export function isAgedOrReentryBrief(brief, clientReentry = null, now = Date.now()) {
+  if (!brief) return false;
+  if (brief.reentry) return true;
+  if (clientReentry?.kind && clientReentry.kind !== "away") return true;
+  const refAt = brief.sessionAt > 0 ? brief.sessionAt : (brief.recapAt > 0 ? brief.recapAt : brief.at);
+  if (typeof refAt === "number" && Number.isFinite(refAt) && refAt > 0 && now - refAt > STALE_REPLY_AGE_MS) {
+    return true;
+  }
+  return false;
+}
+
+/** Stable dismissal key for the current recap footer (survives short tab switches; resets on new turn or fresh thaw/re-entry). */
+/** @param {any} brief @param {{ kind?: string, at?: number } | null | undefined} [reentry] */
+export function footerDismissKeyOf(brief, reentry = null) {
+  const stamp = brief?.recapAt || brief?.at || 0;
+  const rk = reentry?.kind || "";
+  const ra = reentry?.at || 0;
+  return `${stamp}:${rk}:${ra}`;
+}
+
+/** Pure check against `shared("inapse.snooze")` for whether `addr` or its `space` is actively snoozed at `now`. */
+/** @param {any} snoozeRaw @param {string | null | undefined} addr @param {string | null | undefined} space @param {number} [now] */
+export function isAgentOrSpaceSnoozed(snoozeRaw, addr, space, now = Date.now()) {
+  if (!snoozeRaw || typeof snoozeRaw !== "object" || Array.isArray(snoozeRaw)) return { snoozed: false, at: 0 };
+  const active = (entry) => Boolean(entry && typeof entry === "object" && (entry.until === null || (typeof entry.until === "number" && entry.until > now)));
+  const aEntry = addr && snoozeRaw.agents && typeof snoozeRaw.agents === "object" ? snoozeRaw.agents[addr] : null;
+  if (active(aEntry)) return { snoozed: true, at: Number(aEntry.at) || 0 };
+  const sEntry = space && snoozeRaw.spaces && typeof snoozeRaw.spaces === "object" ? snoozeRaw.spaces[space] : null;
+  if (active(sEntry)) return { snoozed: true, at: Number(sEntry.at) || 0 };
+  return { snoozed: false, at: 0 };
+}
+
+/**
+ * Coordinates `Ctrl+O` (`activityOpen`) with the in-stream End-of-Turn Recap card so small screens
+ * never stack both an expanded activity drawer and a Recap card at the bottom simultaneously:
+ * - While idle with Recap visible: auto-collapse `activityOpen` unless the user explicitly opened `Ctrl+O` while Recap was showing.
+ * - When a new turn begins (`working === true`): restore `activityOpen` only if it was auto-collapsed for Recap.
+ * @param {{ supportsActivity: boolean, working: boolean, recapVisible: boolean, activityOpen: boolean, pinnedForRecap: boolean, restoreOnWork: boolean }} state
+ */
+export function resolveActivityAutoCollapse({
+  supportsActivity,
+  working,
+  recapVisible,
+  activityOpen,
+  pinnedForRecap,
+  restoreOnWork,
+}) {
+  if (!supportsActivity) {
+    return { activityOpen, pinnedForRecap, restoreOnWork, changed: false };
+  }
+  if (working) {
+    const nextOpen = !activityOpen && restoreOnWork ? true : activityOpen;
+    const changed = nextOpen !== activityOpen || pinnedForRecap !== false || restoreOnWork !== false;
+    return {
+      activityOpen: nextOpen,
+      pinnedForRecap: false,
+      restoreOnWork: false,
+      changed,
+    };
+  }
+  if (recapVisible && activityOpen && !pinnedForRecap) {
+    return {
+      activityOpen: false,
+      pinnedForRecap: false,
+      restoreOnWork: true,
+      changed: true,
+    };
+  }
+  if (!recapVisible && pinnedForRecap) {
+    return {
+      activityOpen,
+      pinnedForRecap: false,
+      restoreOnWork,
+      changed: true,
+    };
+  }
+  return { activityOpen, pinnedForRecap, restoreOnWork, changed: false };
+}
+
+/**
+ * Coordinates the plan checklist (`planOpen`) with the in-stream End-of-Turn Recap card:
+ * - While idle with Recap visible: auto-collapse `planOpen` (to its 1-line progress bar) unless the user
+ *   explicitly clicked the plan strip to expand it while Recap was showing.
+ * - When a new turn begins (`working === true`): restore `planOpen` only if it was auto-collapsed for Recap
+ *   and the plan still has unfinished steps (`!planFinished`); finished plans stay collapsed as 1-line `N/N done`.
+ * - Dismissing Recap with `×` while still idle keeps the plan collapsed so cleared space stays uncluttered.
+ * @param {{ hasPlan: boolean, planFinished: boolean, working: boolean, recapVisible: boolean, planOpen: boolean, pinnedForRecap: boolean, restoreOnWork: boolean }} state
+ */
+export function resolvePlanAutoCollapse({
+  hasPlan,
+  planFinished,
+  working,
+  recapVisible,
+  planOpen,
+  pinnedForRecap,
+  restoreOnWork,
+}) {
+  if (!hasPlan) {
+    const changed = Boolean(pinnedForRecap || restoreOnWork);
+    return { planOpen, pinnedForRecap: false, restoreOnWork: false, changed };
+  }
+  if (working) {
+    const nextOpen = !planOpen && restoreOnWork && !planFinished ? true : planOpen;
+    const changed = nextOpen !== planOpen || pinnedForRecap !== false || restoreOnWork !== false;
+    return {
+      planOpen: nextOpen,
+      pinnedForRecap: false,
+      restoreOnWork: false,
+      changed,
+    };
+  }
+  if (recapVisible && planOpen && !pinnedForRecap) {
+    return {
+      planOpen: false,
+      pinnedForRecap: false,
+      restoreOnWork: !planFinished,
+      changed: true,
+    };
+  }
+  if (!recapVisible && pinnedForRecap) {
+    return {
+      planOpen,
+      pinnedForRecap: false,
+      restoreOnWork,
+      changed: true,
+    };
+  }
+  return { planOpen, pinnedForRecap, restoreOnWork, changed: false };
 }
 
 /**
@@ -201,20 +405,37 @@ export function extractRecapBrief(listPayload, bareTerminal) {
 
   const recapAt = typeof tab.recapAt === "number" && Number.isFinite(tab.recapAt) ? tab.recapAt : 0;
   const earlyAt = typeof e?.at === "number" && Number.isFinite(e.at) ? e.at : 0;
-  const at = recapAt || earlyAt || (typeof tab.at === "number" && Number.isFinite(tab.at) ? tab.at : 0);
+  const sessionAt = typeof tab.at === "number" && Number.isFinite(tab.at) ? tab.at : 0;
+  const at = recapAt || earlyAt || sessionAt;
   const stale = tab.current === false || (tab.current !== true && replies.length > 0 && tab.fresh === false);
   const tasksTotal = typeof tab.tasksTotal === "number" && tab.tasksTotal > 0 ? Math.trunc(tab.tasksTotal) : 0;
   const tasksDone = tasksTotal > 0 && typeof tab.tasksDone === "number"
     ? Math.max(0, Math.min(tasksTotal, Math.trunc(tab.tasksDone)))
     : 0;
+  const rawRe = tab.reentry && typeof tab.reentry === "object" ? tab.reentry : null;
+  const reentry = rawRe && typeof rawRe.kind === "string" && rawRe.kind
+    ? {
+        kind: rawRe.kind,
+        at: typeof rawRe.at === "number" && Number.isFinite(rawRe.at) ? rawRe.at : 0,
+        dossierId: typeof rawRe.dossierId === "string" && rawRe.dossierId ? rawRe.dossierId : null,
+        looseEnds: Array.isArray(rawRe.looseEnds) ? rawRe.looseEnds.map((/** @type {any} */ x) => cut(x, 180)).filter(Boolean).slice(0, 3) : [],
+        decisionsCount: typeof rawRe.decisionsCount === "number" && rawRe.decisionsCount > 0 ? Math.trunc(rawRe.decisionsCount) : 0,
+        wasBranch: typeof rawRe.wasBranch === "string" && rawRe.wasBranch.trim() ? rawRe.wasBranch.trim() : null,
+      }
+    : null;
+  const liveBranch = typeof tab.git?.branch === "string" ? tab.git.branch.trim() : "";
+  const branchDrift = reentry?.wasBranch && liveBranch && reentry.wasBranch !== liveBranch
+    ? { was: reentry.wasBranch, now: liveBranch }
+    : null;
 
   return {
     terminal: bareTerminal,
     hasModelRecap: Boolean(r && recapAt > 0),
     early: Boolean(e),
     recapAt,
+    sessionAt,
     at,
-    fresh: tab.fresh === true,
+    fresh: tab.fresh === true && !reentry,
     current: tab.current === true,
     stale,
     pending: tab.pending === true,
@@ -231,6 +452,8 @@ export function extractRecapBrief(listPayload, bareTerminal) {
     wrapStatus,
     wrapUp,
     replies,
+    reentry,
+    branchDrift,
     git: tab.git && typeof tab.git === "object" ? tab.git : null,
     gitText: formatGitSummary(tab.git),
     gitDiff: formatGitDiff(tab.git),
@@ -272,10 +495,9 @@ export function computeRecapDelta(brief, seen) {
 /**
  * Resolves whether and how the in-stream End-of-Turn Recap Card should render at the bottom of an idle Chat View.
  * Smart density defaults:
+ * - Normal panes -> expanded Briefing Card (Ctrl+O Activity and plan steps auto-collapse to give it room).
  * - Narrow/short split panes (`colW < 420` or `viewH < 340`) -> compact 1-line bar (click to expand).
  * - Plain mode -> compact 1-line bar (avoids repeating the plain-English reply directly above).
- * - Returning to an idle tab (`awayDuringTurn`, `openedIdle`, or `newCount > 0`) -> expanded Briefing Card.
- * - Watched turn settle live -> compact 1-line bar (click to expand).
  * @param {{
  *   mode?: string,
  *   brief: ReturnType<typeof extractRecapBrief>,
@@ -286,6 +508,10 @@ export function computeRecapDelta(brief, seen) {
  *   userMovedOn: boolean,
  *   awayDuringTurn: boolean,
  *   openedIdle: boolean,
+ *   awayLong?: boolean,
+ *   reentryKind?: string | null,
+ *   loadingReentry?: boolean,
+ *   dismissed?: boolean,
  *   plainMode: boolean,
  *   colW: number,
  *   viewH: number,
@@ -296,15 +522,26 @@ export function computeRecapDelta(brief, seen) {
  */
 export function resolveRecapFooterState(opts) {
   const mode = normalizeRecapFooterMode(opts.mode);
-  const hidden = { visible: false, layout: /** @type {"compact" | "expanded"} */ ("compact"), embedsReplies: false, showNow: false, updating: false };
-  if (mode === "off" || opts.working || opts.sub || opts.readOnly || opts.userMovedOn || !opts.brief) {
+  const hidden = { visible: false, layout: /** @type {"compact" | "expanded" | "loading"} */ ("compact"), embedsReplies: false, showNow: false, updating: false, isColdReentry: false };
+  if (mode === "off" || opts.working || opts.sub || opts.readOnly || opts.userMovedOn || opts.dismissed) {
+    return hidden;
+  }
+  if (!opts.brief) {
+    if (opts.loadingReentry) {
+      return { visible: true, layout: "loading", embedsReplies: false, showNow: false, updating: true, isColdReentry: true };
+    }
     return hidden;
   }
   // Only render once there is real briefing substance (a model recap, or free lines with now/done/git/needsYou).
   const b = opts.brief;
   if (!b.hasModelRecap && !b.now && !b.done?.length && !b.needsYou && !b.gitText) {
+    if (opts.loadingReentry) {
+      return { visible: true, layout: "loading", embedsReplies: false, showNow: false, updating: true, isColdReentry: true };
+    }
     return hidden;
   }
+
+  const isColdReentry = Boolean(b.reentry) || Boolean(opts.reentryKind && opts.reentryKind !== "away");
 
   /** @type {"expanded" | "compact"} */
   let layout;
@@ -315,12 +552,11 @@ export function resolveRecapFooterState(opts) {
   } else if (mode === "compact") {
     layout = "compact";
   } else {
-    // Smart adaptive density
+    // Smart adaptive density: stay expanded on normal panes (Ctrl+O & plan steps auto-collapse for room);
+    // only auto-compact in tight split panes or Plain mode (where the message above is already summarized).
     const tightPane = (opts.colW > 0 && opts.colW < 420) || (opts.viewH > 0 && opts.viewH < 340);
-    if (tightPane) layout = "compact";
-    else if (opts.plainMode) layout = "compact";
-    else if (opts.awayDuringTurn || opts.openedIdle || opts.newCount > 0) layout = "expanded";
-    else layout = "compact";
+    if (tightPane || opts.plainMode) layout = "compact";
+    else layout = "expanded";
   }
 
   const embedsReplies = Boolean(layout === "expanded" && opts.replyCard);
@@ -337,6 +573,7 @@ export function resolveRecapFooterState(opts) {
     embedsReplies,
     showNow,
     updating: Boolean(opts.updating),
+    isColdReentry,
   };
 }
 
@@ -413,6 +650,8 @@ export function shouldFetchRecapReplies(opts) {
  *   dismissedAt: number | null,
  *   sentAt: number | null,
  *   userMovedOn: boolean,
+ *   agedOrReentry?: boolean,
+ *   footerDismissed?: boolean,
  * }} state
  */
 export function visibleRecapReplyCard(state) {
@@ -430,11 +669,13 @@ export function visibleRecapReplyCard(state) {
     dismissedAt,
     sentAt,
     userMovedOn,
+    agedOrReentry = false,
+    footerDismissed = false,
   } = state;
   if (!enabled) return null;
   if (!card || !card.fresh || !card.needsYou || !Array.isArray(card.replies) || card.replies.length === 0) return null;
   if (working || hasDialog || hasSharedApproval || hasQuotaCard || hasRunAsk || readOnly || sub || agentBlocked) return null;
-  if (userMovedOn) return null;
+  if (userMovedOn || agedOrReentry || footerDismissed) return null;
   if (dismissedAt === card.recapAt || sentAt === card.recapAt) return null;
   return card;
 }

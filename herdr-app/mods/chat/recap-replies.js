@@ -3,8 +3,8 @@
 //   (or after turn settle), keeping all recap prose strictly in module memory.
 // - When idle/settled, renders a calm End-of-Turn Recap row at the bottom of the chat timeline:
 //   * Smart density (`display.recapFooter`: "smart" | "expanded" | "compact" | "off"):
-//     - Returning to an idle tab (away during turn, opened idle, or `N new` progress) -> expanded Briefing Card.
-//     - Watched turn finish live, Plain mode, or narrow/short split pane -> 1-line compact bar (click to expand).
+//     - Normal panes (live turn end or cold return) -> expanded Briefing Card (Ctrl+O Activity & plan steps auto-collapse).
+//     - Plain mode or narrow/short split pane -> 1-line compact bar (click to expand; × to dismiss).
 //   * When the expanded card is visible at the bottom of the timeline (`sticky`), embeds the `1`–`4` NEEDS YOU
 //     Quick Replies directly inside the card so there is zero duplicate bar above the composer; when scrolled up
 //     or collapsed to 1-line compact, falls back to the sticky `#recap-reply-bar` above the composer.
@@ -15,18 +15,28 @@ import * as herdr from "herdr";
 import { agents, exec, notify, run, setShared, shared } from "herdr";
 import { hostTerminal } from "./connection.js";
 import { bare, machineOf } from "./machines.js";
-import { alpha, frameWindow, icon } from "./util.js";
+import { alpha, frameWindow, icon, spinner } from "./util.js";
 import {
   DEFAULT_RECAP_FOOTER,
+  FROZEN_IDLE_MS,
+  LONG_AWAY_MS,
+  PADDOCK_AGENT_CHANGED_SHARED,
   READ_RECAP_SCRIPT,
   RECAP_HEADS_SHARED,
   RECAP_KINDS,
   RECAP_REFRESH_REQ_SHARED,
+  REENTRY_LOADING_TIMEOUT_MS,
+  SNOOZE_SHARED,
   SPACE_ID_RE,
   computeRecapDelta,
+  effectiveReentryOf,
   extractRecapBrief,
   extractRecapReplyCard,
+  footerDismissKeyOf,
   formatRecapAge,
+  formatReentryBadge,
+  isAgedOrReentryBrief,
+  isAgentOrSpaceSnoozed,
   mergeReplyIntoDraft,
   normalizeRecapFooterMode,
   recapShortcutHint,
@@ -88,12 +98,24 @@ export class RecapReplies {
     this.sent = null;
     /** @type {number | null} */
     this.dismissedAt = null;
+    /** @type {string | null} */
+    this.footerDismissedKey = null;
     this.wasWorking = false;
     this.settledTurns = 0;
     this.settledAt = 0;
     this.awayDuringTurn = false;
     this.openedIdle = true;
     this._wasPaneFocused = null;
+    this.lastBlurAt = 0;
+    /** @type {{ kind: "thawed" | "unsnoozed" | "resumed" | "away", at: number } | null} */
+    this.clientReentry = null;
+    /** @type {{ snoozed: boolean, at: number } | null} */
+    this._wasSnoozed = null;
+    /** @type {string | null} */
+    this._lastSessionFile = null;
+    this._forkPendingUntil = 0;
+    this.loadingReentryAt = 0;
+    this._checkedInitialThaw = false;
     /** @type {ReturnType<typeof seenSnapshotOf>} */
     this.seenBrief = null;
     /** @type {"expanded" | "compact" | null} */
@@ -105,6 +127,55 @@ export class RecapReplies {
     this._cachedHost = null;
     /** @type {{ enabled: boolean, repliesEnabled: boolean, footerMode: string, working: boolean, tgt: any } | null} */
     this._frameSync = null;
+  }
+
+  /** Marks an intentional `/fork` so switching to the forked session stays quiet until its first new turn settles. */
+  noteFork() {
+    this._forkPendingUntil = Date.now() + 15_000;
+    this.loaded = null;
+    this.triedKey = null;
+    this.dismissedAt = null;
+    this.footerDismissedKey = null;
+    this.clientReentry = null;
+    this.loadingReentryAt = 0;
+    this.manualState = null;
+    this.seenBrief = null;
+    this.openedIdle = false;
+  }
+
+  /** Marks an in-place `/resume` (`switch_session`) so old recap drops immediately and the resumed session hydrates/loads. */
+  /** @param {any} cx */
+  noteSessionSwitch(cx) {
+    const nowMs = Date.now();
+    this.loaded = null;
+    this.triedKey = null;
+    this.dismissedAt = null;
+    this.footerDismissedKey = null;
+    this.manualState = null;
+    this.seenBrief = null;
+    this.openedIdle = true;
+    this.clientReentry = { kind: "resumed", at: nowMs };
+    this.loadingReentryAt = nowMs;
+    const tgt = this.target({ needAgent: false });
+    if (tgt) {
+      this.refreshRequestedAt = nowMs;
+      try {
+        setShared(RECAP_REFRESH_REQ_SHARED, {
+          address: tgt.addr,
+          space: tgt.space,
+          at: nowMs,
+          force: false,
+          reentry: "resumed",
+        });
+      } catch {}
+      cx?.timer?.after?.(900, (/** @type {any} */ cx2) => {
+        if (this.reading || this.chat.store?.working?.() || this.loaded?.brief) return;
+        const curTgt = this.target({ needAgent: false });
+        if (!curTgt || curTgt.addr !== tgt.addr) return;
+        this.startRead(curTgt, null, Number(curTgt.agent?.seq) || 0, this.settledTurns, `${curTgt.space}|${curTgt.addr}|sw:${nowMs}`, cx2);
+      });
+    }
+    cx?.notify?.();
   }
 
   /** Resolves this chat's terminal address without calling `terminals()` on every render. */
@@ -177,11 +248,12 @@ export class RecapReplies {
     return card;
   }
 
-  /** Synchronizes with `inapse-spaces.recap-heads`, pane focus/away state, and turn settlements during render. */
+  /** Synchronizes with `inapse-spaces.recap-heads`, pane focus/away/thaw/snooze state, session switches, and turn settlements during render. */
   /** @param {any} cx */
   sync(cx) {
     this._frameSync = null;
     if (isChecking()) return;
+    const nowMs = Date.now();
     const working = Boolean(this.chat.store?.working?.());
     const justStarted = !this.wasWorking && working;
     const justSettled = this.wasWorking && !working;
@@ -189,6 +261,29 @@ export class RecapReplies {
 
     const win = frameWindow();
     const isPaneFocused = Boolean(this.chat.hadFocus) && win?.active !== false && win?.visible !== false;
+    const regainsFocus = this._wasPaneFocused === false && isPaneFocused;
+
+    // Detect host-driven session switches (e.g. `/resume` or TUI `/resume`) vs intentional `/fork`.
+    const curSessionFile = this.chat.store?.state?.sessionFile ?? null;
+    if (curSessionFile && this._lastSessionFile && curSessionFile !== this._lastSessionFile) {
+      this._lastSessionFile = curSessionFile;
+      if (this._forkPendingUntil > nowMs) {
+        this._forkPendingUntil = 0;
+        this.loaded = null;
+        this.triedKey = null;
+        this.dismissedAt = null;
+        this.footerDismissedKey = null;
+        this.clientReentry = null;
+        this.loadingReentryAt = 0;
+        this.manualState = null;
+        this.seenBrief = null;
+        this.openedIdle = false;
+      } else if (!(this.loadingReentryAt > 0 && nowMs - this.loadingReentryAt < 2000 && this.clientReentry?.kind === "resumed")) {
+        this.noteSessionSwitch(cx);
+      }
+    } else if (curSessionFile && !this._lastSessionFile) {
+      this._lastSessionFile = curSessionFile;
+    }
 
     if (justStarted) {
       this.openedIdle = false;
@@ -196,20 +291,30 @@ export class RecapReplies {
       this.manualState = null;
       this.settledAt = 0;
       this.refreshRequestedAt = 0;
+      this.clientReentry = null;
+      this.footerDismissedKey = null;
+      this.loadingReentryAt = 0;
+      this.lastBlurAt = 0;
     } else if (working && !isPaneFocused) {
       this.awayDuringTurn = true;
     }
     if (justSettled) {
       this.settledTurns += 1;
-      this.settledAt = Date.now();
+      this.settledAt = nowMs;
       this.openedIdle = false;
       this.manualState = null;
+      this.clientReentry = null;
+      this.footerDismissedKey = null;
+      this.loadingReentryAt = 0;
       if (!isPaneFocused) this.awayDuringTurn = true;
     }
 
-    // Snapshot the settled briefing when focus leaves this pane so returning later highlights `N new`.
-    if (this._wasPaneFocused === true && !isPaneFocused && !working && this.loaded?.brief) {
-      this.seenBrief = seenSnapshotOf(this.loaded.brief);
+    // Snapshot the settled briefing and blur timestamp when focus leaves this pane so returning highlights `N new` or `Welcome back`.
+    if (this._wasPaneFocused === true && !isPaneFocused) {
+      this.lastBlurAt = nowMs;
+      if (!working && this.loaded?.brief) {
+        this.seenBrief = seenSnapshotOf(this.loaded.brief);
+      }
     }
     this._wasPaneFocused = isPaneFocused;
 
@@ -232,6 +337,35 @@ export class RecapReplies {
     const tgt = this.target({ needAgent: !hasInapseHeads || loadedHasReplies });
     this._frameSync = { enabled: true, repliesEnabled, footerMode, working: false, tgt };
     if (!tgt) return;
+
+    // Detect unsnooze transition and 24h frozen-thaw / >=30m long-absence re-entry.
+    const snoozeState = isAgentOrSpaceSnoozed(shared(SNOOZE_SHARED), tgt.addr, tgt.space, nowMs);
+    if (this._wasSnoozed?.snoozed && !snoozeState.snoozed) {
+      this.clientReentry = { kind: "unsnoozed", at: this._wasSnoozed.at || nowMs };
+      this.footerDismissedKey = null;
+      this.manualState = null;
+    }
+    this._wasSnoozed = snoozeState;
+
+    const initialThawCheck = !this._checkedInitialThaw && isPaneFocused;
+    if (regainsFocus || initialThawCheck) {
+      this._checkedInitialThaw = true;
+      const paddockChanged = shared(PADDOCK_AGENT_CHANGED_SHARED);
+      const changedAt = paddockChanged && typeof paddockChanged === "object" ? Number(paddockChanged[tgt.addr]) || 0 : 0;
+      if (changedAt > 0 && nowMs - changedAt >= FROZEN_IDLE_MS) {
+        this.clientReentry = { kind: "thawed", at: changedAt };
+        this.footerDismissedKey = null;
+        this.manualState = null;
+      } else if (regainsFocus && this.lastBlurAt > 0 && nowMs - this.lastBlurAt >= LONG_AWAY_MS) {
+        this.clientReentry = { kind: "away", at: this.lastBlurAt };
+        this.footerDismissedKey = null;
+        this.manualState = null;
+      }
+    }
+
+    if (this.loadingReentryAt > 0 && (this.loaded?.brief || nowMs - this.loadingReentryAt > REENTRY_LOADING_TIMEOUT_MS)) {
+      this.loadingReentryAt = 0;
+    }
 
     const stamp = hasInapseHeads && typeof rawHeads[tgt.addr] === "number" ? rawHeads[tgt.addr] : null;
     const seq = Number(tgt.agent?.seq) || 0;
@@ -307,6 +441,7 @@ export class RecapReplies {
         card,
         brief,
       };
+      if (brief) this.loadingReentryAt = 0;
       if (this.refreshRequestedAt > 0 && Number(brief?.recapAt || 0) >= this.refreshRequestedAt) {
         this.refreshRequestedAt = 0;
       }
@@ -324,8 +459,9 @@ export class RecapReplies {
     const now = Date.now();
     this.refreshRequestedAt = now;
     this.triedKey = null;
+    this.footerDismissedKey = null;
     try {
-      setShared(RECAP_REFRESH_REQ_SHARED, { address: tgt.addr, space: tgt.space, at: now });
+      setShared(RECAP_REFRESH_REQ_SHARED, { address: tgt.addr, space: tgt.space, at: now, force: true });
     } catch {}
     cx?.notify?.();
     // Fallback re-read shortly after in case recap-heads was already equal or updated fast
@@ -346,6 +482,28 @@ export class RecapReplies {
     cx?.notify?.();
   }
 
+  /** Dismisses the in-stream Recap row completely for the current turn/visit (and suppresses its embedded quick replies). */
+  /** @param {any} cx */
+  dismissFooter(cx) {
+    const brief = this.loaded?.brief ?? null;
+    const reentry = effectiveReentryOf(brief, this.clientReentry);
+    this.footerDismissedKey = brief
+      ? footerDismissKeyOf(brief, reentry)
+      : (this.loadingReentryAt > 0 ? `loading:${this.loadingReentryAt}` : "dismissed");
+    if (this.loaded?.card) this.dismissedAt = this.loaded.card.recapAt;
+    this.loadingReentryAt = 0;
+    this.chat.debug?.mark?.();
+    cx?.notify?.();
+  }
+
+  /** True when the current footer state has been explicitly dismissed with `×`. */
+  isFooterDismissed(brief = this.loaded?.brief ?? null, reentry = effectiveReentryOf(brief, this.clientReentry)) {
+    if (!this.footerDismissedKey) return false;
+    if (brief) return this.footerDismissedKey === footerDismissKeyOf(brief, reentry);
+    if (this.loadingReentryAt > 0) return this.footerDismissedKey === `loading:${this.loadingReentryAt}`;
+    return false;
+  }
+
   /** Current actionable quick-reply card when all UI/safety guards hold, else `null`. */
   /** @param {{ hasDialog?: boolean, hasSharedApproval?: boolean, hasQuotaCard?: boolean, hasRunAsk?: boolean }} [flags] */
   activeCard(flags = {}) {
@@ -358,6 +516,9 @@ export class RecapReplies {
     const tgt = frame?.tgt && frame.tgt.agent !== null ? frame.tgt : this.target({ needAgent: true });
     if (!tgt || this.loaded.addr !== tgt.addr || this.loaded.space !== tgt.space) return null;
     const userMovedOn = this.chat.userItemCount() > this.loaded.userCount;
+    const brief = this.loaded.brief ?? null;
+    const agedOrReentry = isAgedOrReentryBrief(brief, this.clientReentry);
+    const footerDismissed = this.isFooterDismissed(brief);
     return visibleRecapReplyCard({
       enabled,
       card: this.loaded.card,
@@ -372,6 +533,8 @@ export class RecapReplies {
       dismissedAt: this.dismissedAt,
       sentAt: this.sent?.at ?? null,
       userMovedOn,
+      agedOrReentry,
+      footerDismissed,
     });
   }
 
@@ -464,11 +627,21 @@ export class RecapReplies {
       this.refresh(cx);
       return true;
     }
+    if (sub === "dismiss-footer") {
+      this.dismissFooter(cx);
+      return true;
+    }
     const card = this.activeCard({
       hasDialog: Boolean(this.chat.store?.state?.dialog),
       hasRunAsk: Boolean(this.chat.runAsk),
     });
-    if (!card) return false;
+    if (!card) {
+      if (sub === "dismiss") {
+        this.dismissFooter(cx);
+        return true;
+      }
+      return false;
+    }
     if (sub === "dismiss") {
       this.dismiss(cx);
       return true;
@@ -581,22 +754,29 @@ export class RecapReplies {
     if (mode === "off") return null;
     const working = frame ? frame.working : Boolean(this.chat.store?.working?.());
     if (working) return null;
-    if (!this.loaded?.brief) return null;
     const tgt = frame?.tgt ?? this.target({ needAgent: false });
-    if (!tgt || this.loaded.addr !== tgt.addr || this.loaded.space !== tgt.space) return null;
+    if (!tgt) return null;
 
-    const brief = this.loaded.brief;
-    const userMovedOn = this.chat.userItemCount() > this.loaded.userCount;
-    const replyCard = this.activeCard(flags);
-    const delta = computeRecapDelta(brief, this.seenBrief);
+    const sameLoaded = Boolean(this.loaded && this.loaded.addr === tgt.addr && this.loaded.space === tgt.space);
+    const brief = sameLoaded ? (this.loaded?.brief ?? null) : null;
+    const nowMs = Date.now();
+    const loadingReentry = Boolean(!brief && this.loadingReentryAt > 0 && nowMs - this.loadingReentryAt <= REENTRY_LOADING_TIMEOUT_MS);
+    if (!brief && !loadingReentry) return null;
+
+    const reentry = effectiveReentryOf(brief, this.clientReentry);
+    const dismissed = this.isFooterDismissed(brief, reentry);
+    const userMovedOn = sameLoaded && this.loaded ? this.chat.userItemCount() > this.loaded.userCount : false;
+    const replyCard = brief ? this.activeCard(flags) : null;
+    const delta = brief ? computeRecapDelta(brief, this.seenBrief) : { nowNew: false, newDone: new Set(), newCount: 0 };
     const colW = Number(this.chat.colW?.() ?? 0);
     const viewH = Number(this.chat.timeline?.viewH ?? 0);
     const plainMode = Boolean(this.chat.isPlainMode?.());
     const updating = Boolean(
-      brief.busy
-      || (this.refreshRequestedAt > 0 && brief.recapAt < this.refreshRequestedAt)
-      || (this.settledAt > 0 && brief.recapAt > 0 && brief.recapAt < this.settledAt - 1500),
+      brief?.busy
+      || (brief && this.refreshRequestedAt > 0 && brief.recapAt < this.refreshRequestedAt)
+      || (brief && this.settledAt > 0 && brief.recapAt > 0 && brief.recapAt < this.settledAt - 1500),
     );
+    const awayLong = Boolean(this.clientReentry?.kind === "away");
 
     const st = resolveRecapFooterState({
       mode,
@@ -608,6 +788,10 @@ export class RecapReplies {
       userMovedOn,
       awayDuringTurn: this.awayDuringTurn,
       openedIdle: this.openedIdle,
+      awayLong,
+      reentryKind: reentry?.kind ?? null,
+      loadingReentry,
+      dismissed,
       plainMode,
       colW,
       viewH,
@@ -616,12 +800,55 @@ export class RecapReplies {
       updating,
     });
     if (!st.visible) return null;
+
+    const dismissBtn = h_flex()
+      .id("recap-footer-dismiss")
+      .size(20)
+      .flex_none()
+      .items_center()
+      .justify_center()
+      .rounded(5)
+      .cursor_pointer()
+      .tooltip("Dismiss recap for this turn")
+      .hover((s) => s.bg(t.hover))
+      .on_mouse_down("left", (/** @type {any} */ _e, /** @type {any} */ cx) => cx.stop_propagation())
+      .on_click((/** @type {any} */ _e, /** @type {any} */ cx) => {
+        cx.stop_propagation();
+        this.dismissFooter(cx);
+      })
+      .child(icon("x", 11.5).text_color(t.dim));
+
+    if (st.layout === "loading") {
+      const loadingRow = h_flex()
+        .id("recap-footer-loading")
+        .w_full()
+        .min_w(0)
+        .min_h(32)
+        .px(10)
+        .py(5)
+        .gap(8)
+        .items_center()
+        .rounded(9)
+        .border_1()
+        .border_color(alpha(t.accent, 0.28))
+        .bg(alpha(t.surface ?? t.popover, 0.72))
+        .child(div().flex_none().child(spinner(11, t.accent)))
+        .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child("Catching up on resumed session…"))
+        .child(dismissBtn);
+      return { el: loadingRow, layout: "loading", embedsReplies: false };
+    }
+
+    if (!brief) return null;
     this._lastResolvedLayout = st.layout;
     const embedsReplies = Boolean(st.embedsReplies && flags.canEmbedReplies !== false);
+    const agedOrReentry = isAgedOrReentryBrief(brief, this.clientReentry, nowMs);
+    const reentryBadge = formatReentryBadge(reentry, nowMs);
+    const looseEnds = Array.isArray(reentry?.looseEnds) ? reentry.looseEnds : [];
+    const dossierId = reentry?.dossierId ?? null;
 
     const km = kindMeta(t, brief.kind);
     const wrapBadge = wrapBadgeMeta(t, brief);
-    const accentColor = embedsReplies || (brief.needsYou && brief.fresh && !brief.stale) ? t.blocked : km.color;
+    const accentColor = embedsReplies || (!agedOrReentry && brief.needsYou && brief.fresh && !brief.stale) ? t.blocked : km.color;
     const cardBg = alpha(t.surface ?? t.popover, 0.78);
     const borderCol = embedsReplies ? alpha(t.blocked, 0.44) : alpha(accentColor, 0.32);
 
@@ -656,6 +883,24 @@ export class RecapReplies {
       .text_color(km.color)
       .child(km.word);
 
+    const reentryPill = reentryBadge
+      ? div()
+          .id("recap-footer-reentry")
+          .flex_none()
+          .px(6)
+          .h(18)
+          .flex()
+          .items_center()
+          .rounded(5)
+          .border_1()
+          .border_color(alpha(t.muted, 0.35))
+          .bg(alpha(t.foreground, 0.06))
+          .text_size(10.5)
+          .font_medium()
+          .text_color(t.muted)
+          .child(reentryBadge)
+      : null;
+
     const diffEl = brief.gitDiff
       ? h_flex()
           .id("recap-footer-diff")
@@ -669,7 +914,7 @@ export class RecapReplies {
       : null;
 
     if (st.layout === "compact") {
-      const hasAsk = Boolean(replyCard || (brief.needsYou && brief.fresh && !brief.stale));
+      const hasAsk = Boolean(replyCard || (!agedOrReentry && brief.needsYou && brief.fresh && !brief.stale));
       const compactRow = h_flex()
         .id("recap-footer-compact")
         .w_full()
@@ -700,6 +945,7 @@ export class RecapReplies {
             .gap(7)
             .items_center()
             .child(kindPill)
+            .when(Boolean(reentryPill), (el) => el.child(reentryPill))
             .child(div().id("recap-footer-title").flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(brief.title))
             .when(delta.newCount > 0, (el) =>
               el.child(div().id("recap-footer-new").flex_none().px(5).h(17).flex().items_center().rounded(5)
@@ -718,12 +964,13 @@ export class RecapReplies {
               el.child(div().flex_none().text_size(10.5).text_color(t.dim).child("Updating…")))
             .child(refreshBtn)
             .child(div().id("recap-footer-expand").flex_none().size(20).flex().items_center().justify_center()
-              .child(icon("chevron-down", 12).text_color(t.dim))),
+              .child(icon("chevron-down", 12).text_color(t.dim)))
+            .child(dismissBtn),
         );
       return { el: compactRow, layout: "compact", embedsReplies: false };
     }
 
-    // ---- Expanded End-of-Turn Briefing Card ----
+    // ---- Expanded End-of-Turn / Catch-Up Briefing Card ----
     const labelRow = (id, label, content, { labelColor = t.dim, dotColor = null } = {}) =>
       h_flex()
         .id(id)
@@ -733,7 +980,7 @@ export class RecapReplies {
         .items_start()
         .child(
           h_flex()
-            .w(52)
+            .w(56)
             .flex_none()
             .pt(2)
             .gap(4)
@@ -764,6 +1011,7 @@ export class RecapReplies {
         this.toggleFooter(cx);
       })
       .child(kindPill)
+      .when(Boolean(reentryPill), (el) => el.child(reentryPill))
       .child(div().id("recap-footer-title").flex_1().min_w(0).truncate().text_size(13).font_semibold().text_color(t.foreground).child(brief.title))
       .when(delta.newCount > 0, (el) =>
         el.child(div().id("recap-footer-new").flex_none().px(6).h(18).flex().items_center().rounded(5)
@@ -789,10 +1037,12 @@ export class RecapReplies {
           .justify_center()
           .rounded(5)
           .hover((s) => s.bg(t.hover))
+          .tooltip("Collapse to 1 line")
           .child(icon("chevron-up", 12).text_color(t.dim)),
-      );
+      )
+      .child(dismissBtn);
 
-    // Embedded NEEDS YOU band (with 1-4 Quick Reply chips when active and visible at bottom, replacing the duplicate sticky bar)
+    // Embedded NEEDS YOU band (live turns only) vs calm read-only ASKED row for aged/cold re-entry sessions
     const needsBand = embedsReplies && replyCard
       ? v_flex()
           .id("recap-footer-needs")
@@ -843,19 +1093,25 @@ export class RecapReplies {
           )
           .child(h_flex().id("recap-reply-chips").w_full().gap(6).flex_wrap().items_center().children(this.renderReplyChips(t, replyCard)))
           .child(div().id("recap-reply-hint").text_size(11).text_color(t.dim).child(recapShortcutHint(replyCard.replies.length)))
-      : (brief.needsYou && brief.fresh && !brief.stale
+      : (!agedOrReentry && brief.needsYou && brief.fresh && !brief.stale
           ? labelRow(
               "recap-footer-needs-line",
               "NEEDS",
               div().text_size(12.5).line_height("18px").text_color(t.foreground).whitespace_normal().child(brief.needsYou),
               { labelColor: t.blocked, dotColor: t.blocked },
             )
-          : null);
+          : (agedOrReentry && brief.needsYou
+              ? labelRow(
+                  "recap-footer-past-ask",
+                  "ASKED",
+                  div().text_size(12).line_height("17px").text_color(t.muted).whitespace_normal().child(brief.needsYou),
+                )
+              : null));
 
     const nowRow = st.showNow && brief.now
       ? labelRow(
           "recap-footer-now",
-          "NOW",
+          st.isColdReentry ? "LEFT OFF" : "NOW",
           div().text_size(12.5).line_height("18px").text_color(t.foreground).whitespace_normal().child(brief.now),
           { dotColor: delta.nowNew ? t.accent : null },
         )
@@ -905,6 +1161,25 @@ export class RecapReplies {
         )
       : null;
 
+    const looseRow = looseEnds.length > 0
+      ? labelRow(
+          "recap-footer-loose",
+          "OPEN",
+          v_flex()
+            .gap(2)
+            .children(
+              looseEnds.map((line, i) =>
+                h_flex()
+                  .id(`recap-footer-loose-${i}`)
+                  .gap(6)
+                  .items_start()
+                  .child(div().flex_none().pt(1).text_size(11).text_color(t.working ?? t.ansi3 ?? t.muted).child("○"))
+                  .child(div().flex_1().min_w(0).text_size(12).line_height("17px").text_color(t.muted).whitespace_normal().child(line)),
+              ),
+            ),
+        )
+      : null;
+
     const goalRow = goalText
       ? labelRow(
           "recap-footer-goal",
@@ -913,8 +1188,9 @@ export class RecapReplies {
         )
       : null;
 
-    const age = formatRecapAge(brief.recapAt || brief.at);
+    const age = formatRecapAge(brief.recapAt || brief.at, nowMs);
     const metaParts = [brief.gitText, brief.model ? `by ${brief.model}` : null, age].filter(Boolean);
+    const driftColor = t.working ?? t.ansi3 ?? t.blocked;
 
     const footerBar = h_flex()
       .id("recap-footer-meta")
@@ -933,7 +1209,55 @@ export class RecapReplies {
           .items_center()
           .when(Boolean(brief.gitText), (el) => el.child(icon("git-branch", 11).text_color(t.dim)))
           .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(metaParts.join(" · ") || "Recap"))
+          .when(Boolean(brief.branchDrift), (el) =>
+            el.child(
+              div()
+                .id("recap-footer-branch-drift")
+                .flex_none()
+                .px(5)
+                .h(17)
+                .flex()
+                .items_center()
+                .rounded(4)
+                .border_1()
+                .border_color(alpha(driftColor, 0.45))
+                .bg(alpha(driftColor, 0.14))
+                .text_size(10)
+                .font_medium()
+                .text_color(driftColor)
+                .tooltip(`Branch changed since this session was saved: was ${brief.branchDrift.was}, now ${brief.branchDrift.now}`)
+                .child(`was ${brief.branchDrift.was}`),
+            ),
+          )
           .when(Boolean(diffEl), (el) => el.child(diffEl)),
+      )
+      .when(Boolean(dossierId), (el) =>
+        el.child(
+          h_flex()
+            .id("recap-footer-dossier-btn")
+            .flex_none()
+            .h(20)
+            .px(7)
+            .gap(4)
+            .items_center()
+            .rounded(5)
+            .border_1()
+            .border_color(alpha(t.accent, 0.4))
+            .bg(alpha(t.accent, 0.1))
+            .text_size(11)
+            .font_medium()
+            .text_color(t.accent)
+            .cursor_pointer()
+            .hover((s) => s.bg(alpha(t.accent, 0.2)))
+            .tooltip("Open full Session Dossier (decisions, pitfalls, timeline) in Work Log")
+            .on_mouse_down("left", (/** @type {any} */ _e, /** @type {any} */ cx) => cx.stop_propagation())
+            .on_click((/** @type {any} */ _e, /** @type {any} */ cx) => {
+              cx.stop_propagation();
+              const targetRef = tgt.machine ? `${tgt.machine}/${dossierId}` : dossierId;
+              run(`inapse-spaces.work-log:${targetRef}`);
+            })
+            .child("Dossier ↗"),
+        ),
       )
       .when(Boolean(wrapBadge?.actionable), (el) =>
         el.child(
@@ -1008,6 +1332,7 @@ export class RecapReplies {
           .when(Boolean(needsBand), (el) => el.child(needsBand))
           .when(Boolean(nextRow), (el) => el.child(nextRow))
           .when(Boolean(doneRow), (el) => el.child(doneRow))
+          .when(Boolean(looseRow), (el) => el.child(looseRow))
           .when(Boolean(goalRow), (el) => el.child(goalRow))
           .when(Boolean(brief.error), (el) =>
             el.child(div().text_size(11).text_color(t.blocked).whitespace_normal().child(`No new recap: ${brief.error}`)))

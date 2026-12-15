@@ -98,7 +98,7 @@ import { Connection, hostSide, hostTerminal, readConfig, runsHost } from "./conn
 import { KEEP_ITEMS, MAX_VIEW_ITEMS, Store, TRIM_AT } from "./store.js";
 import { OVERSCAN, Timeline, appZoom } from "./timeline.js";
 import { TOOL_PREVIEW, asLines, findMark, lineOf, planProgress, row, toolOutputSpec } from "./cards.js";
-import { nextPlanOpen } from "./plan-logic.js";
+import { nextPlanOpen, samePlan } from "./plan-logic.js";
 import { fileLink, resolveFilePath } from "./paths.js";
 import { buildChatSessionIndex, extractSessionTokens, linkSessions, resolveSessionTarget, sessionLink } from "./session-links.js";
 import { findAutoRan, localFolderCandidates, oneLine as bangLine, pickLocalSpace, runLink, runMarkKey, tabScript } from "./bang.js";
@@ -112,7 +112,7 @@ import { BtwPane, btwStrip } from "./btw.js";
 import { BTW_PANES_SHARED, BTW_QUOTE_SHARED, findLiveBtwPane, parseBtwInput } from "./btw-logic.js";
 import { pendingArtifactsOf } from "./artifact-logic.js";
 import { RecapReplies } from "./recap-replies.js";
-import { DEFAULT_RECAP_FOOTER, DEFAULT_RECAP_REPLIES, RECAP_FOOTER_SHARED, RECAP_REPLIES_SHARED, normalizeRecapFooterMode } from "./recap-replies-logic.js";
+import { DEFAULT_RECAP_FOOTER, DEFAULT_RECAP_REPLIES, RECAP_FOOTER_SHARED, RECAP_REPLIES_SHARED, normalizeRecapFooterMode, resolveActivityAutoCollapse, resolvePlanAutoCollapse } from "./recap-replies-logic.js";
 import { bgDetailLines, bgTicking } from "./background.js";
 import { openExternalFolder, openFile, openFolder, resolveRelativeFallback } from "./files.js";
 import { Composer } from "./composer.js";
@@ -231,8 +231,13 @@ export default class HerdrChat extends View {
     this.dialog = new DialogCard((cx) => { this.debug?.mark(); cx?.notify(); }, () => this.composer.focus());
     this.dismissedQuotaId = null;
     this.activityOpen = true;
+    this._activityRestoreOnWork = false;
+    this._activityPinnedForRecap = false;
+    this._recapVisibleLastFrame = false;
     this.planOpen = false;
     this.planShown = null;
+    this._planRestoreOnWork = false;
+    this._planPinnedForRecap = false;
     this.activityFollow = true;
     this.activityScroll = ScrollHandle.new();
     this.activityScrollCount = 0;
@@ -1588,7 +1593,12 @@ export default class HerdrChat extends View {
     if (this.composer.menu?.kind === "slash") this.updateMenu(cx);
     // Keep the person's open/collapsed choice while the same plan is on;
     // a new plan starts expanded in Antigravity and closed in other agents.
-    this.planOpen = nextPlanOpen(this.planShown, s.plan, this.planOpen, this.providerId());
+    const prevPlan = this.planShown;
+    this.planOpen = nextPlanOpen(prevPlan, s.plan, this.planOpen, this.providerId());
+    if (!s.plan?.steps?.length || (prevPlan?.steps?.length && !samePlan(prevPlan, s.plan))) {
+      this._planRestoreOnWork = false;
+      this._planPinnedForRecap = false;
+    }
     this.planShown = s.plan;
     if (this.pendingInitialPrompt && s.phase === "idle") {
       const init = this.pendingInitialPrompt;
@@ -2698,10 +2708,14 @@ export default class HerdrChat extends View {
     }
     this.activityOpen = !this.activityOpen;
     if (this.activityOpen) {
+      this._activityPinnedForRecap = Boolean(this._recapVisibleLastFrame && !this.store.working());
+      this._activityRestoreOnWork = false;
       this.activityFollow = true;
       this.activityScrollCount = entries.length;
       if (entries.length > 0) this.activityScroll.scroll_to_item(entries.length - 1);
     } else {
+      this._activityPinnedForRecap = false;
+      this._activityRestoreOnWork = false;
       this.activityPointerDown = false;
       if (this.textSelection?.itemId === "activity") this.textSelection = null;
     }
@@ -3031,7 +3045,10 @@ export default class HerdrChat extends View {
     const picker = new Picker("sessions", "Resume a session", [], (it, cx) => {
       this.closePicker(cx);
       // (A host older than `here` lists only this folder's.)
-      if (it.s.here !== false || !it.s.cwd) this.fire("switch_session", { path: it.value }, cx);
+      if (it.s.here !== false || !it.s.cwd) {
+        this.recapReplies?.noteSessionSwitch?.(cx);
+        this.fire("switch_session", { path: it.value }, cx);
+      }
       else this.newChat(cx, { cwd: it.s.cwd, session: it.value });
     }, {
       hint: keyHint("resume"), loading: true,
@@ -3060,6 +3077,7 @@ export default class HerdrChat extends View {
           this.closePicker(cx);
           // A terminal's agent forks in its own screens (/branch, /rewind): a moment, longer on a long session.
           if (this.view) this.flash("Forking in the terminal…", cx);
+          this.recapReplies?.noteFork?.();
           this.fire("fork", { point: it.value, keepOriginal: keep }, cx, (r, cx) => {
             if (this.view) this.flash(null, cx);
             if (keep) {
@@ -3162,6 +3180,8 @@ export default class HerdrChat extends View {
       else if (this.recapReplies?.activeCard(this.recapFlags())) this.recapReplies.dismiss(cx);
       else if (this.activityOpen && this.activityLogEntries().length > 0) {
         this.activityOpen = false;
+        this._activityPinnedForRecap = false;
+        this._activityRestoreOnWork = false;
         this.activityPointerDown = false;
         if (this.textSelection?.itemId === "activity") this.textSelection = null;
       }
@@ -4552,7 +4572,16 @@ export default class HerdrChat extends View {
         return this.flash(`Copied ${what}`, cx);
       }
       case "status:toggle-hidden": this.showHidden = !this.showHidden; break;
-      case "plan": this.planOpen = !this.planOpen; break;
+      case "plan":
+        this.planOpen = !this.planOpen;
+        if (this.planOpen) {
+          this._planPinnedForRecap = Boolean(this._recapVisibleLastFrame && !this.store.working());
+          this._planRestoreOnWork = false;
+        } else {
+          this._planPinnedForRecap = false;
+          this._planRestoreOnWork = false;
+        }
+        break;
       case "background": this.bgClosed = !this.bgClosed; break;
       case "activity:toggle": return this.toggleActivity(cx);
       case "activity:copy": {
@@ -5618,6 +5647,42 @@ export default class HerdrChat extends View {
     const recapReplyCard = this.recapReplies?.view(t, { ...recapFlags, embeddedInFooter }) ?? null;
     this.composer.recapCard = Boolean((recapReplyCard || embeddedInFooter) && !this.recapReplies?.sending);
     c.recapFooterEl = recapFooter?.el ?? null;
+    const recapVisible = Boolean(recapFooter?.el);
+    this._recapVisibleLastFrame = recapVisible;
+    const actCollapse = resolveActivityAutoCollapse({
+      supportsActivity: this.supportsActivity(),
+      working,
+      recapVisible,
+      activityOpen: this.activityOpen,
+      pinnedForRecap: this._activityPinnedForRecap,
+      restoreOnWork: this._activityRestoreOnWork,
+    });
+    if (actCollapse.changed) {
+      this.activityOpen = actCollapse.activityOpen;
+      this._activityPinnedForRecap = actCollapse.pinnedForRecap;
+      this._activityRestoreOnWork = actCollapse.restoreOnWork;
+      if (!this.activityOpen) {
+        this.activityPointerDown = false;
+        if (this.textSelection?.itemId === "activity") this.textSelection = null;
+      }
+      c.activityOpen = hasActivity && this.activityOpen;
+    }
+    const hasPlan = Boolean(s.plan?.steps?.length);
+    const planFinished = hasPlan ? planProgress(s.plan).finished : false;
+    const planCollapse = resolvePlanAutoCollapse({
+      hasPlan,
+      planFinished,
+      working,
+      recapVisible,
+      planOpen: this.planOpen,
+      pinnedForRecap: this._planPinnedForRecap,
+      restoreOnWork: this._planRestoreOnWork,
+    });
+    if (planCollapse.changed) {
+      this.planOpen = planCollapse.planOpen;
+      this._planPinnedForRecap = planCollapse.pinnedForRecap;
+      this._planRestoreOnWork = planCollapse.restoreOnWork;
+    }
     const plus = this.sharedChat ? null : plusButton(this, t, { side: compact ? 26 : 30 });
     const mic = sharedReadOnly ? null : micButton(this, t);
     const composer = sharedReadOnly

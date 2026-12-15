@@ -9,20 +9,30 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_RECAP_FOOTER,
   DEFAULT_RECAP_REPLIES,
+  FROZEN_IDLE_MS,
+  LONG_AWAY_MS,
   MAX_RECAP_REPLIES,
   READ_RECAP_SCRIPT,
   RECAP_FOOTER_SHARED,
   RECAP_HEADS_SHARED,
   RECAP_REFRESH_REQ_SHARED,
   RECAP_REPLIES_SHARED,
+  STALE_REPLY_AGE_MS,
   computeRecapDelta,
+  effectiveReentryOf,
   extractRecapBrief,
   extractRecapReplyCard,
+  footerDismissKeyOf,
   formatGitDiff,
   formatGitSummary,
+  formatReentryBadge,
+  isAgedOrReentryBrief,
+  isAgentOrSpaceSnoozed,
   mergeReplyIntoDraft,
   normalizeRecapFooterMode,
   recapShortcutHint,
+  resolveActivityAutoCollapse,
+  resolvePlanAutoCollapse,
   resolveRecapDigitShortcut,
   resolveRecapFooterState,
   seenSnapshotOf,
@@ -543,9 +553,9 @@ test("seenSnapshotOf, computeRecapDelta, and resolveRecapFooterState implement S
   assert.equal(resolveRecapFooterState({ ...base, readOnly: true }).visible, false);
   assert.equal(resolveRecapFooterState({ ...base, userMovedOn: true }).visible, false);
 
-  // Smart mode: watched finish live -> 1-line compact bar (does not embed replies so sticky bar takes over)
+  // Smart mode: normal pane (watched finish live OR returning) -> expanded Briefing Card, embedding replies cleanly
   const live = resolveRecapFooterState(base);
-  assert.deepEqual(live, { visible: true, layout: "compact", embedsReplies: false, showNow: true, updating: false });
+  assert.deepEqual(live, { visible: true, layout: "expanded", embedsReplies: true, showNow: true, updating: false, isColdReentry: false });
 
   // Smart mode: away during turn -> expanded Briefing Card, embedding replies cleanly
   const away = resolveRecapFooterState({ ...base, awayDuringTurn: true });
@@ -557,8 +567,10 @@ test("seenSnapshotOf, computeRecapDelta, and resolveRecapFooterState implement S
   assert.equal(resolveRecapFooterState({ ...base, openedIdle: true }).layout, "expanded");
   assert.equal(resolveRecapFooterState({ ...base, newCount: 2 }).layout, "expanded");
 
-  // Smart mode: Plain mode or narrow/short split pane stays compact even if away
-  assert.equal(resolveRecapFooterState({ ...base, awayDuringTurn: true, plainMode: true }).layout, "compact");
+  // Smart mode: Plain mode or narrow/short split pane compacts to 1 line (sticky bar handles replies)
+  const plain = resolveRecapFooterState({ ...base, awayDuringTurn: true, plainMode: true });
+  assert.equal(plain.layout, "compact");
+  assert.equal(plain.embedsReplies, false);
   assert.equal(resolveRecapFooterState({ ...base, awayDuringTurn: true, colW: 360 }).layout, "compact");
   assert.equal(resolveRecapFooterState({ ...base, awayDuringTurn: true, viewH: 300 }).layout, "compact");
 
@@ -576,4 +588,248 @@ test("seenSnapshotOf, computeRecapDelta, and resolveRecapFooterState implement S
   });
   assert.equal(sameNow.embedsReplies, true);
   assert.equal(sameNow.showNow, false);
+
+  // Dismissed (`×`) hides footer completely; loadingReentry shows loading strip while brief is absent
+  assert.equal(resolveRecapFooterState({ ...base, awayDuringTurn: true, dismissed: true }).visible, false);
+  assert.deepEqual(
+    resolveRecapFooterState({ ...base, brief: null, replyCard: null, loadingReentry: true }),
+    { visible: true, layout: "loading", embedsReplies: false, showNow: false, updating: true, isColdReentry: true },
+  );
+  assert.equal(resolveRecapFooterState({ ...base, brief: null, replyCard: null, loadingReentry: true, dismissed: true }).visible, false);
+
+  // Cold re-entry triggers (long away >= 30m, thawed, unsnoozed, unarchived, resumed) auto-expand in Smart mode
+  const longAway = resolveRecapFooterState({ ...base, awayLong: true, reentryKind: "away" });
+  assert.equal(longAway.layout, "expanded");
+  assert.equal(longAway.isColdReentry, false);
+  const thawed = resolveRecapFooterState({ ...base, reentryKind: "thawed" });
+  assert.equal(thawed.layout, "expanded");
+  assert.equal(thawed.isColdReentry, true);
+  // Explicit Compact mode stays 1-line even on re-entry
+  assert.equal(resolveRecapFooterState({ ...base, mode: "compact", reentryKind: "unarchived" }).layout, "compact");
+});
+
+test("cold re-entry parsing, stale-reply safety guard, snooze helper, and Ctrl+O activity auto-collapse", () => {
+  const now = 1_800_000_000_000;
+  const twelveDaysAgo = now - 12 * 86_400_000;
+  const brief = extractRecapBrief(
+    {
+      space: "sp1",
+      on: true,
+      tabs: [
+        {
+          terminal: "t42",
+          recapAt: twelveDaysAgo,
+          at: twelveDaysAgo,
+          fresh: true,
+          current: true,
+          git: { branch: "main", ahead: 0, behind: 0, changed: 1 },
+          reentry: {
+            kind: "unarchived",
+            at: twelveDaysAgo,
+            dossierId: "s-claude-abc123",
+            looseEnds: ["Verify webhook retries", "Update docs"],
+            decisionsCount: 3,
+            wasBranch: "feat/billing",
+          },
+          recap: {
+            title: "Billing webhook retry queue",
+            kind: "build",
+            now: "Paused before staging deploy.",
+            needsYou: "Deploy to staging now?",
+            replies: ["Yes, deploy", "Hold off"],
+            done: ["Added retry queue"],
+          },
+        },
+      ],
+    },
+    "t42",
+  );
+  assert.ok(brief);
+  assert.equal(brief.fresh, false); // cold re-entry never arms instant-send replies
+  assert.deepEqual(brief.branchDrift, { was: "feat/billing", now: "main" });
+  assert.equal(brief.reentry?.dossierId, "s-claude-abc123");
+  assert.deepEqual(brief.reentry?.looseEnds, ["Verify webhook retries", "Update docs"]);
+  assert.equal(formatReentryBadge(brief.reentry, now), "Unarchived · 12d ago");
+  assert.equal(formatReentryBadge({ kind: "thawed", at: now - 2 * 86_400_000 }, now), "Thawed · idle 2d");
+  assert.equal(formatReentryBadge({ kind: "away", at: now - 3 * 3600_000 }, now), "Welcome back · 3h");
+  assert.equal(isAgedOrReentryBrief(brief, null, now), true);
+  assert.equal(
+    isAgedOrReentryBrief({ recapAt: now - STALE_REPLY_AGE_MS - 1000, sessionAt: 0, at: 0, reentry: null }, null, now),
+    true,
+  );
+  assert.equal(
+    isAgedOrReentryBrief({ recapAt: now - 10_000, sessionAt: now - 10_000, at: now - 10_000, reentry: null }, null, now),
+    false,
+  );
+  assert.equal(effectiveReentryOf({ reentry: null }, { kind: "thawed", at: 123 })?.kind, "thawed");
+  assert.equal(footerDismissKeyOf(brief, brief.reentry), `${twelveDaysAgo}:unarchived:${twelveDaysAgo}`);
+
+  // visibleRecapReplyCard disarms on agedOrReentry or footerDismissed
+  const activeCard = { terminal: "t42", recapAt: now - 1000, fresh: true, needsYou: "Continue?", replies: ["Yes"] };
+  const baseVis = {
+    enabled: true,
+    card: activeCard,
+    working: false,
+    hasDialog: false,
+    hasSharedApproval: false,
+    hasQuotaCard: false,
+    hasRunAsk: false,
+    readOnly: false,
+    sub: false,
+    agentBlocked: false,
+    dismissedAt: null,
+    sentAt: null,
+    userMovedOn: false,
+  };
+  assert.ok(visibleRecapReplyCard(baseVis));
+  assert.equal(visibleRecapReplyCard({ ...baseVis, agedOrReentry: true }), null);
+  assert.equal(visibleRecapReplyCard({ ...baseVis, footerDismissed: true }), null);
+
+  // Snooze helper checks agent and space snooze entries
+  const snooze = { agents: { t1: { until: now + 60_000, at: now - 5000 } }, spaces: { sp2: { until: null, at: now - 9000 } } };
+  assert.deepEqual(isAgentOrSpaceSnoozed(snooze, "t1", "sp1", now), { snoozed: true, at: now - 5000 });
+  assert.deepEqual(isAgentOrSpaceSnoozed(snooze, "t9", "sp2", now), { snoozed: true, at: now - 9000 });
+  assert.deepEqual(isAgentOrSpaceSnoozed(snooze, "t9", "sp1", now), { snoozed: false, at: 0 });
+  assert.equal(LONG_AWAY_MS, 30 * 60_000);
+  assert.equal(FROZEN_IDLE_MS, 24 * 3600_000);
+
+  // Ctrl+O activity auto-collapse state machine
+  // 1. Turn finishes & Recap shows while Ctrl+O was open -> auto-collapses and remembers restoreOnWork
+  const s1 = resolveActivityAutoCollapse({
+    supportsActivity: true,
+    working: false,
+    recapVisible: true,
+    activityOpen: true,
+    pinnedForRecap: false,
+    restoreOnWork: false,
+  });
+  assert.deepEqual(s1, { activityOpen: false, pinnedForRecap: false, restoreOnWork: true, changed: true });
+  // 2. User clicks × to dismiss Recap -> activity stays collapsed (doesn't jump back open), restoreOnWork preserved
+  const s2 = resolveActivityAutoCollapse({
+    supportsActivity: true,
+    working: false,
+    recapVisible: false,
+    activityOpen: false,
+    pinnedForRecap: false,
+    restoreOnWork: true,
+  });
+  assert.deepEqual(s2, { activityOpen: false, pinnedForRecap: false, restoreOnWork: true, changed: false });
+  // 3. Next turn starts working -> auto-restores Ctrl+O activity drawer
+  const s3 = resolveActivityAutoCollapse({
+    supportsActivity: true,
+    working: true,
+    recapVisible: false,
+    activityOpen: false,
+    pinnedForRecap: false,
+    restoreOnWork: true,
+  });
+  assert.deepEqual(s3, { activityOpen: true, pinnedForRecap: false, restoreOnWork: false, changed: true });
+  // 4. User explicitly opens Ctrl+O while Recap is showing (pinnedForRecap: true) -> stays open!
+  const s4 = resolveActivityAutoCollapse({
+    supportsActivity: true,
+    working: false,
+    recapVisible: true,
+    activityOpen: true,
+    pinnedForRecap: true,
+    restoreOnWork: false,
+  });
+  assert.deepEqual(s4, { activityOpen: true, pinnedForRecap: true, restoreOnWork: false, changed: false });
+  // 5. User manually closed Ctrl+O while working (restoreOnWork: false) -> never auto-reopens
+  const s5 = resolveActivityAutoCollapse({
+    supportsActivity: true,
+    working: true,
+    recapVisible: false,
+    activityOpen: false,
+    pinnedForRecap: false,
+    restoreOnWork: false,
+  });
+  assert.deepEqual(s5, { activityOpen: false, pinnedForRecap: false, restoreOnWork: false, changed: false });
+
+  // Static wiring checks in recap-replies.js and main.js
+  const viewSrc = readFileSync(viewSrcPath, "utf8");
+  const mainSrc = readFileSync(mainSrcPath, "utf8");
+  assert.match(viewSrc, /recap-footer-dismiss/);
+  assert.match(viewSrc, /recap-footer-loading/);
+  assert.match(viewSrc, /recap-footer-reentry/);
+  assert.match(viewSrc, /recap-footer-loose/);
+  assert.match(viewSrc, /recap-footer-branch-drift/);
+  assert.match(viewSrc, /recap-footer-dossier-btn/);
+  assert.match(viewSrc, /recap-footer-past-ask/);
+  assert.match(mainSrc, /resolveActivityAutoCollapse\(/);
+  assert.match(mainSrc, /resolvePlanAutoCollapse\(/);
+  assert.match(mainSrc, /noteSessionSwitch\?\.\(/);
+  assert.match(mainSrc, /noteFork\?\.\(/);
+
+  // Plan checklist auto-collapse state machine (mirrors Ctrl+O, restoring on work only while unfinished)
+  // 1. Finished plan (6/6 done) when Recap shows -> collapses to 1-line bar, does NOT re-expand on next turn
+  const pDone = resolvePlanAutoCollapse({
+    hasPlan: true,
+    planFinished: true,
+    working: false,
+    recapVisible: true,
+    planOpen: true,
+    pinnedForRecap: false,
+    restoreOnWork: false,
+  });
+  assert.deepEqual(pDone, { planOpen: false, pinnedForRecap: false, restoreOnWork: false, changed: true });
+  assert.deepEqual(
+    resolvePlanAutoCollapse({
+      hasPlan: true,
+      planFinished: true,
+      working: true,
+      recapVisible: false,
+      planOpen: false,
+      pinnedForRecap: false,
+      restoreOnWork: false,
+    }),
+    { planOpen: false, pinnedForRecap: false, restoreOnWork: false, changed: false },
+  );
+  // 2. Unfinished plan (3/6) when Recap shows -> collapses to 1-line bar, stays collapsed on × dismiss, restores on next working turn
+  const pMid = resolvePlanAutoCollapse({
+    hasPlan: true,
+    planFinished: false,
+    working: false,
+    recapVisible: true,
+    planOpen: true,
+    pinnedForRecap: false,
+    restoreOnWork: false,
+  });
+  assert.deepEqual(pMid, { planOpen: false, pinnedForRecap: false, restoreOnWork: true, changed: true });
+  assert.deepEqual(
+    resolvePlanAutoCollapse({
+      hasPlan: true,
+      planFinished: false,
+      working: false,
+      recapVisible: false,
+      planOpen: false,
+      pinnedForRecap: false,
+      restoreOnWork: true,
+    }),
+    { planOpen: false, pinnedForRecap: false, restoreOnWork: true, changed: false },
+  );
+  assert.deepEqual(
+    resolvePlanAutoCollapse({
+      hasPlan: true,
+      planFinished: false,
+      working: true,
+      recapVisible: false,
+      planOpen: false,
+      pinnedForRecap: false,
+      restoreOnWork: true,
+    }),
+    { planOpen: true, pinnedForRecap: false, restoreOnWork: false, changed: true },
+  );
+  // 3. Explicit click on plan strip while Recap is showing (pinnedForRecap: true) stays expanded
+  assert.deepEqual(
+    resolvePlanAutoCollapse({
+      hasPlan: true,
+      planFinished: true,
+      working: false,
+      recapVisible: true,
+      planOpen: true,
+      pinnedForRecap: true,
+      restoreOnWork: false,
+    }),
+    { planOpen: true, pinnedForRecap: true, restoreOnWork: false, changed: false },
+  );
 });
