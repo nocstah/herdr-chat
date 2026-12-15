@@ -187,10 +187,10 @@ const TRAILING_ELAPSED_RE = /(?:\s*[·•—–-]\s*|\s+)\(?((?:\d+h\s*)?(?:\d+m
 const TRAILING_DOTS_RE = /(?:\.{3}|…)\s*$/;
 const LEADING_STEP_PREFIX_RE = /^\d+\/\d+\s+steps?\s*[·•]\s*/i;
 const GENERIC_RUNNING_CMD_RE = /^Running command$/i;
-const GENERIC_WORKING_RE = /^Working$/i;
-const GENERIC_IN_PROGRESS_RE = /^(?:Working|Thinking|Running command)$/i;
+const GENERIC_WORKING_RE = /^(?:Working|Loading)$/i;
+const GENERIC_IN_PROGRESS_RE = /^(?:Working|Loading|Thinking|Running command)$/i;
 const WORKER_ACTIVITY_RE = /^(@[a-z0-9][a-z0-9_-]{0,23})\s*[·•]\s*(.+)$/i;
-const WORKER_GENERIC_RE = /^(?:Working|Thinking|Generating|Running command)$/i;
+const WORKER_GENERIC_RE = /^(?:Working|Loading|Thinking|Generating|Running command)$/i;
 
 const stripStepPrefix = (s: string) => s.replace(LEADING_STEP_PREFIX_RE, "").trim();
 const normActivityMatch = (s: string) => s.replace(/\*\*/g, "").replace(/`/g, "").replace(/\s+/g, " ").trim().toLowerCase();
@@ -277,8 +277,8 @@ export function mergeActivityLog(
     const nextElapsed = activityElapsed(text);
     const timerReset = Boolean(prevElapsed && nextElapsed && prevElapsed.seconds - nextElapsed.seconds >= 2);
 
-    // Suppress generic "Working..." spinner fallback once substantive activity exists;
-    // when an initial "Working..." placeholder is followed by real work, replace it in place.
+    // Suppress generic "Working..." / "Loading..." spinner fallback once substantive activity exists;
+    // when an initial placeholder is followed by real work, replace it in place.
     if (kind === "status" && GENERIC_WORKING_RE.test(nextBody)) {
       if (lastKind === "status" && GENERIC_WORKING_RE.test(lastBody) && !timerReset) {
         return replaceLast(text, "status");
@@ -420,7 +420,7 @@ export function backfillActivityThinking(
   return changed ? next : null;
 }
 
-/** Removes trailing generic in-progress placeholders (`Working...`, `Thinking...`, `Running command...`) once a run settles. */
+/** Removes trailing generic in-progress placeholders (`Working...`, `Loading...`, `Thinking...`, `Running command...`) once a run settles. */
 export function settleActivityLog(log: ActivityEntry[]): ActivityEntry[] {
   if (!log.length) return log;
   let end = log.length;
@@ -566,6 +566,8 @@ export class Chat {
   private autonomousNotice: string | null = null;
   private autonomousCause: string | null = null;
   private activity = 0;
+  /** Most recent non-empty settled activity log, restored when a short conversational turn produces no substantive activity. */
+  private lastSubstantiveActivityLog: ActivityEntry[] = [];
   /** By the host's message id (the adapters put it on the echo as `clientId`). */
   private unconfirmed = new Map<string, Sent>();
   /** The agent's last queue (`queue_changed`). */
@@ -886,6 +888,7 @@ export class Chat {
       this.enterConflict(sessionFile!, conflict);
       return;
     }
+    this.lastSubstantiveActivityLog = [];
     this.set({ phase: "starting", error: null, sessionFile, conflict: null, activityText: null, activityLog: [] });
     void this.boot(gen, sessionFile);
   }
@@ -917,6 +920,7 @@ export class Chat {
     this.releaseLock();
     if (file !== this.state.sessionFile && this.timeline.items.length) this.replaceTimeline(this.newTimeline());
     const again = this.state.phase === "conflict" && JSON.stringify(this.state.conflict) === JSON.stringify(c);
+    this.lastSubstantiveActivityLog = [];
     this.set({ phase: "conflict", conflict: c, sessionFile: file, error: null, handoff: null, activityText: null, activityLog: [] });
     this.dropQueue();
     if (!again) this.notice("warning", `${why ? why + "\n" : ""}${this.conflictText(c)} ${this.conflictWayOut(c)}`);
@@ -1105,7 +1109,7 @@ export class Chat {
     const tail = stripAnsi(ev.stderrTail).trim().split("\n").filter(Boolean).slice(-3).join("\n");
     const msg = tail ? `${why}: ${tail}` : why;
     this.opts.log(msg);
-    const settledLog = settleActivityLog(this.state.activityLog);
+    const settledLog = this.resolveSettledActivity();
     this.set({
       phase: wasStarting || ev.spawnError ? "error" : "exited",
       error: msg,
@@ -1342,6 +1346,22 @@ export class Chat {
     if (next) this.set({ activityLog: next });
   }
 
+  /** Remembers the current run's substantive activity log before clearing it for a new turn. */
+  private stashSubstantiveActivity(): void {
+    const settled = settleActivityLog(this.state.activityLog);
+    if (settled.length) this.lastSubstantiveActivityLog = settled;
+  }
+
+  /** Settles the current run's activity log, preserving the previous turn's substantive log if this turn produced none. */
+  private resolveSettledActivity(): ActivityEntry[] {
+    const settled = settleActivityLog(this.state.activityLog);
+    if (settled.length) {
+      this.lastSubstantiveActivityLog = settled;
+      return settled;
+    }
+    return this.lastSubstantiveActivityLog.length ? this.lastSubstantiveActivityLog : settled;
+  }
+
   /** Upgrades truncated live thinking entries in `activityLog` (and `activityText`) once the full thought lands. */
   private backfillActivityThinking(text: string): void {
     if (this.adapter.id === "claude" || this.adapter.id === "codex") return;
@@ -1518,6 +1538,7 @@ export class Chat {
       this.expectRun--;
       this.timeline.autonomous = false;
       this.autonomousNotice = null;
+      this.stashSubstantiveActivity();
       this.set({ phase: "working", quotaWarning: null, activityLog: [] });
     } else if (activeSwarm) {
       // Swarm wakeups (workers posting to the board) are continuations of the live swarm,
@@ -1529,6 +1550,7 @@ export class Chat {
       this.timeline.autonomous = true;
       this.autonomousCause = null;
       this.autonomousNotice = this.timeline.addNotice("info", "host", `${this.agent} started a run on its own.`).id;
+      this.stashSubstantiveActivity();
       this.set({ phase: "working", quotaWarning: null, activityLog: [] });
     }
     this.terminalState("working");
@@ -1568,7 +1590,12 @@ export class Chat {
     if (p.counted && this.expectRun > 0 && !this.runActive) {
       this.expectRun--;
       if (this.expectRun === 0 && this.state.phase === "working") {
-        this.set({ phase: "idle" });
+        const restoredLog = this.resolveSettledActivity();
+        this.set({
+          phase: "idle",
+          activityText: null,
+          ...(restoredLog !== this.state.activityLog ? { activityLog: restoredLog } : {}),
+        });
         this.terminalState("idle");
       }
     }
@@ -1594,7 +1621,7 @@ export class Chat {
     this.autonomousNotice = null;
     const stopped = aborted || this.runAborted;
     this.timeline.closeOpen(stopped ? "aborted" : "settled", this.agent);
-    const settledLog = settleActivityLog(this.state.activityLog);
+    const settledLog = this.resolveSettledActivity();
     const logChanged = settledLog !== this.state.activityLog;
     if (this.state.phase === "working" || this.state.phase === "starting") {
       this.set({ phase: "idle", activityText: null, ...(logChanged ? { activityLog: settledLog } : {}) });
@@ -1850,6 +1877,7 @@ export class Chat {
     this.unconfirmed.set(id, sent);
     if (this.unconfirmed.size > MAX_UNCONFIRMED) this.unconfirmed.delete(this.unconfirmed.keys().next().value!);
     if (counted) {
+      this.stashSubstantiveActivity();
       this.expectRun++;
       this.set({ phase: "working", quotaWarning: null, activityLog: [] });
       this.terminalState("working");
@@ -1870,7 +1898,12 @@ export class Chat {
       if (counted && this.expectRun > 0 && !this.runActive) {
         this.expectRun--;
         if (this.expectRun === 0 && this.state.phase === "working") {
-          this.set({ phase: "idle" });
+          const restoredLog = this.resolveSettledActivity();
+          this.set({
+            phase: "idle",
+            activityText: null,
+            ...(restoredLog !== this.state.activityLog ? { activityLog: restoredLog } : {}),
+          });
           this.terminalState("idle");
         }
       }
@@ -2188,6 +2221,7 @@ export class Chat {
     t.load(this.historyWithSkills(events));
     // Extension statuses and widgets are UI state; they survive a session change like in the TUI.
     this.replaceTimeline(t);
+    this.lastSubstantiveActivityLog = [];
     this.set({ usage: null, editorText: null, phase: preserveRun && this.runActive ? "working" : "idle", activityText: null, activityLog: [], swarm: null, btw: null });
     if (!this.adapter.btwAsk) this.btw.reset();
     this.adapter.swarmRefresh?.();
@@ -2469,6 +2503,7 @@ export class Chat {
       while (this.runActive && Date.now() - t0 < 5000) await new Promise((r) => setTimeout(r, 50));
     }
     await this.stopAgent();
+    this.lastSubstantiveActivityLog = [];
     this.set({ phase: "handoff", error: null, activityText: null, activityLog: [], handoff: { argv, terminal: null, since: Date.now() } });
     this.watchHandoff();
     this.terminalState("idle");

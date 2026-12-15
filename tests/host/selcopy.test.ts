@@ -108,13 +108,19 @@ test("activityMenuItems, formatActivityLog, and activityRowIds support Activity 
     { ts: 1000, kind: "tool", text: "Read /a/b.toml" },
     { ts: 2000, kind: "status", text: "Workspace check complete" },
     { ts: 3000, kind: "status", text: "Working..." },
+    { ts: 4000, kind: "status", text: "Loading..." },
   ];
-  assert.equal(visibleActivityEntries(logWithTail, true).length, 3);
+  assert.equal(visibleActivityEntries(logWithTail, true).length, 4);
   assert.deepEqual(visibleActivityEntries(logWithTail, false).map((e: { text: string }) => e.text), [
     "Read /a/b.toml",
     "Workspace check complete",
   ]);
   assert.deepEqual(visibleActivityEntries([{ ts: 1000, kind: "status", text: "Working... 4s" }], false), []);
+  assert.deepEqual(visibleActivityEntries([{ ts: 1000, kind: "status", text: "Loading..." }], false), []);
+  assert.deepEqual(visibleActivityEntries([{ ts: 1000, kind: "status", text: "Loading… 2s" }], false), []);
+  assert.deepEqual(visibleActivityEntries([{ ts: 1000, kind: "status", text: "2/4 steps · Loading... 1s" }], false), []);
+  assert.deepEqual(visibleActivityEntries([{ ts: 1000, kind: "status", text: "3/5 steps · Working... 2s" }], false), []);
+  assert.equal(visibleActivityEntries([{ ts: 1000, kind: "status", text: "Loading..." }], true).length, 1);
 });
 
 test("updateCodeSelection, isAgentOutputItem, and agentSelectionForChat accept agent outputs and ignore user bubbles", () => {

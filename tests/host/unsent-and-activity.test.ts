@@ -9,8 +9,10 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Chat, activityElapsed, activityStem, backfillActivityThinking, mergeActivityLog, settleActivityLog } from "../../host/chat.ts";
 import type { ActivityEntry } from "../../host/chat.ts";
+import type { AdapterHost, NormalizedEvent, ProviderAdapter } from "../../host/providers/types.ts";
 import { Attachments } from "../../host/attachments.ts";
 import { AntigravityTerminalAdapter } from "../../host/providers/antigravity/terminal.ts";
+import { ANTIGRAVITY_TOOLS } from "../../host/providers/antigravity/tools.ts";
 import { transcriptPath } from "../../host/providers/antigravity/bind.ts";
 import type { AgyBindIO } from "../../host/providers/antigravity/bind.ts";
 import { readAgyRunningCommand } from "../../host/providers/antigravity/screen.ts";
@@ -125,10 +127,14 @@ test("mergeActivityLog collapses ticking elapsed timers, preserves timer resets,
   assert.equal(reverseOrder[0]!.kind, "tool");
   assert.equal(reverseOrder[0]!.text, "$ pnpm test · 2s");
 
-  // Generic "Working..." placeholder: allowed initially (collapsing ticks), replaced when real work arrives,
-  // and suppressed once substantive entries exist so finished sessions don't end with "Working...".
+  // Generic "Working..." / "Loading..." placeholders: allowed initially (collapsing ticks), replaced when real work arrives,
+  // and suppressed once substantive entries exist so finished sessions don't end with "Working..." or "Loading...".
   let workLog: ActivityEntry[] = [];
-  workLog = mergeActivityLog(workLog, "Working...", "status", 1000) ?? workLog;
+  workLog = mergeActivityLog(workLog, "Loading...", "status", 500) ?? workLog;
+  workLog = mergeActivityLog(workLog, "Loading... 2s", "status", 2500) ?? workLog;
+  assert.equal(workLog.length, 1);
+  assert.equal(workLog[0]!.text, "Loading... 2s");
+  workLog = mergeActivityLog(workLog, "Working...", "status", 3000) ?? workLog;
   workLog = mergeActivityLog(workLog, "Working... 3s", "status", 4000) ?? workLog;
   assert.equal(workLog.length, 1);
   assert.equal(workLog[0]!.text, "Working... 3s");
@@ -137,6 +143,8 @@ test("mergeActivityLog collapses ticking elapsed timers, preserves timer resets,
   assert.equal(workLog[0]!.text, "Workspace check reveals cleanup...");
   assert.equal(mergeActivityLog(workLog, "Working...", "status", 8000), null);
   assert.equal(mergeActivityLog(workLog, "Working… 2s", "status", 10000), null);
+  assert.equal(mergeActivityLog(workLog, "Loading...", "status", 11000), null);
+  assert.equal(mergeActivityLog(workLog, "Loading… 1s", "status", 12000), null);
 
   // settleActivityLog strips trailing generic in-progress placeholders while preserving real work.
   const settled = settleActivityLog([
@@ -144,9 +152,12 @@ test("mergeActivityLog collapses ticking elapsed timers, preserves timer resets,
     { text: "Workspace check reveals cleanup...", ts: 2000, kind: "status" },
     { text: "Running command... 1s", ts: 3000, kind: "status" },
     { text: "Working...", ts: 4000, kind: "status" },
+    { text: "Loading... 2s", ts: 5000, kind: "status" },
   ]);
   assert.deepEqual(settled.map((e) => e.text), ["$ git status", "Workspace check reveals cleanup..."]);
   assert.deepEqual(settleActivityLog([{ text: "Working...", ts: 1000, kind: "status" }]), []);
+  assert.deepEqual(settleActivityLog([{ text: "Loading...", ts: 1000, kind: "status" }]), []);
+  assert.deepEqual(settleActivityLog([{ text: "1/3 steps · Loading… 2s", ts: 1000, kind: "status" }]), []);
   assert.deepEqual(settleActivityLog([{ text: "Thinking... 2s", ts: 1000, kind: "status" }]), []);
 
   // Step-prefixed Antigravity status lines (`3/5 steps · ...`) collapse ticks, pair cleanly onto `$ ...` tool rows, and settle.
@@ -536,4 +547,167 @@ test("thinking cards default open once populated, collapse on toggle, and activi
   const cardsSrc = readFileSync(new URL("../../herdr-app/mods/chat/cards.js", import.meta.url), "utf8");
   const actSection = cardsSrc.slice(cardsSrc.indexOf("function activity(c)"), cardsSrc.indexOf("function notice(it, c)"));
   assert.equal(actSection.includes(".truncate()"), false, "bottom live activity row must wrap instead of truncating");
+});
+
+test("Chat preserves the previous turn's substantive activityLog across short tool-less turns, rollbacks, and clears on session change", async () => {
+  const d = mkdtempSync(join(tmpdir(), "herdr-chat-act-preserve-"));
+  let host!: AdapterHost;
+  let promptMode: "started" | "handled" = "started";
+  let lastPromptId = "";
+
+  const adapter: ProviderAdapter = {
+    id: "antigravity",
+    name: "Antigravity",
+    capabilities: {
+      steer: true,
+      followUp: true,
+      thinkingLevels: [],
+      permissions: false,
+      permissionModes: [],
+      extensionUi: false,
+      compact: false,
+      compactInstructions: false,
+      rename: false,
+      fork: false,
+      images: false,
+      cost: false,
+      tui: false,
+    },
+    tools: ANTIGRAVITY_TOOLS,
+    alive: true,
+    async start(_session, h) {
+      host = h;
+      h.emit({ type: "session", file: join(d, "s1.jsonl"), id: "s1" });
+      return { streaming: false, hasHistory: false };
+    },
+    async dispose() {},
+    kill() {},
+    async prompt(p) {
+      lastPromptId = p.id;
+      return { disposition: promptMode };
+    },
+    async clearQueue() { return []; },
+    abort() {},
+    answer() {},
+    async history() { return []; },
+    sessions: { kind: "files", files: () => [], describe: () => null },
+    async listModels() { return []; },
+    async commands() { return []; },
+    async usage() { return { contextTokens: 0, contextWindow: 0, percent: 0, cost: 0, turns: 0 }; },
+    tuiCommand() { return ["agy"]; },
+    async setModel() {},
+    async setThinking() {},
+    async setPermissionMode() {},
+    async compact() {},
+    async newSession() {},
+    async switchSession() {},
+    async setName() {},
+  };
+
+  const emit = (ev: NormalizedEvent) => host.emit(ev);
+  const logTexts = () => chat.state.activityLog.map((e) => e.text);
+
+  const chat = new Chat({
+    chat: "c-act-preserve",
+    cwd: d,
+    session: null,
+    adapter,
+    terminal: null,
+    attachments: new Attachments(join(d, "att")),
+    log: () => {},
+  });
+
+  try {
+    chat.start(null);
+    await chat.whenReady(5000);
+
+    // Turn 1: real work + trailing "Loading..." placeholder settles cleanly.
+    await chat.send({ text: "Run hardening tests" });
+    emit({ type: "run_started" });
+    emit({ type: "activity_text", text: "Loading..." });
+    emit({ type: "activity_text", text: "Checking automations hardening..." });
+    emit({ type: "tool_started", callId: "tc-1", name: "run_command", args: { CommandLine: "bun test" } });
+    emit({ type: "tool_ended", callId: "tc-1", name: "run_command", output: "ok", isError: false });
+    emit({ type: "activity_text", text: "Loading... 1s" });
+    emit({ type: "run_settled", aborted: false });
+    assert.deepEqual(logTexts(), [
+      "Checking automations hardening...",
+      "$ bun test",
+    ]);
+
+    // Turn 2 (sent via ChatView): short conversational reply with only "Loading..." clears live log while working,
+    // then restores Turn 1's substantive activityLog on settle instead of wiping it to empty or "Loading...".
+    await chat.send({ text: "Running the smoke tests now" });
+    assert.deepEqual(logTexts(), []);
+    emit({ type: "run_started" });
+    emit({ type: "activity_text", text: "Loading..." });
+    assert.deepEqual(logTexts(), ["Loading..."]);
+    emit({ type: "assistant_start" });
+    emit({ type: "assistant_block_start", index: 0, kind: "text" });
+    emit({ type: "assistant_delta", index: 0, kind: "text", delta: "Sounds good — let me know what you see!" });
+    emit({ type: "assistant_end", content: [{ type: "text", text: "Sounds good — let me know what you see!" }], stopReason: "stop" });
+    emit({ type: "run_settled", aborted: false });
+    assert.deepEqual(logTexts(), [
+      "Checking automations hardening...",
+      "$ bun test",
+    ]);
+
+    // Turn 3 (started directly from CLI without Chat.send): also preserves Turn 1's activityLog if only generic placeholders appeared.
+    emit({ type: "run_started" });
+    assert.deepEqual(logTexts(), []);
+    emit({ type: "activity_text", text: "Loading..." });
+    emit({ type: "activity_text", text: "Working... 2s" });
+    emit({ type: "run_settled", aborted: false });
+    assert.deepEqual(logTexts(), [
+      "Checking automations hardening...",
+      "$ bun test",
+    ]);
+
+    // Optimistic send rolled back via "handled" (e.g., slash command without a run) restores Turn 1's activityLog.
+    promptMode = "handled";
+    await chat.send({ text: "/status" });
+    assert.equal(chat.state.phase, "idle");
+    assert.deepEqual(logTexts(), [
+      "Checking automations hardening...",
+      "$ bun test",
+    ]);
+
+    // Optimistic send rolled back via late send_failed also restores Turn 1's activityLog.
+    promptMode = "started";
+    await chat.send({ text: "Will be rejected" });
+    assert.deepEqual(logTexts(), []);
+    emit({ type: "send_failed", clientId: lastPromptId, reason: "TUI busy" });
+    assert.equal(chat.state.phase, "idle");
+    assert.deepEqual(logTexts(), [
+      "Checking automations hardening...",
+      "$ bun test",
+    ]);
+
+    // Turn 4: new substantive work replaces the stashed log; a subsequent tool-less Turn 5 restores Turn 4's log.
+    await chat.send({ text: "Check git status" });
+    emit({ type: "run_started" });
+    emit({ type: "tool_started", callId: "tc-2", name: "run_command", args: { CommandLine: "git status" } });
+    emit({ type: "tool_ended", callId: "tc-2", name: "run_command", output: "clean", isError: false });
+    emit({ type: "run_settled", aborted: false });
+    assert.deepEqual(logTexts(), ["$ git status"]);
+
+    await chat.send({ text: "Thanks!" });
+    emit({ type: "run_started" });
+    emit({ type: "activity_text", text: "Loading..." });
+    emit({ type: "run_settled", aborted: false });
+    assert.deepEqual(logTexts(), ["$ git status"]);
+
+    // Starting a new session clears the stashed log so no prior-session entries leak into the fresh session.
+    await chat.newSession();
+    assert.deepEqual(logTexts(), []);
+    await chat.send({ text: "Hi" });
+    emit({ type: "run_started" });
+    emit({ type: "activity_text", text: "Loading..." });
+    emit({ type: "run_settled", aborted: false });
+    assert.deepEqual(logTexts(), []);
+
+    await chat.shutdown();
+  } finally {
+    rmSync(d, { recursive: true, force: true });
+  }
 });

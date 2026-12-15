@@ -307,10 +307,11 @@ export function activityRowIds(entries) {
 
 const TRAILING_ELAPSED_RE = /(?:\s*[·•—–-]\s*|\s+)\(?((?:\d+h\s*)?(?:\d+m\s*)?\d+(?:\.\d+)?s)\)?\s*$/i;
 const TRAILING_DOTS_RE = /(?:\.{3}|…)\s*$/;
-const GENERIC_IN_PROGRESS_RE = /^(?:Working|Thinking|Running command)$/i;
+const LEADING_STEP_PREFIX_RE = /^\d+\/\d+\s+steps?\s*[·•]\s*/i;
+const GENERIC_IN_PROGRESS_RE = /^(?:Working|Loading|Thinking|Running command)$/i;
 
 /** Returns the Activity log entries to display/copy, stripping trailing generic in-progress
- *  placeholders (`Working...`, `Thinking...`, `Running command...`) once the turn has finished.
+ *  placeholders (`Working...`, `Loading...`, `Thinking...`, `Running command...`) once the turn has finished.
  *  @param {Array<{ ts?: number, text?: string, kind?: string }> | null | undefined} entries
  *  @param {boolean} working */
 export function visibleActivityEntries(entries, working) {
@@ -326,7 +327,8 @@ export function visibleActivityEntries(entries, working) {
       if (next === stem) break;
       stem = next;
     }
-    if (!GENERIC_IN_PROGRESS_RE.test(stem)) break;
+    const body = stem.replace(LEADING_STEP_PREFIX_RE, "").trim();
+    if (!GENERIC_IN_PROGRESS_RE.test(body)) break;
     end--;
   }
   return end === entries.length ? entries : entries.slice(0, end);
