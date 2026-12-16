@@ -19,7 +19,7 @@
 // there (`hc keys`, a typed answer `hc send --force`). Its other screens
 // (/config, /resume's list) stay in the terminal. The model shows from the
 // start (the welcome banner names it, before any reply does), and the chat's
-// own picker sets it as `/model <alias>` typed into the TUI.
+// own picker sets it for this session only, with the `s` of /model's picker.
 import { spawn } from "node:child_process";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -63,13 +63,16 @@ const ASK_SETTLE_MS = 700;
 /** The welcome banner is looked for this many times, this far apart, until it or a reply names the model. */
 const BANNER_TRIES = 16;
 const BANNER_MS = () => num(process.env.HERDR_CHAT_BANNER_MS, 750);
-/** After `/model <alias>` is typed: how long its answer is waited for in the transcript. */
+/** How long /model's picker is waited for, and then its answer in the transcript. */
+const PICKER_MS = 5000;
 const MODEL_SET_MS = 8000;
 const AGENT_APPS = new Set(["claude", "claude-code"]);
 
 const NOT_HERE = "Do that in Claude Code's terminal: Ctrl+Shift+J flips to it.";
 const BUSY = "Claude Code is working: run the command when it's done, or in a new tab.";
 const BUSY_MODEL = "Claude Code is working: pick the model when it's done.";
+const PICKING = "Claude Code is changing its model: a moment.";
+const IN_TERMINAL = "Pick it in its terminal (Ctrl+Shift+J).";
 const ASKING = "Claude Code is asking something in its terminal: answer it there first (Ctrl+Shift+J shows it), then send.";
 const ASKING_CARD = "Claude Code is asking something: answer its card above the composer first, then send.";
 /** At most this many rows of /rewind's list are stepped over looking for a message. */
@@ -197,16 +200,46 @@ export function bannerModel(screen: string): { id: string; effort: string | null
 
 /**
  * /model's answer in the transcript (a local command's output): "Set model to `Opus 5.5` and saved as your default
- * for new sessions" (2.1.348), "Kept model as `Opus 5.5`"; the name without backticks too, as the screen has it.
+ * for new sessions" (2.1.348), "Set model to `Sonnet 5.5` for this session only" (its picker's `s`), "Kept model
+ * as `Opus 5.5`"; the name without backticks too, as the screen has it.
  */
 export function modelSet(text: string): string | null {
-  const m = /(?:Set model to|Kept model as) (?:`([^`\n]+)`|(.+?)(?= with \w+ effort| and saved|\s*(?:<|$)))/m.exec(text);
+  const m = /(?:Set model to|Kept model as) (?:`([^`\n]+)`|(.+?)(?= with \w+ effort| and saved| for this session|\s*(?:<|$)))/m.exec(text);
   const name = m?.[1] ?? m?.[2];
   return name ? idOfShown(name) : null;
 }
 
-/** The choices of Claude Code's /model picker, by the alias `/model <alias>` takes. */
+/** The choices of Claude Code's /model picker, by their alias, until its picker was read (setModel). */
 const MODEL_CHOICES: [string, string][] = [["default", "Default (recommended)"], ["opus", "Opus"], ["fable", "Fable"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
+
+/** A row of Claude Code's /model picker: its alias ("opus"), its label, the model it runs ("Opus 5.5"), whether the cursor is on it. */
+export type PickerRow = { alias: string; label: string; model: string | null; cursor: boolean };
+
+/**
+ * Claude Code's /model picker on the screen (2.1.348), else null. `sessionOnly`: its hint offers `s`, which
+ * sets the model for this session only (Enter saves it as the default for new sessions too):
+ *   Select model
+ *     1. Default (recommended)  Opus 5.5 · For complex work and everyday tasks
+ *   ❯ 2. Opus ✔                 Opus 5.5 · For complex work and everyday tasks
+ *   ↑/↓ to navigate · s to use this session only · enter to save · esc to cancel
+ */
+export function readModelPicker(screen: string): { rows: PickerRow[]; sessionOnly: boolean } | null {
+  const lines = screen.split("\n");
+  const at = lines.findIndex((l) => /^\s*Select model\s*$/.test(l));
+  if (at < 0) return null;
+  const rows: PickerRow[] = [];
+  for (const l of lines.slice(at + 1)) {
+    const m = /^\s*(❯)?\s*\d+\.\s+(.+?)(?:\s+✔)?(?:\s{2,}(.+?)(?: · .*)?)?\s*$/.exec(l);
+    if (m) rows.push({ alias: m[2]!.split(/\s/)[0]!.toLowerCase(), label: m[2]!.trim(), model: m[3]?.trim() || null, cursor: Boolean(m[1]) });
+  }
+  if (!rows.length) return null;
+  return { rows, sessionOnly: lines.slice(at).some((l) => /\bs to use this session only\b/.test(l)) };
+}
+
+/** The effort Claude Code shows beside its prompt ("◐ medium · /effort"), else null. */
+export function effortShown(screen: string): string | null {
+  return /(\w+) · \/effort\s*$/m.exec(screen)?.[1]?.toLowerCase() ?? null;
+}
 
 export class ClaudeTerminalAdapter implements ProviderAdapter {
   readonly id = "claude";
@@ -249,6 +282,10 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
   /** The last local command's output in the transcript (noteCommand), counted: setModel waits for /model's. */
   private commandOut: { seq: number; text: string } | null = null;
   private commandSeq = 0;
+  /** setModel works Claude Code's /model picker: nothing else is typed meanwhile. */
+  private picking = false;
+  /** The /model picker's rows as last read (setModel): the chat's picker lists them from then on. */
+  private pickerRows: PickerRow[] | null = null;
   private lastUsage: Rec | null = null;
   /** The effort and permission mode the TUI runs with, as its records last said (shown, not set: the TUI owns them). */
   private effort: string | null = null;
@@ -984,6 +1021,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
   async prompt(p: { id: string; text: string; images: ImageBlock[]; mode: PromptMode; busy: boolean; noBang?: boolean }): Promise<{ disposition: Disposition }> {
     if (!this.live) throw new AgentError("Claude Code's terminal has ended.", true);
     if (this.forking) throw new Error(forkingNow("Claude Code"));
+    if (this.picking) throw new Error(PICKING);
     if (!this.registry()) throw new Error("Claude Code isn't running in its terminal. Start it there (Ctrl+Shift+J flips to it).");
     // Typing would answer its question (hc send refuses too).
     if (this.status === "blocked") throw new Error(this.ask ? ASKING_CARD : ASKING);
@@ -1308,15 +1346,21 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
   }
 
   /**
-   * /model's choices, as its picker lists them. The family it runs now carries the model's own id and name
-   * ("claude-opus-5-5", "Opus 5.5"), so the chat marks it; the others go by their alias, which Claude Code resolves.
+   * /model's choices: its picker's rows once setModel read them, else the aliases it has. The row of the model
+   * it runs carries the model's own id and name ("claude-opus-5-5", "Opus 5.5"), so the chat marks it.
    */
   async listModels(): Promise<AgentModel[]> {
+    const m = (id: string, name: string) => ({ provider: "anthropic", id, name, reasoning: true, enabled: true });
+    if (this.pickerRows) {
+      return this.pickerRows.map((r) => {
+        const now = r.alias !== "default" && r.model !== null && modelIdOf(r.model) === this.model ? this.model : null;
+        // By its alias where no other row has it ("opus"), else by its label ("Opus (1M context)").
+        const id = this.pickerRows!.filter((x) => x.alias === r.alias).length === 1 ? r.alias : r.label;
+        return now ? m(now, modelName(now)) : m(id, r.alias === "default" ? r.label : r.model ?? r.label);
+      });
+    }
     const family = this.model ? /^claude-([a-z]+)-/.exec(this.model)?.[1] : undefined;
-    return MODEL_CHOICES.map(([alias, label]) => {
-      const now = alias === family ? this.model : null;
-      return { provider: "anthropic", id: now || alias, name: now ? modelName(now) : label, reasoning: true, enabled: true };
-    });
+    return MODEL_CHOICES.map(([alias, label]) => (alias === family && this.model ? m(this.model, modelName(this.model)) : m(alias, label)));
   }
 
   async commands(): Promise<AgentCommand[]> {
@@ -1335,27 +1379,74 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
   }
 
   /**
-   * `/model <alias>` typed into the TUI, as the person would type it: Claude Code sets it at once, no picker.
-   * Its answer, a local command's output in the transcript, moves the model (noteCommand); any other answer
-   * is this one's error.
+   * The model for this session only, as the person would pick it: /model's picker opened in the TUI, its cursor
+   * stepped to the row and `s` pressed there (Enter, or `/model <alias>` typed, would also save it as the default
+   * for new sessions). Claude Code's answer, a local command's output in the transcript, moves the model
+   * (noteCommand); any other answer is this one's error. Whatever goes wrong with the picker open, Esc closes it.
    */
   async setModel(_provider: string, id: string): Promise<void> {
     if (id === this.model) return;
-    if (!/^[\w.-]+(\[1m\])?$/.test(id)) throw new Error(`Claude Code has no model "${id}".`);
     if (!this.live) throw new AgentError("Claude Code's terminal has ended.", true);
     if (this.forking) throw new Error(forkingNow("Claude Code"));
+    if (this.picking) throw new Error(PICKING);
     if (!this.registry()) throw new Error("Claude Code isn't running in its terminal. Start it there (Ctrl+Shift+J flips to it).");
     if (this.status === "blocked") throw new Error(this.ask ? ASKING_CARD : ASKING);
     if (this.status === "working") throw new Error(BUSY_MODEL);
-    const seq = this.commandSeq;
-    const r = await this.hc(["send", "--json", this.opts.terminal, `/model ${id}`], 30_000);
-    if (r.code !== 0) throw new Error(`Couldn't type into the terminal: ${sendError(r.stdout || r.stderr) || `hc exit ${r.code}`}`);
-    for (const t0 = Date.now(); Date.now() - t0 < MODEL_SET_MS && !this.disposed; await new Promise((res) => setTimeout(res, 100))) {
-      this.tail();
-      const out = this.commandOut;
-      if (!out || out.seq <= seq) continue;
-      if (modelSet(out.text)) return;
-      throw new Error(`Claude Code: ${out.text}`);
+    const row = (rows: PickerRow[]) => {
+      const i = rows.findIndex((r) => r.label === id || r.alias === id);
+      return i >= 0 ? i : rows.findIndex((r) => r.alias !== "default" && r.model !== null && modelIdOf(r.model) === id);
+    };
+    const cursor = (rows: PickerRow[]) => rows.findIndex((r) => r.cursor);
+    this.picking = true;
+    let open = false;
+    try {
+      // Not waited for: `hc send` of a command that opens a screen waits seconds for a turn that never starts.
+      let sent: { code: number; out: string } | null = null;
+      void this.hc(["send", "--json", this.opts.terminal, "/model"], 30_000).then((r) => (sent = { code: r.code, out: r.stdout || r.stderr }));
+      let picker = await this.screenUntil((s) => {
+        const done = sent as { code: number; out: string } | null;
+        if (done && done.code !== 0) throw new Error(`Couldn't type into the terminal: ${sendError(done.out) || `hc exit ${done.code}`}`);
+        return readModelPicker(s);
+      }, PICKER_MS);
+      if (!picker) throw new Error(`Claude Code's /model picker didn't open. ${IN_TERMINAL}`);
+      open = true;
+      this.pickerRows = picker.rows;
+      if (!picker.sessionOnly) throw new Error(`This Claude Code's /model can't set a model for this session only. ${IN_TERMINAL}`);
+      const to = row(picker.rows);
+      if (to < 0) throw new Error(`Claude Code's /model has no "${id}".`);
+      for (let tries = 0; cursor(picker.rows) !== to; tries++) {
+        const at = cursor(picker.rows);
+        if (at < 0 || tries === 3) throw new Error(`Claude Code's /model picker didn't move to ${picker.rows[to]!.label}. ${IN_TERMINAL}`);
+        await this.pressKeys(Array<string>(Math.abs(to - at)).fill(to > at ? "down" : "up"));
+        const moved = await this.screenUntil((s) => {
+          const p = readModelPicker(s);
+          return p && cursor(p.rows) === to ? p : null;
+        }, 1500);
+        const now = moved ?? (await this.screenUntil(readModelPicker, 500));
+        if (!now) throw new Error(`Claude Code's /model picker closed. ${IN_TERMINAL}`);
+        picker = now;
+      }
+      const seq = this.commandSeq;
+      await this.pressKeys(["s"]);
+      open = false;
+      for (const t0 = Date.now(); Date.now() - t0 < MODEL_SET_MS && !this.disposed; await new Promise((res) => setTimeout(res, 100))) {
+        this.tail();
+        const out = this.commandOut;
+        if (!out || out.seq <= seq) continue;
+        if (!modelSet(out.text)) throw new Error(`Claude Code: ${out.text}`);
+        break;
+      }
+      // A model has its own default effort (Sonnet's medium, Opus's xhigh): the prompt's line shows it until a reply records it.
+      const effort = await this.screenUntil((s) => (readModelPicker(s) ? null : effortShown(s)), 1500);
+      if (effort && effort !== this.effort) {
+        this.effort = effort;
+        this.emit({ type: "thinking", level: effort });
+      }
+    } catch (e) {
+      if (open) await this.pressKeys(["esc"]).catch(() => {});
+      throw e;
+    } finally {
+      this.picking = false;
     }
   }
 

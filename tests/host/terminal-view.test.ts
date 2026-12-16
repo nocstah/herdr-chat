@@ -10,7 +10,7 @@ import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, writeF
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ClaudeTerminalAdapter, bannerModel, modelIdOf, modelSet } from "../../host/providers/claude/terminal.ts";
+import { ClaudeTerminalAdapter, bannerModel, effortShown, modelIdOf, modelSet, readModelPicker } from "../../host/providers/claude/terminal.ts";
 import { sessionPath } from "../../host/providers/claude/sessions.ts";
 import { facesIn, unhide } from "../../host/panewatch.ts";
 import type { NormalizedEvent } from "../../host/providers/types.ts";
@@ -708,7 +708,41 @@ test("the model's name both ways, Claude Code's banner, and /model's answer in t
   assert.equal(modelSet("Model 'gpt' not found"), null);
 });
 
-test("the model from the first moment: the banner names it before any reply, the chat's picker lists /model's choices, and a pick is /model typed into the TUI", async () => {
+// Claude Code 2.1.348's /model picker, its cursor on row `at`; without `s`, a Claude Code that can't pick for this session only.
+const MODEL_ROWS = [
+  "Default (recommended)  Opus 5.5 · For complex work and everyday tasks",
+  "Opus ✔                 Opus 5.5 · For complex work and everyday tasks",
+  "Fable                  Fable 5.2 · For your toughest challenges",
+  "Sonnet                 Sonnet 5.5 · Most efficient for simpler tasks",
+  "Haiku                  Haiku 5.5 · Fastest for quick answers",
+];
+const modelPicker = (at: number, sessionOnly = true) => [
+  "❯ /model",
+  "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔",
+  "  Select model",
+  "  Your pick is the default for new sessions. For other models, use --model.",
+  ...MODEL_ROWS.map((row, i) => `  ${i === at ? "❯" : " "} ${i + 1}. ${row}`),
+  "  ◉ xHigh effort ←/→ to adjust",
+  "  Use /fast to turn on fast mode (Opus 5.5).",
+  sessionOnly ? "  ↑/↓ to navigate · s to use this session only · enter to save · esc to cancel" : "  ↑/↓ to navigate · enter to save · esc to cancel",
+].join("\n");
+
+test("Claude Code's /model picker read off the screen, and the effort beside its prompt", () => {
+  const p = readModelPicker(modelPicker(1))!;
+  assert.equal(p.sessionOnly, true);
+  assert.deepEqual(p.rows.map((r) => [r.alias, r.label, r.model, r.cursor]), [
+    ["default", "Default (recommended)", "Opus 5.5", false], ["opus", "Opus", "Opus 5.5", true], ["fable", "Fable", "Fable 5.2", false],
+    ["sonnet", "Sonnet", "Sonnet 5.5", false], ["haiku", "Haiku", "Haiku 5.5", false],
+  ]);
+  assert.equal(readModelPicker(modelPicker(3, false))!.sessionOnly, false);
+  assert.equal(readModelPicker("❯ \n  Opus 5.5 · xhigh\n"), null);
+  assert.equal(effortShown("            ◐ medium · /effort\n────\n❯ \n"), "medium");
+  assert.equal(effortShown("  ◉ xHigh effort ←/→ to adjust\n"), null);
+  assert.equal(modelSet("<local-command-stdout>Set model to `Sonnet 5.5` for this session only</local-command-stdout>"), "claude-sonnet-5-5");
+  assert.equal(modelSet("Set model to Sonnet 5.5 for this session only"), "claude-sonnet-5-5");
+});
+
+test("the model from the first moment: the banner names it before any reply, and the chat's pick is for this session only (/model's picker, its `s`)", async () => {
   process.env.HERDR_CHAT_BANNER_MS = "50";
   const r = rig();
   const models = () => r.events.filter((e) => e.type === "model").map((e: any) => e.model.id);
@@ -724,7 +758,7 @@ test("the model from the first moment: the banner names it before any reply, the
     assert.equal((r.events.find((e) => e.type === "model") as any).model.name, "Opus 5.5");
     assert.ok(r.events.some((e: any) => e.type === "thinking" && e.level === "xhigh"));
 
-    // The picker's rows: the family it runs carries its id (so the chat marks it), the rest their alias.
+    // The chat's rows, before the picker was read: the family it runs carries its id (so the chat marks it), the rest their alias.
     const list = await r.adapter.listModels();
     assert.deepEqual(list.map((m) => [m.id, m.name]), [
       ["default", "Default (recommended)"], ["claude-opus-5-5", "Opus 5.5"], ["fable", "Fable"], ["sonnet", "Sonnet"], ["haiku", "Haiku"],
@@ -732,28 +766,55 @@ test("the model from the first moment: the banner names it before any reply, the
     await r.adapter.setModel("anthropic", "claude-opus-5-5"); // the one it runs: nothing typed
     assert.equal(r.calls().length, 0);
 
-    // A pick: `/model sonnet` typed; the transcript's answer moves the model. A session's first local command
-    // comes as user records (2.1.348); the ones after it as local_command records.
+    // A pick: /model opens its picker, the cursor steps down to Sonnet, and `s` sets it for this session only.
+    const cursorFile = join(r.d, "cursor.json");
+    const openPicker = (sessionOnly = true) => writeFileSync(cursorFile, JSON.stringify({ at: 1, screens: MODEL_ROWS.map((_, i) => modelPicker(i, sessionOnly)) }));
+    const closePicker = (screen = "❯ /model\n  ⎿  Set model to Sonnet 5.5 for this session only\n            ◐ medium · /effort\n────\n❯ \n") => {
+      rmSync(cursorFile, { force: true });
+      writeFileSync(join(r.d, "screen.txt"), screen);
+    };
+    const called = (...c: string[]) => r.calls().some((x) => JSON.stringify(x) === JSON.stringify(c));
     const set = r.adapter.setModel("anthropic", "sonnet");
-    await until("/model typed", () => r.calls().length === 1);
-    assert.deepEqual(r.calls()[0], ["send", "--json", "t9", "/model sonnet"]);
+    await until("/model typed", () => called("send", "--json", "t9", "/model"));
+    await assert.rejects(r.adapter.prompt({ id: "u-x", text: "hi", images: [], mode: "steer", busy: false }), /changing its model/);
+    openPicker();
+    await until("s pressed", () => called("keys", "--json", "t9", "s"));
+    assert.deepEqual(r.calls().map((c) => c.slice(3).join(" ")), ["/model", "down down", "s"]);
+    closePicker();
+    // A session's first local command comes as user records (2.1.348); the ones after it as local_command records.
     const said = (content: string) => rec({ type: "user", message: { role: "user", content } });
     r.write(S1, [
       { ...said("<local-command-caveat>The command below was run directly in Claude Code, not sent to you as a request.</local-command-caveat>"), isMeta: true },
-      said("<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>sonnet</command-args>"),
-      said("<local-command-stdout>Set model to `Sonnet 5.5` and saved as your default for new sessions</local-command-stdout>"),
+      said("<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args></command-args>"),
+      said("<local-command-stdout>Set model to `Sonnet 5.5` for this session only</local-command-stdout>"),
     ]);
-    const t1 = Date.now();
     await set;
-    assert.ok(Date.now() - t1 < 2000, "confirmed by the transcript, not the wait's end");
     assert.equal(models().at(-1), "claude-sonnet-5-5");
+    assert.equal((r.events.filter((e) => e.type === "thinking").at(-1) as any).level, "medium", "Sonnet's own effort, off the prompt's line");
 
-    // Claude Code's refusal is the pick's error; /model typed in the terminal moves the chat too.
-    const bad = r.adapter.setModel("anthropic", "fable");
-    await until("/model fable typed", () => r.calls().length === 2);
-    r.write(S1, [rec({ type: "system", subtype: "local_command", content: "<local-command-stderr>Model 'fable' isn't available on your plan</local-command-stderr>" })]);
-    await assert.rejects(bad, /Claude Code: Model 'fable' isn't available/);
-    r.write(S1, [rec({ type: "system", subtype: "local_command", content: "<local-command-stdout>Set model to `Haiku 5.5`</local-command-stdout>" })]);
+    // From then on the chat lists the picker's own rows, the one it runs marked by its id.
+    assert.deepEqual((await r.adapter.listModels()).map((m) => [m.id, m.name]), [
+      ["default", "Default (recommended)"], ["opus", "Opus 5.5"], ["fable", "Fable 5.2"], ["claude-sonnet-5-5", "Sonnet 5.5"], ["haiku", "Haiku 5.5"],
+    ]);
+
+    // A Claude Code whose picker has no `s`, and a row it hasn't: Esc closes the picker, nothing saved.
+    const n0 = r.calls().length;
+    const plain = r.adapter.setModel("anthropic", "haiku");
+    await until("/model typed again", () => r.calls().length === n0 + 1);
+    openPicker(false);
+    await assert.rejects(plain, /can't set a model for this session only/);
+    assert.deepEqual(r.calls().slice(n0).map((c) => c.slice(3).join(" ")), ["/model", "esc"]);
+    closePicker("❯ \n");
+    const n1 = r.calls().length;
+    const none = r.adapter.setModel("anthropic", "gpt-5");
+    await until("/model typed a third time", () => r.calls().length === n1 + 1);
+    openPicker();
+    await assert.rejects(none, /has no "gpt-5"/);
+    assert.deepEqual(r.calls().slice(n1).map((c) => c.slice(3).join(" ")), ["/model", "esc"]);
+    closePicker("❯ \n");
+
+    // /model typed in the terminal moves the chat too.
+    r.write(S1, [rec({ type: "system", subtype: "local_command", content: "<local-command-stdout>Set model to `Haiku 5.5` and saved as your default for new sessions</local-command-stdout>" })]);
     await until("the terminal's /model", () => models().at(-1) === "claude-haiku-5-5");
 
     // While it works, a pick waits for it to be done.
