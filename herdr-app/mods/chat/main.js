@@ -147,6 +147,7 @@ import { GLASS_SHARED, glassColumnPalette, glassTint, resolveChatGlass } from ".
 import { ChatPet } from "./pet.js";
 import { DEFAULT_REPLY_STYLE, REPLY_STYLE_SHARED, normalizeReplyStyle, plainDisplayOf } from "./plain-prune.js";
 import { COVER_SHARED, READY_SHARED, isChatPreparing, isCoveredByLauncher, preparingProgress } from "./preparing.js";
+import { SHARED_PANES, buildSharedPaneEntry, mergeSharedPaneMap, nextSharedStatus, removeSharedPaneEntry } from "./teammate.js";
 
 const COL_MAX = 800;
 const APP_READ_AFTER_ECHO = 380; // ms from seeing a label echo to just before the app's next read (beforeAppRead)
@@ -227,6 +228,9 @@ export default class HerdrChat extends View {
     this.sharedChat = p.shared && typeof p.shared === "object" ? p.shared : null;
     this.sharedEndedReason = null;
     this.sharedEndedMessage = null;
+    this._sharedJoinedAt = Date.now();
+    this._sharedTracker = { wasWorking: false, done: false, statusKey: null, statusAt: this._sharedJoinedAt };
+    this._sharedPaneId = null;
     // The terminal view (faces.js): this chat is the chat face of a Claude Code or Codex terminal. Its host
     // reads the TUI's session and types into it; it has no pane of its own, and the tab is the terminal's.
     // The props name the terminal as its machine's document does ("t5"): `view` is the app's name for it.
@@ -466,7 +470,7 @@ export default class HerdrChat extends View {
       machine: () => (this.sharedChat ? null : this.place ? machineOf(this.place.pane) : null),
       onRecord: (rec, cx) => this.onRecord(rec, cx),
       onFlush: (cx) => { this.debug.mark(); cx.notify(); },
-      onChange: (cx) => { this.debug.mark(); cx.notify(); },
+      onChange: (cx) => { if (this.sharedChat) this.publishShared(); this.debug.mark(); cx.notify(); },
       log: (m) => this.log(m),
     });
     if (!this.cwd) this.cwd = p.cwd ?? null;
@@ -557,6 +561,7 @@ export default class HerdrChat extends View {
           this.placeFrom = "doc";
           this.log(`place: pane ${live.pane} in tab ${live.tab} (layout document${live.machine ? ` of ${live.machine}` : ""})`);
           if (this.store.loaded) this.publishReady();
+          if (this.sharedChat) this.publishShared();
           if (this.isPlainMode()) this.syncPlainHost(cx);
           // Its host's install is that machine's: the update check compares with it, and its files
           // (images, diagrams) are under that machine's app home (imageRel).
@@ -747,6 +752,7 @@ export default class HerdrChat extends View {
       }
     }
     if (me && !this.sub && !this.sharedChat) this.publishShows(me);
+    if (me && this.sharedChat) this.publishShared(me);
     if (me && this.view) this.publishView(me);
     if (me && this.store.loaded) this.publishReady(me);
     if (shown && !this.sharedChat) this.markSeen(me, cx);
@@ -1114,6 +1120,43 @@ export default class HerdrChat extends View {
     const next = Object.fromEntries(Object.entries(map).filter(([p]) => live.has(p)));
     next[me.pane] = { loaded: true, chat: this.chat, terminal: term, at: Date.now() };
     setShared(READY_SHARED, next);
+  }
+
+  /** Broadcasts non-secret live metadata & status of a joined shared-chat tab (`herdr-chat.shared`) so Spaces, Agents, and Switcher list it. */
+  publishShared(me = this.myPane()) {
+    if (!this.sharedChat || this.peekMode || this.closed || !me?.pane) return;
+    if (typeof herdr.checking === "function" && herdr.checking()) return;
+    const m = this.sharedMeta();
+    const ended = Boolean(this.sharedEndedReason || m?.endedReason || this.conn?.status === "stopped" || this.conn?.status === "failed");
+    const working = !ended && Boolean(this.store?.working?.());
+    const blocked = !ended && !working && Boolean(m?.hostApproval || this.store?.state?.dialog);
+    const shown = Boolean(focused()?.tab === me.tab && appWindow()?.active !== false);
+    const st = nextSharedStatus(this._sharedTracker, { working, blocked, ended, shown, now: Date.now() });
+    this._sharedTracker = st;
+    this._sharedPaneId = me.pane;
+    const allSpaces = spaces() ?? [];
+    const space = this.place?.space
+      ?? allSpaces.find((s) => (s.tabs ?? []).some((tb) => tb.id === me.tab))?.id
+      ?? null;
+    const entry = buildSharedPaneEntry({
+      chat: this.chat,
+      pane: me.pane,
+      tab: me.tab ?? null,
+      space,
+      meta: m,
+      provider: this.provider,
+      providerName: this.providerName(),
+      status: st.status,
+      ended,
+      endedReason: this.sharedEndedReason || m?.endedReason || (this.conn?.status === "failed" ? "disconnected" : null),
+      statusAt: st.statusAt,
+      joinedAt: this._sharedJoinedAt,
+    });
+    if (!entry) return;
+    const live = new Set((panes() ?? []).map((p) => p.pane));
+    live.add(me.pane);
+    const { changed, next } = mergeSharedPaneMap(shared(SHARED_PANES), entry, live);
+    if (changed) setShared(SHARED_PANES, next);
   }
 
   /** Live glass settings: shared("herdr.glass") while present, else <appHome>/glass.json read at start. */
@@ -1561,6 +1604,7 @@ export default class HerdrChat extends View {
       this.syncCode(cx);
       this.syncPlainHost(cx);
       this.publishReady();
+      if (this.sharedChat) this.publishShared();
       if (!wasLoaded && !this.isSharedReadOnly()) {
         this.focusInput();
         cx.timer.after(40, () => this.focusInput());
@@ -1572,7 +1616,10 @@ export default class HerdrChat extends View {
         this.conn.resync();
         return;
       }
-      if (rec.state) this.afterState(cx);
+      if (rec.state) {
+        this.afterState(cx);
+        if (this.sharedChat) this.publishShared();
+      }
       // Bounded while following the newest (store.js trim): not scrolled up, where dropping rows above would move
       // what's being read, nor while older items are paged in or a find is open. Keep enough rows to cover
       // viewH + OVERSCAN so trimming never shrinks the timeline below the viewport and triggers a trim <-> history loop.
@@ -1638,6 +1685,7 @@ export default class HerdrChat extends View {
       if (this.sharedChat) {
         this.sharedEndedReason = rec.reason || "share_ended";
         this.sharedEndedMessage = typeof rec.message === "string" && rec.message ? rec.message : null;
+        this.publishShared();
       }
       // Closed on purpose: another chat took the session over (not our own replaceHost).
       if (rec.reason === "shutdown" && !this.replacing()) this.byeAt = Date.now();
@@ -5404,6 +5452,13 @@ export default class HerdrChat extends View {
     if (this.btwView) { this.btwView.close(); return; }
     if (this.viewer || this.termbar) return;
     this.closed = true;
+    const sharedPane = this._sharedPaneId ?? this.place?.pane ?? null;
+    if (sharedPane && this.sharedChat) {
+      try {
+        const { changed, next } = removeSharedPaneEntry(shared(SHARED_PANES), sharedPane);
+        if (changed) setShared(SHARED_PANES, next);
+      } catch {}
+    }
     if (this.place?.pane) {
       try {
         const readyMap = /** @type {Record<string, any> | null} */ (shared(READY_SHARED));
