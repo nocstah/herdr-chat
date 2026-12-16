@@ -15,6 +15,7 @@ import { toolVerb } from "./flavor.js";
 export const PET_SHARED = "herdr.pet";
 export const PET_CHAT_VISIBLE_SHARED = "herdr.pet.chatVisible";
 export const PET_CHAT_SPOTS_SHARED = "herdr.pet.chatSpots";
+export const PET_TEAM_SEEN_SHARED = "herdr.pet.teamSeen";
 export const PANE_COMM_SHARED = "herdr.pane.comm";
 export const TEAM_ROOM_SUMMARY_KEY = "inapse-spaces.teamRoomSummary";
 export const TEAM_ROOM_CHANNEL_KEY = "inapse-spaces.teamRoomChannel";
@@ -48,6 +49,11 @@ const CELL_H = 208;
 const DONE_LINGER_MS = 10_000;
 const REVIEW_SETTLE_MS = 90_000;
 const HEARTBEAT_MS = 12_000;
+export const TEAM_PREVIEW_DURATION_MS = 12_000;
+export const TEAM_ATTENTION_DURATION_MS = 15_000;
+export const TEAM_ALERT_DURATION_MS = 20_000;
+export const TEAM_PREVIEW_STALE_AGE_MS = 15 * 60_000;
+const MAX_TEAM_SEEN_ENTRIES = 24;
 const DRAG_THRESHOLD_PX = 4;
 const DOUBLE_TAP_MS = 380;
 const DOUBLE_TAP_PX = 12;
@@ -568,7 +574,6 @@ export function teamSummarySignature(summary) {
   const unread = Math.max(0, Number(summary.totalUnread || 0));
   if (alerts <= 0 && attn <= 0 && unread <= 0) return null;
   return [
-    Number(summary.rev || 0),
     alerts,
     attn,
     unread,
@@ -579,6 +584,120 @@ export function teamSummarySignature(summary) {
     Number(summary.topAlertSeq || 0),
     String(summary.topSender || ""),
   ].join(":");
+}
+
+/** Stable pointer-only identity of the top Team Chat item shown on pets (ignores volatile daemon `rev`). */
+export function teamPreviewKey(summary) {
+  if (!summary || typeof summary !== "object") return null;
+  const alerts = Math.max(0, Number(summary.pendingAlerts || 0));
+  const attn = Math.max(0, Number(summary.totalAttention || summary.totalMentions || 0));
+  const unread = Math.max(0, Number(summary.totalUnread || 0));
+  if (alerts <= 0 && attn <= 0 && unread <= 0) return null;
+  const ch = String(summary.topChannelId || "");
+  if (alerts > 0) {
+    return `alert:${ch}:${Number(summary.topAlertSeq || 0)}:${Number(summary.topLastSeq || 0)}:${Number(summary.topUpdatedAt || 0)}`;
+  }
+  return `msg:${ch}:${Number(summary.topLastSeq || 0)}:${Number(summary.topUpdatedAt || 0)}:${Math.max(0, Number(summary.openAsks || 0))}:${String(summary.topSender || "")}`;
+}
+
+function teamPreviewDurationMs({ alerts = 0, attention = 0 } = {}) {
+  if (Number(alerts) > 0) return TEAM_ALERT_DURATION_MS;
+  if (Number(attention) > 0) return TEAM_ATTENTION_DURATION_MS;
+  return TEAM_PREVIEW_DURATION_MS;
+}
+
+function normalizeTeamPreviewSeen(raw) {
+  const src = raw && typeof raw === "object" && !Array.isArray(raw) && raw.items && typeof raw.items === "object" && !Array.isArray(raw.items)
+    ? raw.items
+    : {};
+  const entries = [];
+  for (const [k, v] of Object.entries(src)) {
+    if (!k || k.length > 240 || FORBIDDEN_SPOT_KEYS.has(k)) continue;
+    if (!v || typeof v !== "object" || Array.isArray(v)) continue;
+    const shownAt = Number(v.shownAt);
+    const until = Number(v.until);
+    if (!Number.isFinite(shownAt) || !Number.isFinite(until) || shownAt <= 0 || until <= 0) continue;
+    entries.push([k, { shownAt: Math.round(shownAt), until: Math.round(until) }]);
+  }
+  if (entries.length > MAX_TEAM_SEEN_ENTRIES) {
+    entries.sort((a, b) => a[1].shownAt - b[1].shownAt);
+    entries.splice(0, entries.length - MAX_TEAM_SEEN_ENTRIES);
+  }
+  const items = {};
+  for (const [k, v] of entries) items[k] = v;
+  return { version: 1, items };
+}
+
+function mergeTeamPreviewSeen(a, b) {
+  const na = normalizeTeamPreviewSeen(a).items;
+  const nb = normalizeTeamPreviewSeen(b).items;
+  const merged = { ...na };
+  for (const [k, v] of Object.entries(nb)) {
+    if (Object.prototype.hasOwnProperty.call(merged, k)) {
+      merged[k] = {
+        shownAt: Math.min(merged[k].shownAt, v.shownAt),
+        until: Math.min(merged[k].until, v.until),
+      };
+    } else {
+      merged[k] = v;
+    }
+  }
+  return normalizeTeamPreviewSeen({ version: 1, items: merged });
+}
+
+function resolveChatTeamPreviewWindow(
+  host,
+  summary,
+  { alerts = 0, attention = 0, unread = 0, now = Date.now(), canStart = true } = {},
+) {
+  const key = teamPreviewKey(summary);
+  const hasAny = Number(alerts) > 0 || Number(attention) > 0 || Number(unread) > 0;
+  if (!key || !hasAny) {
+    return { key: null, active: false, fresh: false, shownAt: 0, until: 0, remainingMs: null };
+  }
+  let sharedSeen = null;
+  try {
+    sharedSeen = typeof herdr.shared === "function" ? herdr.shared(PET_TEAM_SEEN_SHARED) : null;
+  } catch {}
+  const combined = mergeTeamPreviewSeen(sharedSeen, host?._teamSeen);
+  const items = combined.items;
+  const ts = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+  const durationMs = teamPreviewDurationMs({ alerts, attention });
+  const existing = Object.prototype.hasOwnProperty.call(items, key) ? items[key] : null;
+  if (existing) {
+    if (host && sharedSeen && typeof sharedSeen === "object") host._teamSeen = combined;
+    const effUntil = existing.until > ts + durationMs + 5_000 ? ts + durationMs : existing.until;
+    const effShownAt = existing.shownAt > ts ? ts : existing.shownAt;
+    if (ts < effUntil) {
+      return {
+        key,
+        active: true,
+        fresh: false,
+        shownAt: effShownAt,
+        until: effUntil,
+        remainingMs: Math.max(1, effUntil - ts),
+      };
+    }
+    return { key, active: false, fresh: false, shownAt: effShownAt, until: effUntil, remainingMs: null };
+  }
+  const updatedAt = Number(summary?.topUpdatedAt || 0);
+  if (updatedAt >= 1_000_000_000_000 && ts - updatedAt > TEAM_PREVIEW_STALE_AGE_MS) {
+    return { key, active: false, fresh: false, shownAt: 0, until: 0, remainingMs: null };
+  }
+  if (!canStart) {
+    return { key, active: false, fresh: false, shownAt: 0, until: 0, remainingMs: null };
+  }
+  const shownAt = Math.round(ts);
+  const until = shownAt + durationMs;
+  const nextSeen = normalizeTeamPreviewSeen({
+    version: 1,
+    items: { ...items, [key]: { shownAt, until } },
+  });
+  if (host) host._teamSeen = nextSeen;
+  if (!isChecking() && typeof herdr.setShared === "function") {
+    try { herdr.setShared(PET_TEAM_SEEN_SHARED, nextSeen); } catch {}
+  }
+  return { key, active: true, fresh: true, shownAt, until, remainingMs: durationMs };
 }
 
 /** Extracts the highest-priority unread Team Chat message preview from `agentctl team-room status --json` (RAM only). */
@@ -1802,7 +1921,8 @@ export class ChatPet {
     this.tuckedForTurn = false;
     this.wasActiveTurn = false;
     this.lastCfgWakeSig = null;
-    this.lastTeamSig = null;
+    this.lastTeamKey = null;
+    this.teamPreviewUntil = 0;
     this.hasRenderedTeam = false;
   }
 
@@ -1839,6 +1959,7 @@ export class ChatPet {
   }
 
   disable(paneId = null, now = Date.now(), focusedPaneOverride = undefined) {
+    this.teamPreviewUntil = 0;
     this._clearTransientState(now);
     this.tuckedForTurn = false;
     if (paneId && this.lastReportedVisible === true) {
@@ -1895,7 +2016,8 @@ export class ChatPet {
         return;
       }
       const fallingNow = Boolean(this.fall && !this.fall.settled);
-      if (win?.active === false && !this.dragging && !fallingNow) {
+      const teamExpiringNow = this.teamPreviewUntil > 0 && Date.now() >= this.teamPreviewUntil;
+      if (win?.active === false && !this.dragging && !fallingNow && !teamExpiringNow) {
         const prefs = typeof herdr.shared === "function" ? herdr.shared("paddock.prefs") : null;
         if (prefs?.pauseInactiveMotion) {
           this._schedule(cx, 1200, isClosed);
@@ -2058,6 +2180,8 @@ export class ChatPet {
       }
     }
 
+    const winNow = winOverride !== undefined ? winOverride : (typeof herdr.window === "function" ? herdr.window() : null);
+    const windowVisible = winNow?.visible !== false;
     const teamSummary = rawTeamSummary !== undefined
       ? rawTeamSummary
       : (typeof herdr.shared === "function" ? herdr.shared(TEAM_ROOM_SUMMARY_KEY) : null);
@@ -2083,21 +2207,40 @@ export class ChatPet {
       );
       teamVisibleOnPet = !teamPanelVisible || (Boolean(teamSummary?.topChannelId) && !viewingTopTeamChannel);
     }
-    const teamAlerts = teamVisibleOnPet ? rawTeamAlerts : 0;
-    const teamAttn = teamVisibleOnPet ? rawTeamAttn : 0;
-    const teamUnread = teamVisibleOnPet ? rawTeamUnread : 0;
+    const candAlerts = teamVisibleOnPet ? rawTeamAlerts : 0;
+    const candAttn = teamVisibleOnPet ? rawTeamAttn : 0;
+    const candUnread = teamVisibleOnPet ? rawTeamUnread : 0;
+    const rawTeamPreviewActive = candAlerts > 0 || ((candAttn > 0 || candUnread > 0) && this.anim.state !== "blocked" && this.anim.state !== "failed");
+
+    const partyWorkers = cfg.swarmParty !== false ? collectPartyWorkers(swarm, items) : [];
+    const lingeringDone = this.anim.state === "done" && this.anim.doneAt !== null && now - this.anim.doneAt < DONE_LINGER_MS;
+    const baseActive = this.dragging || Boolean(this.fall) || this.anim.state === "working" || this.anim.state === "blocked" || this.anim.state === "failed" || lingeringDone || partyWorkers.length > 0 || Boolean(paneComm);
+    const willRenderForTeam = !this.tuckedForTurn && (mode !== "working" || baseActive || (cfg.floating === false && rawTeamPreviewActive));
+
+    const teamWindow = resolveChatTeamPreviewWindow(
+      this,
+      rawTeamPreviewActive ? teamSummary : null,
+      {
+        alerts: candAlerts,
+        attention: candAttn,
+        unread: candUnread,
+        now,
+        canStart: willRenderForTeam && windowVisible,
+      },
+    );
+    const teamAlerts = teamWindow.active ? candAlerts : 0;
+    const teamAttn = teamWindow.active ? candAttn : 0;
+    const teamUnread = teamWindow.active ? candUnread : 0;
     const teamHasMessage = teamAlerts > 0 || teamAttn > 0 || teamUnread > 0;
     const teamPreviewActive = teamAlerts > 0 || ((teamAttn > 0 || teamUnread > 0) && this.anim.state !== "blocked" && this.anim.state !== "failed");
 
-    const partyWorkers = cfg.swarmParty !== false ? collectPartyWorkers(swarm, items) : [];
-
     if (mode === "working") {
-      const lingeringDone = this.anim.state === "done" && this.anim.doneAt !== null && now - this.anim.doneAt < DONE_LINGER_MS;
       const teamWakesIdle = cfg.floating === false && teamPreviewActive;
-      const activeNow = this.dragging || Boolean(this.fall) || this.anim.state === "working" || this.anim.state === "blocked" || this.anim.state === "failed" || lingeringDone || partyWorkers.length > 0 || Boolean(paneComm) || teamWakesIdle;
+      const activeNow = baseActive || teamWakesIdle;
       if (!activeNow) {
         this.hasRenderedTeam = true;
-        this.lastTeamSig = teamHasMessage ? teamSummarySignature(teamSummary) : null;
+        this.lastTeamKey = teamWindow.active ? teamWindow.key : null;
+        this.teamPreviewUntil = 0;
         this._clearTransientState(now, spotKey);
         this.tuckedForTurn = false;
         this._reportVisibility(paneId, false, now, null, { focusedPane });
@@ -2107,20 +2250,23 @@ export class ChatPet {
 
     if (this.tuckedForTurn) {
       // Keep Floating Pet yielded while user explicitly tucked this Chat pane's pet away
+      this.teamPreviewUntil = 0;
       this._clearTransientState(now, spotKey);
       this._reportVisibility(paneId, true, now, null, { focusedPane });
       return null;
     }
 
-    const { sig: teamSig, preview: teamPreview } = resolveChatTeamPreview(
+    const { preview: teamPreview } = resolveChatTeamPreview(
       teamHasMessage ? teamSummary : null,
       { cx, isClosed, now, fetchTeamStatus, clearCache: !rawHasTeam },
     );
-    if (this.hasRenderedTeam && teamSig && teamSig !== this.lastTeamSig && teamPreviewActive && transitions && !this.dragging && !this.fall) {
+    const activeTeamKey = teamWindow.active ? teamWindow.key : null;
+    if (this.hasRenderedTeam && activeTeamKey && activeTeamKey !== this.lastTeamKey && (now - teamWindow.shownAt) < 1_500 && teamPreviewActive && transitions && !this.dragging && !this.fall) {
       this.anim._enter("waving", now, this.anim._steady(now));
     }
     this.hasRenderedTeam = true;
-    this.lastTeamSig = teamSig;
+    this.lastTeamKey = activeTeamKey;
+    this.teamPreviewUntil = teamWindow.active ? teamWindow.until : 0;
 
     // Track live tool for busyTool (park while typing) + micro speech bubble
     const liveTool = this.anim.state === "working" ? extractLiveTool(activityLog, items) : null;
@@ -2335,6 +2481,10 @@ export class ChatPet {
     if (mode === "working" && this.anim.state === "done" && this.anim.doneAt !== null) {
       const rem = DONE_LINGER_MS - (now - this.anim.doneAt);
       if (rem > 0 && rem < nextDelay) nextDelay = rem + 25;
+    }
+    if (teamWindow.active && teamWindow.remainingMs !== null) {
+      const rem = teamWindow.remainingMs + 25;
+      if (nextDelay === null || rem < nextDelay) nextDelay = rem;
     }
 
     // Advance Swarm Party mini-companion animators

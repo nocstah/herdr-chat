@@ -1056,6 +1056,121 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     assert.equal(findById(rCleared.el, "chat-pet-bubble-preview"), null);
     assert.deepEqual(collectText(findById(rCleared.el, "chat-pet-bubble")), ["thinking…"]);
 
+    // Auto-expiry: Team Chat bubbles disappear after TEAM_PREVIEW_DURATION_MS, tuck idle ChatPets back away,
+    // ignore volatile rev bumps, skip >15m stale unseen messages, and pop up genuinely new messages!
+    const realNow = Date.now;
+    let fakeNow = 1_797_424_000_000;
+    Date.now = () => fakeNow;
+    try {
+      petMod.resetTeamPreviewCacheForTests();
+      mockMod.store.delete(petMod.PET_TEAM_SEEN_SHARED);
+      mockMod.execCalls.length = 0;
+      const expStatus = {
+        rev: 40,
+        connected: true,
+        machine: "cypherpunk",
+        displayName: "Noc",
+        channels: [{
+          id: "general",
+          kind: "channel",
+          name: "general",
+          lastSeq: 50,
+          readSeq: 49,
+          updatedAt: fakeNow,
+          unread: 1,
+          unreadMentions: 0,
+          attentionCount: 0,
+          notifyLevel: "all",
+          lastPreview: "Quick heads up in general",
+          lastAuthor: "Box",
+        }],
+        peers: [{ clientId: "p1", machine: "box", client: "herdr", displayName: "Box", status: "online", connectedAt: fakeNow }],
+        openAsks: [],
+        pendingAlerts: [],
+        totalUnread: 1,
+        totalMentions: 0,
+        totalAttention: 0,
+      };
+      mockMod.setExecImpl(async () => ({
+        code: 0,
+        stdout: JSON.stringify({ ok: true, running: true, status: expStatus }),
+        stderr: "",
+      }));
+      const expSummary = {
+        connected: true, running: true, rev: 40, totalUnread: 1, totalMentions: 0, totalAttention: 0,
+        openAsks: 0, pendingAlerts: 0, topChannelId: "general", topChannelLabel: "#general",
+        topChannelKind: "channel", topSender: "Box", topLastSeq: 50, topUpdatedAt: fakeNow, topAlertSeq: 0,
+      };
+      mockMod.store.set(petMod.TEAM_ROOM_SUMMARY_KEY, expSummary);
+
+      const cpExp = new petMod.ChatPet();
+      const cpExpIdle = new petMod.ChatPet();
+      cpExp.render({ ...teamOpts, chatKey: "chat-exp", paneId: "p-chat-exp", working: true });
+      await teamCx.flush();
+      const rShowing = cpExp.render({ ...teamOpts, chatKey: "chat-exp", paneId: "p-chat-exp", working: true });
+      assert.ok(rShowing);
+      assert.deepEqual(collectText(findById(rShowing.el, "chat-pet-bubble-preview")), ["Quick heads up in general"]);
+      assert.equal(mockMod.execCalls.length, 1);
+      assert.ok(cpExpIdle.render({ ...teamOpts, chatKey: "chat-exp-idle", paneId: "p-chat-exp-idle", working: false }), "idle pet wakes while window is active");
+
+      // Volatile rev bump does NOT trigger another exec or extend the timer
+      mockMod.store.set(petMod.TEAM_ROOM_SUMMARY_KEY, { ...expSummary, rev: 44 });
+      fakeNow += 5_000;
+      cpExp.render({ ...teamOpts, chatKey: "chat-exp", paneId: "p-chat-exp", working: true });
+      await teamCx.flush();
+      assert.equal(mockMod.execCalls.length, 1, "volatile rev bump reuses cached preview without spawning exec");
+
+      // Once 12s elapse, working ChatPet returns to thinking…, idle ChatPet tucks away, and new tabs do not resurrect it
+      fakeNow += petMod.TEAM_PREVIEW_DURATION_MS;
+      const rExpired = cpExp.render({ ...teamOpts, chatKey: "chat-exp", paneId: "p-chat-exp", working: true });
+      assert.ok(rExpired);
+      assert.equal(findById(rExpired.el, "chat-pet-bubble-preview"), null);
+      assert.deepEqual(collectText(findById(rExpired.el, "chat-pet-bubble")), ["thinking…"]);
+      assert.equal(cpExpIdle.render({ ...teamOpts, chatKey: "chat-exp-idle", paneId: "p-chat-exp-idle", working: false }), null, "idle working-mode ChatPet tucks back away once Team Chat preview expires");
+
+      const cpNewTab = new petMod.ChatPet();
+      const rNewTab = cpNewTab.render({ ...teamOpts, chatKey: "chat-exp-new", paneId: "p-chat-exp-new", working: true });
+      assert.ok(rNewTab);
+      assert.equal(findById(rNewTab.el, "chat-pet-bubble-preview"), null, "newly opened tab honors shared herdr.pet.teamSeen expiry");
+
+      // Unseen message older than TEAM_PREVIEW_STALE_AGE_MS never pops up
+      mockMod.store.set(petMod.TEAM_ROOM_SUMMARY_KEY, {
+        ...expSummary,
+        rev: 45,
+        topLastSeq: 51,
+        topUpdatedAt: fakeNow - petMod.TEAM_PREVIEW_STALE_AGE_MS - 5_000,
+      });
+      const rStale = cpExp.render({ ...teamOpts, chatKey: "chat-exp", paneId: "p-chat-exp", working: true });
+      assert.equal(findById(rStale!.el, "chat-pet-bubble-preview"), null, "stale unseen Team Chat messages do not pop up");
+
+      // Brand-new message (fresh timestamp + higher lastSeq) pops up again
+      const freshStatus = {
+        ...expStatus,
+        rev: 46,
+        totalUnread: 2,
+        channels: [{ ...expStatus.channels[0], lastSeq: 52, updatedAt: fakeNow, unread: 2, lastPreview: "Follow-up message!" }],
+      };
+      mockMod.setExecImpl(async () => ({
+        code: 0,
+        stdout: JSON.stringify({ ok: true, running: true, status: freshStatus }),
+        stderr: "",
+      }));
+      mockMod.store.set(petMod.TEAM_ROOM_SUMMARY_KEY, {
+        ...expSummary,
+        rev: 46,
+        totalUnread: 2,
+        topLastSeq: 52,
+        topUpdatedAt: fakeNow,
+      });
+      cpExp.render({ ...teamOpts, chatKey: "chat-exp", paneId: "p-chat-exp", working: true });
+      await teamCx.flush();
+      const rNextMsg = cpExp.render({ ...teamOpts, chatKey: "chat-exp", paneId: "p-chat-exp", working: true });
+      assert.deepEqual(collectText(findById(rNextMsg!.el, "chat-pet-bubble-preview")), ["Follow-up message!"]);
+    } finally {
+      Date.now = realNow;
+    }
+
+    mockMod.store.delete(petMod.PET_TEAM_SEEN_SHARED);
     mockMod.store.delete(petMod.TEAM_ROOM_SUMMARY_KEY);
     mockMod.setExecImpl(null);
   } finally {
