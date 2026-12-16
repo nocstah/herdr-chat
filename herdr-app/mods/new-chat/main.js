@@ -35,7 +35,7 @@ import * as fs from "fs/promises";
 import { randomBytes } from "crypto";
 import { UpdateDialog, checkHosts, checkRelease, checkRunning } from "./update.js";
 import { appHas, bare, flip, viewProps, viewTerminal } from "./faces.js";
-import { RECAP_FOOTER_MODES, RECAP_FOOTER_SHARED, RECAP_REPLIES_SHARED, REMOTE_CHECK, REPLY_STYLE_SHARED, VIEW_AGENTS, faceOf, flipsThere, recapFooterOf, recapRepliesOf, remoteAnswer, replyStyleOf, started, withFace, withRecapFooter, withRecapReplies, withReplyStyle } from "./first-face.js";
+import { ATTACHMENTS_POLICY_SHARED, RECAP_FOOTER_MODES, RECAP_FOOTER_SHARED, RECAP_REPLIES_SHARED, REMOTE_CHECK, REPLY_STYLE_SHARED, VIEW_AGENTS, attachmentsPolicyOf, faceOf, flipsThere, recapFooterOf, recapRepliesOf, remoteAnswer, replyStyleOf, started, withAttachmentsPolicy, withFace, withRecapFooter, withRecapReplies, withReplyStyle } from "./first-face.js";
 import { cwdFor } from "./cwd.js";
 
 const CHOICES = [
@@ -340,6 +340,24 @@ async function setRecapFooter(arg) {
   setShared(RECAP_FOOTER_SHARED, arg);
 }
 
+/** `new-chat.attachments-policy:<json>`: persists settings.json's attachments policy and broadcasts live. */
+async function setAttachmentsPolicy(arg) {
+  let patch;
+  try {
+    patch = JSON.parse(arg);
+  } catch {
+    throw new Error("attachments-policy expects a JSON object.");
+  }
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+    throw new Error("attachments-policy expects a JSON object.");
+  }
+  const settings = await readSettings();
+  const next = withAttachmentsPolicy(settings, patch);
+  await fs.mkdir(`${appHome()}/data/herdr-chat`, { recursive: true });
+  await fs.writeFile(SETTINGS(), JSON.stringify(next, null, 2) + "\n");
+  setShared(ATTACHMENTS_POLICY_SHARED, next.attachments);
+}
+
 /** What `machine` says of its own first face (first-face.js REMOTE_CHECK), asked over its core; null when it didn't
  *  answer. Kept a few seconds, for terminals starting there together. */
 const remoteChecks = new Map();
@@ -468,6 +486,7 @@ class Commands {
         if (shared(REPLY_STYLE_SHARED) === undefined) setShared(REPLY_STYLE_SHARED, replyStyleOf(s));
         if (shared(RECAP_REPLIES_SHARED) === undefined) setShared(RECAP_REPLIES_SHARED, recapRepliesOf(s));
         if (shared(RECAP_FOOTER_SHARED) === undefined) setShared(RECAP_FOOTER_SHARED, recapFooterOf(s));
+        if (shared(ATTACHMENTS_POLICY_SHARED) === undefined) setShared(ATTACHMENTS_POLICY_SHARED, attachmentsPolicyOf(s));
       } catch {}
     });
     // After an install (which reloads this mod) or at start: an update that ran, chats on older
@@ -499,8 +518,9 @@ class Commands {
           else if (c.startsWith("reply-style:")) await setReplyStyle(c.slice(12));
           else if (c.startsWith("recap-replies:")) await setRecapReplies(c.slice(14));
           else if (c.startsWith("recap-footer:")) await setRecapFooter(c.slice(13));
+          else if (c.startsWith("attachments-policy:")) await setAttachmentsPolicy(c.slice(19));
         } catch (e) {
-          notify({ title: c.startsWith("continue") ? "Continue as chat" : c.startsWith("flip") || c.startsWith("first-face") || c.startsWith("reply-style") || c.startsWith("recap-replies") || c.startsWith("recap-footer") ? "Chat view" : "New chat", body: String(e?.message ?? e), level: "error" });
+          notify({ title: c.startsWith("continue") ? "Continue as chat" : c.startsWith("flip") || c.startsWith("first-face") || c.startsWith("reply-style") || c.startsWith("recap-replies") || c.startsWith("recap-footer") || c.startsWith("attachments-policy") ? "Chat view" : "New chat", body: String(e?.message ?? e), level: "error" });
         }
       }
     });

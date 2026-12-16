@@ -220,8 +220,9 @@ export function plusButton(v, t, { side = 30 } = {}) {
       .text_color(open ? t.foreground : t.muted).when(open, (e) => e.bg(t.hover))
       .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Add to the message")
       .child(icon("plus", 16)))
-    .when(open, (e) => e.content(surface(t).w(220)
+    .when(open, (e) => e.content(surface(t).w(244)
       .child(item("upload", "file-plus", "Upload files…", ""))
+      .child(item("upload-md", "file-text", "Upload & convert (MD)…", "OCR"))
       .child(item("file", "at-sign", "Mention a file", "@"))
       .child(item("command", "square-slash", "Commands", "/"))
       .child(item("image", "image", "Paste an image", MAC ? "⌘V" : "Ctrl+V"))));

@@ -36,6 +36,7 @@ import type { BtwRunner } from "./btw-types.ts";
 import { parseSwarmAction, writeSwarmGraphSvg } from "./providers/antigravity/swarm.ts";
 import { parseArtifactReviewRequest } from "./providers/antigravity/artifacts.ts";
 import { PlainSimplifier, isIntermediateAssistant, type SimplifyRunner } from "./plain.ts";
+import { DocPrepError, DocPrepManager, type DocMode, type DocPausedPolicy, type DocPrepRunner, type DocProgress } from "./doc-prep.ts";
 import type { PlainSummary } from "./timeline.ts";
 
 export type { ModelInfo, Capabilities };
@@ -468,6 +469,7 @@ export type Sink = {
   toast(level: "info" | "warning" | "error", text: string): void;
   sendRejected?(info: { clientSendId?: string; text: string; images: string[]; reason: string }): void;
   runTab?(info: { id: string; commands: string[]; space: string | null; folder: string | null; ownerCid?: string }): void;
+  docProgress?(info: DocProgress): void;
   bye(reason: string): void;
 };
 
@@ -489,6 +491,8 @@ export type ChatOptions = {
   plainRunner?: SimplifyRunner;
   /** Optional `/btw` subprocess runner override for tests. */
   btwRunner?: BtwRunner;
+  /** Optional MarkItDown OCR document prep runner override for tests. */
+  docPrepRunner?: DocPrepRunner;
   /** The `hc` binary that watches the hand-off's terminal. */
   hcCommand?: string;
   /** Hand-off watch: poll interval, and how long to wait for the TUI's terminal before watching processes. */
@@ -597,6 +601,7 @@ export class Chat {
   private plainEnabled = false;
   private plainSpace: string | null = null;
   private btw: BtwManager;
+  private docPrep: DocPrepManager;
 
   constructor(opts: ChatOptions) {
     this.opts = opts;
@@ -610,6 +615,11 @@ export class Chat {
       ...(opts.plainRunner ? { runner: opts.plainRunner } : {}),
       onUpdate: (itemId, summary) => this.applyPlainSummary(itemId, summary),
       log: opts.log,
+    });
+    this.docPrep = new DocPrepManager({
+      attachments: opts.attachments,
+      appHome: opts.appHome ?? null,
+      ...(opts.docPrepRunner ? { runner: opts.docPrepRunner } : {}),
     });
     this.state = {
       phase: "starting", error: null, cwd: opts.cwd, sessionFile: opts.session, sessionName: null, agentVersion: null,
@@ -2542,6 +2552,7 @@ export class Chat {
 
   async shutdown(): Promise<void> {
     this.plain.reset();
+    this.docPrep.cancelAll();
     this.btw.dispose();
     this.stopHandoffWatch();
     for (const s of this.sinks) s.bye("shutdown");
@@ -2717,6 +2728,41 @@ export class Chat {
         return this.opts.attachments.fromText(typeof a.text === "string" ? a.text : "", typeof a.name === "string" ? a.name : undefined);
       case "detach_file":
         return this.detachFile(String(a.path ?? ""));
+      case "probe_file":
+        return this.docPrep.probe(String(a.path ?? ""), typeof a.agent === "string" && a.agent ? a.agent : this.adapter.id);
+      case "prepare_file": {
+        const rawMode = String(a.mode ?? "auto");
+        const mode: DocMode = rawMode === "markitdown" || rawMode === "ocr" || rawMode === "tesseract" ? rawMode : "auto";
+        const rawPaused = String(a.pausedPolicy ?? "tesseract");
+        const pausedPolicy: DocPausedPolicy = rawPaused === "ask" || rawPaused === "off" ? rawPaused : "tesseract";
+        const jobId = typeof a.jobId === "string" && a.jobId ? a.jobId : `doc-${Date.now()}`;
+        try {
+          return await this.docPrep.prepare(
+            {
+              path: String(a.path ?? ""),
+              mode,
+              jobId,
+              agent: typeof a.agent === "string" && a.agent ? a.agent : this.adapter.id,
+              pausedPolicy,
+              allowWake: a.allowWake === true,
+              ...(typeof a.maxPages === "number" ? { maxPages: a.maxPages } : {}),
+              ...(typeof a.dpi === "number" ? { dpi: a.dpi } : {}),
+            },
+            (ev) => {
+              for (const s of this.sinks) s.docProgress?.(ev);
+            },
+          );
+        } catch (err) {
+          if (err instanceof DocPrepError) {
+            return { ok: false, code: err.code, error: err.message };
+          }
+          return { ok: false, code: "convert_failed", error: err instanceof Error ? err.message : String(err) };
+        }
+      }
+      case "cancel_prepare":
+        return this.docPrep.cancel(String(a.jobId ?? ""));
+      case "preview_attachment":
+        return this.opts.attachments.readPreview(String(a.path ?? ""), typeof a.maxBytes === "number" ? a.maxBytes : undefined);
       case "sweep_attachments":
         return this.sweepAttachments(a.open);
       case "history":

@@ -105,6 +105,31 @@ export class Attachments {
     return { path: out, name: fileName, sizeBytes: bytes.length };
   }
 
+  /** Reserves a `0o700`-parented `.md` path inside this chat's attachments folder for a prepared document. */
+  newPreparedPath(sourceName: string): string {
+    const clean = basename(String(sourceName || "document").replace(/\\/g, "/"))
+      .replace(/[\x00-\x1f\x7f]/g, "")
+      .replace(/^\.+/, "")
+      .trim() || "document";
+    const ext = extname(clean);
+    const stem = (ext ? clean.slice(0, -ext.length) : clean) || "document";
+    return this.newPath(`${stem}.md`);
+  }
+
+  /** Reads a bounded UTF-8 preview of an attachment owned by this chat (never reads arbitrary paths outside `this.dir`). */
+  readPreview(path: string, maxBytes = 131_072): { text: string; truncated: boolean; sizeBytes: number } {
+    const abs = resolve(String(path ?? ""));
+    if (dirname(abs) !== this.dir) {
+      throw new Error("Preview is only available for files inside this chat's attachments folder");
+    }
+    const st = statSync(abs);
+    if (!st.isFile()) throw new Error("Attachment is not a regular file");
+    const raw = readFileSync(abs);
+    const truncated = raw.byteLength > maxBytes;
+    const text = (truncated ? raw.subarray(0, maxBytes) : raw).toString("utf8");
+    return { text, truncated, sizeBytes: st.size };
+  }
+
   /** Removes one. Any other path (the person's own file) is left alone. */
   remove(path: string): void {
     if (dirname(resolve(path)) === this.dir) rmSync(path, { force: true });

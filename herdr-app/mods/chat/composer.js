@@ -21,6 +21,7 @@ import { v_flex, h_flex, TextareaState, Textarea } from "gpui-base";
 import { alpha, fileChip, icon, spinner, thumbnail } from "./util.js";
 import { formatMention } from "./file-picker.js";
 import { canUnpackInline, detectInsertedSpan, pasteChipTitle, pastePreviewLine, shouldCollapsePaste } from "./paste.js";
+import { docChipBadge, docChipTooltip } from "./doc-logic.js";
 import { follow } from "./menus.js";
 import { keyHint } from "./shortcuts.js";
 import { MAC, LINUX } from "./platform.js";
@@ -485,9 +486,48 @@ export class Composer {
         return el.child(x);
       }
       if (ch.kind === "file") {
-        const ic = ch.pending ? spinner(11, t.muted) : icon(ch.isDir ? "folder" : "file-text", 12);
-        return fileChip(`chip-${i}`, ch.label, t, { iconEl: ic, tip: ch.pending ? `Uploading ${ch.label}…` : ch.path })
-          .pr(6).bg(t.raised).on_mouse_down("left", stopDown).child(x);
+        const badge = docChipBadge(ch);
+        const ic = ch.pending || badge?.spinning
+          ? spinner(11, badge?.tone === "accent" ? t.accent : t.muted)
+          : ch.docError
+            ? icon("alert", 12).text_color(badge?.tone === "warn" ? t.ansi3 : t.ansi1)
+            : icon(ch.isDir ? "folder" : "file-text", 12).text_color(ch.docMode && ch.docMode !== "raw" ? t.accent : t.muted);
+        if (!badge) {
+          return fileChip(`chip-${i}`, ch.label, t, { iconEl: ic, tip: docChipTooltip(ch) })
+            .pr(6).bg(t.raised).on_mouse_down("left", stopDown).child(x);
+        }
+        const pillColor = badge.tone === "error"
+          ? t.ansi1
+          : badge.tone === "warn"
+            ? t.ansi3
+            : badge.tone === "accent"
+              ? t.accent
+              : t.dim;
+        const pillBg = badge.tone === "error"
+          ? alpha(t.ansi1, 0.14)
+          : badge.tone === "warn"
+            ? alpha(t.ansi3, 0.16)
+            : badge.tone === "accent"
+              ? alpha(t.accent, 0.14)
+              : alpha(t.muted, 0.14);
+        const pill = h_flex().id(`chip-doc-mode-${i}`).flex_none().px(5).py(1).rounded(4).text_size(10).font_medium()
+          .bg(pillBg).text_color(pillColor).cursor_pointer()
+          .hover((s) => s.opacity(0.82))
+          .tooltip(ch.converting ? "Click to cancel and send RAW binary" : ch.docMode && ch.docMode !== "raw" ? "Switch to RAW binary" : "Prepare as Markdown (MarkItDown)")
+          .on_mouse_down("left", stopDown)
+          .on_click((_e, cx) => { cx.stop_propagation(); c.toggleDocMode?.(ch.docId, cx); })
+          .child(badge.label);
+        return h_flex().id(`chip-${i}`).flex_none().h(26).pl(8).pr(6).gap(6).items_center().rounded(6)
+          .border_1().border_color(badge.tone === "error" ? alpha(t.ansi1, 0.55) : badge.tone === "warn" ? alpha(t.ansi3, 0.5) : t.border)
+          .bg(t.raised).text_size(11.5).text_color(t.foreground).cursor_pointer()
+          .hover((s) => s.bg(t.hover))
+          .tooltip(docChipTooltip(ch))
+          .on_mouse_down("left", stopDown)
+          .on_click((_e, cx) => c.previewDoc?.(ch.docId, cx))
+          .child(ic)
+          .child(div().max_w(200).truncate().child(ch.label))
+          .child(pill)
+          .child(x);
       }
       const thumb = ch.pending
         ? h_flex().id(`chip-${i}`).flex_none().rounded(10).border_1().border_color(t.border)

@@ -280,6 +280,9 @@ export class ChatServer implements Sink {
       ?? list[0];
     target?.send({ t: "run_tab", id: info.id, commands: info.commands, space: info.space, folder: info.folder });
   }
+  docProgress(info: { jobId: string; stage: string; page?: number; total?: number; engine?: string }): void {
+    for (const c of this.clients) c.send({ t: "doc_progress", ...info });
+  }
   bye(reason: string): void {
     for (const c of this.clients) {
       c.send({ t: "bye", reason });

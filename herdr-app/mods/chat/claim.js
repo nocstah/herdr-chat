@@ -40,6 +40,7 @@ export function mayClaim(s) {
  *    askCard?: boolean,
  *    artifactModal?: boolean,
  *    pastePreview?: boolean,
+ *    docPreview?: boolean,
  *    swarmOpen?: boolean,
  *    swarmModal?: boolean,
  *    swarmStart?: boolean,
@@ -54,6 +55,7 @@ export function isKeysBusy(s) {
     || s.askCard
     || s.artifactModal
     || s.pastePreview
+    || s.docPreview
     || s.swarmOpen
     || s.swarmModal
     || s.swarmStart

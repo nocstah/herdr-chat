@@ -48,6 +48,22 @@ export const RECAP_FOOTER_SHARED = "herdr-chat.recap-footer";
 /** Valid display.recapFooter values. */
 export const RECAP_FOOTER_MODES = ["smart", "expanded", "compact", "off"];
 
+/** Default PDF attachment handling in Chat view ("auto" | "raw" | "markdown" | "ocr"). One-line export for external mods. */
+export const DEFAULT_ATTACHMENTS_PDF = "auto";
+
+/** Default Office document handling in Chat view ("markdown" | "raw"). One-line export for external mods. */
+export const DEFAULT_ATTACHMENTS_OFFICE = "markdown";
+
+/** Default OCR fallback when Local AI is paused ("tesseract" | "ask" | "off"). One-line export for external mods. */
+export const DEFAULT_ATTACHMENTS_PAUSED_OCR = "tesseract";
+
+/** Shared state key broadcasting live attachment preparation policy across open chat panes. */
+export const ATTACHMENTS_POLICY_SHARED = "herdr-chat.attachments-policy";
+
+export const ATTACHMENTS_PDF_MODES = ["auto", "raw", "markdown", "ocr"];
+export const ATTACHMENTS_OFFICE_MODES = ["markdown", "raw"];
+export const ATTACHMENTS_PAUSED_MODES = ["tesseract", "ask", "off"];
+
 /** @param {any} settings data/herdr-chat/settings.json, null when it can't be read @returns {"full" | "plain"} */
 export function replyStyleOf(settings) {
   const style = settings?.display?.replyStyle;
@@ -86,6 +102,26 @@ export function withRecapFooter(settings, mode) {
   const display = s.display && typeof s.display === "object" && !Array.isArray(s.display) ? s.display : {};
   const valid = RECAP_FOOTER_MODES.includes(mode) ? mode : DEFAULT_RECAP_FOOTER;
   return { ...s, display: { ...display, recapFooter: valid } };
+}
+
+/** @param {any} settings data/herdr-chat/settings.json */
+export function attachmentsPolicyOf(settings) {
+  const a = settings?.attachments && typeof settings.attachments === "object" ? settings.attachments : {};
+  const pdf = ATTACHMENTS_PDF_MODES.includes(a.pdf) ? a.pdf : DEFAULT_ATTACHMENTS_PDF;
+  const office = ATTACHMENTS_OFFICE_MODES.includes(a.office) ? a.office : DEFAULT_ATTACHMENTS_OFFICE;
+  const images = a.images === "ocr" ? "ocr" : "raw";
+  const autoOcrWhenPaused = ATTACHMENTS_PAUSED_MODES.includes(a.autoOcrWhenPaused) ? a.autoOcrWhenPaused : DEFAULT_ATTACHMENTS_PAUSED_OCR;
+  const threshold = Number(a.pdfAutoPageThreshold);
+  const pdfAutoPageThreshold = Number.isFinite(threshold) && threshold >= 1 && threshold <= 500 ? Math.round(threshold) : 12;
+  return { pdf, office, images, autoOcrWhenPaused, pdfAutoPageThreshold };
+}
+
+/** settings.json with `attachments` merged cleanly, the rest as it was. */
+export function withAttachmentsPolicy(settings, patch) {
+  const s = settings && typeof settings === "object" && !Array.isArray(settings) ? settings : {};
+  const cur = attachmentsPolicyOf(s);
+  const next = attachmentsPolicyOf({ attachments: { ...cur, ...(patch && typeof patch === "object" ? patch : {}) } });
+  return { ...s, attachments: next };
 }
 
 /** @param {any} settings data/herdr-chat/settings.json, null when it can't be read @param {string} [agent] @returns {"chat" | "terminal"} */

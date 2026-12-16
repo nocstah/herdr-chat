@@ -128,6 +128,18 @@ import { DEFAULT_PROVIDER, MOD, PROVIDERS, PROVIDER_NAMES, alpha, beginChatFrame
 import { themeSig } from "./flavor.js";
 import { MAC } from "./platform.js";
 import { pickFiles } from "./file-picker.js";
+import {
+  ATTACHMENTS_POLICY_SHARED,
+  DEFAULT_ATTACHMENTS_POLICY,
+  chipSendPath,
+  docChipBadge,
+  hasConvertingDocs,
+  isConvertibleDocPath,
+  isImagePath,
+  nextToggleMode,
+  normalizeAttachmentsPolicy,
+  recommendFileMode,
+} from "./doc-logic.js";
 import { assembleMessageWithPastes, canUnpackInline, createPastedChip, findMatchingPasteChip, formatCount, pasteChipTitle, rebalancePasteModes } from "./paste.js";
 import { failedSendSummary, mergeDraftIntoComposer, removeFailedSend, retainFailedSend } from "./unsent.js";
 import { resolveComposerUp, resolveEmptyComposerEnter } from "./queue-logic.js";
@@ -302,10 +314,11 @@ export default class HerdrChat extends View {
     this.replyStyleOverride = null; // null: follow global default; "full" | "plain": per-chat override
     this.recapRepliesFile = DEFAULT_RECAP_REPLIES;
     this.recapFooterFile = DEFAULT_RECAP_FOOTER;
+    this.attachmentsPolicyFile = DEFAULT_ATTACHMENTS_POLICY;
     this._timelineRowsCache = null;
     this.plainSent = null;
     this.seenPlainMode = this.isPlainMode();
-    if (shared(REPLY_STYLE_SHARED) === undefined || shared(RECAP_REPLIES_SHARED) === undefined || shared(RECAP_FOOTER_SHARED) === undefined) {
+    if (shared(REPLY_STYLE_SHARED) === undefined || shared(RECAP_REPLIES_SHARED) === undefined || shared(RECAP_FOOTER_SHARED) === undefined || shared(ATTACHMENTS_POLICY_SHARED) === undefined) {
       cx.spawn(async (cx) => {
         try {
           const text = await fs.readFile(`${appHome()}/data/herdr-chat/settings.json`, "utf8");
@@ -329,6 +342,8 @@ export default class HerdrChat extends View {
             this.recapFooterFile = footerMode;
             dirty = true;
           }
+          const attPol = normalizeAttachmentsPolicy(parsed?.attachments);
+          this.attachmentsPolicyFile = attPol;
           if (dirty) cx.notify();
         } catch {}
       });
@@ -379,6 +394,11 @@ export default class HerdrChat extends View {
     this.pasteSeq = 0;
     this.pastePreviewId = null;
     this.pastePreviewFocus = cx.focus_handle();
+    this.docSeq = 0;
+    this.docPreviewId = null;
+    this.docPreviewFocus = cx.focus_handle();
+    this.docPreviewBody = null;
+    this.docPreviewLoading = false;
     this.sendSeq = 0;
     this.failedSends = [];
     this.inflightSends = new Map();
@@ -1603,6 +1623,16 @@ export default class HerdrChat extends View {
         }
         this.openRunTab(rec.commands, rec.space ?? null, rec.folder ?? null, cx);
       }
+    } else if (rec.t === "doc_progress") {
+      const chip = this.composer.chips.find((c) => c.kind === "file" && c.docJobId && c.docJobId === rec.jobId);
+      if (chip) {
+        chip.docStage = typeof rec.stage === "string" ? rec.stage : chip.docStage;
+        if (typeof rec.page === "number") chip.docPage = rec.page;
+        if (typeof rec.total === "number") chip.docTotal = rec.total;
+        if (typeof rec.engine === "string") chip.docEngine = rec.engine;
+        this.debug.mark();
+        cx.notify();
+      }
     } else if (rec.t === "bye") {
       this.log(`bye: ${rec.reason}`);
       if (this.sharedChat) {
@@ -1693,6 +1723,9 @@ export default class HerdrChat extends View {
     if (this.composer.chips.some((c) => c.pending && (c.kind === "paste" || this.remoteMachine()))) {
       return this.flash("Uploading attachments… try again once finished", cx);
     }
+    if (hasConvertingDocs(this.composer.chips)) {
+      return this.flash("Preparing document… click the chip badge to send RAW binary instead", cx);
+    }
     const failedPaste = this.composer.chips.find((c) => c.kind === "paste" && c.mode === "file" && (c.error || !c.path));
     if (failedPaste) {
       if (!failedPaste.error && !failedPaste.pending) {
@@ -1708,7 +1741,7 @@ export default class HerdrChat extends View {
     if (message === null) return this.flash("One skill per message: remove the other pill", cx);
     const rawText = message.replace(/\s+$/, "");
     const images = this.composer.chips.filter((c) => c.kind !== "file" && c.kind !== "paste").map((c) => c.path);
-    const files = this.composer.chips.filter((c) => c.kind === "file").map((c) => c.path);
+    const files = this.composer.chips.filter((c) => c.kind === "file").map((c) => chipSendPath(c));
     const pastes = this.composer.pasteChips();
     const hasAttachments = images.length > 0 || files.length > 0 || pastes.length > 0;
     if (!rawText.trim() && !hasAttachments) {
@@ -1806,6 +1839,8 @@ export default class HerdrChat extends View {
       at: Date.now(),
     };
     this.pastePreviewId = null;
+    this.docPreviewId = null;
+    this.docPreviewBody = null;
     this.composer.clear();
     this.timeline.toBottom();
     this.dispatchSend(draft, cx);
@@ -2266,13 +2301,21 @@ export default class HerdrChat extends View {
     });
   }
 
-  uploadFiles(cx) {
+  attachmentsPolicy() {
+    const live = shared(ATTACHMENTS_POLICY_SHARED);
+    return normalizeAttachmentsPolicy(live !== undefined ? live : this.attachmentsPolicyFile);
+  }
+
+  uploadFiles(cx, { forceMode = null } = {}) {
     if (this.pickingFiles) return;
     this.pickingFiles = true;
     cx.spawn(async (cx) => {
       try {
-        const paths = await pickFiles(herdr.pickFiles, { prompt: "Upload files", multiple: true });
-        if (paths.length) this.drop(paths, cx);
+        const paths = await pickFiles(herdr.pickFiles, {
+          prompt: forceMode ? "Select documents or images to convert to Markdown" : "Upload files",
+          multiple: true,
+        });
+        if (paths.length) this.drop(paths, cx, { forceMode });
         else this.composer.focus();
       } catch (e) {
         this.flash(message(e), cx);
@@ -2284,17 +2327,17 @@ export default class HerdrChat extends View {
     });
   }
 
-  drop(paths, cx) {
+  drop(paths, cx, { forceMode = null } = {}) {
     if (this.sharedChat) return this.flash("Uploading files from a shared chat isn't enabled yet", cx);
     for (const raw of paths) {
       const p = String(raw ?? "").trim();
       if (!p) continue;
-      if (IMAGE.test(p)) {
+      if (IMAGE.test(p) && !forceMode) {
         this.attachImage(this.composer.addChip(p, { pending: true }), cx);
         continue;
       }
-      if (this.composer.chips.some((c) => c.kind === "file" && (c.sourcePath === p || c.path === p))) continue;
-      this.attachFile(this.composer.addChip(p, { kind: "file", pending: true }), cx);
+      if (this.composer.chips.some((c) => c.kind === "file" && (c.sourcePath === p || c.rawPath === p || c.path === p))) continue;
+      this.attachFile(this.composer.addChip(p, { kind: "file", pending: true }), cx, { forceMode });
     }
     this.composer.focus();
     this.debug.mark();
@@ -2303,22 +2346,30 @@ export default class HerdrChat extends View {
 
   // A picked or dropped non-image file: on another machine it goes there first (`hc put`) and is
   // copied into the chat's attachments folder; locally it stays in place after checking it exists.
-  // An older host without `attach_file` keeps the path as-is.
-  attachFile(chip, cx) {
+  // Convertible documents (PDFs, Office docs, or images picked via "Upload & convert") are probed
+  // and optionally prepared via MarkItDown OCR while keeping a 1-click toggle back to RAW binary.
+  attachFile(chip, cx, { forceMode = null } = {}) {
     cx.spawn(async (cx) => {
       const remote = Boolean(this.remoteMachine());
       let from = chip.path;
+      let attached = false;
       try {
         if (remote) from = await this.putForHost(chip.path, "file");
         const d = await this.req("attach_file", { path: from, ...(remote ? { copy: true } : {}) }, cx);
         if (this.composer.chips.includes(chip)) {
-          Object.assign(chip, { path: d.path ?? from, label: d.name ?? chip.label, isDir: Boolean(d.isDir) });
+          const resolved = d.path ?? from;
+          Object.assign(chip, { path: resolved, rawPath: resolved, label: d.name ?? chip.label, isDir: Boolean(d.isDir) });
+          attached = !chip.isDir;
         } else if (remote && d.path) {
           this.req("detach_file", { path: d.path }).catch(() => {});
         }
       } catch (e) {
         if (/^Unknown op/.test(message(e))) {
-          if (this.composer.chips.includes(chip)) chip.path = from;
+          if (this.composer.chips.includes(chip)) {
+            chip.path = from;
+            chip.rawPath = from;
+            attached = true;
+          }
         } else {
           const i = this.composer.chips.indexOf(chip);
           if (i >= 0) {
@@ -2328,9 +2379,325 @@ export default class HerdrChat extends View {
         }
       }
       chip.pending = false;
+      if (attached && this.composer.chips.includes(chip)) {
+        const target = chip.rawPath || chip.path;
+        if (isConvertibleDocPath(target) || (forceMode && isImagePath(target))) {
+          chip.convertible = true;
+          chip.docId = `doc-${++this.docSeq}`;
+          chip.docMode = "raw";
+          this.probeAndInitDocChip(chip, forceMode, cx);
+        }
+      }
       this.debug.mark();
       cx.notify();
     });
+  }
+
+  probeAndInitDocChip(chip, forceMode, cx) {
+    chip.probing = true;
+    const agent = this.store.state.provider || this.provider || DEFAULT_PROVIDER;
+    cx.spawn(async (cx) => {
+      let probe = null;
+      try {
+        const res = await this.req("probe_file", { path: chip.rawPath || chip.path, agent }, cx);
+        if (res?.ok) probe = res;
+      } catch {
+        // Older host without probe_file: stay silently in RAW mode unless explicitly requested
+      }
+      if (!this.composer.chips.includes(chip)) return;
+      chip.probing = false;
+      chip.probe = probe;
+      const policy = this.attachmentsPolicy();
+      const targetMode = forceMode
+        ? (isImagePath(chip.rawPath || chip.path) ? "ocr" : forceMode === "auto" ? (probe?.pdfType === "scanned" || probe?.pdfType === "mixed" ? "ocr" : "auto") : forceMode)
+        : recommendFileMode({ path: chip.rawPath || chip.path, agent, probe, policy });
+      if (targetMode && targetMode !== "raw" && (probe?.available !== false || forceMode)) {
+        this.prepareDocChip(chip, targetMode, cx);
+      } else {
+        chip.docMode = "raw";
+        this.debug.mark();
+        cx.notify();
+      }
+    });
+  }
+
+  prepareDocChip(chip, requestedMode, cx, { allowWake = false } = {}) {
+    if (!this.composer.chips.includes(chip)) return;
+    const prevJob = chip.docJobId;
+    if (prevJob) this.req("cancel_prepare", { jobId: prevJob }).catch(() => {});
+    const jobId = `doc-${this.uid}-${++this.docSeq}`;
+    const apiMode = requestedMode === "markdown" ? "markitdown" : requestedMode;
+    chip.docJobId = jobId;
+    chip.converting = true;
+    chip.docStage = "probing";
+    chip.docPage = null;
+    chip.docTotal = chip.probe?.pages ?? null;
+    chip.docError = null;
+    chip.docErrorCode = null;
+    this.debug.mark();
+    cx.notify();
+
+    const agent = this.store.state.provider || this.provider || DEFAULT_PROVIDER;
+    const pausedPolicy = this.attachmentsPolicy().autoOcrWhenPaused;
+    cx.spawn(async (cx) => {
+      try {
+        const res = await this.req("prepare_file", {
+          path: chip.rawPath || chip.path,
+          mode: apiMode,
+          jobId,
+          agent,
+          pausedPolicy,
+          allowWake,
+        }, cx);
+        if (!this.composer.chips.includes(chip) || chip.docJobId !== jobId) {
+          if (res?.ok && res.path) this.req("detach_file", { path: res.path }).catch(() => {});
+          return;
+        }
+        chip.converting = false;
+        chip.docJobId = null;
+        chip.docStage = null;
+        if (res?.ok && res.path) {
+          if (chip.preparedPath && chip.preparedPath !== res.path) {
+            this.req("detach_file", { path: chip.preparedPath }).catch(() => {});
+          }
+          chip.preparedPath = res.path;
+          chip.docMode = res.effectiveMode || (requestedMode === "ocr" ? "ocr" : "markdown");
+          chip.lastPreparedMode = chip.docMode;
+          chip.docEngine = res.engine ?? null;
+          chip.docOcrPages = res.ocrPages ?? 0;
+          chip.docChars = res.chars ?? null;
+          chip.docTruncated = Boolean(res.truncated);
+          chip.docPreviewSnippet = typeof res.preview === "string" ? res.preview : null;
+          chip.docError = null;
+          chip.docErrorCode = null;
+          if (this.docPreviewId === chip.docId) this.loadDocPreviewBody(chip, cx);
+        } else {
+          chip.docError = res?.error || "Document conversion failed";
+          chip.docErrorCode = res?.code || "convert_failed";
+          chip.docMode = "raw";
+        }
+      } catch (e) {
+        if (!this.composer.chips.includes(chip) || chip.docJobId !== jobId) return;
+        chip.converting = false;
+        chip.docJobId = null;
+        chip.docStage = null;
+        chip.docError = message(e);
+        chip.docErrorCode = "convert_failed";
+        chip.docMode = "raw";
+      }
+      this.debug.mark();
+      cx.notify();
+    });
+  }
+
+  findDocChip(docId) {
+    return this.composer.chips.find((ch) => ch.kind === "file" && ch.docId === docId) ?? null;
+  }
+
+  toggleDocMode(docId, cx) {
+    const ch = this.findDocChip(docId);
+    if (!ch) return;
+    if (ch.converting || ch.probing) {
+      if (ch.docJobId) this.req("cancel_prepare", { jobId: ch.docJobId }).catch(() => {});
+      ch.converting = false;
+      ch.probing = false;
+      ch.docJobId = null;
+      ch.docStage = null;
+      ch.docMode = "raw";
+      ch.docError = null;
+      ch.docErrorCode = null;
+      this.flash(`Switched ${ch.label} to RAW binary`, cx);
+      this.debug.mark();
+      cx.notify();
+      return;
+    }
+    const next = nextToggleMode(ch);
+    if (next === "raw") {
+      ch.docMode = "raw";
+      ch.docError = null;
+      ch.docErrorCode = null;
+      this.debug.mark();
+      cx.notify();
+      return;
+    }
+    if (ch.preparedPath && !ch.docError && ch.lastPreparedMode) {
+      ch.docMode = ch.lastPreparedMode;
+      this.debug.mark();
+      cx.notify();
+      return;
+    }
+    this.prepareDocChip(ch, next, cx);
+  }
+
+  loadDocPreviewBody(ch, cx) {
+    if (!ch?.preparedPath) {
+      this.docPreviewBody = null;
+      this.docPreviewLoading = false;
+      return;
+    }
+    this.docPreviewLoading = true;
+    const targetId = ch.docId;
+    const targetPath = ch.preparedPath;
+    cx.spawn(async (cx) => {
+      try {
+        const res = await this.req("preview_attachment", { path: targetPath }, cx);
+        if (this.docPreviewId !== targetId) return;
+        this.docPreviewBody = { text: String(res?.text ?? ""), truncated: Boolean(res?.truncated) };
+      } catch {
+        if (this.docPreviewId !== targetId) return;
+        this.docPreviewBody = ch.docPreviewSnippet ? { text: ch.docPreviewSnippet, truncated: true } : null;
+      } finally {
+        if (this.docPreviewId === targetId) this.docPreviewLoading = false;
+        cx.notify();
+      }
+    });
+  }
+
+  openDocPreview(docId, cx) {
+    const ch = this.findDocChip(docId);
+    if (!ch) return;
+    this.docPreviewId = docId;
+    this.docPreviewBody = ch.docPreviewSnippet ? { text: ch.docPreviewSnippet, truncated: false } : null;
+    this.composer.menu = null;
+    this.docPreviewFocus?.focus();
+    if (ch.preparedPath) this.loadDocPreviewBody(ch, cx);
+    this.debug.mark();
+    cx.notify();
+  }
+
+  closeDocPreview(cx) {
+    if (!this.docPreviewId) return;
+    this.docPreviewId = null;
+    this.docPreviewBody = null;
+    this.docPreviewLoading = false;
+    this.composer.focus();
+    this.debug.mark();
+    cx.notify();
+  }
+
+  removeDocChip(docId, cx) {
+    const idx = this.composer.chips.findIndex((ch) => ch.kind === "file" && ch.docId === docId);
+    if (idx < 0) return;
+    if (this.docPreviewId === docId) {
+      this.docPreviewId = null;
+      this.docPreviewBody = null;
+    }
+    this.composer.removeChip(idx, cx);
+    this.composer.focus();
+    this.debug.mark();
+    cx.notify();
+  }
+
+  docPreviewModal(t) {
+    if (!this.docPreviewId) return null;
+    const ch = this.findDocChip(this.docPreviewId);
+    if (!ch) {
+      this.docPreviewId = null;
+      return null;
+    }
+    const badge = docChipBadge(ch);
+    const copied = this.copiedAt.has("doc-preview");
+    const previewText = this.docPreviewBody?.text ?? ch.docPreviewSnippet ?? "";
+    const allLines = previewText ? previewText.split("\n") : [];
+    const MAX_LINES = 500;
+    const shownLines = allLines.slice(0, MAX_LINES);
+    const hiddenLines = Math.max(0, allLines.length - shownLines.length);
+
+    const modeBtn = (id, label, active, onClick) => h_flex().id(id).h(26).px(9).gap(5).items_center().rounded(6).cursor_pointer().text_size(11.5).font_medium()
+      .border_1().border_color(active ? t.accent : t.border)
+      .bg(active ? alpha(t.accent, 0.16) : t.raised)
+      .text_color(active ? t.accent : t.foreground)
+      .hover((s) => s.bg(active ? alpha(t.accent, 0.22) : t.hover))
+      .on_click(onClick)
+      .child(label);
+
+    const footerBtn = (id, label, { primary = false, danger = false, ic = null, onClick } = {}) =>
+      h_flex().id(id).h(28).px(10).gap(6).items_center().rounded(6).cursor_pointer().text_size(12).font_medium()
+        .bg(primary ? t.solid : danger ? alpha(t.ansi1, 0.12) : t.raised)
+        .text_color(primary ? t.solid_foreground : danger ? t.ansi1 : t.foreground)
+        .border_1().border_color(primary ? alpha(t.solid, 0) : danger ? alpha(t.ansi1, 0.3) : t.border)
+        .hover((s) => s.opacity(0.86))
+        .on_click(onClick)
+        .when(Boolean(ic), (e) => e.child(icon(ic, 12)))
+        .child(label);
+
+    const metaParts = [];
+    if (typeof ch.probe?.pages === "number") metaParts.push(`${ch.probe.pages}p`);
+    if (ch.probe?.pdfType && ch.probe.pdfType !== "unknown") metaParts.push(ch.probe.pdfType);
+    if (ch.docEngine && ch.docMode !== "raw") metaParts.push(ch.docEngine);
+    if (ch.docChars && ch.docMode !== "raw") metaParts.push(`${formatCount(ch.docChars)} chars`);
+
+    let bodyEl;
+    if (ch.converting) {
+      bodyEl = v_flex().flex_1().min_h(160).items_center().justify_center().gap(10).bg(t.background).px(20).py(24)
+        .child(spinner(18, t.accent))
+        .child(div().text_size(13).text_color(t.foreground).child(
+          ch.docStage === "waking"
+            ? "Waking Local AI (Basalt)…"
+            : ch.docPage && ch.docTotal
+              ? `Running OCR on page ${ch.docPage} of ${ch.docTotal}…`
+              : "Preparing Markdown with MarkItDown…",
+        ))
+        .child(div().text_size(11.5).text_color(t.dim).child("Click Binary (RAW) above at any time to cancel and send the original file directly."));
+    } else if (ch.docMode === "raw") {
+      bodyEl = v_flex().flex_1().min_h(140).gap(8).bg(t.background).px(16).py(16)
+        .child(div().text_size(13).font_medium().text_color(t.foreground).child("Sending original binary file directly"))
+        .child(div().text_size(12).text_color(t.muted).child(ch.rawPath || ch.path))
+        .child(div().text_size(11.5).text_color(t.dim).child("Switch to MarkItDown (MD), Basalt OCR, or CPU Tesseract above to convert this document into clean Markdown before sending."));
+    } else if (this.docPreviewLoading && !previewText) {
+      bodyEl = v_flex().flex_1().min_h(140).items_center().justify_center().bg(t.background).child(spinner(16, t.muted));
+    } else {
+      bodyEl = v_flex().id("doc-preview-body").flex_1().min_h(140).max_h(420).overflow_y_scrollbar().overflow_x_scroll()
+        .px(14).py(12).bg(t.background).font_family(monoFont()).text_size(12.5).line_height("19px").text_color(t.foreground)
+        .children(shownLines.map((line) => div().flex_none().whitespace_nowrap().child(line || " ")))
+        .when(hiddenLines > 0 || Boolean(this.docPreviewBody?.truncated), (e) =>
+          e.child(div().pt(8).text_size(11.5).text_color(t.dim).child(hiddenLines > 0 ? `… ${formatCount(hiddenLines)} more lines` : "… preview truncated at 128 KiB")));
+    }
+
+    return div().id("doc-preview-backdrop").absolute().top(0).bottom(0).left(0).right(0)
+      .bg(alpha("#000000", 0.55)).flex().items_center().justify_center().p(24)
+      .on_click((_e, cx) => this.closeDocPreview(cx))
+      .child(v_flex().id("doc-preview-dialog").w_full().max_w(760).max_h("84%").rounded(12).overflow_hidden()
+        .border_1().border_color(t.border).bg(t.popover).shadow_md()
+        .track_focus(this.docPreviewFocus)
+        .on_click((_e, cx) => cx.stop_propagation())
+        .on_key_down((e, cx) => {
+          if (e.key === "escape") {
+            cx.stop_propagation();
+            this.closeDocPreview(cx);
+            return;
+          }
+          markTypingShielded(e);
+        })
+        .child(h_flex().h(42).px(14).gap(8).items_center().border_b_1().border_color(t.border).bg(t.surface)
+          .child(icon("file-text", 14).text_color(t.accent))
+          .child(div().font_semibold().text_size(13).text_color(t.foreground).truncate().child(ch.label))
+          .when(metaParts.length > 0, (e) => e.child(div().text_size(11.5).text_color(t.dim).child(`· ${metaParts.join(" · ")}`)))
+          .when(Boolean(badge), (e) => e.child(div().px(5).py(1).rounded(4).text_size(10.5).bg(alpha(t.accent, 0.14)).text_color(t.accent).child(badge.label)))
+          .child(div().flex_1())
+          .child(h_flex().id("doc-preview-close").w(26).h(26).items_center().justify_center().rounded(6).cursor_pointer()
+            .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip("Close (Esc)")
+            .on_click((_e, cx) => this.closeDocPreview(cx)).child(icon("x", 13))))
+        .child(h_flex().px(14).py(8).gap(6).flex_wrap().items_center().border_b_1().border_color(t.border).bg(t.surface)
+          .child(modeBtn("doc-mode-raw", "Binary (RAW)", !ch.converting && ch.docMode === "raw", (_e, cx) => {
+            if (ch.docJobId) this.req("cancel_prepare", { jobId: ch.docJobId }).catch(() => {});
+            ch.converting = false; ch.docJobId = null; ch.docMode = "raw"; ch.docError = null; ch.docErrorCode = null;
+            this.debug.mark(); cx.notify();
+          }))
+          .child(modeBtn("doc-mode-md", "MarkItDown (MD)", !ch.converting && ch.docMode === "markdown", (_e, cx) => this.prepareDocChip(ch, "markitdown", cx)))
+          .child(modeBtn("doc-mode-ocr", "Basalt OCR", !ch.converting && ch.docMode === "ocr", (_e, cx) => this.prepareDocChip(ch, "ocr", cx)))
+          .child(modeBtn("doc-mode-tess", "CPU Tesseract", !ch.converting && ch.docMode === "tesseract", (_e, cx) => this.prepareDocChip(ch, "tesseract", cx)))
+          .when(ch.docErrorCode === "local_ai_paused", (e) => e.child(modeBtn("doc-mode-wake", "Wake AI & OCR", false, (_e, cx) => this.prepareDocChip(ch, "ocr", cx, { allowWake: true })))))
+        .when(Boolean(ch.docError), (e) => e.child(
+          h_flex().px(14).py(8).gap(8).items_center().border_b_1().border_color(alpha(t.ansi1, 0.35)).bg(alpha(t.ansi1, 0.1)).text_size(12).text_color(t.ansi1)
+            .child(icon("alert", 13)).child(div().flex_1().min_w(0).child(ch.docError)),
+        ))
+        .child(bodyEl)
+        .child(h_flex().px(14).py(10).gap(8).items_center().border_t_1().border_color(t.border).bg(t.surface)
+          .when(Boolean(previewText && ch.docMode !== "raw"), (e) => e.child(footerBtn("doc-preview-copy", copied ? "Copied" : "Copy Markdown", { ic: copied ? "check" : "copy", onClick: (_e, cx) => this.copy("doc-preview", previewText, cx) })))
+          .child(div().flex_1())
+          .child(footerBtn("doc-preview-remove", "Remove", { danger: true, ic: "x", onClick: (_e, cx) => this.removeDocChip(ch.docId, cx) }))
+          .child(footerBtn("doc-preview-done", "Close", { primary: true, onClick: (_e, cx) => this.closeDocPreview(cx) }))));
   }
 
   // A dropped image's chip holds the dropped file until the host has made the chat's copy
@@ -2423,7 +2790,18 @@ export default class HerdrChat extends View {
       if (cx) this.rebalancePastes(cx);
       return;
     }
-    this.req(ch.kind === "file" ? "detach_file" : "detach_image", { path: ch.path }).catch(() => {});
+    if (ch.kind === "file") {
+      if (ch.docJobId) this.req("cancel_prepare", { jobId: ch.docJobId }).catch(() => {});
+      if (this.docPreviewId && this.docPreviewId === ch.docId) {
+        this.docPreviewId = null;
+        this.docPreviewBody = null;
+        this.composer.focus();
+      }
+      if (ch.preparedPath) this.req("detach_file", { path: ch.preparedPath }).catch(() => {});
+      if (ch.rawPath || ch.path) this.req("detach_file", { path: ch.rawPath || ch.path }).catch(() => {});
+      return;
+    }
+    this.req("detach_image", { path: ch.path }).catch(() => {});
   }
 
   findPasteChip(id) {
@@ -3210,6 +3588,7 @@ export default class HerdrChat extends View {
     else if (a === "herdrchat_stop") this.abort(cx);
     else if (a === "herdrchat_escape") {
       if (this.pastePreviewId) return this.closePastePreview(cx);
+      if (this.docPreviewId) return this.closeDocPreview(cx);
       if (this.artifacts?.modalOpen) return this.artifacts.closeModal(cx);
       if (this.swarm?.open || this.swarm?.startOpen) return this.swarm.close(cx);
       if (m) this.composer.menu = null;
@@ -3424,6 +3803,7 @@ export default class HerdrChat extends View {
   selectionNotificationHidden() {
     return Boolean(
       this.pastePreviewId
+      || this.docPreviewId
       || this.artifacts?.modalOpen
       || this.swarm?.modal
       || this.swarm?.startOpen
@@ -3479,6 +3859,7 @@ export default class HerdrChat extends View {
       askCard: Boolean(this.composer?.askCard),
       artifactModal: Boolean(this.artifacts?.modalOpen),
       pastePreview: Boolean(this.pastePreviewId),
+      docPreview: Boolean(this.docPreviewId),
       swarmOpen: Boolean(this.swarm?.open),
       swarmModal: Boolean(this.swarm?.modal),
       swarmStart: Boolean(this.swarm?.startOpen),
@@ -4596,6 +4977,10 @@ export default class HerdrChat extends View {
         this.plusOpen = false;
         this.uploadFiles(cx);
         break;
+      case "plus:upload-md":
+        this.plusOpen = false;
+        this.uploadFiles(cx, { forceMode: "auto" });
+        break;
       case "plus:file":
       case "plus:command": {
         this.plusOpen = false;
@@ -5534,6 +5919,8 @@ export default class HerdrChat extends View {
       copy: (id, text, cx) => this.copy(id, text, cx), copied: (id) => this.copiedAt.has(id),
       enlarge: (p, size, cx) => this.enlarge(p, size, cx), svgSize: (p) => this.svgSize(p), traceThumb: (p, w, h) => this.thumbsSeen?.add(p, w, h),
       previewPaste: (id, cx) => this.openPastePreview(id, cx),
+      previewDoc: (id, cx) => this.openDocPreview(id, cx),
+      toggleDocMode: (id, cx) => this.toggleDocMode(id, cx),
       // A terminal's chat view: its terminal, back to the chat once the TUI is at its prompt (a question answered there).
       terminalView: this.view ? (cx) => this.visitTerminal(cx) : null,
       imageRel: (p) => this.imageRel(p), imagePending: (p) => this.imagePending(p),
@@ -6056,6 +6443,8 @@ export default class HerdrChat extends View {
     if (floats) el = el.relative().child(div().absolute().top(8).right(14).child(this.viewBar(t)));
     const modal = this.pastePreviewModal(t);
     if (modal) el = el.relative().child(modal);
+    const docModal = this.docPreviewModal(t);
+    if (docModal) el = el.relative().child(docModal);
     const swModal = this.swarm?.open && this.swarm.modal && this.store.state.swarm
       ? swarmModal(this, this.store.state, t, c ?? this.ctx(t))
       : null;
