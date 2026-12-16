@@ -17,7 +17,9 @@
 // questions) show in the chat as cards: while it waits (status "blocked") its
 // screen is read (screen.ts), and an answer is the keys a person would press
 // there (`hc keys`, a typed answer `hc send --force`). Its other screens
-// (/model's picker) stay in the terminal.
+// (/config, /resume's list) stay in the terminal. The model shows from the
+// start (the welcome banner names it, before any reply does), and the chat's
+// own picker sets it as `/model <alias>` typed into the TUI.
 import { spawn } from "node:child_process";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -58,10 +60,16 @@ const SENT_TTL_MS = 10 * 60_000;
 const ASK_MS = () => num(process.env.HERDR_CHAT_ASK_MS, 500);
 /** After an answer's keys: the screen settles before it's read again (or the old dialog would come back). */
 const ASK_SETTLE_MS = 700;
+/** The welcome banner is looked for this many times, this far apart, until it or a reply names the model. */
+const BANNER_TRIES = 16;
+const BANNER_MS = () => num(process.env.HERDR_CHAT_BANNER_MS, 750);
+/** After `/model <alias>` is typed: how long its answer is waited for in the transcript. */
+const MODEL_SET_MS = 8000;
 const AGENT_APPS = new Set(["claude", "claude-code"]);
 
 const NOT_HERE = "Do that in Claude Code's terminal: Ctrl+Shift+J flips to it.";
 const BUSY = "Claude Code is working: run the command when it's done, or in a new tab.";
+const BUSY_MODEL = "Claude Code is working: pick the model when it's done.";
 const ASKING = "Claude Code is asking something in its terminal: answer it there first (Ctrl+Shift+J shows it), then send.";
 const ASKING_CARD = "Claude Code is asking something: answer its card above the composer first, then send.";
 /** At most this many rows of /rewind's list are stepped over looking for a message. */
@@ -92,7 +100,7 @@ function sendError(out: string): string {
  * there, mods/chat). Its skills and plugins' commands work typed too.
  */
 const VIEW_COMMANDS: [string, string][] = [
-  ["model", "Pick the model (in the terminal)"],
+  ["model", "Pick the model"],
   ["compact", "Compact the conversation"],
   ["clear", "Start a new conversation"],
   ["resume", "Resume another conversation (in the terminal)"],
@@ -158,6 +166,48 @@ export function modelName(id: string): string {
   return `${m[1]![0]!.toUpperCase()}${m[1]!.slice(1)} ${m[2]}${m[3] ? `.${m[3]}` : ""}${m[4] ? " (1M context)" : ""}`;
 }
 
+/** modelName backwards: "Opus 5.5" → "claude-opus-5-5", "Sonnet 5.5 (1M context)" → "claude-sonnet-5-5[1m]"; an id as it is; else null. */
+export function modelIdOf(name: string): string | null {
+  const s = name.trim();
+  if (/^claude-[a-z]+-\d[\w.-]*(\[1m\])?$/.test(s)) return s;
+  const m = /^([A-Z][a-z]+) (\d+)(?:\.(\d{1,2}))?( \(1M context\))?$/.exec(s);
+  return m ? `claude-${m[1]!.toLowerCase()}-${m[2]}${m[3] ? `-${m[3]}` : ""}${m[4] ? "[1m]" : ""}` : null;
+}
+
+/** A name as Claude Code writes it, "Opus 5.5" or "Default (Opus 5.5)": its model id, else null. */
+function idOfShown(name: string): string | null {
+  const inner = /\(([^()]+)\)\s*$/.exec(name)?.[1];
+  return modelIdOf(name) ?? (inner ? modelIdOf(inner) : null);
+}
+
+/**
+ * The model and effort Claude Code's welcome banner names, under its version line, before any reply has a model:
+ *   ▐▛███▛█   Claude Code v2.1.348
+ *  ▝▜██████▀  Opus 5.5 with xhigh effort · Claude Ultra
+ */
+export function bannerModel(screen: string): { id: string; effort: string | null } | null {
+  const lines = screen.split("\n");
+  const i = lines.findIndex((l) => /Claude Code v\d/.test(l));
+  if (i < 0) return null;
+  const line = (lines[i + 1] ?? "").replace(/^[^\p{L}\p{N}]+/u, "").split(" · ")[0]!.trim();
+  const m = /^(.+?)(?: with (\w+) effort)?$/.exec(line);
+  const id = m ? idOfShown(m[1]!) : null;
+  return id ? { id, effort: m![2] ?? null } : null;
+}
+
+/**
+ * /model's answer in the transcript (a local command's output): "Set model to `Opus 5.5` and saved as your default
+ * for new sessions" (2.1.348), "Kept model as `Opus 5.5`"; the name without backticks too, as the screen has it.
+ */
+export function modelSet(text: string): string | null {
+  const m = /(?:Set model to|Kept model as) (?:`([^`\n]+)`|(.+?)(?= with \w+ effort| and saved|\s*(?:<|$)))/m.exec(text);
+  const name = m?.[1] ?? m?.[2];
+  return name ? idOfShown(name) : null;
+}
+
+/** The choices of Claude Code's /model picker, by the alias `/model <alias>` takes. */
+const MODEL_CHOICES: [string, string][] = [["default", "Default (recommended)"], ["opus", "Opus"], ["fable", "Fable"], ["sonnet", "Sonnet"], ["haiku", "Haiku"]];
+
 export class ClaudeTerminalAdapter implements ProviderAdapter {
   readonly id = "claude";
   readonly name = "Claude Code";
@@ -196,6 +246,9 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
   /** What the session runs in the background (its agents panel): looked at every second. */
   private background = new BackgroundPoller((b) => this.emit({ type: "background", background: b }));
   private model: string | null = null;
+  /** The last local command's output in the transcript (noteCommand), counted: setModel waits for /model's. */
+  private commandOut: { seq: number; text: string } | null = null;
+  private commandSeq = 0;
   private lastUsage: Rec | null = null;
   /** The effort and permission mode the TUI runs with, as its records last said (shown, not set: the TUI owns them). */
   private effort: string | null = null;
@@ -756,6 +809,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     let queued = false;
     for (const r of this.parse(lines)) {
       if (r.type === "assistant" && !r.isSidechain) this.noteModel(r.message ?? {});
+      this.noteCommand(r);
       this.noteSettings(r);
       if (this.queue.feed(r)) queued = true;
       for (const ev of this.follower.feed(r)) {
@@ -786,9 +840,49 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
 
   private noteModel(m: Rec): void {
     if (m.usage && typeof m.usage === "object" && m.model !== "<synthetic>") this.lastUsage = m.usage;
-    if (typeof m.model !== "string" || m.model === "<synthetic>" || m.model === this.model) return;
-    this.model = m.model;
-    this.emit({ type: "model", model: { provider: "anthropic", id: m.model, name: modelName(m.model), reasoning: true, contextWindow: null, input: ["text"] } });
+    if (typeof m.model !== "string" || m.model === "<synthetic>") return;
+    this.showModel(m.model);
+  }
+
+  private showModel(id: string): void {
+    if (id === this.model) return;
+    this.model = id;
+    this.emit({ type: "model", model: { provider: "anthropic", id, name: modelName(id), reasoning: true, contextWindow: null, input: ["text"] } });
+  }
+
+  /**
+   * A local command's output: /model's answer moves the model at once, before a reply shows it. Claude Code 2.1.348
+   * writes a session's first local command as user records (a caveat, the command, its output in the message),
+   * the ones after it as `system` records of `subtype: "local_command"`.
+   */
+  private noteCommand(r: Rec): void {
+    if (r.isSidechain) return;
+    const content = r.type === "system" && r.subtype === "local_command" ? r.content : r.type === "user" ? r.message?.content : null;
+    if (typeof content !== "string" || !/^\s*<local-command-(?:stdout|stderr)>/.test(content)) return;
+    this.commandOut = { seq: ++this.commandSeq, text: content.replace(/<\/?local-command-(?:stdout|stderr)>/g, "").trim() };
+    const id = modelSet(content);
+    if (id) this.showModel(id);
+  }
+
+  /**
+   * Before any reply names the model, the welcome banner does: read off the screen a few times while the TUI
+   * draws it (a chat that opens with its terminal comes before the banner). A model from the transcript wins.
+   */
+  private async readBanner(): Promise<void> {
+    for (let i = 0; i < BANNER_TRIES && !this.disposed && !this.model; i++) {
+      const screen = await this.screenText();
+      const b = screen === null ? null : bannerModel(screen);
+      if (b && !this.model) {
+        this.log(`model ${b.id} from the banner`);
+        this.showModel(b.id);
+        if (b.effort && !this.effort) {
+          this.effort = b.effort;
+          this.emit({ type: "thinking", level: b.effort });
+        }
+        return;
+      }
+      await new Promise((r) => setTimeout(r, BANNER_MS()));
+    }
   }
 
   /** The steering lane: what waits in the TUI's queue, each with this chat's id for it when the chat sent it. */
@@ -830,6 +924,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
       this.emit({ type: "session", id: sessionIdOf(session), file: session });
     }
     if (!this.file) this.log("no Claude Code session found yet: waiting for one");
+    void this.readBanner();
     this.tailTimer = setInterval(() => this.tail(), TAIL_MS());
     this.tailTimer.unref();
     this.sessionTimer = setInterval(() => this.checkSession(), SESSION_MS());
@@ -864,6 +959,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     if (this.queue.waiting.length) queueMicrotask(() => this.publishQueue());
     for (const r of records) {
       if (r.type === "assistant" && !r.isSidechain) this.noteModel(r.message ?? {});
+      this.noteCommand(r);
       this.noteSettings(r);
     }
     this.plans = new ClaudePlans();
@@ -1211,8 +1307,16 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     this.events = null;
   }
 
+  /**
+   * /model's choices, as its picker lists them. The family it runs now carries the model's own id and name
+   * ("claude-opus-5-5", "Opus 5.5"), so the chat marks it; the others go by their alias, which Claude Code resolves.
+   */
   async listModels(): Promise<AgentModel[]> {
-    return [];
+    const family = this.model ? /^claude-([a-z]+)-/.exec(this.model)?.[1] : undefined;
+    return MODEL_CHOICES.map(([alias, label]) => {
+      const now = alias === family ? this.model : null;
+      return { provider: "anthropic", id: now || alias, name: now ? modelName(now) : label, reasoning: true, enabled: true };
+    });
   }
 
   async commands(): Promise<AgentCommand[]> {
@@ -1230,8 +1334,29 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     return [];
   }
 
-  async setModel(): Promise<void> {
-    throw new Error(NOT_HERE);
+  /**
+   * `/model <alias>` typed into the TUI, as the person would type it: Claude Code sets it at once, no picker.
+   * Its answer, a local command's output in the transcript, moves the model (noteCommand); any other answer
+   * is this one's error.
+   */
+  async setModel(_provider: string, id: string): Promise<void> {
+    if (id === this.model) return;
+    if (!/^[\w.-]+(\[1m\])?$/.test(id)) throw new Error(`Claude Code has no model "${id}".`);
+    if (!this.live) throw new AgentError("Claude Code's terminal has ended.", true);
+    if (this.forking) throw new Error(forkingNow("Claude Code"));
+    if (!this.registry()) throw new Error("Claude Code isn't running in its terminal. Start it there (Ctrl+Shift+J flips to it).");
+    if (this.status === "blocked") throw new Error(this.ask ? ASKING_CARD : ASKING);
+    if (this.status === "working") throw new Error(BUSY_MODEL);
+    const seq = this.commandSeq;
+    const r = await this.hc(["send", "--json", this.opts.terminal, `/model ${id}`], 30_000);
+    if (r.code !== 0) throw new Error(`Couldn't type into the terminal: ${sendError(r.stdout || r.stderr) || `hc exit ${r.code}`}`);
+    for (const t0 = Date.now(); Date.now() - t0 < MODEL_SET_MS && !this.disposed; await new Promise((res) => setTimeout(res, 100))) {
+      this.tail();
+      const out = this.commandOut;
+      if (!out || out.seq <= seq) continue;
+      if (modelSet(out.text)) return;
+      throw new Error(`Claude Code: ${out.text}`);
+    }
   }
 
   async setThinking(): Promise<void> {

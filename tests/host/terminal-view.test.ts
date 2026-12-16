@@ -10,7 +10,7 @@ import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, writeF
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ClaudeTerminalAdapter } from "../../host/providers/claude/terminal.ts";
+import { ClaudeTerminalAdapter, bannerModel, modelIdOf, modelSet } from "../../host/providers/claude/terminal.ts";
 import { sessionPath } from "../../host/providers/claude/sessions.ts";
 import { facesIn, unhide } from "../../host/panewatch.ts";
 import type { NormalizedEvent } from "../../host/providers/types.ts";
@@ -686,6 +686,82 @@ test("Claude Code 2.1.341: a typed answer to a single choice goes in once the cu
     assert.equal(r.events.some((e: any) => e.type === "notice" && /didn't take the keys/.test(e.text ?? "")), false);
   } finally {
     delete process.env.HERDR_CHAT_ASK_MS;
+    r.done();
+  }
+});
+
+test("the model's name both ways, Claude Code's banner, and /model's answer in the transcript", () => {
+  assert.equal(modelIdOf("Opus 5.5"), "claude-opus-5-5");
+  assert.equal(modelIdOf("Sonnet 5.5 (1M context)"), "claude-sonnet-5-5[1m]");
+  assert.equal(modelIdOf("Haiku 5"), "claude-haiku-5");
+  assert.equal(modelIdOf("claude-fable-5-2"), "claude-fable-5-2");
+  assert.equal(modelIdOf("Default (recommended)"), null);
+  const banner = [" ▐▛███▛█   Claude Code v2.1.348", "▝▜██████▀  Opus 5.5 with xhigh effort · Claude Ultra", " ▝▝   ▝▝   ~/code/kaze", "", "❯ "].join("\n");
+  assert.deepEqual(bannerModel(banner), { id: "claude-opus-5-5", effort: "xhigh" });
+  assert.deepEqual(bannerModel(" ▐▛███▛█   Claude Code v2.1.348\n▝▜██████▀  Sonnet 5.5 · API Usage Billing\n"), { id: "claude-sonnet-5-5", effort: null });
+  assert.equal(bannerModel("$ claude\n"), null);
+  assert.equal(modelSet("<local-command-stdout>Set model to `Sonnet 5.5`</local-command-stdout>"), "claude-sonnet-5-5");
+  assert.equal(modelSet("Kept model as `Opus 5.5`"), "claude-opus-5-5");
+  assert.equal(modelSet("<local-command-stdout>Set model to `Opus 5.5` and saved as your default for new sessions</local-command-stdout>"), "claude-opus-5-5");
+  assert.equal(modelSet("Set model to Sonnet 5.5 and saved as your default for new sessions"), "claude-sonnet-5-5");
+  assert.equal(modelSet("Set model to Default (Opus 5.5)"), "claude-opus-5-5");
+  assert.equal(modelSet("Model 'gpt' not found"), null);
+});
+
+test("the model from the first moment: the banner names it before any reply, the chat's picker lists /model's choices, and a pick is /model typed into the TUI", async () => {
+  process.env.HERDR_CHAT_BANNER_MS = "50";
+  const r = rig();
+  const models = () => r.events.filter((e) => e.type === "model").map((e: any) => e.model.id);
+  try {
+    const S1 = "11111111-1111-4111-8111-111111111111";
+    r.register(S1);
+    // A new session: no transcript yet, the TUI still drawing its banner when the chat opens.
+    r.event({ terminals: [{ address: "t9", state: "live", foreground: { pid: r.pid, name: "claude", argv: ["claude"] }, status: { app: "claude", state: "idle" } }] });
+    await r.adapter.start(null, r.host);
+    writeFileSync(join(r.d, "screen.txt"), [" ▐▛███▛█   Claude Code v2.1.348", "▝▜██████▀  Opus 5.5 with xhigh effort · Claude Ultra", " ▝▝   ▝▝   ~/proj", "", "❯ "].join("\n"));
+    await until("the banner's model", () => models().length === 1);
+    assert.equal(models()[0], "claude-opus-5-5");
+    assert.equal((r.events.find((e) => e.type === "model") as any).model.name, "Opus 5.5");
+    assert.ok(r.events.some((e: any) => e.type === "thinking" && e.level === "xhigh"));
+
+    // The picker's rows: the family it runs carries its id (so the chat marks it), the rest their alias.
+    const list = await r.adapter.listModels();
+    assert.deepEqual(list.map((m) => [m.id, m.name]), [
+      ["default", "Default (recommended)"], ["claude-opus-5-5", "Opus 5.5"], ["fable", "Fable"], ["sonnet", "Sonnet"], ["haiku", "Haiku"],
+    ]);
+    await r.adapter.setModel("anthropic", "claude-opus-5-5"); // the one it runs: nothing typed
+    assert.equal(r.calls().length, 0);
+
+    // A pick: `/model sonnet` typed; the transcript's answer moves the model. A session's first local command
+    // comes as user records (2.1.348); the ones after it as local_command records.
+    const set = r.adapter.setModel("anthropic", "sonnet");
+    await until("/model typed", () => r.calls().length === 1);
+    assert.deepEqual(r.calls()[0], ["send", "--json", "t9", "/model sonnet"]);
+    const said = (content: string) => rec({ type: "user", message: { role: "user", content } });
+    r.write(S1, [
+      { ...said("<local-command-caveat>The command below was run directly in Claude Code, not sent to you as a request.</local-command-caveat>"), isMeta: true },
+      said("<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args>sonnet</command-args>"),
+      said("<local-command-stdout>Set model to `Sonnet 5.5` and saved as your default for new sessions</local-command-stdout>"),
+    ]);
+    const t1 = Date.now();
+    await set;
+    assert.ok(Date.now() - t1 < 2000, "confirmed by the transcript, not the wait's end");
+    assert.equal(models().at(-1), "claude-sonnet-5-5");
+
+    // Claude Code's refusal is the pick's error; /model typed in the terminal moves the chat too.
+    const bad = r.adapter.setModel("anthropic", "fable");
+    await until("/model fable typed", () => r.calls().length === 2);
+    r.write(S1, [rec({ type: "system", subtype: "local_command", content: "<local-command-stderr>Model 'fable' isn't available on your plan</local-command-stderr>" })]);
+    await assert.rejects(bad, /Claude Code: Model 'fable' isn't available/);
+    r.write(S1, [rec({ type: "system", subtype: "local_command", content: "<local-command-stdout>Set model to `Haiku 5.5`</local-command-stdout>" })]);
+    await until("the terminal's /model", () => models().at(-1) === "claude-haiku-5-5");
+
+    // While it works, a pick waits for it to be done.
+    r.status("working");
+    await until("working", () => (r.adapter as any).status === "working");
+    await assert.rejects(r.adapter.setModel("anthropic", "opus"), /working: pick the model when it's done/);
+  } finally {
+    delete process.env.HERDR_CHAT_BANNER_MS;
     r.done();
   }
 });
