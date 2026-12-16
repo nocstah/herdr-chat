@@ -480,13 +480,13 @@ export function activityDrawer(v, s, t, precomputedEntries = null) {
   const hint = keyHint("expandInfo");
   const f = flavorPalette(t);
   const rowIds = activityRowIds(entries);
-  // While streaming and following the bottom of a long activity log, mount full selectable
+  // While following the bottom of a long activity log (streaming or idle), mount full selectable
   // TextView.markdown widgets on the newest 20 rows (well past the 240px scroll viewport)
   // and render older off-screen rows as lightweight plain divs. Scrolling up, pressing inside
-  // the log, active text selection, or finishing the turn restores TextView.markdown everywhere.
+  // the log, or active text selection restores TextView.markdown everywhere without bursting
+  // hundreds of TextView.markdown widgets in one frame when a turn ends.
   const markdownFrom =
     entries.length > 24
-    && working
     && v.activityFollow
     && !v.activityPointerDown
     && v.textSelection?.itemId !== "activity"

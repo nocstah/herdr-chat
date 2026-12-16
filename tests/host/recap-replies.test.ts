@@ -2,10 +2,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import {
   DEFAULT_RECAP_FOOTER,
   DEFAULT_RECAP_REPLIES,
@@ -955,4 +956,63 @@ test("captureUserBaseline / hasUserMovedOn ignore scroll-up older history prepen
   assert.match(viewSrc, /hasUserMovedOn\(/);
   assert.match(viewSrc, /keepExisting/);
   assert.match(mainSrc, /clearOsc\(recapRowId\)/);
+});
+
+test("herdr-app/mods JS files have zero undeclared identifiers and renderChat avoids synchronous host FFI & hasActivity ReferenceError", () => {
+  const modsRoot = resolve(here, "../../herdr-app/mods");
+  const modFiles: string[] = [];
+  for (const entry of readdirSync(modsRoot, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const dir = join(modsRoot, entry.name);
+    for (const f of readdirSync(dir)) {
+      if (f.endsWith(".js")) modFiles.push(join(dir, f));
+    }
+  }
+  assert.ok(modFiles.length > 0, "expected JS mod files");
+  const program = ts.createProgram(modFiles, {
+    allowJs: true,
+    checkJs: true,
+    noEmit: true,
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.ESNext,
+    moduleResolution: ts.ModuleResolutionKind.Bundler,
+    skipLibCheck: true,
+  });
+  const allowedGlobals = new Set([
+    "localStorage",
+    "TextDecoder",
+    "TextEncoder",
+    "AbortController",
+    "URL",
+    "console",
+    "setTimeout",
+    "clearTimeout",
+  ]);
+  const undeclared = ts
+    .getPreEmitDiagnostics(program)
+    .filter((d) => d.code === 2304 || d.code === 2552)
+    .map((d) => {
+      const msg = ts.flattenDiagnosticMessageText(d.messageText, " ");
+      const m = /Cannot find name '([^']+)'/.exec(msg);
+      if (m && allowedGlobals.has(m[1]!)) return null;
+      const pos = d.file && d.start != null ? d.file.getLineAndCharacterOfPosition(d.start) : null;
+      return `${d.file?.fileName ?? "?"}:${pos ? pos.line + 1 : 0} ${msg}`;
+    })
+    .filter(Boolean);
+  assert.deepEqual(undeclared, [], `undeclared identifiers in herdr-app/mods JS:\n${undeclared.join("\n")}`);
+
+  // Verify renderChat defines hasActivity before resolveActivityAutoCollapse, keeps retainedSessionSig
+  // out of renderChat, caches barSwitch() layout walks outside render, and fast-bails linkSessionText.
+  const mainSrc = readFileSync(mainSrcPath, "utf8");
+  const renderStart = mainSrc.indexOf("\n  renderChat(cx) {");
+  const renderEnd = mainSrc.indexOf("\n  // The terminal view's floating switch", renderStart);
+  assert.ok(renderStart > 0 && renderEnd > renderStart, "located renderChat body");
+  const renderBody = mainSrc.slice(renderStart, renderEnd);
+  assert.match(renderBody, /const hasActivity = this\.supportsActivity\(\);/);
+  assert.match(renderBody, /c\.activityOpen = hasActivity && this\.activityOpen;/);
+  assert.doesNotMatch(renderBody, /this\.retainedSessionSig\(/);
+  assert.match(renderBody, /estH:\s*recapEstH/);
+  assert.match(mainSrc, /refreshBarSwitch\(/);
+  assert.match(mainSrc, /cachedSessionIndex\(/);
+  assert.match(mainSrc, /if \(this\.sharedChat \|\| !text \|\| !extractSessionTokens\(text\)\.length\) return text;/);
 });

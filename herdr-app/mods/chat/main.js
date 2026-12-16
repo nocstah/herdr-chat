@@ -267,7 +267,10 @@ export default class HerdrChat extends View {
     this.copiedAt = new Map(); // copy button id → when (✓ for 1.5 s)
     this._copiedVer = 0;
     this.sessionIdxGen = 0;
+    this._sessionIndexWanted = false;
     this._retainedSessCache = null;
+    this._barSwitchLayout = null;
+    this._lastBarSwitch = null;
     this._syncItemCache = new WeakMap();
     this.groups = new Map(); // work group id → open (the person's choice)
     /** @type {Find | null} find in the chat, while its bar is open */
@@ -451,6 +454,7 @@ export default class HerdrChat extends View {
     cx.spawn(async (cx) => { await this.updater.load(); this.debug.mark(); cx.notify(); });
     this.openedAt = Date.now();
     this.preparingBarMax = 0;
+    if (this.viewAttach && !this.sub) this.refreshBarSwitch(true);
     this.conn.start(cx);
     this.commands(cx);
     // Data, not animation: where the host pane is, a TUI that finished, a
@@ -697,6 +701,12 @@ export default class HerdrChat extends View {
       if (this.redirectFocus(cx)) changed = true;
     }
     if (this.view && this.viewTick(me, cx)) changed = true;
+    if (this.view && !this.sub && (shown || !this._barSwitchLayout)) {
+      this.refreshBarSwitch();
+      const bs = this.barSwitch();
+      if (this._lastBarSwitch !== null && bs !== this._lastBarSwitch) changed = true;
+      this._lastBarSwitch = bs;
+    }
     if (this.swarm?.tick(cx)) changed = true;
     if (this.consumeBtwQuote(cx)) changed = true;
     if (this.checkBtwPaneClosed(cx)) changed = true;
@@ -764,6 +774,23 @@ export default class HerdrChat extends View {
       }
     }
     if (this.conn.status === "connected" && this.store.loaded) this.syncTheme(cx);
+    if (!this.sharedChat && this.store.loaded && (this._sessionIndexWanted || !this.sessionIdx || this.hasRetainedSessionCandidates())) {
+      const wanted = this._sessionIndexWanted;
+      this._sessionIndexWanted = false;
+      const hadIdx = Boolean(this.sessionIdx);
+      const prevGen = this.sessionIdxGen;
+      this.sessionIndex();
+      const sessionSig = this.retainedSessionSig();
+      if (sessionSig !== (this.seenSessionSig ?? "")) {
+        this.seenSessionSig = sessionSig;
+        const verBefore = this.code.version;
+        const wantedBefore = this.code.wanted.size;
+        this.syncCode(cx);
+        if (this.code.version !== verBefore || this.code.wanted.size !== wantedBefore) changed = true;
+      } else if (wanted && (!hadIdx || (this.sessionIdxGen !== prevGen && this.store.working()))) {
+        changed = true;
+      }
+    }
     if (this.svgWanted?.size) this.loadSizes(cx);
     if (this.mirrorWanted?.size) this.loadMirrors(cx);
     if (!this.sharedChat && Date.now() - (this.sweptAt ?? 0) > 30000) this.sweepOrphans(cx);
@@ -1172,9 +1199,11 @@ export default class HerdrChat extends View {
         .children(right));
   }
 
-  // The layout's top bar has the switch (mods/chat-switch), or an always-visible pane header carries it (inapse-pane):
-  // the view then leaves out its own floating pill.
-  barSwitch() {
+  refreshBarSwitch(force = false) {
+    const now = Date.now();
+    if (!force && this._barSwitchLayout && now - this._barSwitchLayout.at < 2000) {
+      return this._barSwitchLayout;
+    }
     let found = false;
     let hasPaneHeader = false;
     /** @param {any} n */
@@ -1189,8 +1218,18 @@ export default class HerdrChat extends View {
       for (const c of n.children ?? []) walk(c);
     };
     try { walk(layout()); } catch {}
-    if (found) return true;
-    if (hasPaneHeader) {
+    this._barSwitchLayout = { found, hasPaneHeader, at: now };
+    return this._barSwitchLayout;
+  }
+
+  // The layout's top bar has the switch (mods/chat-switch), or an always-visible pane header carries it (inapse-pane):
+  // the view then leaves out its own floating pill. Cached outside render so ChatView never walks layout() or
+  // subscribes to global window layout updates on every streaming frame.
+  barSwitch() {
+    const cached = this._barSwitchLayout ?? (this._inFrame ? null : this.refreshBarSwitch(true));
+    if (!cached) return false;
+    if (cached.found) return true;
+    if (cached.hasPaneHeader) {
       try { if (shared("inapse-pane.chat-switch") === true) return true; } catch {}
     }
     return false;
@@ -1498,6 +1537,7 @@ export default class HerdrChat extends View {
       if (!this.cwd) this.cwd = this.store.state.cwd;
       this.full.clear();
       this.afterState(cx);
+      if (!this.sharedChat && !this.sessionIdx) this.sessionIndex();
       this.syncCode(cx);
       this.syncPlainHost(cx);
       this.publishReady();
@@ -3904,8 +3944,12 @@ export default class HerdrChat extends View {
   }
 
   // Live session resolver for interlinks (`t242` -> clickable tab/space link).
+  // Outside render: refreshes from host state at most once per SESSION_INDEX_MS.
+  // Inside render: reads the cached snapshot only so ChatView/CodeView stay off global
+  // agents()/terminals()/spaces()/panes() subscriptions and out of FFI stalls mid-frame.
   sessionIndex() {
     if (this.sharedChat) return NO_SESSIONS;
+    if (this._inFrame) return this.cachedSessionIndex();
     const now = Date.now();
     if (this.sessionIdx && now - this.sessionIdx.at < SESSION_INDEX_MS) return this.sessionIdx.index;
     const currentAddress = this.view ?? hostTerminal(this.chat)?.address ?? null;
@@ -3927,10 +3971,27 @@ export default class HerdrChat extends View {
     return index;
   }
 
+  /** Render-safe read of the latest cached session index (never invokes host FFI during render). */
+  cachedSessionIndex() {
+    if (this.sharedChat) return NO_SESSIONS;
+    if (!this.sessionIdx || Date.now() - this.sessionIdx.at >= SESSION_INDEX_MS) {
+      this._sessionIndexWanted = true;
+    }
+    return this.sessionIdx ? this.sessionIdx.index : NO_SESSIONS;
+  }
+
+  /** True when retained markdown blocks exist and may carry session short-code links. */
+  hasRetainedSessionCandidates() {
+    if (this.sharedChat || !this.codeViews?.size) return false;
+    const codeVer = this.code.version;
+    if (this._retainedSessCache?.codeVer === codeVer) return Boolean(this._retainedSessCache.hasCandidate);
+    return true;
+  }
+
   /** @param {string} text @returns {string} */
   linkSessionText(text) {
-    if (this.sharedChat || !text) return text;
-    return linkSessions(text, this.sessionIndex().resolve);
+    if (this.sharedChat || !text || !extractSessionTokens(text).length) return text;
+    return linkSessions(text, this.cachedSessionIndex().resolve);
   }
 
   /** @param {string} text @returns {string} */
@@ -5488,7 +5549,7 @@ export default class HerdrChat extends View {
       viewerName: this.sharedMeta()?.viewerName ?? null,
       openFile: (p, line, cx) => this.openFile(p, line, cx), onLink: (/** @type {string} */ url, /** @type {import("gpui-kit").Context} */ cx) => this.onLink(url, cx), editResend: (it, cx) => this.editResend(it, cx),
       linkSession: (/** @type {string} */ text) => this.linkSessionText(text),
-      resolveSession: (/** @type {string} */ tok, /** @type {string} */ before) => this.sessionIndex().resolve(tok, before),
+      resolveSession: (/** @type {string} */ tok, /** @type {string} */ before) => this.cachedSessionIndex().resolve(tok, before),
       openSession: (/** @type {string} */ addr, /** @type {import("gpui-kit").Context} */ cx) => this.openSession(addr, cx),
       setHover: (id, on, cx) => this.setHover(id, on, cx), svgHover: this.svgHover ?? null, findItem: this.find?.current?.id ?? null,
       setSvgHover: (key, on, cx) => this.setSvgHover(key, on, cx), groupOpen: (id) => this.groups.get(id),
@@ -5556,17 +5617,6 @@ export default class HerdrChat extends View {
         this.syncCode(cx);
         cx.notify();
       });
-    }
-    const sessionSig = this.retainedSessionSig();
-    if (sessionSig !== (this.seenSessionSig ?? "")) {
-      this.seenSessionSig = sessionSig;
-      if (!this.sessionSyncHop) {
-        this.sessionSyncHop = cx.timer.after(0, (cx) => {
-          this.sessionSyncHop = null;
-          this.syncCode(cx);
-          cx.notify();
-        });
-      }
     }
     this._frameCtx = null;
     const rows = (this.rows = this.cachedRows(plainMode));
@@ -5649,8 +5699,9 @@ export default class HerdrChat extends View {
     c.recapFooterEl = recapFooter?.el ?? null;
     const recapVisible = Boolean(recapFooter?.el);
     this._recapVisibleLastFrame = recapVisible;
+    const hasActivity = this.supportsActivity();
     const actCollapse = resolveActivityAutoCollapse({
-      supportsActivity: this.supportsActivity(),
+      supportsActivity: hasActivity,
       working,
       recapVisible,
       activityOpen: this.activityOpen,
@@ -5901,11 +5952,12 @@ export default class HerdrChat extends View {
     }
     let timelineRows = rows;
     if (recapRowId) {
-      if (this._timelineRowsCache?.rows === rows && this._timelineRowsCache.rowId === recapRowId) {
+      const recapEstH = recapFooter.layout === "expanded" ? (embeddedInFooter ? 280 : 220) : 48;
+      if (this._timelineRowsCache?.rows === rows && this._timelineRowsCache.rowId === recapRowId && this._timelineRowsCache.estH === recapEstH) {
         timelineRows = this._timelineRowsCache.out;
       } else {
-        timelineRows = [...rows, { id: recapRowId, kind: "recap", gap: 14 }];
-        this._timelineRowsCache = { rows, rowId: recapRowId, out: timelineRows };
+        timelineRows = [...rows, { id: recapRowId, kind: "recap", gap: 14, estH: recapEstH }];
+        this._timelineRowsCache = { rows, rowId: recapRowId, estH: recapEstH, out: timelineRows };
       }
     }
     const timeline = this.timeline.view(timelineRows, (r) => this.column(r.id === mark ? findMark(row(r, c), t) : row(r, c)), {

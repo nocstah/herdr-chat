@@ -30,11 +30,13 @@ function makeHarness(initialZoom = 1) {
     import { div } from "gpui-kit";
     export const v_flex = () => div();
     export const h_flex = () => div();
-    export const Scrollbar = { horizontal: () => div() };
-    export const TextView = new Proxy({}, { get: () => () => div() });
+    export const Popover = { new: () => div() };
+    export const Scrollbar = { horizontal: () => div(), vertical: () => div() };
+    export const TextView = { markdown: (...a) => { const n = div(); n.calls.push(["TextView.markdown", a]); return n; } };
   `;
   const herdrSrc = `
     export const appHome = () => "/tmp/herdr-test-home";
+    export const readTextFile = async () => null;
     export const settings = () => ({ zoom: globalThis.__TEST_HERDR_ZOOM__ ?? 1 });
     export const theme = () => ({
       foreground: "#ffffff", muted: "#aaaaaa", dim: "#777777", border: "#333333",
@@ -450,6 +452,57 @@ test("Timeline.trimFloor: preserves viewport + overscan rows and walks back over
     // synthetic footer walks back to its owning row a2 (index 2).
     tl.viewH = 100;
     assert.equal(tl.trimFloor(rows, index, 30), 2);
+  } finally {
+    h.deregister();
+  }
+});
+
+test("Timeline.h honors per-row estH before first measurement and prefers measured height afterwards", async () => {
+  const h = makeHarness(1.0);
+  try {
+    const q = "?t=" + Date.now() + "g";
+    const { Timeline } = await import(new URL("../../herdr-app/mods/chat/timeline.js", import.meta.url).href + q);
+    const tl = new Timeline("tl");
+    const compactRecap = { id: "recap-footer-compact", kind: "recap" };
+    const expandedRecap = { id: "recap-footer-expanded", kind: "recap", estH: 280 };
+    assert.equal(tl.h(compactRecap), 48);
+    assert.equal(tl.h(expandedRecap), 280);
+    tl.heights.set("recap-footer-expanded", 312);
+    assert.equal(tl.h(expandedRecap), 312);
+  } finally {
+    h.deregister();
+  }
+});
+
+test("activityDrawer keeps TextView.markdown capped to newest 20 rows at turn-end while following, and restores all on scroll-up", async () => {
+  const h = makeHarness(1.0);
+  try {
+    const q = "?t=" + Date.now() + "h";
+    const { activityDrawer } = await import(new URL("../../herdr-app/mods/chat/chrome.js", import.meta.url).href + q);
+    const t = {
+      foreground: "#ffffff", muted: "#aaaaaa", dim: "#777777", border: "#333333",
+      background: "#111111", surface: "#181818", raised: "#202020", hover: "#2a2a2a",
+      accent: "#88aaff", ansi1: "#ff5555", ansi2: "#55ff55", ansi4: "#5599ff",
+      blocked: "#ffaa00", working: "#88aaff",
+    };
+    const entries = Array.from({ length: 40 }, (_, i) => ({ ts: 1_700_000_000_000 + i * 1000, kind: "tool", text: `Read src/f${i}.ts` }));
+    const countMd = (root: any) => findNodes(root, (n) => hasCall(n, "TextView.markdown")).length;
+
+    // Idle & following bottom: stays capped at 20 TextView.markdown widgets (no turn-end burst across all 40 rows).
+    const idleFollowing = activityDrawer(
+      { supportsActivity: () => true, activityOpen: true, activityFollow: true, activityPointerDown: false, activityScroll: {}, store: { working: () => false, items: [] } },
+      { activityLog: entries, phase: "idle" },
+      t,
+    );
+    assert.equal(countMd(idleFollowing), 20);
+
+    // Scrolled up (activityFollow: false): mounts TextView.markdown on every row for selection.
+    const scrolledUp = activityDrawer(
+      { supportsActivity: () => true, activityOpen: true, activityFollow: false, activityPointerDown: false, activityScroll: {}, store: { working: () => false, items: [] } },
+      { activityLog: entries, phase: "idle" },
+      t,
+    );
+    assert.equal(countMd(scrolledUp), 40);
   } finally {
     h.deregister();
   }
