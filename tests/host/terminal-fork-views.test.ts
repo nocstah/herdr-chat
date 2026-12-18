@@ -180,7 +180,7 @@ function agyRig(texts: string[], extra: Rec = {}) {
     adapter.kill();
     rmSync(d, { recursive: true, force: true });
   };
-  return { d, cwd, file, write, event, state, calls, events, adapter, start, done };
+  return { d, file, write, event, state, calls, events, adapter, start, done };
 }
 
 const userTexts = (evs: NormalizedEvent[]) => evs.filter((e) => e.type === "user_message").map((e: any) => e.text);
@@ -222,10 +222,7 @@ test("/fork in Antigravity's view: /fork, then /rewind in the copy to before the
     assert.deepEqual(points.map((p) => p.id), ["0", "2", "4", "6", "8"]);
 
     // The first "Try again": the last one looks the same and is stepped over.
-    assert.deepEqual(await r.adapter.fork!("2"), {
-      text: "Try again",
-      original: { kind: "terminal", argv: ["agy", "--conversation", A], folder: r.cwd, name: "antigravity" },
-    });
+    assert.deepEqual(await r.adapter.fork!("2"), { text: "Try again" });
     assert.deepEqual(sent(r.calls()), ["/fork", "/rewind"]);
     const tui = r.state();
     assert.equal(tui.conv, COPY, "on the copy");
@@ -261,10 +258,7 @@ test("/fork in Antigravity's view: before the first message is /clear; refused w
     await assert.rejects(r.adapter.fork!("2"), /input has text in its terminal/);
     assert.deepEqual(sent(r.calls()), []);
     writeFileSync(join(r.d, "agy.json"), JSON.stringify({ ...r.state(), input: "" }));
-    assert.deepEqual(await r.adapter.fork!("0"), {
-      text: "Fix the bug",
-      original: { kind: "terminal", argv: ["agy", "--conversation", A], folder: r.cwd, name: "antigravity" },
-    });
+    assert.deepEqual(await r.adapter.fork!("0"), { text: "Fix the bug" });
     assert.deepEqual(sent(r.calls()), ["/clear"]);
     assert.equal(r.state().conv, NEW);
     await until("the new conversation", () => r.events.some((e) => e.type === "session" && (e as any).file === r.file(NEW)));
@@ -383,7 +377,7 @@ function piRig(version: number) {
     adapter.kill();
     rmSync(d, { recursive: true, force: true });
   };
-  return { d, cwd, s1, calls, events, adapter, start, done, state: () => JSON.parse(readFileSync(join(d, "pi.json"), "utf8")) };
+  return { d, s1, calls, events, adapter, start, done, state: () => JSON.parse(readFileSync(join(d, "pi.json"), "utf8")) };
 }
 
 test("/fork in Pi's view: herdr-chat-lock's /herdr-chat-fork, the chat on the new session up to before the message", async () => {
@@ -392,10 +386,7 @@ test("/fork in Pi's view: herdr-chat-lock's /herdr-chat-fork, the chat on the ne
     await r.start();
     const points = await r.adapter.forkPoints!();
     assert.deepEqual(points, [{ id: "u0", text: "Fix the bug" }, { id: "u1", text: "Try again" }, { id: "u2", text: "Run the tests" }]);
-    assert.deepEqual(await r.adapter.fork!("u1"), {
-      text: "Try again",
-      original: { kind: "terminal", argv: ["pi", "--session", r.s1], folder: r.cwd, name: "pi" },
-    });
+    assert.deepEqual(await r.adapter.fork!("u1"), { text: "Try again" });
     assert.deepEqual(sent(r.calls()), ["/herdr-chat-fork u1"]);
     const file = r.state().session;
     assert.notEqual(file, r.s1);

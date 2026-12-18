@@ -49,7 +49,6 @@ import { buildChatMenu, paneMenuItems, resolveChatPane } from "./panemenu.js";
 import { groupVerificationBlocks, verificationOpen } from "./verification.js";
 import { MessageMenu } from "./msgmenu.js";
 import { formatForChat } from "./chat-copy.js";
-import { buildOriginalTabCommand } from "./fork-original.js";
 import { HOVER_CLAIM_MS, consumeShieldedTyping, isKeysBusy, markTypingShielded, mayClaim, typedChar } from "./claim.js";
 
 /** Lightweight retained child view for the inline Chat companion pet so sprite ticks,
@@ -3716,38 +3715,6 @@ export default class HerdrChat extends View {
     this.flash("Couldn't fork message into a new tab", cx);
   }
 
-  /** Current tab's label (or session name) captured right before `/fork` moves this tab to the new branch. */
-  currentTabName() {
-    const me = this.myPane();
-    const tabId = this.findPlace()?.tab ?? me?.tab ?? null;
-    const tab = tabId ? spaces().flatMap((sp) => sp.tabs).find((t) => t.id === tabId) : null;
-    const name = typeof tab?.name === "string" ? tab.name.trim() : "";
-    return name || (typeof this.store.state.sessionName === "string" ? this.store.state.sessionName.trim() : "") || null;
-  }
-
-  /** Reopens the pre-fork (original) session in an unfocused sibling tab so both branches stay visible in Herdr. */
-  openOriginalForkTab(plan, tabName, cx) {
-    const me = this.myPane();
-    const sp = this.findPlace()?.space ?? (me ? spaces().find((x) => x.tabs.some((tb) => tb.id === me.tab))?.id ?? null : null);
-    const chatId = `c-${randomBytes(4).toString("hex")}`;
-    const cmd = buildOriginalTabCommand(plan, {
-      space: sp,
-      tabName,
-      fallbackCwd: this.cwd ?? this.store.state.cwd ?? null,
-      fallbackProvider: this.providerId(),
-      mod: MOD,
-      chatId,
-      hostEnv: props()?.hostEnv,
-    });
-    if (!cmd) return false;
-    if (cmd.args.props?.chat) this.lastNewChat = cmd.args.props.chat;
-    run("tab.new", cmd.args);
-    if (cmd.wake) run("new-chat.wake");
-    this.flash("Original reopened in a background tab", cx);
-    this.debug.mark();
-    return true;
-  }
-
   // A new chat tab beside this one: same agent, this folder, or `cwd` on `session` (/resume, another folder's).
   newChat(cx, { cwd = this.cwd, session = null } = {}) {
     const place = this.findPlace();
@@ -3894,8 +3861,7 @@ export default class HerdrChat extends View {
 
   // /fork: the person's messages, newest first. The pick makes a new session up to
   // that message (the agent's own fork; this one stays as it was) and puts the
-  // message back in the composer, to edit and send. By default the original session
-  // is also reopened in a background sibling tab so both branches stay visible in Herdr.
+  // message back in the composer, to edit and send.
   openForkPicker(cx) {
     if (this.sub) return this.flash("/fork isn't available in a sub-agent's chat: its parent drives this session", cx);
     cx.spawn(async (cx) => {
@@ -3903,41 +3869,17 @@ export default class HerdrChat extends View {
         const d = await this.req("fork_points", {}, cx);
         const items = (d?.points ?? []).map((p, i) => ({ value: p.id, label: oneLine(p.text) || "(an image)", detail: i === 0 ? "the last message" : null }));
         if (!items.length) return this.flash("Nothing to fork from yet", cx);
-        let keepOriginal = true;
-        const picker = new Picker("fork", "Fork from a message", items, (it, cx) => {
-          const keep = keepOriginal;
-          const originalName = this.currentTabName();
+        this.openPicker(new Picker("fork", "Fork from a message", items, (it, cx) => {
           this.closePicker(cx);
           // A terminal's agent forks in its own screens (/branch, /rewind): a moment, longer on a long session.
           if (this.view) this.flash("Forking in the terminal…", cx);
           this.recapReplies?.noteFork?.();
-          this.fire("fork", { point: it.value, keepOriginal: keep }, cx, (r, cx) => {
+          this.fire("fork", { point: it.value }, cx, (r, cx) => {
             if (this.view) this.flash(null, cx);
-            if (keep) {
-              if (!this.openOriginalForkTab(r?.original, originalName, cx)) {
-                this.flash("Forked (restart this chat to also reopen the original tab)", cx);
-              }
-            }
             this.composer.set(r?.text ?? "");
             this.composer.focus();
           });
-        }, {
-          scopes: {
-            labels: ["Keep original tab", "Replace this tab"],
-            index: 0,
-            onChange: (i, cx) => {
-              keepOriginal = i === 0;
-              const sel = picker.sel;
-              const top = picker.top;
-              picker.setItems(items, {}, cx);
-              const max = Math.max(0, picker.items().length - 1);
-              picker.sel = Math.min(sel, max);
-              picker.top = top;
-              this.debug.mark();
-            },
-          },
-        });
-        this.openPicker(picker, cx);
+        }), cx);
       } catch (e) {
         this.flash(`fork: ${message(e)}`, cx);
       }

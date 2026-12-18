@@ -25,7 +25,7 @@ import { agentEnv } from "../env.ts";
 import type { McpFailure } from "../mcp.ts";
 import type {
   ProviderAdapter, AdapterHost, AdapterOptions, Capabilities, StartInfo, NormalizedEvent, AskAnswer, ImageBlock, Ask, BtwContext,
-  ModelInfo, AgentCommand, AgentModel, SessionInfo, SessionScope, SessionSource, UsageInfo, PromptMode, Disposition, PermissionMode, PermissionChoice, Question, ForkOriginalPlan, ForkPoint, ForkResult, ForkToTabPlan,
+  ModelInfo, AgentCommand, AgentModel, SessionInfo, SessionScope, SessionSource, UsageInfo, PromptMode, Disposition, PermissionMode, PermissionChoice, Question, ForkPoint, ForkToTabPlan,
 } from "../types.ts";
 
 type Rec = Record<string, any>;
@@ -181,8 +181,6 @@ export class CodexAdapter implements ProviderAdapter {
 
   private thread: string | null = null;
   private threadFile: string | null = null;
-  /** Latest pending `thread/unsubscribe` so a caller reopening the previous thread (fork) can await its release. */
-  private unsubPending: Promise<unknown> | null = null;
   /** The thread has no turn yet: no rollout on disk, nothing to resume or list. */
   private fresh = true;
   private settings: Settings = { model: null, modelProvider: "openai", effort: null, summary: null, approvalPolicy: null, approvalsReviewer: "user", sandboxPolicy: null, collaborationMode: "default" };
@@ -357,11 +355,7 @@ export class CodexAdapter implements ProviderAdapter {
     this.threadFile = str(t.path) ?? null;
     // A new thread's rollout is written at its first turn; until then there is nothing to resume.
     this.emit({ type: "session", id: this.thread, file: resumed ? this.threadFile ?? this.thread : null, name: str(t.name) || null });
-    if (old && old !== this.thread) {
-      this.unsubPending = this.proc?.request("thread/unsubscribe", { threadId: old }, 10_000).catch(() => {}) ?? null;
-    } else {
-      this.unsubPending = null;
-    }
+    if (old && old !== this.thread) this.proc?.request("thread/unsubscribe", { threadId: old }, 10_000).catch(() => {});
     this.applySettings({
       model: str(r.model) ?? str(t.model) ?? null,
       modelProvider: str(r.modelProvider) ?? str(t.modelProvider) ?? "openai",
@@ -1415,14 +1409,10 @@ export class CodexAdapter implements ProviderAdapter {
    * Codex's fork: `thread/fork` through the turn before that one (inclusive),
    * on the same model and effort; before the first turn, a new thread.
    */
-  async fork(point: string): Promise<ForkResult> {
+  async fork(point: string): Promise<{ text: string }> {
     const turns = await this.promptTurns();
     const i = turns.findIndex((t) => t.id === point);
     if (i < 0) throw new Error("That message isn't in this session any more");
-    const origSession = this.threadFile ?? this.thread;
-    const originalPlan: ForkOriginalPlan | undefined = origSession
-      ? { kind: "chat", provider: "codex", cwd: this.opts.cwd, session: origSession }
-      : undefined;
     const { model, effort } = this.settings;
     this.resetRun();
     if (i === 0) await this.newSession();
@@ -1432,9 +1422,8 @@ export class CodexAdapter implements ProviderAdapter {
       }, 60_000);
       this.applyThread(r, true);
     }
-    if (this.unsubPending) await this.unsubPending;
     if (effort && this.settings.effort !== effort) await this.setThinking(effort).catch((e) => this.host?.log(`fork: effort ${effort}: ${errText(e)}`));
-    return { text: turns[i]!.text, ...(originalPlan ? { original: originalPlan } : {}) };
+    return { text: turns[i]!.text };
   }
 
   readonly nativeForkToTab = true;

@@ -39,12 +39,10 @@ test("pi: fork before the second message: a new session with the first; the mess
     const { points } = await c.req("fork_points", {});
     assert.deepEqual(points.map((p: any) => p.text), ["third", "/skill:diagnose the crash", "first"], "newest first, the skill as typed");
 
-    const r = await c.req("fork", { point: points[1].id, keepOriginal: true });
+    const r = await c.req("fork", { point: points[1].id });
     assert.equal(r.text, "/skill:diagnose the crash");
-    assert.deepEqual(r.original, { kind: "chat", provider: "pi", cwd: h.cwd, session: before }, "returns original Pi session plan for sibling tab");
     assert.notEqual(c.state.sessionFile, before, "on a new session");
     await c.waitFor((x) => users(x).length === 1, 5000, "the timeline rebuilt");
-    assert.ok(c.items.some((i: any) => i.kind === "notice" && /reopened in a background tab/.test(i.text)), "notice mentions background tab");
     assert.deepEqual(users(c), ["first"]);
     assert.equal(readFileSync(before, "utf8"), original, "the original session is untouched");
 
@@ -90,7 +88,6 @@ test("claude: fork resumes at the answer before that prompt (--fork-session); a 
 
     const r = await c.req("fork", { point: points[0].id });
     assert.equal(r.text, "second");
-    assert.deepEqual(r.original, { kind: "chat", provider: "claude", cwd: h.cwd, session: before }, "returns original Claude session plan");
     const start = h.inputs().filter((x) => x.type === "_start").at(-1);
     const arg = (f: string) => start.argv[start.argv.indexOf(f) + 1];
     assert.ok(start.argv.includes("--fork-session"));
@@ -135,9 +132,7 @@ test("codex: fork through the turn before (thread/fork lastTurnId) on the same m
     const { points } = await c.req("fork_points", {});
     assert.deepEqual(points.map((p: any) => p.text), ["third", "second", "first"]);
 
-    const r = await c.req("fork", { point: points[0].id, keepOriginal: true });
-    assert.equal(r.text, "third");
-    assert.deepEqual(r.original, { kind: "chat", provider: "codex", cwd: h.cwd, session: before }, "returns original Codex session plan");
+    assert.equal((await c.req("fork", { point: points[0].id })).text, "third");
     const req = h.requests("thread/fork").at(-1);
     assert.equal(req.params.lastTurnId, points[1].id, "through the turn of the message before");
     assert.ok(req.params.model, "with the model");

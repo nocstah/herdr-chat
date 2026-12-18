@@ -29,7 +29,7 @@ import type { ModUi } from "./modui.ts";
 import { presentTool, prettyArgs } from "./tools.ts";
 import { AgentError } from "./providers/types.ts";
 import type {
-  ProviderAdapter, AdapterHost, NormalizedEvent, EventOf, Capabilities, Ask, AskAnswer, ModelInfo, PermissionChoice, Question, AgentModel, ForkPoint, ForkResult, ForkToTabPlan, PlanLimits, Background, QuotaWarning, SwarmSnapshot, ArtifactEntry, BtwState, BtwThread,
+  ProviderAdapter, AdapterHost, NormalizedEvent, EventOf, Capabilities, Ask, AskAnswer, ModelInfo, PermissionChoice, Question, AgentModel, ForkPoint, ForkToTabPlan, PlanLimits, Background, QuotaWarning, SwarmSnapshot, ArtifactEntry, BtwState, BtwThread,
 } from "./providers/types.ts";
 import { BtwManager } from "./btw.ts";
 import type { BtwRunner } from "./btw-types.ts";
@@ -2439,22 +2439,16 @@ export class Chat {
   }
 
   /** A new session holding what came before that message; its text goes back to the client's composer. */
-  async fork(point: string, opts?: { keepOriginal?: boolean }): Promise<ForkResult> {
+  async fork(point: string): Promise<{ text: string }> {
     if (!point) throw new Error("fork needs `point`: an id from fork_points");
     const agent = this.requireAgent();
     if (!agent.fork) throw new Error(`${this.agent} can't fork from the chat`);
     // A terminal's agent is the person's own: it says when it's busy rather than have its run stopped.
     if (this.runActive && !this.opts.view) await this.abort();
-    const res = await agent.fork(point);
+    const { text } = await agent.fork(point);
     await this.afterSessionChange();
-    const reopened = Boolean(opts?.keepOriginal && res.original);
-    this.notice(
-      "info",
-      reopened
-        ? "Forked: a new session up to that message. Original reopened in a background tab."
-        : "Forked: a new session up to that message. The original is unchanged (/resume).",
-    );
-    return { text: this.asTyped(res.text), ...(res.original ? { original: res.original } : {}) };
+    this.notice("info", "Forked: a new session up to that message. The original is unchanged (/resume).");
+    return { text: this.asTyped(text) };
   }
 
   /** /resume's list (host/sessions.ts): `here` sessions switch this chat; another folder's opens a chat there (the client's). */
@@ -2858,7 +2852,7 @@ export class Chat {
       case "fork_points":
         return this.forkPoints();
       case "fork":
-        return this.fork(String(a.point ?? ""), { keepOriginal: a.keepOriginal === true });
+        return this.fork(String(a.point ?? ""));
       case "sessions":
         return this.sessions(a);
       case "switch_session":
