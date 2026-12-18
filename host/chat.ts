@@ -38,6 +38,7 @@ import { parseArtifactReviewRequest } from "./providers/antigravity/artifacts.ts
 import { PlainSimplifier, isIntermediateAssistant, type SimplifyRunner } from "./plain.ts";
 import { DocPrepError, DocPrepManager, type DocMode, type DocPausedPolicy, type DocPrepRunner, type DocProgress } from "./doc-prep.ts";
 import type { PlainSummary } from "./timeline.ts";
+import { MediaTracker, type MediaItem } from "./media.ts";
 
 export type { ModelInfo, Capabilities };
 
@@ -179,6 +180,8 @@ export type ChatState = {
   btw: BtwState | null;
   /** What the agent's mods draw (Claude Code: panes, the band above the prompt; protocol.md v3.10); null: nothing. */
   modUi: ModUi | null;
+  /** Session-wide visual outputs and media items tracked for the right-side Image Gallery. */
+  media: MediaItem[];
 };
 
 export type ActivityEntry = { text: string; ts: number; kind?: "status" | "tool" };
@@ -604,12 +607,24 @@ export class Chat {
   private plainSpace: string | null = null;
   private btw: BtwManager;
   private docPrep: DocPrepManager;
+  private media: MediaTracker;
 
   constructor(opts: ChatOptions) {
     this.opts = opts;
     this.adapter = opts.adapter;
     this.timeline = this.newTimeline();
     this.render = new Renderer(opts.imageDir ?? null, (id) => this.timeline.rawOutput.get(id), opts.log, opts.cwd);
+    const galleryDir = opts.stateDir ? join(opts.stateDir, "gallery", opts.chat) : (opts.imageDir ?? null);
+    this.media = new MediaTracker({
+      cwd: opts.cwd,
+      imageDir: galleryDir,
+      log: opts.log,
+      onAsyncUpdate: ({ toolId, newToolImages }) => {
+        if (toolId && newToolImages?.length) this.timeline.touch(toolId);
+        if (this.media.consumeDirty()) this.set({ media: this.media.snapshot() });
+        this.schedule();
+      },
+    });
     this.files = new FileIndex(opts.cwd);
     this.catalog = new SessionCatalog(opts.adapter.sessions, opts.cwd, () => this.state.sessionFile);
     this.plain = new PlainSimplifier({
@@ -628,7 +643,7 @@ export class Chat {
       model: null, thinking: null, plan: null, usage: null, queue: { steering: [], followUp: [] }, dialog: null, dialogsPending: 0,
       statuses: [], widgets: [], title: null, editorText: null, commands: [],
       provider: this.adapter.id, providerName: this.adapter.name, capabilities: structuredClone(this.adapter.capabilities), permissionMode: null,
-      handoff: null, conflict: null, git: null, background: null, quotaWarning: null, activityText: null, activityLog: [], swarm: null, artifacts: [], btw: null, modUi: null,
+      handoff: null, conflict: null, git: null, background: null, quotaWarning: null, activityText: null, activityLog: [], swarm: null, artifacts: [], btw: null, modUi: null, media: [],
     };
     this.btw = new BtwManager({
       getContext: () => this.adapter.btwContext?.() ?? {
@@ -666,7 +681,7 @@ export class Chat {
       tuiInput: (n) => a.tuiInput?.(n) ?? null,
       forkTask: Boolean(a.agentForkTask),
     });
-    const kept = new Set(["copy", "plain", "full", "fork", "btw"]);
+    const kept = new Set(["copy", "plain", "full", "gallery", "fork", "btw"]);
     if (a.id === "codex") {
       kept.add("persistent");
       kept.add("goal");
@@ -732,13 +747,21 @@ export class Chat {
       this.state.plan = this.timeline.plan;
       this.dirtyState.add("plan");
     }
-    if (!this.dirtyState.size && !this.timeline.dirty.size && !this.timeline.removed.size) return;
+    if (!this.dirtyState.size && !this.timeline.dirty.size && !this.timeline.removed.size && !this.media.dirty) return;
     const state: Partial<ChatState> = {};
     for (const k of this.dirtyState) (state as Record<string, unknown>)[k] = this.state[k];
     this.dirtyState.clear();
     const upsert: Item[] = [];
     for (const it of this.timeline.items) if (this.timeline.dirty.has(it.id)) upsert.push(it);
-    for (const it of upsert) this.render.prepare(it);
+    for (const it of upsert) {
+      this.render.prepare(it);
+      if (it.kind === "assistant" && !it.streaming && it.blocks?.length) this.media.onAssistantItem(it);
+      else if (it.kind === "user" && it.imageFiles?.length) this.media.onUserItem(it);
+    }
+    if (this.media.consumeDirty()) {
+      this.state.media = this.media.snapshot();
+      state.media = this.state.media;
+    }
     const remove = [...this.timeline.removed];
     this.timeline.dirty.clear();
     this.timeline.removed.clear();
@@ -749,7 +772,12 @@ export class Chat {
   snapshotData(): { state: ChatState; items: WireItem[]; hasOlder: boolean } {
     const all = this.timeline.items;
     const slice = all.slice(-MAX_SNAPSHOT_ITEMS);
-    for (const it of slice) this.render.prepare(it);
+    for (const it of slice) {
+      this.render.prepare(it);
+      if (it.kind === "assistant" && !it.streaming && it.blocks?.length) this.media.onAssistantItem(it);
+      else if (it.kind === "user" && it.imageFiles?.length) this.media.onUserItem(it);
+    }
+    if (this.media.consumeDirty()) this.state.media = this.media.snapshot();
     // The timeline's plan: `state.plan` catches up at the next flush.
     const state = structuredClone({ ...this.state, plan: this.timeline.plan });
     const stateBytes = Buffer.byteLength(JSON.stringify(state));
@@ -767,11 +795,14 @@ export class Chat {
     t.dirty.clear();
     t.planChanged = false;
     this.state.plan = t.plan;
+    this.media.rebuildHistory(t.items, (id) => t.fullOutput.get(id), (it) => this.render.prepare(it));
+    this.media.consumeDirty();
+    this.state.media = this.media.snapshot();
     this.dirtyState.clear();
     for (const s of this.sinks) s.snapshot();
     // The old items' image files are no longer referenced.
     const files = (it: Item) => (it.kind === "tool" || it.kind === "user" ? it.imageFiles ?? [] : []).map((f) => f.path);
-    const keep = new Set(t.items.flatMap(files));
+    const keep = new Set([...t.items.flatMap(files), ...this.media.referencedPaths()]);
     for (const p of old.items.flatMap(files)) if (!keep.has(p)) rmSync(p, { force: true });
     if (this.plainEnabled) this.backfillPlain();
   }
@@ -1347,13 +1378,20 @@ export class Chat {
         }
         if (thought.trim()) this.backfillActivityThinking(thought);
       }
-      if (ev.type === "tool_started") {
-        for (let i = this.timeline.items.length - 1; i >= 0; i--) {
-          const it = this.timeline.items[i]!;
-          if (it.kind === "tool" && it.toolCallId === ev.callId) {
-            this.pushActivity(it.title || it.name, "tool");
-            break;
-          }
+      if (ev.type === "tool_started" || ev.type === "tool_call") {
+        const tid = this.timeline.toolsByCall.get(ev.callId);
+        const it = tid ? this.timeline.get(tid) : undefined;
+        if (it && it.kind === "tool") {
+          this.media.noteToolStarted(it);
+          if (ev.type === "tool_started") this.pushActivity(it.title || it.name, "tool");
+        }
+      }
+      if (ev.type === "tool_ended") {
+        const tid = this.timeline.toolsByCall.get(ev.callId);
+        const it = tid ? this.timeline.get(tid) : undefined;
+        if (it && it.kind === "tool") {
+          const added = this.media.onToolEnded(it, this.timeline.fullOutput.get(it.id) ?? it.output, { live: true });
+          if (added.length) this.timeline.touch(it.id);
         }
       }
       this.schedule();
@@ -2603,6 +2641,7 @@ export class Chat {
   }
 
   async shutdown(): Promise<void> {
+    this.media.dispose();
     this.plain.reset();
     this.docPrep.cancelAll();
     this.btw.dispose();

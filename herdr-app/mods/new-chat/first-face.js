@@ -48,6 +48,15 @@ export const RECAP_FOOTER_SHARED = "herdr-chat.recap-footer";
 /** Valid display.recapFooter values. */
 export const RECAP_FOOTER_MODES = ["smart", "expanded", "compact", "off"];
 
+/** Default Image Gallery auto-trigger mode in Chat view ("auto" | "manual" | "off"). Other mods read this line as it is: keep it one line. */
+export const DEFAULT_IMAGE_GALLERY = "auto";
+
+/** Shared state key broadcasting live the Image Gallery auto-trigger mode across open chat panes. */
+export const IMAGE_GALLERY_SHARED = "herdr-chat.image-gallery";
+
+/** Valid display.imageGallery values. */
+export const IMAGE_GALLERY_MODES = ["auto", "manual", "off"];
+
 /** Default PDF attachment handling in Chat view ("auto" | "raw" | "markdown" | "ocr"). One-line export for external mods. */
 export const DEFAULT_ATTACHMENTS_PDF = "auto";
 
@@ -102,6 +111,20 @@ export function withRecapFooter(settings, mode) {
   const display = s.display && typeof s.display === "object" && !Array.isArray(s.display) ? s.display : {};
   const valid = RECAP_FOOTER_MODES.includes(mode) ? mode : DEFAULT_RECAP_FOOTER;
   return { ...s, display: { ...display, recapFooter: valid } };
+}
+
+/** @param {any} settings data/herdr-chat/settings.json, null when it can't be read @returns {"auto" | "manual" | "off"} */
+export function imageGalleryOf(settings) {
+  const mode = settings?.display?.imageGallery;
+  return IMAGE_GALLERY_MODES.includes(mode) ? mode : DEFAULT_IMAGE_GALLERY;
+}
+
+/** settings.json with `display.imageGallery` set, the rest as it was. @param {any} settings @param {"auto" | "manual" | "off"} mode */
+export function withImageGallery(settings, mode) {
+  const s = settings && typeof settings === "object" && !Array.isArray(settings) ? settings : {};
+  const display = s.display && typeof s.display === "object" && !Array.isArray(s.display) ? s.display : {};
+  const valid = IMAGE_GALLERY_MODES.includes(mode) ? mode : DEFAULT_IMAGE_GALLERY;
+  return { ...s, display: { ...display, imageGallery: valid } };
 }
 
 /** @param {any} settings data/herdr-chat/settings.json */

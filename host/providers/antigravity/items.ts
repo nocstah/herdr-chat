@@ -13,9 +13,12 @@
 // - ERROR_MESSAGE: transient API/system error notice;
 // - SYSTEM_MESSAGE: internal harness reminders (skipped) or background task
 //   completion reports (surfaced as a compact info notice).
+import { readFileSync, statSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { cleanToolOutput, decodeToolArgs } from "./tools.ts";
 import { findModelGroup, parseModelId, type AgyModelGroup } from "./models.ts";
-import type { AssistantBlock, ModelInfo, NormalizedEvent, PlanStep, StopReason, Usage } from "../types.ts";
+import { imageSize } from "../../imagesize.ts";
+import type { AssistantBlock, ImageBlock, ModelInfo, NormalizedEvent, PlanStep, StopReason, Usage } from "../types.ts";
 
 type Rec = Record<string, any>;
 
@@ -25,6 +28,54 @@ const BG_TASK_RE = /Task id "([^"]+)" (finished|was canceled|failed) with result
 const SWARM_WAKE_MSG_RE = /content=\[swarm\]\s+new board message #(\d+)/i;
 const SWARM_WAKE_BOARD_RE = /\[board\]\s+the latest message is #(\d+)/i;
 const DECLINED_RE = /\b(?:permission denied|user (?:rejected|denied)|denied by (?:user|permission)|rejected by user|blocked by (?:a )?(?:deny )?rule)\b/i;
+const AGY_RASTER_MIME = new Set(["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"]);
+const MAX_AGY_MEDIA_BYTES = 32 * 1024 * 1024;
+const MAX_AGY_MEDIA_PER_STEP = 8;
+
+/** Read local raster media attachments from an Antigravity transcript step (`r.media[]`). */
+export function extractAgyMedia(raw: unknown): ImageBlock[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: ImageBlock[] = [];
+  for (const entry of raw) {
+    if (out.length >= MAX_AGY_MEDIA_PER_STEP) break;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const item = entry as Rec;
+    const rawMime = typeof item.mime_type === "string"
+      ? item.mime_type.trim().toLowerCase()
+      : typeof item.mimeType === "string"
+        ? item.mimeType.trim().toLowerCase()
+        : "";
+    if (!AGY_RASTER_MIME.has(rawMime)) continue;
+    const mimeType = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
+    if (typeof item.data === "string" && item.data.length > 0) {
+      try {
+        const bytes = Buffer.from(item.data, "base64");
+        if (bytes.length > 0 && bytes.length <= MAX_AGY_MEDIA_BYTES && imageSize(bytes)) {
+          out.push({ data: item.data, mimeType });
+        }
+      } catch {}
+      continue;
+    }
+    const uri = typeof item.uri === "string" ? item.uri.trim() : "";
+    if (!uri.startsWith("file://")) continue;
+    let filePath: string;
+    try {
+      const parsed = new URL(uri);
+      if (parsed.host !== "") continue;
+      filePath = fileURLToPath(parsed);
+    } catch {
+      continue;
+    }
+    try {
+      const st = statSync(filePath);
+      if (!st.isFile() || st.size <= 0 || st.size > MAX_AGY_MEDIA_BYTES) continue;
+      const bytes = readFileSync(filePath);
+      if (!imageSize(bytes)) continue;
+      out.push({ data: bytes.toString("base64"), mimeType });
+    } catch {}
+  }
+  return out;
+}
 
 function tsOf(r: Rec): number | undefined {
   const t = typeof r.created_at === "string" ? Date.parse(r.created_at) : NaN;
@@ -184,12 +235,14 @@ export class AgyTranscriptFollower {
       case "USER_INPUT": {
         this.pending.length = 0;
         const text = typeof r.content === "string" ? extractUserText(r.content) : "";
-        if (!text) return out;
+        const imageBlocks = extractAgyMedia(r.media);
+        if (!text && !imageBlocks.length) return out;
         this.turn = "running";
         out.push({
           type: "user_message",
           text,
-          images: 0,
+          images: imageBlocks.length,
+          ...(imageBlocks.length ? { imageBlocks } : {}),
           ...(this.history ? { source: "composer" as const } : {}),
           ...t,
         });
@@ -303,6 +356,7 @@ export class AgyTranscriptFollower {
         const isError = r.status === "ERROR" || r.status === "CANCELED" || Boolean(r.declined) || Boolean(err);
         const output = rawContent || err;
         const declined = Boolean(r.declined) || (isError && DECLINED_RE.test(`${err}\n${rawContent}`));
+        const images = extractAgyMedia(r.media);
         out.push({
           type: "tool_ended",
           callId: call.callId,
@@ -310,6 +364,7 @@ export class AgyTranscriptFollower {
           args: call.args,
           isError,
           ...(declined ? { declined: true } : {}),
+          ...(images.length ? { images } : {}),
           output,
           ...t,
         });

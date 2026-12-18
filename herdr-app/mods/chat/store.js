@@ -8,7 +8,7 @@ export const EMPTY_STATE = {
   phase: "starting", error: null, cwd: "", sessionFile: null, sessionName: null, agentVersion: null,
   model: null, thinking: null, plan: null, usage: null, queue: { steering: [], followUp: [] }, dialog: null,
   dialogsPending: 0, statuses: [], widgets: [], title: null, editorText: null, commands: [], quotaWarning: null,
-  activityText: null, activityLog: [], swarm: null, artifacts: [], btw: null, modUi: null, shared: null,
+  activityText: null, activityLog: [], swarm: null, artifacts: [], btw: null, modUi: null, media: [], shared: null,
 };
 
 // A chat's copy keeps only its newest items. The host's snapshot holds the newest 200, but every patch added its

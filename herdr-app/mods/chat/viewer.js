@@ -25,11 +25,12 @@
 import { div, image } from "gpui-kit";
 import * as fs from "fs/promises";
 import { h_flex, v_flex } from "gpui-base";
-import { appHome, closeOverlay, nextCommand, props, readTextFile, theme } from "herdr";
+import { appHome, closeOverlay, nextCommand, props, readTextFile, setShared, theme } from "herdr";
 import { stateDir } from "./connection.js";
 import { Debug } from "./debug.js";
-import { homeRel } from "./util.js";
+import { alpha, homeRel, icon } from "./util.js";
 import { MAC } from "./platform.js";
+import { GALLERY_JUMP_SHARED, formatDims } from "./gallery-logic.js";
 
 const MIN = 0.1;
 const MAX = 8;
@@ -43,34 +44,20 @@ const UNDER_MS = 2000; // the previous bucket stays under a new one this long
 
 export class Viewer {
   constructor(v, cx) {
-    this.path = v.path; // relative to the app's home
-    this.abs = `${appHome().replace(/\/$/, "")}/${v.path}`;
-    this.svg = /\.svg$/i.test(v.path);
-    // A raster's size comes with its item or chip (protocol.md v3.7); without one (an older host) it's a
-    // guess, since the mod can't read raster files (no fs.read grant). An SVG's is read below.
-    this.natural = v.w > 0 && v.h > 0 ? { w: v.w, h: v.h } : this.svg ? null : { w: 1600, h: 1000 };
+    this.chat = v.chat ?? null;
+    const rawList = Array.isArray(v.images) && v.images.length
+      ? v.images.filter((x) => x && typeof x.path === "string" && x.path)
+      : [{ path: v.path, w: v.w ?? null, h: v.h ?? null, name: v.name ?? null, label: v.label ?? null, itemId: v.itemId ?? null, sourcePath: v.sourcePath ?? null, revision: v.revision ?? null }];
+    this.images = rawList;
+    this.index = Math.max(0, Math.min(rawList.length - 1, Number.isInteger(v.index) ? v.index : 0));
     const [W, H] = v.want ?? [900, 600];
-    this.frame = { w: W - 32, h: H - 84, measured: false }; // until on_size_change says
-    this.fit = true;
-    this.z = 1;
-    this.x = 0;
-    this.y = 0;
+    this.frame = { w: W - 32, h: H - (this.images.length > 1 ? 142 : 84), measured: false }; // until on_size_change says
     this.drag = null;
-    this.buckets = new Map([[1, this.path]]); // scale → rel path of a written copy
-    this.writing = new Set();
-    this.shown = 1; // the bucket drawn last
-    this.under = null; // {scale, until}: drawn under a bucket that may still be loading
     this.wheels = 0;
+    this.copiedUntil = 0;
     this.focus = cx.focus_handle();
     this.debug = new Debug(cx, "viewer", () => this.dump());
-    if (!this.natural) {
-      cx.spawn(async (cx) => {
-        this.natural = (await readSvgSize(this.abs).catch(() => null)) ?? { w: 1600, h: 1000 };
-        this.refit();
-        cx.notify();
-      });
-    }
-    this.refit();
+    this.loadIndex(this.index, cx, { initial: true });
     cx.spawn(async (cx) => {
       await cx.sleep(30);
       this.focus.focus();
@@ -91,6 +78,51 @@ export class Viewer {
         cx.notify();
       }
     });
+  }
+
+  current() {
+    return this.images[this.index] ?? this.images[0];
+  }
+
+  loadIndex(idx, cx, { initial = false } = {}) {
+    const clamped = Math.max(0, Math.min(this.images.length - 1, idx));
+    if (!initial && clamped === this.index) return;
+    this.index = clamped;
+    const cur = this.current();
+    this.path = cur.path; // relative to the app's home
+    this.abs = `${appHome().replace(/\/$/, "")}/${cur.path}`;
+    this.svg = /\.svg$/i.test(cur.path);
+    // A raster's size comes with its item or chip (protocol.md v3.7); without one (an older host) it's a
+    // guess, since the mod can't read raster files (no fs.read grant). An SVG's is read below.
+    this.natural = cur.w > 0 && cur.h > 0 ? { w: cur.w, h: cur.h } : this.svg ? null : { w: 1600, h: 1000 };
+    this.fit = true;
+    this.z = 1;
+    this.x = 0;
+    this.y = 0;
+    this.drag = null;
+    this.source = null;
+    this.buckets = new Map([[1, this.path]]); // scale → rel path of a written copy
+    this.writing = new Set();
+    this.shown = 1; // the bucket drawn last
+    this.under = null; // {scale, until}: drawn under a bucket that may still be loading
+    const targetAbs = this.abs;
+    if (!this.natural) {
+      cx.spawn(async (cx) => {
+        const sz = (await readSvgSize(targetAbs).catch(() => null)) ?? { w: 1600, h: 1000 };
+        if (this.abs !== targetAbs) return;
+        this.natural = sz;
+        this.refit();
+        cx.notify();
+      });
+    }
+    this.refit();
+  }
+
+  step(delta, cx) {
+    if (this.images.length <= 1) return false;
+    const next = (this.index + delta + this.images.length) % this.images.length;
+    this.loadIndex(next, cx);
+    return true;
   }
 
   // ---- geometry ----------------------------------------------------------------------
@@ -147,12 +179,20 @@ export class Viewer {
     else this.pan(dx, dy);
   }
 
-  key(k) {
+  key(k, cx) {
     if (k === "+" || k === "=") this.zoomTo(this.z * STEP);
     else if (k === "-" || k === "_") this.zoomTo(this.z / STEP);
     else if (k === "0") this.refit();
     else if (k === "1") this.zoomTo(1);
-    else return false;
+    else if (k === "left" || k === "ArrowLeft") {
+      if (!this.step(-1, cx)) return false;
+    } else if (k === "right" || k === "ArrowRight") {
+      if (!this.step(1, cx)) return false;
+    } else if (k === "home" && this.images.length > 1) {
+      this.loadIndex(0, cx);
+    } else if (k === "end" && this.images.length > 1) {
+      this.loadIndex(this.images.length - 1, cx);
+    } else return false;
     this.lastKey = k;
     return true;
   }
@@ -170,8 +210,11 @@ export class Viewer {
       this.dragStart(cx0, cy0);
       this.dragMove(cx0 + num(0, 0), cy0 + num(1, 0));
       this.dragEnd();
-    } else if (op === "key") this.key(a.join(":"));
+    } else if (op === "key") this.key(a.join(":"), cx);
     else if (op === "fit") this.refit();
+    else if (op === "prev") this.step(-1, cx);
+    else if (op === "next") this.step(1, cx);
+    else if (op === "select") this.loadIndex(num(0, 0), cx);
     this.want(cx);
   }
 
@@ -264,11 +307,17 @@ export class Viewer {
     if (JSON.stringify(drawn) !== JSON.stringify(this.drawn)) { this.drawn = drawn; this.debug.mark(); }
     const placed = (scale) => div().absolute().left(Math.round(this.x)).top(Math.round(this.y)).w(W).h(H)
       .child(image(this.buckets.get(scale) ?? this.path).size_full());
+    const cur = this.current();
+    const multi = this.images.length > 1;
+    const title = cur.name || this.path.split("/").pop();
+    const dims = formatDims(this.natural);
+    const copied = Date.now() < this.copiedUntil;
     const pct = Math.round(this.z * 100);
-    const btn = (id, label, tip, onClick) => h_flex().id(id).h(26).min_w(26).px(8).justify_center().items_center().rounded(6).cursor_pointer()
+    const btn = (id, label, tip, onClick) => h_flex().id(id).h(26).min_w(26).px(8).gap(5).justify_center().items_center().rounded(6).cursor_pointer()
       .text_size(12).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
-      .on_click((_e, cx) => { onClick(); this.want(cx); cx.notify(); }).child(label);
+      .on_click((_e, cx) => { onClick(cx); this.want(cx); cx.notify(); }).child(label);
     const frame = div().id("viewer-frame").flex_1().min_h(0).w_full().relative().overflow_hidden().rounded(8)
+      .bg(alpha(t.foreground, 0.04)).border_1().border_color(alpha(t.border, 0.5))
       .when(Boolean(this.drag), (e) => e.cursor_grabbing()).when(!this.drag, (e) => e.cursor_grab())
       .on_size_change((sz, cx) => {
         if (this.frame.measured && Math.abs(sz.width - this.frame.w) < 0.5 && Math.abs(sz.height - this.frame.h) < 0.5) return;
@@ -300,12 +349,27 @@ export class Viewer {
       })
       .children(this.under && this.under.scale !== b ? [placed(this.under.scale)] : [])
       .child(placed(b));
+    const filmstrip = multi
+      ? h_flex().id("viewer-filmstrip").flex_none().w_full().h(52).px(4).gap(6).items_center().justify_center().overflow_x_scroll()
+          .children(this.images.map((im, i) => {
+            const active = i === this.index;
+            const src = im.thumbPath || im.path;
+            return h_flex().id(`viewer-thumb-${i}`).w(46).h(44).flex_none().rounded(6).p(1).overflow_hidden().cursor_pointer()
+              .items_center().justify_center().bg(alpha(t.foreground, 0.05))
+              .border_1().border_color(active ? t.accent : t.border)
+              .when(active, (e) => e.bg(alpha(t.accent, 0.14)))
+              .hover((s) => s.border_color(t.accent))
+              .tooltip(`${i + 1}/${this.images.length} · ${im.name || im.path.split("/").pop()}`)
+              .on_click((_e, cx) => { this.loadIndex(i, cx); this.want(cx); cx.notify(); })
+              .child(image(src).w(42).h(40));
+          }))
+      : null;
     return v_flex().id("viewer").size_full().bg(t.background).p(16).gap(10)
       .track_focus(this.focus)
       .on_key_down((e, cx) => {
         const m = e.modifiers;
         if (m.platform || m.control || m.alt) return;
-        if (this.key(e.key_char ?? e.key)) { this.want(cx); cx.stop_propagation(); cx.notify(); }
+        if (this.key(e.key_char ?? e.key, cx)) { this.want(cx); cx.stop_propagation(); cx.notify(); }
       })
       .when(Boolean(this.drag && this.dragOrigin), (el) => el.on_window_mouse_move((e, cx) => {
         if (!this.drag || !this.dragOrigin) return;
@@ -313,21 +377,41 @@ export class Viewer {
       }))
       .on_window_mouse_up("left", (_e, cx) => { if (this.drag) { this.dragEnd(); cx.notify(); } })
       .child(h_flex().gap(4).items_center()
-        .child(div().flex_none().max_w(260).truncate().text_size(12).text_color(t.dim).child(this.path.split("/").pop()))
-        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).pl(8).child(`${MAC ? "⌘" : "Ctrl+"} scroll to zoom · drag to pan · 0 fit`))
+        .when(multi, (e) => e
+          .child(btn("viewer-prev", "‹", "Previous image (←)", (cx) => this.step(-1, cx)))
+          .child(div().flex_none().px(4).text_size(11.5).text_color(t.muted).child(`${this.index + 1} / ${this.images.length}`))
+          .child(btn("viewer-next", "›", "Next image (→)", (cx) => this.step(1, cx)))
+          .child(div().w(4)))
+        .child(div().id("viewer-title").flex_none().max_w(220).truncate().text_size(12).font_medium().text_color(t.foreground).tooltip(cur.label || title).child(title))
+        .when(cur.revision != null, (e) => e.child(div().flex_none().px(5).py(1).rounded(4).bg(t.raised).text_size(10.5).text_color(t.muted).child(`v${cur.revision}`)))
+        .when(Boolean(dims), (e) => e.child(div().flex_none().pl(4).text_size(11).text_color(t.dim).child(dims)))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).pl(8).child(`${MAC ? "⌘" : "Ctrl+"} scroll to zoom · drag to pan · 0 fit${multi ? " · ←/→ switch" : ""}`))
+        .when(Boolean(cur.itemId && this.chat), (e) => e.child(
+          btn("viewer-jump", h_flex().gap(4).items_center().child(icon("corner-up-right", 12)).child("Command"), "Jump to command in chat", () => {
+            setShared(GALLERY_JUMP_SHARED, { chat: this.chat, itemId: cur.itemId, at: Date.now() });
+            closeOverlay(props()?.overlay);
+          }),
+        ))
+        .child(btn("viewer-copy", h_flex().gap(4).items_center().child(icon(copied ? "check" : "copy", 12)).child(copied ? "Copied" : "Path"), "Copy image path", (cx) => {
+          cx.write_to_clipboard(cur.sourcePath || this.abs);
+          this.copiedUntil = Date.now() + 1500;
+          cx.spawn(async (cx) => { await cx.sleep(1550); cx.notify(); });
+        }))
+        .child(div().w(4))
         .child(btn("viewer-out", "−", "Zoom out (-)", () => this.zoomTo(this.z / STEP)))
         .child(btn("viewer-pct", `${pct} %`, "Fit (0)", () => this.refit()).min_w(52))
         .child(btn("viewer-in", "+", "Zoom in (+)", () => this.zoomTo(this.z * STEP)))
         .child(btn("viewer-fit", "Fit", "Fit (0)", () => this.refit()))
         .child(div().w(8))
         .child(btn("viewer-close", "Close · Esc", "Close (Esc)", () => closeOverlay(props()?.overlay))))
-      .child(frame);
+      .child(frame)
+      .when(Boolean(filmstrip), (e) => e.child(filmstrip));
   }
 
   dump() {
     return {
       viewer: {
-        renders: this.renders ?? 0, path: this.path, svg: this.svg, natural: this.natural, frame: this.frame, fit: this.fit,
+        renders: this.renders ?? 0, path: this.path, index: this.index, count: this.images.length, svg: this.svg, natural: this.natural, frame: this.frame, fit: this.fit,
         zoom: +this.z.toFixed(4), pct: Math.round(this.z * 100), fitPct: Math.round(this.fitScale() * 100),
         pan: { x: Math.round(this.x), y: Math.round(this.y) }, drawn: this.drawn ?? null,
         buckets: Object.fromEntries(this.buckets), wanted: this.bucketFor(this.z), under: this.under?.scale ?? null,

@@ -36,6 +36,7 @@ export const SHORTCUTS = {
   newChat: "New chat in this folder, same agent",
   flip: "Show the terminal this chat is the view of (Ctrl+Shift+J in the terminal flips back)",
   expandInfo: "Expand or collapse the live activity info log",
+  toggleGallery: "Toggle the right-side image gallery",
 };
 
 export const actionName = (a) => `herdrchat_k_${a}`;

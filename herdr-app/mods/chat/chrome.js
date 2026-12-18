@@ -16,6 +16,7 @@ import { flavorPalette, toolVerb } from "./flavor.js";
 import { verbatimPlainMarkdown } from "./paste.js";
 import { activityRowIds, visibleActivityEntries } from "./selcopy.js";
 import { appZoom } from "./timeline.js";
+import { galleryChromeChip } from "./gallery.js";
 
 export const ACTIVITY_HEIGHT_DEFAULT = 240;
 export const ACTIVITY_HEIGHT_MIN = 48;
@@ -152,8 +153,15 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
   const branch = tiny ? null : branchChip(v, t, { width: Math.round(width * 0.6) });
   if (branch) left.push(branch);
 
-  // Right: Plain/Full reply style toggle (this chat), context, model + effort, permission mode.
+  // Right: Image Gallery chip, Plain/Full reply style toggle (this chat), context, model + effort, permission mode.
   const right = [];
+  if (typeof v.sessionMedia === "function" && !v.hasPaneGalleryHeader?.()) {
+    const media = v.sessionMedia();
+    if (!tiny || media.length > 0 || v.galleryState?.open) {
+      right.push(galleryChromeChip(v, t));
+      drawn.push("gallery");
+    }
+  }
   const isShared = Boolean(v.sharedChat);
   if (!tiny && !isShared && typeof v.isPlainMode === "function") {
     const plain = v.isPlainMode();

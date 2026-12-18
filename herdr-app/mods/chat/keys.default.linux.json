@@ -18,5 +18,6 @@
   "focusComposer": "ctrl-l",
   "newChat": "ctrl-alt-n",
   "flip": "ctrl-shift-j",
-  "expandInfo": "ctrl-o"
+  "expandInfo": "ctrl-o",
+  "toggleGallery": "ctrl-shift-g"
 }

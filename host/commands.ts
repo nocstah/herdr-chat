@@ -62,6 +62,7 @@ export function builtins(ctx: BuiltinContext): Command[] {
   out.push(B("plain", "Show replies in plain non-technical language for this chat", "client"));
   out.push(B("full", "Show full technical replies and details for this chat", "client"));
   out.push(B("transcript", "Show the plain transcript", "client"));
+  out.push(B("gallery", "Toggle the right-side image gallery", "client", "[on|off|auto|manual]"));
   if (caps.tui) out.push(B("tui", `Continue this session in ${n}'s terminal UI`, "client"));
   utility("login", "Sign in (in a terminal)");
   utility("settings", `Open ${n}'s settings (in a terminal)`);
@@ -82,7 +83,7 @@ export function builtins(ctx: BuiltinContext): Command[] {
 }
 
 /** Every core built-in name, offered or not: an agent command with one of these names is never listed. */
-const ALL_BUILTIN_NAMES = new Set(["model", "thinking", "compact", "new", "clear", "name", "resume", "reload", "copy", "btw", "plain", "full", "transcript", "tui", "login", "settings", "scoped-models", "fork"]);
+const ALL_BUILTIN_NAMES = new Set(["model", "thinking", "compact", "new", "clear", "name", "resume", "reload", "copy", "btw", "plain", "full", "transcript", "gallery", "tui", "login", "settings", "scoped-models", "fork"]);
 
 export function mergeCommands(builtin: Command[], agentCommands: unknown): Command[] {
   const out = [...builtin];

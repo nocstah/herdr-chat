@@ -577,6 +577,20 @@ export function findMark(el, t) {
 // its steps as rows under it. The running group shows its live step; a finished
 // one is closed until opened. In Plain mode, technical tool counts and live peek
 // rows stay tucked away behind a calm label ("Working…" / "Worked for 18s").
+function groupImagesOf(items) {
+  const out = [];
+  const seen = new Set();
+  for (const m of items ?? []) {
+    if (m?.kind !== "tool" || !Array.isArray(m.images) || !m.images.length) continue;
+    m.images.forEach((path, i) => {
+      if (!path || seen.has(path)) return;
+      seen.add(path);
+      out.push({ path, size: m.imageSizes?.[i] ?? null, itemId: m.id });
+    });
+  }
+  return out;
+}
+
 function group(r, c) {
   const t = c.t;
   const f = flavorPalette(t);
@@ -584,9 +598,23 @@ function group(r, c) {
   const plain = Boolean(c.plainMode);
   const open = c.groupOpen(r.id) ?? defaultOpen(r);
   const members = groupCards(r, open, c.children, plain);
+  const gImgs = !plain ? groupImagesOf(r.items) : [];
   const headText = plain
     ? (s.running ? (c.plainStep || "Working…") : s.ms != null && s.ms >= 1000 ? `Worked for ${duration(s.ms)}` : "Worked")
     : s.text;
+  const imgPill = !open && gImgs.length > 0
+    ? h_flex().id(`grp-imgs-${r.id}`).flex_none().h(20).px(6).gap(4).items_center().rounded(6).cursor_pointer()
+        .bg(alpha(t.accent, 0.12)).text_size(11).text_color(t.accent)
+        .hover((x) => x.bg(alpha(t.accent, 0.22)))
+        .tooltip(c.galleryOpen ? `${plural(gImgs.length, "image")} · click to zoom` : `${plural(gImgs.length, "image")} · click to open gallery`)
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          if (c.galleryOpen) c.enlarge(gImgs[0].path, gImgs[0].size, cx);
+          else c.openGallery?.(cx);
+        })
+        .child(icon("image", 11).text_color(t.accent))
+        .child(String(gImgs.length))
+    : null;
   const head = h_flex().id(`grp-${r.id}`).h(plain ? 24 : 30).px(6).gap(7).items_center().rounded(8).cursor_pointer()
     .text_size(plain ? 12 : 12.5).text_color(s.running ? t.foreground : plain ? t.dim : t.muted).hover((x) => x.bg(t.hover).text_color(t.foreground))
     .on_click((_e, cx) => c.toggle(r.id, cx))
@@ -594,8 +622,33 @@ function group(r, c) {
     .child(div().flex_none().max_w_full().truncate().child(headText))
     .when(s.failed > 0, (e) => e.child(div().flex_none().text_color(t.ansi1).child(`· ${s.failed} failed`)))
     .when(s.declined > 0, (e) => e.child(div().flex_none().text_color(t.blocked).child(`· ${s.declined} declined`)))
+    .when(Boolean(imgPill), (e) => e.child(imgPill))
     .when(!plain && s.ms != null && s.ms >= 1000 && !s.running, (e) => e.child(div().flex_none().text_size(11.5).text_color(t.dim).child(duration(s.ms))))
     .child(statusIcon(s.failed ? "error" : s.declined ? "declined" : s.running ? "running" : "done", t, 12));
+  // When collapsed and the right-side gallery is closed, show a compact inline thumbnail strip
+  // directly beneath "Ran X commands" so command images are visible without expanding the group.
+  let collapsedStrip = null;
+  if (!open && !c.galleryOpen && gImgs.length > 0) {
+    const shown = gImgs.slice(0, 4);
+    const extra = gImgs.length - shown.length;
+    collapsedStrip = h_flex().id(`grp-strip-${r.id}`).pl(22).pt(3).pb(4).gap(6).items_center().flex_wrap()
+      .children(shown.map((im, i) => {
+        const size = im.size;
+        const k = size ? Math.min(1, 76 / size.w, 52 / size.h) : 1;
+        const w = size ? Math.max(24, Math.round(size.w * k)) : 68;
+        const h = size ? Math.max(24, Math.round(size.h * k)) : 48;
+        return thumbnail(`grp-th-${r.id}-${i}`, { path: im.path, size }, w, h, c)
+          ?? fileChip(`grp-th-${r.id}-${i}`, im.path.split("/").pop(), t).cursor_pointer().on_click((_e, cx) => c.enlarge(im.path, size, cx));
+      }))
+      .when(extra > 0, (e) => e.child(
+        h_flex().id(`grp-strip-more-${r.id}`).h(48).px(10).items_center().justify_center().rounded(8).cursor_pointer()
+          .bg(t.surface).border_1().border_color(t.border).text_size(11.5).font_medium().text_color(t.muted)
+          .hover((x) => x.bg(t.hover).text_color(t.foreground))
+          .tooltip(`Open gallery to view all ${gImgs.length} images`)
+          .on_click((_e, cx) => c.openGallery?.(cx))
+          .child(`+${extra}`),
+      ));
+  }
   // Opening and closing animate the cards' height (main.js `groupAnim`):
   // an explicit height that changes once, with a native transition.
   const anim = c.groupAnim(r.id);
@@ -616,6 +669,7 @@ function group(r, c) {
   }
   return v_flex()
     .child(head)
+    .children(collapsedStrip ? [collapsedStrip] : [])
     .children(body ? [body] : []);
 }
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // herdr-chat-host: serve | run | tui-session | inspect | send | op | build
 import { randomBytes } from "node:crypto";
-import { appendFileSync, mkdirSync, rmSync } from "node:fs";
+import { appendFileSync, lstatSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { Chat } from "./chat.ts";
@@ -52,11 +52,21 @@ function defaultStateDir(): string {
   return join(homedir(), ".local", "state", "herdr-chat");
 }
 
+function resolveStateDir(a: Args): string {
+  const raw = resolve(a.flags.get("state-dir")?.[0] ?? defaultStateDir());
+  // Companion pop-out windows symlink `<popoutHome>/data/herdr-chat -> <mainHome>/data/herdr-chat`.
+  // Resolve a symlinked state-dir so emitted image/gallery paths live under the main Herdr app home.
+  try {
+    if (lstatSync(raw).isSymbolicLink()) return realpathSync(raw);
+  } catch {}
+  return raw;
+}
+
 async function serve(a: Args, extra: { hint?: string; warning?: string | null } = {}): Promise<void> {
   const chatId = a.flags.get("chat")?.[0] ?? die("serve needs --chat");
   if (!/^[\w.-]+$/.test(chatId)) die("--chat must be [A-Za-z0-9_.-]");
   const cwd = resolve(a.flags.get("cwd")?.[0] ?? process.cwd());
-  const stateDir = resolve(a.flags.get("state-dir")?.[0] ?? defaultStateDir());
+  const stateDir = resolveStateDir(a);
   const sessionArg = a.flags.get("session")?.[0];
   const session = sessionArg ? resolve(sessionArg) : null;
   const forkFromArg = a.flags.get("fork-from")?.[0];
@@ -115,6 +125,7 @@ async function serve(a: Args, extra: { hint?: string; warning?: string | null } 
 
   // Images saved by an earlier run of this chat belong to items that no longer exist.
   rmSync(join(stateDir, "images", chatId), { recursive: true, force: true });
+  rmSync(join(stateDir, "gallery", chatId), { recursive: true, force: true });
   const startedAt = Date.now();
   let entry: RegistryEntry = {
     v: 1, chat: chatId, pid: process.pid, port: null, wsPort: null, token, cwd,
@@ -242,7 +253,7 @@ async function serve(a: Args, extra: { hint?: string; warning?: string | null } 
 
 async function withClient<T>(a: Args, fn: (c: ChatClient) => Promise<T>): Promise<T> {
   const chatId = a.flags.get("chat")?.[0] ?? die("needs --chat");
-  const stateDir = resolve(a.flags.get("state-dir")?.[0] ?? defaultStateDir());
+  const stateDir = resolveStateDir(a);
   // The host may still be starting: wait for its registry entry and a welcome.
   const timeoutMs = Number(a.flags.get("timeout")?.[0] ?? "10") * 1000;
   const t0 = Date.now();

@@ -4,6 +4,7 @@ import { div, image, svg } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import * as herdr from "herdr";
 import { appHome, settings } from "herdr";
+import { resolveHomeRel } from "./gallery-logic.js";
 
 export const MOD = "chat"; // the folder: mods/chat (also the pane title)
 export const icon = (name, size = 14) => svg(`mods/${MOD}/icons/${name}.svg`).size(size).flex_none();
@@ -238,9 +239,9 @@ export function absTime(ts) {
 export const plural = (n, one, many = one + "s") => `${n} ${n === 1 ? one : many}`;
 
 // A path under the app home, relative to it (what image() takes), else null.
+// Also resolves shared `data/herdr-chat/` paths across main Herdr and companion pop-out windows.
 export function homeRel(p, appHomeDir) {
-  const home = appHomeDir.replace(/\/$/, "") + "/";
-  return p?.startsWith(home) ? p.slice(home.length) : null;
+  return resolveHomeRel(p, appHomeDir);
 }
 
 // An image file as a w×h thumbnail that enlarges on click (`c`: the render context), or null when
