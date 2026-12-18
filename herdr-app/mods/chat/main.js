@@ -247,6 +247,11 @@ export default class HerdrChat extends View {
     // layout writes); `subagent`: the chat in a tab of its own (Open as tab), the host left paneless.
     this.sub = p.peek || p.subagent || null;
     this.peekMode = Boolean(p.peek);
+    // Popped-out ChatView (in-window floating overlay or standalone OS window): ChatPopoutBar owns the
+    // top-bar Chat <-> Terminal toggle and Gallery stays in the bottom composer footer.
+    let extChatHost = false;
+    try { extChatHost = shared("inapse-spaces.ext-host")?.target === "chat"; } catch {}
+    this.popoutMode = Boolean(p.popout || extChatHost);
     // Team Chat Sharing guest view (props.shared): attaches to a local ViewerShareBridge speaking v1 WS, never runs hc or a local agent host.
     this.sharedChat = p.shared && typeof p.shared === "object" ? p.shared : null;
     this.sharedEndedReason = null;
@@ -1394,7 +1399,7 @@ export default class HerdrChat extends View {
 
   /** True when `inapse-pane` renders the per-pane gallery toggle icon in this pane's header. */
   hasPaneGalleryHeader() {
-    if (this.peekMode) return false;
+    if (this.peekMode || this.popoutMode) return false;
     const paneId = this.place?.pane ?? this.myPane?.()?.pane ?? null;
     return Boolean(paneId && shared(PANE_GALLERY_SWITCH_SHARED) === true);
   }
@@ -1402,7 +1407,7 @@ export default class HerdrChat extends View {
   /** Publish `{ open, count, unseen }` for this pane so `inapse-pane` can draw `#ph-gallery-<pane>`. */
   publishGalleryPane() {
     if (typeof herdr.checking === "function" && herdr.checking()) return;
-    const paneId = !this.closed && !this.peekMode ? (this.place?.pane ?? this.myPane?.()?.pane ?? null) : null;
+    const paneId = !this.closed && !this.peekMode && !this.popoutMode ? (this.place?.pane ?? this.myPane?.()?.pane ?? null) : null;
     const prevPane = this._galleryPaneId;
     if (!paneId) {
       if (prevPane) {
@@ -1439,6 +1444,7 @@ export default class HerdrChat extends View {
 
   /** Consume a click on this pane's header Image Gallery icon (`inapse-pane`). */
   consumeGalleryToggle(cx) {
+    if (this.peekMode || this.popoutMode) return false;
     const req = /** @type {{ pane?: string, at?: number, seq?: number } | null} */ (shared(GALLERY_TOGGLE_SHARED));
     const paneId = this.place?.pane ?? this.myPane?.()?.pane ?? null;
     const token = req?.seq ?? req?.at ?? 0;
@@ -1539,6 +1545,7 @@ export default class HerdrChat extends View {
     const walk = (n) => {
       if (found || !n || n.hidden) return;
       if (n.content?.mod === "chat-switch") { found = true; return; }
+      if (n.content?.mod === "inapse-spaces" && n.content?.props?.view === "chat-popout-bar") { found = true; return; }
       const p = n.content?.pane;
       const h = p?.header;
       if (h?.content?.mod === "inapse-pane" && (p?.lone === true || h?.reveal === "always")) {
@@ -1555,6 +1562,7 @@ export default class HerdrChat extends View {
   // the view then leaves out its own floating pill. Cached outside render so ChatView never walks layout() or
   // subscribes to global window layout updates on every streaming frame.
   barSwitch() {
+    if (this.popoutMode) return true;
     const cached = this._barSwitchLayout ?? (this._inFrame ? null : this.refreshBarSwitch(true));
     if (!cached) return false;
     if (cached.found) return true;
@@ -2338,6 +2346,21 @@ export default class HerdrChat extends View {
   // Shows the terminal (or this chat) in this pane's place: the other face hides.
   showFace(face, cx) {
     if (!this.view) return;
+    if (this.popoutMode) {
+      let extChatHost = false;
+      try { extChatHost = shared("inapse-spaces.ext-host")?.target === "chat"; } catch {}
+      if (extChatHost) {
+        const child = face === "terminal" ? "chat-popout-face-terminal" : "chat-popout-face-chat";
+        run("layout.select", { stack: "chat-popout-body", child });
+        if (face === "terminal") run("pane.focus", { terminal: this.view });
+      } else {
+        setShared("inapse-spaces.chat-popout-req", { chat: this.chat, mode: "float", face, at: Date.now() });
+        run("inapse-spaces.popout-chat-req");
+      }
+      this.debug.mark();
+      cx?.notify?.();
+      return;
+    }
     cx.spawn(async (cx) => {
       try {
         const r = await flip(cx, this.view, face);
@@ -2390,7 +2413,7 @@ export default class HerdrChat extends View {
     if (status !== this.viewStatus) { this.viewStatus = status; changed = true; }
     const f = focused();
     const tp = panes().find((p) => p.terminal === this.view);
-    if (me && f && f.tab === me.tab && Date.now() - (this.faceFocusAt ?? 0) > 250) {
+    if (!this.popoutMode && me && f && f.tab === me.tab && Date.now() - (this.faceFocusAt ?? 0) > 250) {
       const to = this.face === "chat" && tp && f.pane === tp.pane ? me.pane : this.face === "terminal" && tp && f.pane === me.pane ? tp.pane : null;
       // The face may be another app's flip this one hasn't read yet (the keyboard then went to the face
       // that shows now): unless this app flipped as the keyboard moved, or read the document since, the
