@@ -15,6 +15,58 @@ import { bgDetailEmpty, bgDetailLines, bgRows, bgSummary } from "./background.js
 import { flavorPalette, toolVerb } from "./flavor.js";
 import { verbatimPlainMarkdown } from "./paste.js";
 import { activityRowIds, visibleActivityEntries } from "./selcopy.js";
+import { appZoom } from "./timeline.js";
+
+export const ACTIVITY_HEIGHT_DEFAULT = 240;
+export const ACTIVITY_HEIGHT_MIN = 48;
+export const ACTIVITY_HEIGHT_MAX_FALLBACK = 640;
+const ACTIVITY_RESIZE_DRAG_THRESHOLD = 2;
+const ACTIVITY_RESIZE_DOUBLE_TAP_MS = 360;
+
+function isLeftDragReleased(e) {
+  if (!e || typeof e !== "object") return false;
+  if ("pressed_button" in e) return e.pressed_button !== "left";
+  if (e.modifiers && typeof e.modifiers === "object") return e.pressed_button !== "left";
+  return false;
+}
+
+/** Maximum safe logical height for #activity-log inside the current chat pane. */
+export function activityHeightMax({ paneH = 0, otherBottomH = 0 } = {}) {
+  if (Number.isFinite(paneH) && paneH > 0) {
+    const other = Number.isFinite(otherBottomH) && otherBottomH > 0 ? otherBottomH : 160;
+    const avail = Math.floor(Math.min(paneH - other - 110, paneH * 0.75));
+    return Math.max(ACTIVITY_HEIGHT_MIN, avail);
+  }
+  return ACTIVITY_HEIGHT_MAX_FALLBACK;
+}
+
+/** Clamps a desired logical #activity-log height into `[minH, maxH]`, or returns null for non-numeric input. */
+export function clampActivityHeight(rawH, bounds = {}, minH = ACTIVITY_HEIGHT_MIN) {
+  if (rawH == null || !Number.isFinite(Number(rawH))) return null;
+  const maxH = activityHeightMax(bounds);
+  const lo = Math.min(maxH, Math.max(28, Math.round(Number.isFinite(minH) ? minH : ACTIVITY_HEIGHT_MIN)));
+  return Math.round(Math.max(lo, Math.min(maxH, Number(rawH))));
+}
+
+/** Resolves whether #activity-log uses a fixed dragged height or an auto-fit max height. */
+export function resolveActivityDrawerHeight({ resize = null, pinnedHeight = null, prefHeight = null, paneH = 0, otherBottomH = 0 } = {}) {
+  const bounds = { paneH, otherBottomH };
+  const maxH = activityHeightMax(bounds);
+  if (resize && resize.moved) {
+    const dragMin = Number.isFinite(resize.minH) ? resize.minH : ACTIVITY_HEIGHT_MIN;
+    const height = clampActivityHeight(resize.height, bounds, dragMin) ?? Math.min(ACTIVITY_HEIGHT_DEFAULT, maxH);
+    return { mode: "fixed", height, maxH, isCustom: true };
+  }
+  if (pinnedHeight != null && Number.isFinite(Number(pinnedHeight))) {
+    const height = clampActivityHeight(pinnedHeight, bounds) ?? Math.min(ACTIVITY_HEIGHT_DEFAULT, maxH);
+    return { mode: "fixed", height, maxH, isCustom: true };
+  }
+  if (prefHeight != null && Number.isFinite(Number(prefHeight))) {
+    const height = clampActivityHeight(prefHeight, bounds) ?? Math.min(ACTIVITY_HEIGHT_DEFAULT, maxH);
+    return { mode: "max", height, maxH, isCustom: true };
+  }
+  return { mode: "max", height: Math.min(ACTIVITY_HEIGHT_DEFAULT, maxH), maxH, isCustom: false };
+}
 
 const ACTIVITY_ICON = { bash: "terminal", read: "file-text", edit: "pencil", write: "file-plus", search: "search", web: "globe", agent: "bot", script: "code", wait: "clock", generic: "wrench" };
 
@@ -481,17 +533,41 @@ export function activityDrawer(v, s, t, precomputedEntries = null) {
   const hint = keyHint("expandInfo");
   const f = flavorPalette(t);
   const rowIds = activityRowIds(entries);
+  const zoom = appZoom();
+  const bounds = typeof v.activityLayoutBounds === "function"
+    ? v.activityLayoutBounds(zoom)
+    : (() => {
+        const paneH = v.height > 0 ? v.height / zoom : 0;
+        const bottomH = v.bottomH > 0 ? v.bottomH / zoom : 0;
+        const measuredH = v.activityMeasuredH > 0 ? v.activityMeasuredH : 0;
+        const otherBottomH = v.activityResize?.otherBottomH > 0
+          ? v.activityResize.otherBottomH
+          : (bottomH > 0 && measuredH > 0 && bottomH > measuredH + 80 ? Math.max(120, Math.round(bottomH - measuredH)) : 160);
+        return { paneH, otherBottomH };
+      })();
+  const sizing = resolveActivityDrawerHeight({
+    resize: v.activityResize ?? null,
+    pinnedHeight: v.activityHeight ?? null,
+    prefHeight: v.prefs?.activityHeight ?? null,
+    paneH: bounds.paneH,
+    otherBottomH: bounds.otherBottomH,
+  });
+  const fixedH = sizing.mode === "fixed";
+  const activeResize = Boolean(v.activityResize);
+  const resizeHover = Boolean(v.activityResizeHover);
+  const handleLit = activeResize || resizeHover;
   // While following the bottom of a long activity log (streaming or idle), mount full selectable
-  // TextView.markdown widgets on the newest 20 rows (well past the 240px scroll viewport)
+  // TextView.markdown widgets on enough newest rows to cover the active scroll viewport
   // and render older off-screen rows as lightweight plain divs. Scrolling up, pressing inside
   // the log, or active text selection restores TextView.markdown everywhere without bursting
   // hundreds of TextView.markdown widgets in one frame when a turn ends.
+  const tailRows = Math.max(20, Math.ceil(sizing.height / 16) + 4);
   const markdownFrom =
-    entries.length > 24
+    entries.length > tailRows + 4
     && v.activityFollow
     && !v.activityPointerDown
     && v.textSelection?.itemId !== "activity"
-      ? entries.length - 20
+      ? entries.length - tailRows
       : 0;
   const selectableText = (vid, text, isMono, live, lightweight = false) => {
     if (lightweight) {
@@ -577,6 +653,7 @@ export function activityDrawer(v, s, t, precomputedEntries = null) {
       : endedKind === "done" ? { text: "· Done", color: t.ansi2 }
         : null;
   const head = h_flex().id("activity-strip").h(28).px(10).gap(8).items_center().text_size(12).cursor_pointer()
+    .border_t_1().border_color(alpha(t.border, 0.6))
     .hover((st) => st.bg(t.hover)).tooltip(withKey("Collapse activity log", "expandInfo"))
     .on_click((_e, cx) => v.control("activity:toggle", cx))
     .child(headIcon)
@@ -595,12 +672,108 @@ export function activityDrawer(v, s, t, precomputedEntries = null) {
       .hover((st) => st.bg(t.hover)).on_click((_e, cx) => { cx.stop_propagation(); v.control("activity:latest", cx); }).child("↓ Latest")))
     .when(Boolean(hint), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(hint)))
     .child(icon("chevron-down", 11).text_color(t.dim));
+  const finishResize = (_e, cx) => {
+    const r = v.activityResize;
+    if (!r) return;
+    v.activityResize = null;
+    if (r.moved) {
+      v._activityResizeTapAt = 0;
+      if (r.otherBottomH > 0) v._activityOtherBottomH = r.otherBottomH;
+      const finalH = clampActivityHeight(r.height, { paneH: r.paneH, otherBottomH: r.otherBottomH });
+      if (finalH != null) {
+        if (typeof v.setActivityHeight === "function") v.setActivityHeight(finalH, cx);
+        else v.activityHeight = finalH;
+      }
+      if (v.activityFollow && entries.length > 0) v.activityScroll?.scroll_to_item?.(entries.length - 1);
+    }
+    cx?.notify?.();
+  };
+  const moveResize = (e, cx) => {
+    const r = v.activityResize;
+    if (!r) return;
+    if (isLeftDragReleased(e)) {
+      finishResize(e, cx);
+      return;
+    }
+    const posY = Number(e?.position?.y);
+    if (!Number.isFinite(posY)) return;
+    const rawDy = posY - r.startY;
+    if (!r.moved && Math.abs(rawDy) < ACTIVITY_RESIZE_DRAG_THRESHOLD) return;
+    const z = appZoom();
+    const logicalDy = rawDy / z;
+    // Never jump an already-compact auto-fit drawer taller when dragging downward.
+    if (!r.moved && r.startH < ACTIVITY_HEIGHT_MIN && logicalDy > 0) return;
+    const wasMoved = r.moved;
+    r.moved = true;
+    const livePaneH = v.height > 0 ? v.height / z : r.paneH;
+    r.paneH = livePaneH;
+    const nextH = clampActivityHeight(r.startH - logicalDy, { paneH: livePaneH, otherBottomH: r.otherBottomH }, r.minH);
+    if (nextH != null && (nextH !== r.height || !wasMoved)) {
+      r.height = nextH;
+      if (v.activityFollow && entries.length > 0) v.activityScroll?.scroll_to_item?.(entries.length - 1);
+      cx?.notify?.();
+    }
+  };
+  const startResize = (e, cx) => {
+    cx?.stop_propagation?.();
+    const now = Date.now();
+    const clickCount = Number(e?.click_count) || 0;
+    const rapidTap = Boolean(v._activityResizeTapAt && now - v._activityResizeTapAt <= ACTIVITY_RESIZE_DOUBLE_TAP_MS);
+    if (clickCount >= 2 || rapidTap) {
+      v.activityResize = null;
+      v._activityResizeTapAt = 0;
+      if (typeof v.resetActivityHeight === "function") v.resetActivityHeight(cx);
+      else { v.activityHeight = null; cx?.notify?.(); }
+      return;
+    }
+    v._activityResizeTapAt = now;
+    const z = appZoom();
+    const measuredH = Number.isFinite(v.activityMeasuredH) && v.activityMeasuredH > 0 ? v.activityMeasuredH : null;
+    const startH = fixedH ? sizing.height : (measuredH ?? sizing.height);
+    const liveBounds = typeof v.activityLayoutBounds === "function" ? v.activityLayoutBounds(z) : bounds;
+    v.activityResize = {
+      startY: Number(e?.position?.y) || 0,
+      startH,
+      height: startH,
+      minH: Math.min(ACTIVITY_HEIGHT_MIN, Math.max(28, Math.round(startH))),
+      paneH: liveBounds.paneH,
+      otherBottomH: liveBounds.otherBottomH,
+      moved: false,
+    };
+    cx?.notify?.();
+  };
+  const resizeHandle = h_flex().id("activity-resize-handle").flex_none().w_full().h(10).items_center().justify_center()
+    .cursor_ns_resize()
+    .tooltip(sizing.isCustom ? "Drag to resize · Double-click to reset" : "Drag to resize")
+    .when(handleLit, (el) => el.bg(alpha(t.accent, activeResize ? 0.12 : 0.06)))
+    .on_hover((on, cx) => {
+      const next = Boolean(on);
+      if (next !== Boolean(v.activityResizeHover)) {
+        v.activityResizeHover = next;
+        cx?.notify?.();
+      }
+    })
+    .on_mouse_down("left", startResize)
+    .when(activeResize, (el) => el.on_window_mouse_move(moveResize))
+    .on_window_mouse_up("left", finishResize)
+    .child(div().w(activeResize ? 48 : 34).h(3).rounded(2)
+      .bg(activeResize ? t.accent : resizeHover ? alpha(t.accent, 0.72) : alpha(t.muted, 0.28)));
   // Use plain overflow_y_scroll() + paired Scrollbar.vertical() rather than overflow_y_scrollbar():
   // gpui-kit's Scrollable wrapper clones max_h() onto both the viewport and inner content box, which clamps
   // content height to max_h and prevents scrolling when entries overflow.
-  return v_flex().id("activity-drawer").w_full().rounded(10).border_1().border_color(t.border).bg(t.surface).overflow_hidden()
-    .child(div().relative().w_full().border_b_1().border_color(alpha(t.border, 0.6))
-      .child(v_flex().id("activity-log").w_full().min_w(0).max_h(240).overflow_y_scroll().track_scroll(v.activityScroll).pl(10).pr(14).py(8).gap(4)
+  return v_flex().id("activity-drawer").w_full().rounded(10).border_1()
+    .border_color(activeResize ? alpha(t.accent, 0.55) : t.border)
+    .bg(t.surface).overflow_hidden()
+    .child(resizeHandle)
+    .child(v_flex().relative().w_full().when(fixedH, (el) => el.h(sizing.height))
+      .child(v_flex().id("activity-log").w_full().min_w(0)
+        .when(fixedH, (el) => el.flex_1().min_h(0))
+        .when(!fixedH, (el) => el.max_h(sizing.height))
+        .overflow_y_scroll().track_scroll(v.activityScroll).pl(10).pr(14).pt(2).pb(8).gap(4)
+        .on_size_change((sz) => {
+          const h = sz?.height > 0 ? Math.round(sz.height / appZoom()) : 0;
+          if (h > 0) v.activityMeasuredH = h;
+        })
         .on_mouse_down("left", () => { v.activityPointerDown = true; })
         .on_window_mouse_up("left", () => { v.activityPointerDown = false; })
         .on_scroll_wheel((e, cx) => {

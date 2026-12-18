@@ -105,7 +105,7 @@ import { findAutoRan, localFolderCandidates, oneLine as bangLine, pickLocalSpace
 import { Find, searchLoaded } from "./find.js";
 import { buildRows, cardLive, defaultOpen, groupCards, plainProgress } from "./rows.js";
 import { space } from "./space.js";
-import { activityDrawer, backgroundStrip, emptyState, micButton, planStrip, plusButton, preparingState, queueChips, queueLabels, underRow, widgetTray } from "./chrome.js";
+import { ACTIVITY_HEIGHT_MIN, activityDrawer, backgroundStrip, clampActivityHeight, emptyState, micButton, planStrip, plusButton, preparingState, queueChips, queueLabels, underRow, widgetTray } from "./chrome.js";
 import { SwarmPanel, swarmDrawer, swarmModal, swarmStrip } from "./swarm.js";
 import { ArtifactReviewPanel, artifactDialogCard, artifactModal, artifactStrip } from "./artifacts.js";
 import { BtwPane, btwStrip } from "./btw.js";
@@ -258,6 +258,12 @@ export default class HerdrChat extends View {
     this.activityScroll = ScrollHandle.new();
     this.activityScrollCount = 0;
     this.activityPointerDown = false;
+    this.activityHeight = null; // per-tab dragged height in layout px (null: auto-fit up to prefs.activityHeight || 240)
+    this.activityMeasuredH = 0; // last measured logical height of #activity-log
+    this.activityResize = null; // active top-edge drag state while resizing #activity-drawer
+    this.activityResizeHover = false;
+    this._activityResizeTapAt = 0;
+    this._activityOtherBottomH = 0;
     this.swarm = new SwarmPanel(this, cx);
     this.artifacts = new ArtifactReviewPanel(this, cx);
     this.recapReplies = new RecapReplies(this);
@@ -3183,10 +3189,53 @@ export default class HerdrChat extends View {
       this._activityPinnedForRecap = false;
       this._activityRestoreOnWork = false;
       this.activityPointerDown = false;
+      this.activityResize = null;
+      this.activityResizeHover = false;
       if (this.textSelection?.itemId === "activity") this.textSelection = null;
     }
     this.debug.mark();
     cx.notify();
+  }
+
+  activityLayoutBounds(zoom = appZoom()) {
+    const z = zoom > 0 ? zoom : 1;
+    const paneH = this.height > 0 ? this.height / z : 0;
+    const bottomH = this.bottomH > 0 ? this.bottomH / z : 0;
+    const measuredH = this.activityMeasuredH > 0 ? this.activityMeasuredH : 0;
+    let otherBottomH = this.activityResize?.otherBottomH || 0;
+    if (!(otherBottomH > 0)) {
+      if (bottomH > 0 && measuredH > 0 && bottomH > measuredH + 80) {
+        otherBottomH = Math.max(120, Math.round(bottomH - measuredH));
+        this._activityOtherBottomH = otherBottomH;
+      } else if (this._activityOtherBottomH > 0) {
+        otherBottomH = this._activityOtherBottomH;
+      } else {
+        otherBottomH = 160;
+      }
+    }
+    return { paneH, otherBottomH };
+  }
+
+  setActivityHeight(height, cx) {
+    const next = clampActivityHeight(height, this.activityLayoutBounds());
+    if (next == null) return;
+    this.activityHeight = next;
+    this.prefs.activityHeight = next;
+    savePrefs(this.prefs);
+    this.debug?.mark?.();
+    cx?.notify?.();
+  }
+
+  resetActivityHeight(cx) {
+    this.activityHeight = null;
+    this.activityResize = null;
+    this._activityResizeTapAt = 0;
+    if (this.prefs.activityHeight != null) {
+      this.prefs.activityHeight = null;
+      savePrefs(this.prefs);
+    }
+    this.debug?.mark?.();
+    cx?.notify?.();
   }
 
   hasThinking() {
@@ -3650,6 +3699,8 @@ export default class HerdrChat extends View {
         this._activityPinnedForRecap = false;
         this._activityRestoreOnWork = false;
         this.activityPointerDown = false;
+        this.activityResize = null;
+        this.activityResizeHover = false;
         if (this.textSelection?.itemId === "activity") this.textSelection = null;
       }
       else if (this.peekMode) return this.closePeek();
@@ -5093,6 +5144,7 @@ export default class HerdrChat extends View {
         if (n > 0) this.activityScroll.scroll_to_item(n - 1);
         break;
       }
+      case "activity:reset-height": return this.resetActivityHeight(cx);
       case "latest": this.timeline.toBottom(); break;
       case "selection:add": return this.addSelectionToChat(cx);
       case "send": return this.send(cx);
@@ -5711,7 +5763,7 @@ export default class HerdrChat extends View {
       width: this.width, colW: this.colW(), empty: this.isEmpty(), preparing: this.isPreparing(),
       rows: space(rows).map((r) => ({ id: r.id, kind: r.kind, gap: r.gap, slot: r.slot, ...(r.kind === "group" ? group(r) : {}),
         ...(r.footer ? { footer: r.footer } : {}), ...(r.kind === "item" ? { item: r.item.kind } : {}) })),
-      activity: this.activity(), activityOpen: this.supportsActivity() && this.activityOpen, activityLogCount: this.activityLogEntries().length, failedSends: this.failedSends?.length ?? 0, lastCopy: this.lastCopy ?? null,
+      activity: this.activity(), activityOpen: this.supportsActivity() && this.activityOpen, activityHeight: this.activityHeight ?? this.prefs?.activityHeight ?? null, activityLogCount: this.activityLogEntries().length, failedSends: this.failedSends?.length ?? 0, lastCopy: this.lastCopy ?? null,
       codeViews: { made: this.code.views.size, wanted: this.code.wanted.size, dead: this.code.dead },
       codeBlocks: [...this.codeSel].map(([key, v]) => ({ key, linesW: Math.round(v.linesW), viewW: Math.round(v.viewW), sel: v.sel, focused: Boolean(v.focus?.is_focused?.()) })), lastOpen: this.lastOpen ?? null, editorTerm: this.editorTerm ?? null, lastQuote: this.lastQuote ?? null, selectionOffer: Boolean(this.activeAgentSelection()),
       find: this.find ? { query: this.find.query, matches: this.find.matches.length, total: this.find.total, cur: this.find.cur, current: this.find.current?.id ?? null, rowId: this.find.rowId, busy: this.find.busy, label: this.find.label() } : null,
@@ -6145,7 +6197,7 @@ export default class HerdrChat extends View {
     const actCollapse = resolveActivityAutoCollapse({
       supportsActivity: hasActivity,
       working,
-      recapVisible,
+      recapVisible: this.activityResize ? false : recapVisible,
       activityOpen: this.activityOpen,
       pinnedForRecap: this._activityPinnedForRecap,
       restoreOnWork: this._activityRestoreOnWork,
@@ -6156,6 +6208,8 @@ export default class HerdrChat extends View {
       this._activityRestoreOnWork = actCollapse.restoreOnWork;
       if (!this.activityOpen) {
         this.activityPointerDown = false;
+        this.activityResize = null;
+        this.activityResizeHover = false;
         if (this.textSelection?.itemId === "activity") this.textSelection = null;
       }
       c.activityOpen = hasActivity && this.activityOpen;
@@ -6222,6 +6276,7 @@ export default class HerdrChat extends View {
     const gPlan = this.glassPlan(t);
     const glass = this.glassColumn(t, gPlan);
     let root = v_flex().id("herdr-chat").key_context("HerdrChat").size_full().min_h(0).bg(gPlan.chatBg).text_color(t.foreground).text_size(13)
+      .when(Boolean(this.activityResize), (el) => el.cursor_ns_resize())
       .relative().children(glass ? [glass] : [])
       .on_size_change((sz, cx) => {
         this.height = sz.height;
@@ -6599,9 +6654,14 @@ function withProgram(argv, prog) {
 function loadPrefs() {
   try {
     const p = JSON.parse(localStorage.getItem("herdr-chat.prefs") ?? "{}");
-    return { hiddenStatuses: Array.isArray(p.hiddenStatuses) ? p.hiddenStatuses : [], widgetsOpen: p.widgetsOpen ?? {} };
+    const actH = Number(p.activityHeight);
+    return {
+      hiddenStatuses: Array.isArray(p.hiddenStatuses) ? p.hiddenStatuses : [],
+      widgetsOpen: p.widgetsOpen ?? {},
+      activityHeight: Number.isFinite(actH) && actH >= ACTIVITY_HEIGHT_MIN ? Math.round(actH) : null,
+    };
   } catch {
-    return { hiddenStatuses: [], widgetsOpen: {} };
+    return { hiddenStatuses: [], widgetsOpen: {}, activityHeight: null };
   }
 }
 
