@@ -17,6 +17,7 @@ import { assistantEnd } from "./adapter.ts";
 import { userText } from "./skill.ts";
 import { imageLines } from "../sent-images.ts";
 import { newId } from "../../timeline.ts";
+import { isSystemEnvelope } from "../../envelopes.ts";
 import type { ModelInfo, NormalizedEvent, UsageInfo } from "../types.ts";
 import type { PiCatalogModel } from "./models.ts";
 
@@ -298,7 +299,7 @@ export class PiSessionFollower {
           ...parsed,
           images: countImages(m.content),
           imageBlocks: blocks,
-          source: "composer",
+          source: isSystemEnvelope(parsed.text) ? "system" : "composer",
           ts,
         };
         out.push(withSentImages(ev));

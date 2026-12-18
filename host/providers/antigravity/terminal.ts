@@ -35,6 +35,7 @@ import type { ArtifactEntry, ArtifactReviewRequest } from "./artifacts.ts";
 import { AgyBtwManager, parseBtwCommand } from "./btw.ts";
 import type { BtwRunner, BtwThread } from "./btw.ts";
 import { AgyBackgroundTracker } from "./background.ts";
+import { isSystemEnvelope } from "../../envelopes.ts";
 import { sendAgyBang } from "./bang.ts";
 import {
   applyScreenSwarmOverlay,
@@ -1256,6 +1257,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
   private matchEcho(ev: NormalizedEvent): NormalizedEvent {
     if (ev.type !== "user_message") return ev;
     if (!this.running) this.runOn();
+    if (ev.source === "system" || isSystemEnvelope(ev.text)) return { ...ev, source: "system" };
     const now = Date.now();
     this.sent = this.sent.filter((s) => now - s.at < SENT_TTL_MS);
     const target = norm(ev.text);

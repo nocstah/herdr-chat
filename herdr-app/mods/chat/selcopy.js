@@ -3,6 +3,7 @@
 // so copy, right-click menus, and quoting read the live selection directly without shelling out or touching
 // the system clipboard.
 import { formatForChat } from "./chat-copy.js";
+import { isSystemItem } from "./envelopes.js";
 
 /**
  * Updates the active TextView selection snapshot.
@@ -68,7 +69,7 @@ export function isAgentOutputItem(item) {
   if (!item || typeof item !== "object") return false;
   if (item.kind === "assistant" || item.kind === "thinking" || item.kind === "custom") return true;
   if (item.kind === "user") {
-    return Boolean(item.from) || /^\s*<hc\s+from="[^"]*"/.test(String(item.text ?? ""));
+    return Boolean(item.from) || /^\s*<hc\s+from="[^"]*"/.test(String(item.text ?? "")) || isSystemItem(item);
   }
   return false;
 }

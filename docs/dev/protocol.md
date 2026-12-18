@@ -158,7 +158,8 @@ Each item has `id` (stable for its lifetime), `kind` and `ts` (epoch ms).
 type Item =
   | { id; kind: "user"; ts; text: string; images: number; imagePaths?: string[];
       imageSizes?: ({ w: number; h: number } | null)[];   // v3.7: pixel size of each of imagePaths
-      source: "composer" | "external" | "queued" | "extension"; from?: string;
+      source: "composer" | "external" | "queued" | "extension" | "teammate" | "system";
+      from?: string; via?: string; taskNotification?: TaskNotificationMeta;
       skill?: { name: string; command: string; path?: string; body?: string } }
   | { id; kind: "assistant"; ts; text: string; streaming: boolean;
       stopReason?: "stop" | "length" | "toolUse" | "error" | "aborted"; error?: string; autonomous?: true;

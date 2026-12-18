@@ -939,6 +939,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
   private matchEcho(ev: NormalizedEvent): NormalizedEvent {
     if (ev.type !== "user_message") return ev;
     if (!this.running) this.runOn();
+    if (ev.source === "system") return ev;
     const now = Date.now();
     this.sent = this.sent.filter((s) => now - s.at < SENT_TTL_MS);
     const i = this.sent.findIndex((s) => norm(s.text) === norm(ev.text) || norm(imageLines(s.text).text) === norm(ev.text));

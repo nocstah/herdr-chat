@@ -19,6 +19,7 @@ import type {
 import { PI_TOOLS } from "./tools.ts";
 import { userText } from "./skill.ts";
 import { typedText } from "../../skill.ts";
+import { isSystemEnvelope } from "../../envelopes.ts";
 
 /** A message as the person typed it: Pi's expanded skill block back to `/skill:name rest`. */
 const typed = (text: string) => {
@@ -106,9 +107,11 @@ export function historyEvents(messages: Rec[]): NormalizedEvent[] {
   for (const m of messages) {
     const ts = num(m.timestamp) ?? Date.now();
     switch (m.role) {
-      case "user":
-        out.push({ type: "user_message", ...userText(contentText(m.content)), images: countImages(m.content), imageBlocks: imageBlocks(m.content), source: "composer", ts });
+      case "user": {
+        const parsed = userText(contentText(m.content));
+        out.push({ type: "user_message", ...parsed, images: countImages(m.content), imageBlocks: imageBlocks(m.content), source: isSystemEnvelope(parsed.text) ? "system" : "composer", ts });
         break;
+      }
       case "assistant":
         out.push({ ...assistantEnd(m), ts });
         break;

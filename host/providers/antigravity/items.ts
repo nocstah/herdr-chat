@@ -17,6 +17,7 @@ import { readFileSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { cleanToolOutput, decodeToolArgs } from "./tools.ts";
 import { findModelGroup, parseModelId, type AgyModelGroup } from "./models.ts";
+import { isSystemEnvelope } from "../../envelopes.ts";
 import { imageSize } from "../../imagesize.ts";
 import type { AssistantBlock, ImageBlock, ModelInfo, NormalizedEvent, PlanStep, StopReason, Usage } from "../types.ts";
 
@@ -238,12 +239,13 @@ export class AgyTranscriptFollower {
         const imageBlocks = extractAgyMedia(r.media);
         if (!text && !imageBlocks.length) return out;
         this.turn = "running";
+        const sys = isSystemEnvelope(text);
         out.push({
           type: "user_message",
           text,
           images: imageBlocks.length,
           ...(imageBlocks.length ? { imageBlocks } : {}),
-          ...(this.history ? { source: "composer" as const } : {}),
+          ...(sys ? { source: "system" as const } : this.history ? { source: "composer" as const } : {}),
           ...t,
         });
         return out;

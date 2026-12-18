@@ -3,6 +3,7 @@
 // Control requests and responses are the adapter's.
 import type { NormalizedEvent, EventOf, AssistantBlock, ImageBlock, PlanLimits, StopReason, Usage } from "../types.ts";
 import { ClaudePlans } from "./plans.ts";
+import { isSystemEnvelope, launchInfoOf, parseTaskNotificationMeta, taskNotificationCause, type LaunchInfo } from "../../envelopes.ts";
 
 type Rec = Record<string, any>;
 
@@ -138,6 +139,7 @@ export class ClaudeMapper {
   /** Records that ended a turn (`result`), for the adapter's settle fallback. */
   lastResultAt = 0;
   private plans = new ClaudePlans();
+  private launches = new Map<string, LaunchInfo>();
 
   queueEvent(): EventOf<"queue_changed"> {
     const live = [...this.sent.values()].filter((s) => s.queued && !s.echoed && !s.cancelled);
@@ -345,6 +347,7 @@ export class ClaudeMapper {
     const callId = String(b.id);
     const name = String(b.name ?? "tool");
     this.toolNames.set(callId, name);
+    if (!parent) this.launches.set(callId, launchInfoOf(name, b.input, Date.now()));
     const p = parent ? { parent } : {};
     return [
       { type: "tool_call", ...(index !== undefined ? { index } : {}), callId, name, args: b.input, ...p },
@@ -429,9 +432,21 @@ export class ClaudeMapper {
       if (/^\s*<(local-command-stdout|local-command-stderr|command-name|local-command-caveat)>/.test(text)) return [];
       // Not one we sent (the CLI replays our uuid): the agent's own.
       const images = imagesOf(c);
+      const rawMeta = parseTaskNotificationMeta(text);
+      if (rawMeta) {
+        const launch = rawMeta.toolUseId ? this.launches.get(rawMeta.toolUseId) : undefined;
+        const taskNotification = parseTaskNotificationMeta(text, { origin: rec.origin, launch, ts: Date.now() }) ?? rawMeta;
+        const echo: NormalizedEvent = {
+          type: "user_message", text, images: images.length, ...(images.length ? { imageBlocks: images } : {}),
+          source: "system", taskNotification,
+        };
+        return [{ type: "run_cause", text: taskNotificationCause(taskNotification) }, echo];
+      }
+      if (isSystemEnvelope(text)) {
+        return [{ type: "user_message", text, images: images.length, ...(images.length ? { imageBlocks: images } : {}), source: "system" }];
+      }
       const echo: NormalizedEvent = { type: "user_message", text, images: images.length, ...(images.length ? { imageBlocks: images } : {}) };
-      // A background task (Bash run_in_background, Monitor) woke the agent.
-      return /^\s*<task-notification>/.test(text) ? [{ type: "run_cause", text: "Started by a background task." }, echo] : [echo];
+      return [echo];
     }
     if (!Array.isArray(c)) return [];
     const meta: Rec[] = Array.isArray(rec.tool_result_meta) ? rec.tool_result_meta : [];

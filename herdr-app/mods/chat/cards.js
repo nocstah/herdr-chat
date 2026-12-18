@@ -20,6 +20,7 @@ import { verbatimUserMarkdown } from "./paste.js";
 import { flavorPalette, findMatchRanges, toolVerb } from "./flavor.js";
 import { plainDisplayOf } from "./plain-prune.js";
 import { formatForChat } from "./chat-copy.js";
+import { formatCodexRepliesText, parseCodexQuestionReply, parseSystemEnvelope, provenanceLabel } from "./envelopes.js";
 
 export const TOOL_PREVIEW = 20;
 
@@ -110,7 +111,7 @@ function images(paths, sizes, owner, c) {
 
 // Under a message: when it was, copy (Markdown + chat-ready plain text for agent replies), and (user) edit and resend. Fades in
 // on hover; the run's footer, when given, stays (replaced in Plain mode by a quiet Show full toggle).
-function actions(it, footer, c, { align = "start", text, display = null, chatCopy = false } = {}) {
+function actions(it, footer, c, { align = "start", text, display = null, chatCopy = false, editable = true } = {}) {
   const t = c.t;
   const on = it && c.hover === it.id;
   const rawText = text ?? it?.text ?? "";
@@ -124,7 +125,7 @@ function actions(it, footer, c, { align = "start", text, display = null, chatCop
         label: "Chat",
         tip: "Copy for chat (Telegram, WhatsApp…)",
       })))
-      .when(it.kind === "user" && !c.readOnly, (x) => x.child(btn(`edit-${it.id}`, "pencil", "Edit and resend", (_e, cx) => c.editResend(it, cx))))
+      .when(editable && it.kind === "user" && !c.readOnly, (x) => x.child(btn(`edit-${it.id}`, "pencil", "Edit and resend", (_e, cx) => c.editResend(it, cx))))
       .when(it.kind === "assistant" && !c.readOnly, (x) => x.child(btn(`quote-${it.id}`, "quote", "Quote in your reply: your selection, else all of it",
         (/** @type {any} */ _e, /** @type {import("gpui-kit").Context} */ cx) => c.quote(it, cx, rawText)))))
     : null;
@@ -173,6 +174,10 @@ function user(it, c) {
   const from = teammate ? null : (it.from ?? env.from);
   const text = teammate ? env.text : (env.from ? env.text : it.text);
   if (from) return report(it, from, text, c); // an `hc send` report (external, or queued first)
+  if (!teammate) {
+    const sysEnv = parseSystemEnvelope(it);
+    if (sysEnv) return systemCard(it, sysEnv, c);
+  }
   const tags = [];
   if (teammate) {
     const isMe = Boolean(c.viewerName && teammate === c.viewerName);
@@ -182,10 +187,33 @@ function user(it, c) {
           .child(isMe ? `${teammate} (you)` : teammate))
         .child(div().text_size(10.5).text_color(t.dim).child("teammate")),
     );
-  } else if (it.source === "external") tags.push(div().child("from outside"));
-  else if (it.source === "extension") tags.push(div().child("from an extension"));
-  else if (it.source === "queued") tags.push(div().child("queued"));
+  } else {
+    const prov = provenanceLabel(it, { isTerminalView: Boolean(c.terminalView) });
+    if (prov) tags.push(div().child(prov));
+  }
   if (it.images) tags.push(h_flex().gap(4).items_center().child(icon("image", 11)).child(plural(it.images, "image")));
+  const codexReplies = !teammate && !it.skill ? parseCodexQuestionReply(text) : null;
+  if (codexReplies) {
+    const f = flavorPalette(t);
+    const b = SPACE.bubble;
+    const copyText = formatCodexRepliesText(codexReplies);
+    return hoverable(v_flex().items_end(), it, c, copyText, it.text)
+      .child(v_flex().relative().max_w(Math.round(c.colW * 0.85)).gap(8).px(b.x).py(b.y).rounded(b.r).bg(t.raised).border_1().border_color(f.userBorder)
+        .child(div().absolute().right_full().bottom(2).pr(6).child(actions(it, null, c, { align: "end", text: copyText, editable: false })))
+        .when(tags.length > 0, (e) => e.child(h_flex().gap(8).text_size(11).text_color(t.dim).children(tags)))
+        .children(codexReplies.map((pair, idx) => {
+          const vid = `qa-${it.id}-${idx}`;
+          const md = verbatimUserMarkdown(pair.answer) || " ";
+          let view = TextView.markdown(vid, md).selectable(true);
+          if (typeof view.raw_html === "function") view = view.raw_html(false);
+          if (c.onSelect && typeof view.on_selection_change === "function") {
+            view = view.on_selection_change((sel, cx) => c.onSelect(vid, sel, { itemId: it.id, source: md }, cx));
+          }
+          return v_flex().gap(2)
+            .when(Boolean(pair.question), (e) => e.child(div().text_size(11.5).line_height("16px").text_color(t.muted).child(pair.question)))
+            .child(div().text_size(14).line_height(`${SPACE.lineH}px`).child(c.onLink ? view.on_link_click(c.onLink) : view));
+        })));
+  }
   // The actions sit left of the bubble, on its last line: no extra height.
   // The bubble is the column's own child, aligned right, so it is as wide as
   // its text up to its max: as an item of a row it was laid out at a fraction
@@ -302,6 +330,116 @@ function report(it, from, text, c) {
         })))
       .when(long && !open, (e) => e.child(div().id(`report-more-${it.id}`).px(12).pb(8).text_size(11.5).text_color(t.accent).cursor_pointer()
         .on_click((_e, cx) => c.toggle(`report:${it.id}`, cx)).child("Show all"))));
+}
+
+// A compact left-aligned event card for automated/system notifications (`<task-notification>`,
+// bare `<hc>…</hc>`, `<herdr-news>`, `<herdr-setting>`). Collapsed to one line by default;
+// clicking the header (or matching via Find) opens details, metadata, output link, and result.
+function systemCard(it, ev, c) {
+  const t = c.t;
+  const findHit = Boolean(c.findQuery && c.findItem === it.id);
+  const open = ev.hasDetails && (findHit || c.expanded.has(`env:${it.id}`));
+  const toneColor = ev.tone === "error" ? t.ansi1 : ev.tone === "warn" ? t.blocked : ev.tone === "ok" ? t.ansi2 : (t.ansi6 ?? t.dim);
+  const borderColor = ev.tone === "error" ? alpha(t.ansi1, 0.42) : ev.tone === "warn" ? alpha(t.blocked, 0.36) : t.border;
+  const acts = h_flex().id(`env-acts-${it.id}`).flex_none().on_click((_e, cx) => cx.stop_propagation())
+    .child(actions(it, null, c, { text: ev.copyText, editable: false }));
+
+  let sessionChip = null;
+  if (ev.terminalToken) {
+    const sess = c.resolveSession ? c.resolveSession(ev.terminalToken) : null;
+    const canJump = Boolean(sess?.alive && !sess.isSelf && c.openSession);
+    const label = sess ? (sess.alive ? `${sess.label} (${sess.bare})` : `${sess.label} (closed)`) : ev.terminalToken;
+    sessionChip = canJump
+      ? h_flex().id(`env-sess-${it.id}`).flex_none().max_w(240).px(6).h(20).gap(4).items_center().rounded(5)
+        .bg(alpha(t.accent, 0.14)).border_1().border_color(alpha(t.accent, 0.38)).cursor_pointer()
+        .hover((s) => s.bg(alpha(t.accent, 0.24)).border_color(alpha(t.accent, 0.75)))
+        .tooltip(`Jump to ${label}`)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_click((_e, cx) => { cx.stop_propagation(); c.openSession(sess.address, cx); })
+        .child(div().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.foreground).child(label))
+        .child(div().flex_none().text_size(10.5).text_color(t.accent).child("↗"))
+      : chip(label, t.muted, t);
+  }
+
+  const outBtn = ev.outputFile && c.openFile
+    ? h_flex().id(`env-out-${it.id}`).flex_none().h(20).px(6).gap(4).items_center().rounded(5).cursor_pointer()
+      .bg(alpha(t.accent, 0.11)).text_size(11).text_color(t.accent)
+      .hover((s) => s.bg(alpha(t.accent, 0.22)))
+      .tooltip(`Open ${shortPath(ev.outputFile, c.cwd)}`)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); c.openFile(ev.outputFile, null, cx); })
+      .child(icon("file-text", 11))
+      .child("output")
+    : null;
+
+  const statsText = ev.stats?.length ? ev.stats.join(" · ") : null;
+
+  const head = h_flex().id(`env-head-${it.id}`).h(30).px(10).gap(7).items_center()
+    .when(ev.hasDetails, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => c.toggle(`env:${it.id}`, cx)))
+    .child(icon(ev.icon || "info", 12.5).text_color(toneColor))
+    .child(div().flex_none().text_size(12).font_medium().text_color(t.muted).child(ev.kindLabel))
+    .when(Boolean(sessionChip), (e) => e.child(sessionChip))
+    .when(!sessionChip && Boolean(ev.badge), (e) => e.child(chip(ev.badge, t.accent, t)))
+    .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(ev.title))
+    .when(Boolean(statsText), (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(statsText)))
+    .when(Boolean(ev.statusLabel), (e) => e.child(chip(ev.statusLabel, toneColor, t)))
+    .when(Boolean(outBtn), (e) => e.child(outBtn))
+    .child(acts)
+    .when(ev.hasDetails, (e) => e.child(icon(open ? "chevron-down" : "chevron-right", 11).text_color(t.dim)));
+
+  let drawer = null;
+  if (open) {
+    const metaParts = [];
+    if (ev.agentType) metaParts.push(`agent ${ev.agentType}`);
+    if (ev.taskIds?.length) metaParts.push(`tasks ${ev.taskIds.join(", ")}`);
+    else if (ev.taskId) metaParts.push(`task ${ev.taskId}`);
+    if (ev.worktreeBranch) metaParts.push(`branch ${ev.worktreeBranch}`);
+    if (ev.toolUseId) metaParts.push(`call ${ev.toolUseId}`);
+    if (ev.producer) metaParts.push(ev.producer);
+    const proseOpts = {
+      t,
+      onSelect: c.onSelect ? (vid, sel, src, cx) => c.onSelect(vid, sel, { itemId: it.id, source: src }, cx) : null,
+      findQuery: c.findQuery ?? null,
+      findColor: c.findColor ?? null,
+      linkSession: c.linkSession ?? null,
+    };
+    const showFullSummary = Boolean(ev.summary && ev.summary !== ev.title);
+    const rows = [];
+    if (showFullSummary) {
+      rows.push(div().text_size(12.5).line_height("18px").text_color(t.foreground).child(ev.summary));
+    }
+    if (ev.command) {
+      rows.push(div().w_full().min_w(0).px(8).py(5).rounded(6).bg(t.raised).border_1().border_color(c.line)
+        .font_family(c.mono).text_size(12).line_height("17px").text_color(t.foreground).child(ev.command));
+    }
+    if (metaParts.length) {
+      rows.push(div().font_family(c.mono).text_size(11).line_height("16px").text_color(t.dim).child(metaParts.join(" · ")));
+    }
+    if (ev.outputFile) {
+      const shown = shortPath(ev.outputFile, c.cwd);
+      rows.push(h_flex().id(`env-file-${it.id}`).gap(6).items_center().text_size(11.5).text_color(t.accent)
+        .when(Boolean(c.openFile), (e) => e.cursor_pointer().hover((s) => s.text_decoration_1())
+          .on_click((_e, cx) => { cx.stop_propagation(); c.openFile(ev.outputFile, null, cx); }))
+        .child(icon("file-text", 11.5))
+        .child(div().min_w(0).truncate().font_family(c.mono).child(shown)));
+    }
+    if (ev.body) {
+      rows.push(div().text_size(13).line_height("19px").text_color(t.foreground)
+        .child(prose(`env-body-${it.id}`, keepBreaks(ev.body), c.onLink, proseOpts)));
+    }
+    if (ev.note) {
+      rows.push(div().text_size(12).line_height("18px").text_color(t.muted)
+        .child(prose(`env-note-${it.id}`, keepBreaks(ev.note), c.onLink, proseOpts)));
+    }
+    if (rows.length) {
+      drawer = v_flex().border_t_1().border_color(c.line).px(12).py(8).gap(6).children(rows);
+    }
+  }
+
+  return hoverable(v_flex(), it, c, ev.copyText, it.text)
+    .child(v_flex().id(`env-${it.id}`).w_full().rounded(9).border_1().border_color(borderColor).bg(t.surface).overflow_hidden()
+      .child(head)
+      .children(drawer ? [drawer] : []));
 }
 
 // `slot`: the actions and footer in a row under the answer (it ends its turn:

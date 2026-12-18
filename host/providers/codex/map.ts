@@ -10,6 +10,7 @@
 // maps every event to `parent: <the spawn call id>`.
 import type { NormalizedEvent, AssistantBlock, ImageBlock, Usage, PlanStep, SkillRef } from "../types.ts";
 import { withAudioNames } from "../../attachments.ts";
+import { isSystemEnvelope } from "../../envelopes.ts";
 
 type Rec = Record<string, any>;
 
@@ -361,9 +362,10 @@ export class CodexMapper {
         this.closeSegment(thread, out);
         const u = userContent(item.content, this.opts.readImage);
         const clientId = this.opts.history ? undefined : str(item.clientId);
+        const sys = isSystemEnvelope(u.text);
         out.push({
           type: "user_message", text: u.text, images: u.images, ...(u.imageBlocks.length ? { imageBlocks: u.imageBlocks } : {}), ...(u.skill ? { skill: u.skill } : {}),
-          ...(this.opts.history ? { source: this.isChild(thread) ? ("extension" as const) : ("composer" as const) } : {}), ...(clientId ? { clientId } : {}),
+          ...(sys ? { source: "system" as const } : this.opts.history ? { source: this.isChild(thread) ? ("extension" as const) : ("composer" as const) } : {}), ...(clientId ? { clientId } : {}),
         });
         return this.stamp(thread, out);
       }

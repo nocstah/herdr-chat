@@ -4,10 +4,10 @@
 import { stripAnsi, toSpans } from "./ansi.ts";
 import type { Span } from "./ansi.ts";
 import { presentTool, applyResult, prettyArgs, NO_TOOLS, type ToolMap } from "./tools.ts";
-import type { NormalizedEvent, EventOf, ImageBlock, AssistantBlock, SkillRef } from "./providers/types.ts";
+import type { NormalizedEvent, EventOf, ImageBlock, AssistantBlock, SkillRef, TaskNotificationMeta } from "./providers/types.ts";
 import { imageSize, type ImageFile, type ImageSize } from "./imagesize.ts";
 
-export type { ImageBlock, SkillRef };
+export type { ImageBlock, SkillRef, TaskNotificationMeta };
 
 export const LIMITS = {
   imagesPerItem: 8,
@@ -17,7 +17,7 @@ export const LIMITS = {
   text: 256 * 1024,
 };
 
-export type UserSource = "composer" | "external" | "queued" | "extension" | "teammate";
+export type UserSource = "composer" | "external" | "queued" | "extension" | "teammate" | "system";
 export type StopReason = "stop" | "length" | "toolUse" | "error" | "aborted";
 
 export type ToolDetail =
@@ -37,7 +37,7 @@ type Nested = { parent?: string };
 /** `skill`: the skill the message invokes, drawn as a pill; `text` is then what the person wrote after it. */
 export type UserItem = Nested & {
   id: string; kind: "user"; ts: number; text: string; images: number; imageFiles?: ImageFile[];
-  source: UserSource; from?: string; skill?: SkillRef;
+  source: UserSource; from?: string; via?: string; taskNotification?: TaskNotificationMeta; skill?: SkillRef;
 };
 export type DiffLine = { kind: "hunk" | "add" | "del" | "ctx" | "meta"; old?: number; new?: number; spans: Span[] };
 export type Block =
@@ -215,9 +215,29 @@ export class Timeline {
     return this.byId.get(id);
   }
 
-  addUser(text: string, images: number, source: UserSource, from?: string, ts = Date.now(), blocks: ImageBlock[] = [], skill?: SkillRef): UserItem {
+  addUser(
+    text: string,
+    images: number,
+    source: UserSource,
+    from?: string,
+    ts = Date.now(),
+    blocks: ImageBlock[] = [],
+    skill?: SkillRef,
+    extra?: { via?: string; taskNotification?: TaskNotificationMeta },
+  ): UserItem {
     this.carry = {};
-    const item = this.add<UserItem>({ id: newId("u"), kind: "user", ts, text: bounded(text), images: Math.max(images, blocks.length), source, ...(from ? { from } : {}), ...(skill ? { skill } : {}) });
+    const item = this.add<UserItem>({
+      id: newId("u"),
+      kind: "user",
+      ts,
+      text: bounded(text),
+      images: Math.max(images, blocks.length),
+      source,
+      ...(from ? { from } : {}),
+      ...(extra?.via ? { via: extra.via } : {}),
+      ...(extra?.taskNotification ? { taskNotification: extra.taskNotification } : {}),
+      ...(skill ? { skill } : {}),
+    });
     if (!item.parent) {
       this.turnStart = { userId: item.id, plan: this.plan, marker: this.turnMarker };
       this.turnMarker = null;
@@ -411,7 +431,7 @@ export class Timeline {
   private applyEvent(ev: NormalizedEvent, now: number): boolean {
     switch (ev.type) {
       case "user_message":
-        this.addUser(ev.text, ev.images, ev.source ?? "extension", ev.from, now, ev.imageBlocks ?? [], ev.skill);
+        this.addUser(ev.text, ev.images, ev.source ?? "extension", ev.from, now, ev.imageBlocks ?? [], ev.skill, { via: ev.via, taskNotification: ev.taskNotification });
         return true;
       case "custom":
         this.addCustom(ev.customType, ev.text, now);

@@ -3,6 +3,7 @@
 import type { Readable, Writable } from "node:stream";
 import type { WireItem } from "./timeline.ts";
 import { typedText } from "./skill.ts";
+import { isSystemEnvelope } from "./envelopes.ts";
 
 export type TermState = "working" | "blocked" | "done" | "error" | "idle";
 
@@ -148,7 +149,7 @@ export class Terminal {
   private isTty: boolean;
   /** The provider, reported as `app=` in OSC 7501 so Herdr shows its icon. */
   private app: string;
-  onSubmit: (text: string, from?: string) => void = () => {};
+  onSubmit: (text: string, from?: string, system?: boolean) => void = () => {};
   onAbort: () => void = () => {};
 
   constructor(out: Writable, input: Readable | null, app: string) {
@@ -157,6 +158,10 @@ export class Terminal {
     this.input = input;
     this.isTty = !!(input as NodeJS.ReadStream | null)?.isTTY;
     this.parser.onSubmit = (raw) => {
+      if (isSystemEnvelope(raw)) {
+        this.onSubmit(raw.trim(), undefined, true);
+        return;
+      }
       const { text, from } = parseHcEnvelope(raw);
       if (text.trim()) this.onSubmit(text, from);
     };

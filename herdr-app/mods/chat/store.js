@@ -3,6 +3,7 @@
 
 import { typedText } from "./util.js";
 import { pickEditableQueuedForUp, trackQueueOrder } from "./queue-logic.js";
+import { isSystemItem } from "./envelopes.js";
 
 export const EMPTY_STATE = {
   phase: "starting", error: null, cwd: "", sessionFile: null, sessionName: null, agentVersion: null,
@@ -140,7 +141,7 @@ export class Store {
     for (let i = this.items.length - 1; i >= 0; i--) {
       const it = this.items[i];
       const text = it.kind === "user" ? typedText(it) : "";
-      if (it.kind === "user" && (it.source === "composer" || it.source === "queued") && text && out[out.length - 1] !== text) out.push(text);
+      if (it.kind === "user" && !isSystemItem(it) && (it.source === "composer" || it.source === "queued") && text && out[out.length - 1] !== text) out.push(text);
     }
     return out;
   }

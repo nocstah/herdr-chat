@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import { createHash } from "node:crypto";
 import type { ImageBlock, NormalizedEvent, SessionInfo, SessionScope } from "../types.ts";
 import { jsonlFiles, subdirs } from "../../jsonl.ts";
+import { isSystemEnvelope } from "../../envelopes.ts";
 
 type Rec = Record<string, any>;
 
@@ -183,12 +184,37 @@ export function promptText(r: Rec): string | null {
     text = c.filter((b: Rec) => b?.type === "text").map((b: Rec) => b.text).join("\n");
     if (!text && !c.some((b: Rec) => b?.type === "image")) return null;
   } else return null;
-  const cmd = /^<command-name>\/?([^<]*)<\/command-name>[\s\S]*?(?:<command-args>([\s\S]*?)<\/command-args>)?/.exec(text.trim());
-  if (cmd) return `/${cmd[1]!.trim()}${cmd[2]?.trim() ? " " + cmd[2].trim() : ""}`;
-  if (/^<local-command-(stdout|stderr|caveat)>/.test(text.trim())) return null;
+  const trimmed = text.trim();
+  const cmd = /^(?:<command-message>[\s\S]*?<\/command-message>\s*)?<command-name>\/?([^<]*)<\/command-name>/.exec(trimmed);
+  if (cmd) {
+    const args = /<command-args>([\s\S]*?)<\/command-args>/.exec(trimmed)?.[1]?.trim();
+    return `/${cmd[1]!.trim()}${args ? " " + args : ""}`;
+  }
+  if (/^<local-command-(stdout|stderr|caveat)>/.test(trimmed)) return null;
   if (bashOf(r)) return null;
-  if (/^\[Request interrupted by user/.test(text.trim())) return null;
+  if (/^\[Request interrupted by user/.test(trimmed)) return null;
   return unwrapPasted(text);
+}
+
+/** True when a user record is a genuine human prompt (not a system/task-notification envelope). */
+export function isHumanPrompt(r: Rec, text: string): boolean {
+  if (r.promptSource === "system") return false;
+  if (r.origin && typeof r.origin === "object" && r.origin.kind && r.origin.kind !== "human") return false;
+  if (r.turnOrigin && r.turnOrigin !== "human" && r.turnOrigin !== "user" && r.turnOrigin !== "prompt") return false;
+  return !isSystemEnvelope(text);
+}
+
+/** Reads `<sessionDir>/subagents/agent-<taskId>.meta.json` when available (non-fatal if absent). */
+export function readAgentMeta(sessionDir: string, taskId: string | undefined): Rec | null {
+  if (!sessionDir || !taskId || !/^[A-Za-z0-9_.-]+$/.test(taskId)) return null;
+  const p = join(sessionDir, "subagents", `agent-${taskId}.meta.json`);
+  if (!existsSync(p)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(p, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 export function describeSession(path: string): SessionInfo | null {
@@ -210,7 +236,7 @@ export function describeSession(path: string): SessionInfo | null {
     const p = promptText(r);
     if (p !== null) {
       count++;
-      if (!first) first = p.slice(0, 200);
+      if (!first && isHumanPrompt(r, p)) first = p.slice(0, 200);
     } else if (r.type === "assistant" && !r.isVirtual && typeof r.message?.id === "string" && !ids.has(r.message.id)) {
       // (Code Mode records each call its code made as an assistant record of its own, `isVirtual`: not a message.)
       ids.add(r.message.id);

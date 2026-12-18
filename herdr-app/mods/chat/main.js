@@ -148,6 +148,7 @@ import { Viewer, readSvgSize } from "./viewer.js";
 import { TermBar } from "./termbar.js";
 import { DOCK_MIN, ModUi } from "./modui.js";
 import { DEFAULT_PROVIDER, MOD, PROVIDERS, PROVIDER_NAMES, alpha, beginChatFrame, endChatFrame, frameWindow, homeRel, icon, message, monoFont, plural, relTime, spansText, spinner, tildePath, typedText, unwrapHc, unwrapTeammate } from "./util.js";
+import { isSystemItem, parseSystemEnvelope } from "./envelopes.js";
 import { themeSig } from "./flavor.js";
 import { MAC } from "./platform.js";
 import { pickFiles } from "./file-picker.js";
@@ -653,7 +654,7 @@ export default class HerdrChat extends View {
     const s = this.store.state;
     if (s.sessionName) return s.sessionName;
     if (s.title) return s.title;
-    const first = this.store.items.find((it) => it.kind === "user" && (it.text?.trim() || it.skill));
+    const first = this.store.items.find((it) => it.kind === "user" && !isSystemItem(it) && (it.text?.trim() || it.skill));
     if (first) {
       const line = (first.text.trim() ? first.text : typedText(first)).replace(/<hc [^>]*>|<\/hc>/g, "").trim().split("\n")[0].replace(/\s+/g, " ");
       return line.length > 48 ? line.slice(0, 47).trimEnd() + "…" : line;
@@ -5569,11 +5570,14 @@ export default class HerdrChat extends View {
         if (what.startsWith("copy-chat:")) {
           const it = this.store.get(what.slice(10));
           if (it) {
-            const text = it.kind === "user"
-              ? typedText(it)
-              : it.kind === "assistant"
-                ? plainDisplayOf(it, { plainMode: this.isPlainMode(), showRaw: this.expanded.has(`raw:${it.id}`) }).text
-                : it.text ?? "";
+            const env = it.kind === "user" ? parseSystemEnvelope(it) : null;
+            const text = env
+              ? env.copyText
+              : it.kind === "user"
+                ? typedText(it)
+                : it.kind === "assistant"
+                  ? plainDisplayOf(it, { plainMode: this.isPlainMode(), showRaw: this.expanded.has(`raw:${it.id}`) }).text
+                  : it.text ?? "";
             this.copy(`msg-chat:${it.id}`, formatForChat(text), cx);
           }
           break;
@@ -5581,11 +5585,14 @@ export default class HerdrChat extends View {
         if (what.startsWith("copy:")) {
           const it = this.store.get(what.slice(5));
           if (it) {
-            const text = it.kind === "user"
-              ? typedText(it)
-              : it.kind === "assistant"
-                ? plainDisplayOf(it, { plainMode: this.isPlainMode(), showRaw: this.expanded.has(`raw:${it.id}`) }).text
-                : it.text ?? "";
+            const env = it.kind === "user" ? parseSystemEnvelope(it) : null;
+            const text = env
+              ? env.copyText
+              : it.kind === "user"
+                ? typedText(it)
+                : it.kind === "assistant"
+                  ? plainDisplayOf(it, { plainMode: this.isPlainMode(), showRaw: this.expanded.has(`raw:${it.id}`) }).text
+                  : it.text ?? "";
             this.copy(`msg:${it.id}`, text, cx);
           }
           break;
@@ -6106,7 +6113,7 @@ export default class HerdrChat extends View {
       modUi: s.modUi ? { band: Boolean(s.modUi.band), panes: s.modUi.panes.map((p) => p.id), shown: s.modUi.shown, docked: Boolean(this.modDock), fields: [...this.modUi.fields.keys()] } : null, commandNames: s.commands.map((c) => c.name),
       items: this.store.items.map((it) => ({ id: it.id, kind: it.kind, ...(it.parent ? { parent: it.parent } : {}), ...(it.status ? { status: it.status } : {}), ...(it.streaming ? { streaming: true } : {}),
         ...(it.detail?.type === "agent" ? { live: cardLive(it, rows.children).map((x) => x.id) } : {}),
-        ...(it.kind === "user" ? { text: it.text.slice(0, 200), source: it.source, from: it.from ?? null, skill: it.skill?.name ?? null } : {}),
+        ...(it.kind === "user" ? { text: it.text.slice(0, 200), source: it.source, from: it.from ?? null, via: it.via ?? null, system: isSystemItem(it), skill: it.skill?.name ?? null } : {}),
         ...(it.kind === "tool" ? { name: it.name, title: it.title, images: it.images ?? [] } : {}),
         ...(it.kind === "assistant" ? { len: it.text.length, stopReason: it.stopReason ?? null } : {}),
         ...(it.kind === "notice" ? { level: it.level, text: (it.text ?? "").slice(0, 200), source: it.source ?? null } : {}) })),

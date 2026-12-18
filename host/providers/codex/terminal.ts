@@ -36,6 +36,7 @@ import type { PromptWait } from "../prompt-wait.ts";
 import type { CodexPrompt, CodexRow } from "./screen.ts";
 import { readImageFile } from "./adapter.ts";
 import { CODEX_TOOLS } from "./tools.ts";
+import { isSystemEnvelope } from "../../envelopes.ts";
 import { AgentError } from "../types.ts";
 import type {
   AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BtwContext, Capabilities, Disposition, ForkToTabPlan, ImageBlock, NormalizedEvent,
@@ -223,6 +224,8 @@ export class CodexTerminalAdapter implements ProviderAdapter {
   private running = false;
   private settling = false;
   private sent: { id: string; text: string; at: number }[] = [];
+  /** Async-question replies this chat view pasted into Codex (no optimistic item in chat.ts). */
+  private sentAnswers: { text: string; at: number }[] = [];
   /** Messages typed into Codex's TUI while it works, shown in the chat's steering lane until delivered or settled. */
   private queued: { id: string; text: string }[] = [];
   private quitSaid = false;
@@ -635,8 +638,15 @@ export class CodexTerminalAdapter implements ProviderAdapter {
   private matchEcho(ev: NormalizedEvent): NormalizedEvent {
     if (ev.type !== "user_message") return ev;
     if (!this.running) this.runOn();
+    if (ev.source === "system" || isSystemEnvelope(ev.text)) return { ...ev, source: "system" };
     const now = Date.now();
     this.sent = this.sent.filter((s) => now - s.at < SENT_TTL_MS);
+    this.sentAnswers = this.sentAnswers.filter((s) => now - s.at < SENT_TTL_MS);
+    const ai = this.sentAnswers.findIndex((s) => norm(s.text) === norm(ev.text));
+    if (ai >= 0) {
+      this.sentAnswers.splice(ai, 1);
+      return { ...ev, source: "composer" };
+    }
     const i = this.sent.findIndex((s) => norm(s.text) === norm(ev.text) || norm(imageLines(s.text).text) === norm(ev.text));
     if (i < 0) return { ...ev, source: "external" };
     const [s] = this.sent.splice(i, 1);
@@ -672,8 +682,13 @@ export class CodexTerminalAdapter implements ProviderAdapter {
       // it as a follow-up while working, or a new turn when it has finished.
       // A queued question can mark the terminal blocked even with its composer
       // open. Only bypass that status after checking the current screen above.
+      this.sentAnswers.push({ text, at: Date.now() });
       const r = await this.hc(["send", "--json", "--force", this.opts.terminal, text], 70_000);
-      if (r.code !== 0) throw new Error(sendError(r.stdout || r.stderr) || `hc send: exit ${r.code}`);
+      if (r.code !== 0) {
+        const idx = this.sentAnswers.findIndex((s) => s.text === text);
+        if (idx >= 0) this.sentAnswers.splice(idx, 1);
+        throw new Error(sendError(r.stdout || r.stderr) || `hc send: exit ${r.code}`);
+      }
       questions.dismiss(id);
       if (questions === this.asyncQuestions) this.emit({ type: "ask_closed", id });
     })().catch((e: Error) => {

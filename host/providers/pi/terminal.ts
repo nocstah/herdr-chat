@@ -41,6 +41,7 @@ import { imageLines, pruneImages, saveImages } from "../sent-images.ts";
 import { waitForPrompt } from "../prompt-wait.ts";
 import { forkingNow, refuseFork, refuseInput, typeUntil } from "../terminal-fork.ts";
 import { typedText } from "../../skill.ts";
+import { isSystemEnvelope } from "../../envelopes.ts";
 import type { PromptWait } from "../prompt-wait.ts";
 import { AgentError } from "../types.ts";
 import type {
@@ -512,6 +513,7 @@ export class PiTerminalAdapter implements ProviderAdapter {
   private matchEcho(ev: NormalizedEvent): NormalizedEvent {
     if (ev.type !== "user_message") return ev;
     if (!this.running) this.runOn();
+    if (ev.source === "system" || isSystemEnvelope(ev.text)) return { ...ev, source: "system" };
     const now = Date.now();
     this.sent = this.sent.filter((s) => now - s.at < SENT_TTL_MS);
     const evTyped = ev.skill ? `/${ev.skill.command}${ev.text ? ` ${ev.text}` : ""}` : ev.text;

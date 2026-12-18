@@ -186,8 +186,8 @@ async function serve(a: Args, extra: { hint?: string; warning?: string | null } 
     toast: (level, text) => term.line(`${level === "info" ? "·" : "!"} ${text}`),
     bye: () => {},
   });
-  term.onSubmit = (text, from) => {
-    chat.send({ text, source: "external", ...(from ? { from } : {}) }).catch((e) => term.line(`! ${e instanceof Error ? e.message : e}`));
+  term.onSubmit = (text, from, system) => {
+    chat.send({ text, source: system ? "system" : "external", ...(from ? { from } : {}) }).catch((e) => term.line(`! ${e instanceof Error ? e.message : e}`));
   };
   term.onAbort = () => void chat.abort();
 
@@ -335,7 +335,15 @@ async function main(): Promise<void> {
     case "send":
       return withClient(a, async (c) => {
         const text = a.rest.join(" ");
-        const data = await c.req("send", { text, mode: a.flags.get("mode")?.[0] ?? "auto", images: a.flags.get("image") ?? [] });
+        const via = a.flags.get("via")?.[0];
+        const from = a.flags.get("from")?.[0];
+        const data = await c.req("send", {
+          text,
+          mode: a.flags.get("mode")?.[0] ?? "auto",
+          images: a.flags.get("image") ?? [],
+          ...(via ? { via } : {}),
+          ...(from ? { from } : {}),
+        });
         process.stdout.write(JSON.stringify(data) + "\n");
       });
     case "op":

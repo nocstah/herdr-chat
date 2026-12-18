@@ -6,6 +6,7 @@
 // images on disk, the transcript, OSC 7501, `hc send`, the registry, session
 // locks and the built-in slash commands.
 import type { ToolDetail, UserSource, StopReason, Usage, NoticeItem, PlanStep } from "../timeline.ts";
+import type { TaskNotificationMeta } from "../envelopes.ts";
 import type { ToolMap } from "../tools.ts";
 import type { SwarmSnapshot, SwarmMemberTranscript, SwarmActionRequest } from "./antigravity/swarm.ts";
 import type { ArtifactEntry, ArtifactReviewAction, ArtifactReviewRequest, ArtifactReviewStatus } from "./antigravity/artifacts.ts";
@@ -13,7 +14,7 @@ import type { BtwContext, BtwExchange, BtwState, BtwThread, BtwToolStep } from "
 import type { ModUi } from "../modui.ts";
 
 export type {
-  ToolDetail, UserSource, StopReason, Usage, PlanStep,
+  ToolDetail, UserSource, StopReason, Usage, PlanStep, TaskNotificationMeta,
   SwarmSnapshot, SwarmMemberTranscript, SwarmActionRequest,
   ArtifactEntry, ArtifactReviewAction, ArtifactReviewRequest, ArtifactReviewStatus,
   BtwContext, BtwExchange, BtwState, BtwThread, BtwToolStep,
@@ -221,7 +222,7 @@ export type NormalizedEvent = Common &
      * skill it invokes, when the adapter knows it; `text` is then only what
      * the person wrote after it. Without it the core checks `text` itself.
      */
-    | { type: "user_message"; text: string; images: number; imageBlocks?: ImageBlock[]; source?: UserSource; from?: string; clientId?: string; skill?: SkillRef }
+    | { type: "user_message"; text: string; images: number; imageBlocks?: ImageBlock[]; source?: UserSource; from?: string; via?: string; taskNotification?: TaskNotificationMeta; clientId?: string; skill?: SkillRef }
     /**
      * A message whose `prompt()` returned `"started"`, but which the underlying TUI
      * never accepted (e.g. swallowed by an inline TUI overlay or dropped paste).

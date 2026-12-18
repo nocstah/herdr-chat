@@ -38,6 +38,8 @@ import { parseArtifactReviewRequest } from "./providers/antigravity/artifacts.ts
 import { PlainSimplifier, isIntermediateAssistant, type SimplifyRunner } from "./plain.ts";
 import { DocPrepError, DocPrepManager, type DocMode, type DocPausedPolicy, type DocPrepRunner, type DocProgress } from "./doc-prep.ts";
 import type { PlainSummary } from "./timeline.ts";
+import { isSystemEnvelope, parseTaskNotificationMeta } from "./envelopes.ts";
+import { OriginStore, cleanVia } from "./origins.ts";
 import { MediaTracker, type MediaItem } from "./media.ts";
 
 export type { ModelInfo, Capabilities };
@@ -526,7 +528,7 @@ export type ChatOptions = {
  * item, shown at send time (a queued one shows in the queue until delivered).
  * `text` and `images` (paths) are what was sent, for taking a queued one back.
  */
-type Sent = { source: UserSource; from?: string; item?: string; text: string; images: string[]; audio?: string[]; echo?: boolean; noBang?: boolean; counted?: boolean; clientSendId?: string };
+type Sent = { source: UserSource; from?: string; via?: string; item?: string; text: string; images: string[]; audio?: string[]; echo?: boolean; noBang?: boolean; counted?: boolean; clientSendId?: string };
 /** A follow-up (message, `!command`, or new-tab run) the host holds until the run settles. */
 type Held = {
   id: string;
@@ -534,6 +536,7 @@ type Held = {
   images: string[];
   audio?: string[];
   from?: string;
+  via?: string;
   echo?: boolean;
   noBang?: boolean;
   kind?: QueueKind;
@@ -607,11 +610,13 @@ export class Chat {
   private plainSpace: string | null = null;
   private btw: BtwManager;
   private docPrep: DocPrepManager;
+  private origins: OriginStore;
   private media: MediaTracker;
 
   constructor(opts: ChatOptions) {
     this.opts = opts;
     this.adapter = opts.adapter;
+    this.origins = new OriginStore(opts.stateDir ?? null);
     this.timeline = this.newTimeline();
     this.render = new Renderer(opts.imageDir ?? null, (id) => this.timeline.rawOutput.get(id), opts.log, opts.cwd);
     const galleryDir = opts.stateDir ? join(opts.stateDir, "gallery", opts.chat) : (opts.imageDir ?? null);
@@ -1095,9 +1100,33 @@ export class Chat {
     this.readyResolve?.();
   }
 
-  /** History's user messages with their skills split off, as live ones are. */
+  /** Terminal address used to scope caller provenance (`OriginStore`). */
+  private originTerminal(): string | undefined {
+    return this.opts.view ?? this.opts.terminal ?? undefined;
+  }
+
+  /** Enriches a `user_message` event with system-envelope classification, task metadata, skills, and caller provenance. */
+  private enrichUserEvent(ev: EventOf<"user_message">, live: boolean): EventOf<"user_message"> {
+    if (!ev.from && ev.source !== "teammate" && (ev.source === "system" || isSystemEnvelope(ev.text))) {
+      const taskNotification = ev.taskNotification ?? parseTaskNotificationMeta(ev.text, { ts: ev.ts }) ?? undefined;
+      return {
+        ...ev,
+        source: "system",
+        ...(taskNotification ? { taskNotification } : {}),
+      };
+    }
+    const base = { ...ev, ...this.withSkill(ev.text, ev.skill) };
+    let via = cleanVia(ev.via);
+    if (!via && !ev.from && ev.source !== "teammate") {
+      via = this.origins.lookup(ev.text, { terminal: this.originTerminal(), ts: ev.ts, live });
+      if (!via && live && ev.source === "external" && this.opts.view) via = "terminal";
+    }
+    return via ? { ...base, via } : base;
+  }
+
+  /** History's user messages with their skills, system envelopes, and caller origins applied, as live ones are. */
   private historyWithSkills(events: NormalizedEvent[]): NormalizedEvent[] {
-    return events.map((ev) => (ev.type === "user_message" ? { ...ev, ...this.withSkill(ev.text, ev.skill) } : ev));
+    return events.map((ev) => (ev.type === "user_message" ? this.enrichUserEvent(ev, false) : ev));
   }
 
   private loadHistory(events: NormalizedEvent[]): void {
@@ -1217,7 +1246,8 @@ export class Chat {
         return;
       case "user_message":
         if (ev.source || ev.parent) {
-          this.timeline.apply({ ...ev, ...this.withSkill(ev.text, ev.skill), source: ev.source ?? "extension" });
+          const enriched = this.enrichUserEvent(ev, true);
+          this.timeline.apply({ ...enriched, source: enriched.source ?? "extension" });
           this.schedule();
         } else this.onUserEcho(ev);
         return;
@@ -1535,6 +1565,7 @@ export class Chat {
         mode: "auto",
         source: "queued",
         from: h.from,
+        ...(h.via ? { via: h.via } : {}),
         ...(h.echo === false ? { echo: false } : {}),
         ...(h.noBang ? { noBang: true } : {}),
       },
@@ -1636,9 +1667,19 @@ export class Chat {
     const p = ev.clientId ? this.unconfirmed.get(ev.clientId) : undefined;
     if (p) this.unconfirmed.delete(ev.clientId!);
     const shown = p?.item ? this.timeline.get(p.item) : undefined;
+    if (!p && !ev.from && isSystemEnvelope(ev.text)) {
+      const enriched = this.enrichUserEvent(ev, true);
+      this.timeline.addUser(enriched.text, ev.images, "system", undefined, ev.ts ?? Date.now(), ev.imageBlocks ?? [], undefined, {
+        ...(enriched.taskNotification ? { taskNotification: enriched.taskNotification } : {}),
+      });
+      if (this.adapter.unsentMessageCause) this.setCause(this.adapter.unsentMessageCause);
+      this.schedule();
+      return;
+    }
     const { text, skill } = this.withSkill(ev.text, ev.skill);
+    const via = cleanVia(p?.via ?? ev.via);
     if (shown?.kind === "user") this.timeline.confirmUser(shown, text, ev.imageBlocks ?? [], ev.ts, skill);
-    else this.timeline.addUser(text, ev.images, p ? p.source : "extension", p?.from, ev.ts ?? Date.now(), ev.imageBlocks ?? [], skill);
+    else this.timeline.addUser(text, ev.images, p ? p.source : "extension", p?.from, ev.ts ?? Date.now(), ev.imageBlocks ?? [], skill, via ? { via } : undefined);
     if (p?.from) this.setCause(`Started by a message from ${p.from}.`);
     else if (!p && this.adapter.unsentMessageCause) this.setCause(this.adapter.unsentMessageCause);
     this.schedule();
@@ -1874,7 +1915,7 @@ export class Chat {
   /** `onRejected`: the agent refused the message after it was sent (the timeline item is gone again). */
   /** `echo: false`: no message of the person's on the timeline and no run of the chat's: what the agent writes
    *  for it shows instead (the terminal view's `!command`, a Bash card from Claude Code's own records). */
-  async send(args: { text?: string; images?: string[]; audio?: string[]; mode?: string; source?: UserSource; from?: string; echo?: boolean; noBang?: boolean; clientSendId?: string }, opts: { onRejected?: () => void; waitForDelivery?: boolean } = {}): Promise<{ disposition: string }> {
+  async send(args: { text?: string; images?: string[]; audio?: string[]; mode?: string; source?: UserSource; from?: string; via?: string; echo?: boolean; noBang?: boolean; clientSendId?: string }, opts: { onRejected?: () => void; waitForDelivery?: boolean } = {}): Promise<{ disposition: string }> {
     let text = String(args.text ?? "");
     const imagePaths = Array.isArray(args.images) ? args.images.map(String) : [];
     const audio = Array.isArray(args.audio) && args.audio.length ? this.opts.attachments.audioPaths(args.audio.map(String)) : undefined;
@@ -1900,6 +1941,8 @@ export class Chat {
         text = task;
       }
     }
+    const via = cleanVia(args.via);
+    if (via) this.origins.record(text, via, this.originTerminal());
     const trimmed = text.trim();
     const isBang = !args.noBang && !/[\r\n]/.test(trimmed) && trimmed.length <= 4000 && /^!\s*([^\s=!].*)$/.test(trimmed);
     // A follow-up while working (or a `!command` in a terminal view while working): the host holds it and sends it when the run settles.
@@ -1911,6 +1954,7 @@ export class Chat {
         text,
         images: imagePaths, audio,
         ...(args.from ? { from: args.from } : {}),
+        ...(via ? { via } : {}),
         ...(echo === false ? { echo: false } : {}),
         ...(args.noBang ? { noBang: true } : {}),
         kind,
@@ -1953,11 +1997,16 @@ export class Chat {
       images: imagePaths, audio,
       counted,
       ...(args.from ? { from: args.from } : {}),
+      ...(via ? { via } : {}),
       ...(args.clientSendId ? { clientSendId: args.clientSendId } : {}),
     };
     if (!working && shows) {
-      const shown = this.withSkill(withAudioNames(message, audio));
-      sent.item = this.timeline.addUser(shown.text, images.length, source, args.from, Date.now(), images, shown.skill).id;
+      const shown = source === "system" ? { text: message } : this.withSkill(withAudioNames(message, audio));
+      const taskNotification = source === "system" ? (parseTaskNotificationMeta(message) ?? undefined) : undefined;
+      sent.item = this.timeline.addUser(shown.text, images.length, source, args.from, Date.now(), images, shown.skill, {
+        ...(via ? { via } : {}),
+        ...(taskNotification ? { taskNotification } : {}),
+      }).id;
       this.urgent();
     }
     this.unconfirmed.set(id, sent);
@@ -2122,7 +2171,7 @@ export class Chat {
   }
 
   /** Takes a queued message out of its lane: a held follow-up, or one the agent lets go of. Its text and images are returned. */
-  private async takeQueued(id: string): Promise<{ lane: "steer" | "followUp"; text: string; images: string[]; audio?: string[]; from?: string; echo?: boolean; noBang?: boolean; kind?: QueueKind }> {
+  private async takeQueued(id: string): Promise<{ lane: "steer" | "followUp"; text: string; images: string[]; audio?: string[]; from?: string; via?: string; echo?: boolean; noBang?: boolean; kind?: QueueKind }> {
     if (!id) throw new Error("Which message? Pass `message`: its id from state.queue");
     const i = this.held.findIndex((h) => h.id === id);
     if (i >= 0) {
@@ -2133,6 +2182,7 @@ export class Chat {
         text: h!.text,
         images: h!.images, audio: h!.audio,
         ...(h!.from ? { from: h!.from } : {}),
+        ...(h!.via ? { via: h!.via } : {}),
         ...(h!.echo === false ? { echo: false } : {}),
         ...(h!.noBang ? { noBang: true } : {}),
         ...(h!.kind ? { kind: h!.kind } : {}),
@@ -2148,7 +2198,7 @@ export class Chat {
     if (!(await this.adapter.removeQueued(id))) throw new Error(`Too late: ${this.agent} already took that message.`);
     this.unconfirmed.delete(id);
     this.publishQueue();
-    return { lane, text: sent.text, images: sent.images, audio: sent.audio, ...(sent.from ? { from: sent.from } : {}) };
+    return { lane, text: sent.text, images: sent.images, audio: sent.audio, ...(sent.from ? { from: sent.from } : {}), ...(sent.via ? { via: sent.via } : {}) };
   }
 
   /** queue_remove: the row's ×. */
@@ -2175,7 +2225,7 @@ export class Chat {
     const inLane = to === "steer" ? this.agentQueue.steeringIds?.includes(id) : this.held.some((h) => h.id === id) || this.agentQueue.followUpIds?.includes(id);
     if (inLane) return {};
     const m = await this.takeQueued(id);
-    const args = { text: m.text, images: m.images, audio: m.audio, ...(m.from ? { from: m.from } : {}), ...(m.echo === false ? { echo: false } : {}), ...(m.noBang ? { noBang: true } : {}) };
+    const args = { text: m.text, images: m.images, audio: m.audio, ...(m.from ? { from: m.from } : {}), ...(m.via ? { via: m.via } : {}), ...(m.echo === false ? { echo: false } : {}), ...(m.noBang ? { noBang: true } : {}) };
     if (to === "steer") await this.send({ ...args, mode: "steer" });
     else await this.send({ ...args, mode: "followUp" }); // held while working; sent now if the run just ended
     return {};
@@ -2217,6 +2267,7 @@ export class Chat {
         text: m.text,
         images: m.images,
         ...(m.from ? { from: m.from } : {}),
+        ...(m.via ? { via: m.via } : {}),
         ...(m.echo === false ? { echo: false } : {}),
         ...(m.noBang ? { noBang: true } : {}),
       };
@@ -2727,12 +2778,19 @@ export class Chat {
           images: a.images,
           audio: a.audio,
           mode: a.mode,
-          source: a.source === "external" ? "external" : a.source === "teammate" ? "teammate" : "composer",
+          source: a.source === "external" ? "external" : a.source === "teammate" ? "teammate" : a.source === "system" ? "system" : "composer",
           from: typeof a.from === "string" ? a.from : undefined,
+          via: typeof a.via === "string" ? a.via : undefined,
           echo: a.echo !== false,
           noBang: a.noBang === true,
           clientSendId: typeof a.clientSendId === "string" && a.clientSendId ? a.clientSendId : undefined,
         });
+      case "note_origin": {
+        const text = typeof a.text === "string" ? a.text : "";
+        const via = cleanVia(a.via);
+        const terminal = typeof a.terminal === "string" && a.terminal.trim() ? a.terminal.trim() : this.originTerminal();
+        return { recorded: Boolean(text.trim() && via && this.origins.record(text, via, terminal)) };
+      }
       case "abort":
         return this.abort();
       // `message`, not `id`: `id` is the request's own.

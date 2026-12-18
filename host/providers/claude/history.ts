@@ -5,10 +5,11 @@
 // before a compaction stays visible (with a compaction notice), as live.
 import { existsSync } from "node:fs";
 import { join, dirname } from "node:path";
-import { bashEvents, imageFile, readTranscript, promptText, queuedPrompt, sentImages } from "./sessions.ts";
+import { bashEvents, imageFile, isHumanPrompt, readAgentMeta, readTranscript, promptText, queuedPrompt, sentImages } from "./sessions.ts";
 import { imageLines } from "../sent-images.ts";
 import { imagesOf, shownBlock, textOf, toolEnded, usageOf } from "./mapper.ts";
 import { ReplScripts, endTexts, scriptEndTimes, type Relabel } from "./repl.ts";
+import { isSystemEnvelope, launchInfoOf, parseTaskNotificationMeta, type LaunchInfo } from "../../envelopes.ts";
 import type { ImageBlock, NormalizedEvent, AssistantBlock, StopReason, EventOf } from "../types.ts";
 
 type Rec = Record<string, any>;
@@ -47,15 +48,17 @@ function localStdout(text: string): string | null {
 }
 
 /** A message the person typed: images sent as @ mentions (from this view or outside, e.g. OmaRelay) are shown as its images. */
-function typedMessage(typed: string, content: unknown, t: { ts?: number }): EventOf<"user_message"> {
+function typedMessage(typed: string, content: unknown, t: { ts?: number }, extra: { via?: string } = {}): EventOf<"user_message"> {
   const sent = sentImages(typed);
   const mentioned = imageLines(sent.text);
   const images = [...imagesOf(content), ...sent.files.map(imageFile).filter((b): b is ImageBlock => b !== null), ...mentioned.images];
-  return { type: "user_message", text: mentioned.text, images: images.length, ...(images.length ? { imageBlocks: images } : {}), source: "composer", ...t };
+  return { type: "user_message", text: mentioned.text, images: images.length, ...(images.length ? { imageBlocks: images } : {}), source: "composer", ...(extra.via ? { via: extra.via } : {}), ...t };
 }
 
 type Ctx = {
-  names: Map<string, string>; out: NormalizedEvent[]; sessionDir: string; bash: { callId: string | null }; repl: ReplScripts;
+  names: Map<string, string>;
+  launches: Map<string, LaunchInfo>;
+  out: NormalizedEvent[]; sessionDir: string; bash: { callId: string | null }; repl: ReplScripts;
   /**
    * Tool results off the active branch, by call id. Code Mode writes a REPL call's "(dispatched #N)" result beside the
    * branch (the branch goes on from the Poll made in the same message), so its row ends from here.
@@ -106,6 +109,7 @@ function emitAssistant(group: Rec[], ctx: Ctx, parent?: string): void {
     if (b.type !== "tool_use") continue;
     const id = String(b.id);
     const name = String(b.name ?? "tool");
+    ctx.launches.set(id, launchInfoOf(name, b.input, ts));
     const label = ctx.repl.call(id, name, b.input, ts);
     ctx.out.push({ type: "tool_call", callId: id, name, args: b.input, ...(label ? { label } : {}), ...(ts ? { ts } : {}) });
     const off = name === "REPL" ? ctx.offBranch.get(id) : undefined;
@@ -198,7 +202,20 @@ function emitRecords(records: Rec[], ctx: Ctx, parent?: string): void {
     const typed = promptText(r);
     // Our /compact isn't a prompt (live it's a compaction, shown by the boundary's notice).
     if (typed === null || /^\/compact(\s|$)/.test(typed)) continue;
-    ctx.out.push({ ...typedMessage(typed, c, t), ...p });
+    const rawMeta = parseTaskNotificationMeta(typed);
+    if (rawMeta || r.origin?.kind === "task-notification") {
+      const launch = rawMeta?.toolUseId ? ctx.launches.get(rawMeta.toolUseId) : undefined;
+      const agentMeta = rawMeta?.taskId ? readAgentMeta(ctx.sessionDir, rawMeta.taskId) : null;
+      const taskNotification = parseTaskNotificationMeta(typed, { origin: r.origin, launch, agentMeta, ts }) ?? undefined;
+      ctx.out.push({ type: "user_message", text: typed, images: 0, source: "system", ...(taskNotification ? { taskNotification } : {}), ...t, ...p });
+      continue;
+    }
+    if (isSystemEnvelope(typed)) {
+      ctx.out.push({ type: "user_message", text: typed, images: 0, source: "system", ...t, ...p });
+      continue;
+    }
+    const via = r.promptSource === "suggestion_accepted" ? "suggestion accepted" : undefined;
+    ctx.out.push({ ...typedMessage(typed, c, t, { via }), ...p });
   }
   flush();
 }
@@ -220,7 +237,7 @@ export function historyOf(records: Rec[], path: string, upTo?: string): Normaliz
     for (const b of c) if (b?.type === "tool_result") offBranch.set(String(b.tool_use_id), { b, r });
   }
   const ctx: Ctx = {
-    names: new Map(), out: [], sessionDir: join(dirname(path), path.replace(/^.*\//, "").replace(/\.jsonl$/, "")), bash: { callId: null },
+    names: new Map(), launches: new Map(), out: [], sessionDir: join(dirname(path), path.replace(/^.*\//, "").replace(/\.jsonl$/, "")), bash: { callId: null },
     repl: new ReplScripts(scriptEndTimes(records)), offBranch,
   };
   emitRecords(branch, ctx);
@@ -244,7 +261,7 @@ export function forkPointsOf(records: Rec[], upTo?: string): { id: string; text:
   for (const r of activeBranch(records, upTo)) {
     if (r.type === "assistant") at = r.uuid;
     const text = promptText(r);
-    if (text !== null && r.type === "user") out.push({ id: r.uuid, text, at });
+    if (text !== null && r.type === "user" && isHumanPrompt(r, text)) out.push({ id: r.uuid, text, at });
   }
   return out;
 }

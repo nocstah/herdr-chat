@@ -15,9 +15,10 @@ import { join } from "node:path";
 import { existsSync } from "node:fs";
 import type { AssistantBlock, ImageBlock, NormalizedEvent, StopReason, EventOf } from "../types.ts";
 import { imagesOf, shownBlock, textOf, toolEnded, usageOf } from "./mapper.ts";
-import { bashEvents, imageFile, promptText, queuedPrompt, readTranscript, sentImages } from "./sessions.ts";
+import { bashEvents, imageFile, readAgentMeta, promptText, queuedPrompt, readTranscript, sentImages } from "./sessions.ts";
 import { imageLines } from "../sent-images.ts";
 import { ReplScripts, endTexts, type Relabel } from "./repl.ts";
+import { isSystemEnvelope, launchInfoOf, parseTaskNotificationMeta, type LaunchInfo } from "../../envelopes.ts";
 
 type Rec = Record<string, any>;
 
@@ -36,15 +37,16 @@ function localStdout(text: string): string | null {
 }
 
 /** A message the person typed: images sent as @ mentions (from this view or outside, e.g. OmaRelay) are shown as its images, as in history. */
-function typedMessage(typed: string, content: unknown, t: { ts?: number }): EventOf<"user_message"> {
+function typedMessage(typed: string, content: unknown, t: { ts?: number }, extra: { via?: string } = {}): EventOf<"user_message"> {
   const sent = sentImages(typed);
   const mentioned = imageLines(sent.text);
   const images = [...imagesOf(content), ...sent.files.map(imageFile).filter((b): b is ImageBlock => b !== null), ...mentioned.images];
-  return { type: "user_message", text: mentioned.text, images: images.length, ...(images.length ? { imageBlocks: images } : {}), ...t };
+  return { type: "user_message", text: mentioned.text, images: images.length, ...(images.length ? { imageBlocks: images } : {}), ...(extra.via ? { via: extra.via } : {}), ...t };
 }
 
 export class TranscriptFollower {
   private names = new Map<string, string>();
+  private launches = new Map<string, LaunchInfo>();
   private open: Open | null = null;
   /** The id of the message that ended last: a record of it after that opens it again (`again`). */
   private closedId: string | null = null;
@@ -67,7 +69,14 @@ export class TranscriptFollower {
       if (typeof r.uuid === "string") this.seen.add(r.uuid);
       this.track(r);
       if (r.type !== "assistant" || !Array.isArray(r.message?.content)) continue;
-      for (const b of r.message.content) if (b?.type === "tool_use") this.names.set(String(b.id), String(b.name ?? "tool"));
+      const ts = tsOf(r);
+      for (const b of r.message.content) {
+        if (b?.type !== "tool_use") continue;
+        const id = String(b.id);
+        const name = String(b.name ?? "tool");
+        this.names.set(id, name);
+        this.launches.set(id, launchInfoOf(name, b.input, ts));
+      }
     }
   }
 
@@ -141,7 +150,18 @@ export class TranscriptFollower {
     const typed = promptText(r);
     // A /compact shows as the compaction's notice (the boundary record).
     if (typed === null || /^\/compact(\s|$)/.test(typed)) return [];
-    return [...this.close(), typedMessage(typed, c, t)];
+    const rawMeta = parseTaskNotificationMeta(typed);
+    if (rawMeta || r.origin?.kind === "task-notification") {
+      const launch = rawMeta?.toolUseId ? this.launches.get(rawMeta.toolUseId) : undefined;
+      const agentMeta = rawMeta?.taskId ? readAgentMeta(this.sessionDir, rawMeta.taskId) : null;
+      const taskNotification = parseTaskNotificationMeta(typed, { origin: r.origin, launch, agentMeta, ts: t.ts }) ?? undefined;
+      return [...this.close(), { type: "user_message", text: typed, images: 0, source: "system", ...(taskNotification ? { taskNotification } : {}), ...t }];
+    }
+    if (isSystemEnvelope(typed)) {
+      return [...this.close(), { type: "user_message", text: typed, images: 0, source: "system", ...t }];
+    }
+    const via = r.promptSource === "suggestion_accepted" ? "suggestion accepted" : undefined;
+    return [...this.close(), typedMessage(typed, c, t, { via })];
   }
 
   /** The open assistant message ends (the next record isn't part of it, or the run settled). */
@@ -186,11 +206,13 @@ export class TranscriptFollower {
         o.content.push(shown);
         out.push({ type: "assistant_block_start", index, kind: shown.type }, { type: "assistant_block_end", index, kind: shown.type, text: shown.text });
       } else if (b?.type === "tool_use") {
+        const id = String(b.id);
         const name = String(b.name ?? "tool");
-        this.names.set(String(b.id), name);
-        o.content.push({ type: "toolCall", callId: String(b.id), name, args: b.input });
-        const label = this.repl.call(String(b.id), name, b.input);
-        out.push({ type: "tool_call", index, callId: String(b.id), name, args: b.input, ...(label ? { label } : {}) });
+        this.names.set(id, name);
+        this.launches.set(id, launchInfoOf(name, b.input, tsOf(r)));
+        o.content.push({ type: "toolCall", callId: id, name, args: b.input });
+        const label = this.repl.call(id, name, b.input);
+        out.push({ type: "tool_call", index, callId: id, name, args: b.input, ...(label ? { label } : {}) });
       } else o.content.push(null);
     }
     if (o.stop || o.error) out.push(...this.close());
