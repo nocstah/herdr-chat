@@ -702,6 +702,15 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     assert.equal(visComm?.visible, true);
     assert.ok(Number.isFinite(visComm?.x) && Number.isFinite(visComm?.y), "publishes live pane-local pet center anchor");
     assert.ok(visComm.w > 0 && visComm.h > 0 && visComm.paneW > 0 && visComm.paneH > 0);
+    // When a right-side dock (e.g. Image Gallery) is open, `paneW` reports the full outer pane width
+    // alongside `chatW` so in-tab HC comm arrows never overshoot rightward by `outerPaneW / chatW`.
+    const cpDocked = new petMod.ChatPet();
+    const rDocked = cpDocked.render({ ...baseOpts, paneId: "p-chat-docked", chatKey: "chat-docked", paneW: 800, outerPaneW: 1120, working: true });
+    assert.ok(rDocked);
+    const visDocked = mockMod.store.get(petMod.PET_CHAT_VISIBLE_SHARED)?.panes?.["p-chat-docked"];
+    assert.equal(visDocked?.paneW, 1120, "publishes full outer pane width when right dock is open");
+    assert.equal(visDocked?.chatW, 800, "publishes inner chat column width alongside full pane width");
+    assert.ok(visDocked.x > 0 && visDocked.x < 800, "pet center stays inside the left chat column");
     const commBubble = petMod.deriveChatBubble({
       state: "idle",
       tool: null,

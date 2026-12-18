@@ -7025,6 +7025,14 @@ export default class HerdrChat extends View {
       }
       const petZoom = appZoom();
       const petPaneW = this.timeline.viewW || (this.width ? this.width / petZoom : 0) || COL_MAX;
+      const petHasModDock = this.modDocked();
+      const petHasGalleryDock = this.galleryDocked();
+      const petDockOpen = petHasModDock || petHasGalleryDock;
+      const petShowGallery = petHasGalleryDock && (!petHasModDock || this.rightDockTab !== "mod");
+      const petDockW = petDockOpen ? (petShowGallery ? this.galleryWidth() : this.modPaneW()) : 0;
+      const petOuterPaneW = petDockOpen
+        ? Math.max(petPaneW, (this.outerW ? this.outerW / petZoom : 0) || (petPaneW + petDockW))
+        : petPaneW;
       const petColOuterW = Math.min(COL_MAX, petPaneW);
       const petBottomH = this.bottomH ? this.bottomH / petZoom : 110;
       const petPaneH = (this.height ? this.height / petZoom : 0) || ((this.timeline.viewH || 480) + petBottomH);
@@ -7041,6 +7049,7 @@ export default class HerdrChat extends View {
         colW: this.colW(),
         colOuterW: petColOuterW,
         paneW: petPaneW,
+        outerPaneW: petOuterPaneW,
         paneH: petPaneH,
         bottomH: petBottomH,
         isEmpty: empty,
@@ -7084,6 +7093,7 @@ export default class HerdrChat extends View {
         petInput.chatKey ?? "",
         Math.round(petInput.colW),
         Math.round(petPaneW),
+        Math.round(petOuterPaneW),
         Math.round(petPaneH),
         Math.round(petBottomH),
         empty ? 1 : 0,

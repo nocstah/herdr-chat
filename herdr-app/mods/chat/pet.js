@@ -2043,10 +2043,19 @@ export class ChatPet {
     const hasAnchor = Boolean(vis && anchor && Number.isFinite(anchor.x) && Number.isFinite(anchor.y));
     const prevAx = Number(existingEntry?.x);
     const prevAy = Number(existingEntry?.y);
+    const prevPaneW = Number(existingEntry?.paneW);
+    const prevPaneH = Number(existingEntry?.paneH);
+    const prevChatW = Number(existingEntry?.chatW);
     const missingAnchor = hasAnchor && !(Number.isFinite(prevAx) && Number.isFinite(prevAy));
     const anchorDist = hasAnchor && Number.isFinite(prevAx) && Number.isFinite(prevAy)
       ? Math.hypot(anchor.x - prevAx, anchor.y - prevAy)
       : 0;
+    const anchorSizeChanged = hasAnchor && (
+      (Number.isFinite(anchor.paneW) && (!Number.isFinite(prevPaneW) || Math.abs(anchor.paneW - prevPaneW) >= ANCHOR_MIN_DELTA_PX))
+      || (Number.isFinite(anchor.paneH) && (!Number.isFinite(prevPaneH) || Math.abs(anchor.paneH - prevPaneH) >= ANCHOR_MIN_DELTA_PX))
+      || (Number.isFinite(anchor.chatW) !== Number.isFinite(prevChatW))
+      || (Number.isFinite(anchor.chatW) && Number.isFinite(prevChatW) && Math.abs(anchor.chatW - prevChatW) >= ANCHOR_MIN_DELTA_PX)
+    );
     // Never publish anchor coordinates mid-animation (roaming, dragging, falling, or donePark sliding):
     // every `setShared` refreshes every mod in the window, so only sync once the pet has settled.
     const petSettled = !this.dragging
@@ -2056,7 +2065,7 @@ export class ChatPet {
     const anchorMoved = hasAnchor
       && trackAnchor
       && petSettled
-      && anchorDist >= ANCHOR_MIN_DELTA_PX
+      && (anchorDist >= ANCHOR_MIN_DELTA_PX || anchorSizeChanged)
       && now - (this.lastAnchorAt || 0) >= ANCHOR_THROTTLE_MS;
     const changed = gainedFocus
       || this.lastReportedVisible !== vis
@@ -2081,7 +2090,17 @@ export class ChatPet {
       }
     }
     panesMap[paneId] = hasAnchor
-      ? { visible: vis, at: now, x: anchor.x, y: anchor.y, w: anchor.w, h: anchor.h, paneW: anchor.paneW, paneH: anchor.paneH }
+      ? {
+          visible: vis,
+          at: now,
+          x: anchor.x,
+          y: anchor.y,
+          w: anchor.w,
+          h: anchor.h,
+          paneW: anchor.paneW,
+          paneH: anchor.paneH,
+          ...(Number.isFinite(anchor.chatW) ? { chatW: anchor.chatW } : {}),
+        }
       : { visible: vis, at: now };
     const topPane = vis ? paneId : (cur?.pane === paneId ? null : (cur?.pane ?? null));
     const topAt = vis ? now : (cur?.pane === paneId ? 0 : (Number(cur?.at) || 0));
@@ -2107,6 +2126,7 @@ export class ChatPet {
     colW = 760,
     colOuterW = null,
     paneW = null,
+    outerPaneW = null,
     paneH = null,
     bottomH = 110,
     isEmpty = false,
@@ -2290,6 +2310,7 @@ export class ChatPet {
     const effColW = Math.max(160, Number(colW) || 720);
     const effColOuterW = Math.max(effColW, Number(colOuterW) || effColW);
     const effPaneW = Math.max(effColOuterW, Number(paneW) || effColOuterW);
+    const anchorPaneW = Math.max(effPaneW, Number(outerPaneW) || effPaneW);
     const effBottomH = Math.max(64, Number(bottomH) || 110);
     const effPaneH = Math.max(effBottomH + height + 60, Number(paneH) || (effBottomH + 520));
     const marginLeft = Math.max(0, Math.round((effPaneW - effColOuterW) / 2));
@@ -2602,8 +2623,9 @@ export class ChatPet {
         y: Math.round(spriteTopInPane + height * 0.48),
         w: width,
         h: height,
-        paneW: Math.round(effPaneW),
+        paneW: Math.round(anchorPaneW),
         paneH: Math.round(effPaneH),
+        ...(anchorPaneW > effPaneW + 2 ? { chatW: Math.round(effPaneW) } : {}),
       },
       { trackAnchor: Boolean(paneComm), focusedPane },
     );
