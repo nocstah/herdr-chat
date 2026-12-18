@@ -117,4 +117,7 @@ test("resolveHomeRel handles direct appHome paths and shared data/herdr-chat acr
   assert.equal(resolveHomeRel("/etc/passwd", mainHome), null);
   assert.equal(resolveHomeRel("/tmp/random/data/herdr-chat/images/x.png", mainHome), null);
   assert.equal(resolveHomeRel(`${popoutHome}/data/herdr-chat/../secret.txt`, mainHome), null);
+  assert.equal(resolveHomeRel(`${mainHome}/../../etc/passwd`, mainHome), null);
+  assert.equal(resolveHomeRel(`${mainHome}/data\\herdr-chat\\x.png`, mainHome), null);
+  assert.equal(resolveHomeRel(`${mainHome}/data/herdr-chat/x.png\0.png`, mainHome), null);
 });

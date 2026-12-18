@@ -13,7 +13,7 @@
 // - ERROR_MESSAGE: transient API/system error notice;
 // - SYSTEM_MESSAGE: internal harness reminders (skipped) or background task
 //   completion reports (surfaced as a compact info notice).
-import { readFileSync, statSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, openSync, readSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { cleanToolOutput, decodeToolArgs } from "./tools.ts";
 import { findModelGroup, parseModelId, type AgyModelGroup } from "./models.ts";
@@ -67,13 +67,29 @@ export function extractAgyMedia(raw: unknown): ImageBlock[] {
     } catch {
       continue;
     }
+    if (filePath.includes("\0")) continue;
+    let fd: number | null = null;
     try {
-      const st = statSync(filePath);
+      fd = openSync(filePath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+      const st = fstatSync(fd);
       if (!st.isFile() || st.size <= 0 || st.size > MAX_AGY_MEDIA_BYTES) continue;
-      const bytes = readFileSync(filePath);
+      const cap = st.size + 1;
+      const buf = Buffer.allocUnsafe(cap);
+      let total = 0;
+      while (total < cap) {
+        const n = readSync(fd, buf, total, cap - total, null);
+        if (n <= 0) break;
+        total += n;
+      }
+      if (total <= 0 || total > MAX_AGY_MEDIA_BYTES) continue;
+      const bytes = buf.subarray(0, total);
       if (!imageSize(bytes)) continue;
       out.push({ data: bytes.toString("base64"), mimeType });
-    } catch {}
+    } catch {} finally {
+      if (fd !== null) {
+        try { closeSync(fd); } catch {}
+      }
+    }
   }
   return out;
 }

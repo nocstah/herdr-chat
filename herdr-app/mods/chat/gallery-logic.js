@@ -42,13 +42,18 @@ export function formatDims(size) {
  */
 export function resolveHomeRel(p, appHomeDir) {
   if (typeof p !== "string" || !p || typeof appHomeDir !== "string" || !appHomeDir) return null;
-  const home = appHomeDir.replace(/\/$/, "") + "/";
-  if (p.startsWith(home)) return p.slice(home.length);
+  if (p.includes("\0") || p.includes("\\")) return null;
+  const home = appHomeDir.replace(/\/+$/, "") + "/";
+  if (p.startsWith(home)) {
+    const rel = p.slice(home.length);
+    if (!rel || rel.startsWith("/") || rel.split("/").includes("..")) return null;
+    return rel;
+  }
   const marker = "/data/herdr-chat/";
   const idx = p.indexOf(marker);
   if (idx > 0) {
     const rel = p.slice(idx + 1);
-    if (!rel.split("/").includes("..")) {
+    if (rel.startsWith("data/herdr-chat/") && !rel.split("/").includes("..")) {
       const prefix = p.slice(0, idx);
       if (
         prefix.endsWith("/.config/herdr-app") ||

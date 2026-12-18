@@ -1424,10 +1424,11 @@ export default class HerdrChat extends View {
 
   /** Consume a click on this pane's header Image Gallery icon (`inapse-pane`). */
   consumeGalleryToggle(cx) {
-    const req = /** @type {{ pane?: string, at?: number } | null} */ (shared(GALLERY_TOGGLE_SHARED));
+    const req = /** @type {{ pane?: string, at?: number, seq?: number } | null} */ (shared(GALLERY_TOGGLE_SHARED));
     const paneId = this.place?.pane ?? this.myPane?.()?.pane ?? null;
-    if (!req || !paneId || req.pane !== paneId || !req.at || req.at === this.lastGalleryToggleAt) return false;
-    this.lastGalleryToggleAt = req.at;
+    const token = req?.seq ?? req?.at ?? 0;
+    if (!req || !paneId || req.pane !== paneId || !token || token === this.lastGalleryToggleAt) return false;
+    this.lastGalleryToggleAt = token;
     setShared(GALLERY_TOGGLE_SHARED, null);
     this.toggleGallery(cx);
     return true;
@@ -4520,7 +4521,10 @@ export default class HerdrChat extends View {
     const allMedia = this.sessionMedia();
     const outputs = filterGalleryMedia(allMedia, "outputs");
     const allOrdered = filterGalleryMedia(allMedia, "all");
-    const pool = findGalleryIndex(outputs, path) >= 0 ? outputs : findGalleryIndex(allOrdered, path) >= 0 ? allOrdered : [];
+    const preferAll = this.galleryState?.filter === "all";
+    const primary = preferAll ? allOrdered : outputs;
+    const secondary = preferAll ? outputs : allOrdered;
+    const pool = findGalleryIndex(primary, path) >= 0 ? primary : findGalleryIndex(secondary, path) >= 0 ? secondary : [];
     const viewerImages = [];
     let activeIdx = 0;
     for (const m of pool) {

@@ -9,10 +9,24 @@
 // and optionally generates lightweight <= 480px thumbnails asynchronously via ImageMagick (`magick`).
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { promises as fsp } from "node:fs";
 import { homedir } from "node:os";
-import { basename, extname, isAbsolute, join, resolve } from "node:path";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { imageSize, type ImageFile, type ImageSize } from "./imagesize.ts";
 import { MAX_PICTURE, pictureFiles } from "./render.ts";
@@ -53,6 +67,11 @@ const TIER_B_MIN_DIM = 24;
 const THUMB_THRESHOLD = 640;
 const THUMB_MAX_DIM = 480;
 const THUMB_CONCURRENCY = 2;
+const MAX_SVG_BYTES = 2 * 1024 * 1024;
+const MAX_TOOL_STARTS = 16;
+const TOOL_START_TTL_MS = 30 * 60 * 1000;
+const MAX_PROCESSED_SET = 2048;
+const ANSI_CSI_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
 
 const SKIP_DIRS = new Set([
   ".git",
@@ -117,11 +136,138 @@ function sha1Hex(buf: Buffer): string {
 }
 
 function safeBasename(name: string, fallback: string): string {
-  const cleaned = basename(name).replace(/[\x00-\x1f/\\]/g, "_").trim();
-  return cleaned && cleaned !== "." && cleaned !== ".." ? cleaned : fallback;
+  const cleaned = basename(name)
+    .replace(/[\x00-\x1f\x7f/\\<>:"|?*]/g, "_")
+    .replace(/[\u202a-\u202e\u2066-\u2069]/g, "")
+    .trim();
+  return cleaned && cleaned !== "." && cleaned !== ".." ? cleaned.slice(0, 120) : fallback;
 }
 
-/** Sniff image MIME type from file header (and `.svg` marker for SVG). */
+const MIME_TO_EXT: Record<string, string> = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/gif": ".gif",
+  "image/webp": ".webp",
+  "image/svg+xml": ".svg",
+};
+
+const MIME_TO_MAGICK_CODER: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpeg",
+  "image/gif": "gif",
+  "image/webp": "webp",
+};
+
+/** Sanitized on-disk staged filename free of ImageMagick metacharacters (`[]:@%` / spaces). */
+function safeDiskFilename(displayName: string, mimeType: string): string {
+  const ext = MIME_TO_EXT[mimeType] ?? ".png";
+  const rawStem = displayName.replace(/\.[^.]+$/, "");
+  const cleanStem = rawStem.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "").slice(0, 64) || "image";
+  return `${cleanStem}${ext}`;
+}
+
+/**
+ * Open a regular image file safely with `O_NONBLOCK` + fd-bound `fstatSync` + bounded `readSync`.
+ * Prevents FIFO/device-file event-loop hangs and stat-to-read TOCTOU races.
+ */
+function readRegularImageFile(
+  absPath: string,
+  maxBytes: number,
+  checkStat?: (st: { mtimeMs: number; sig: string; size: bigint }) => boolean,
+): { bytes: Buffer; mtimeMs: number; sig: string } | null {
+  if (!absPath || absPath.includes("\0")) return null;
+  let fd: number | null = null;
+  try {
+    fd = openSync(absPath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+    const st = fstatSync(fd, { bigint: true });
+    if (!st.isFile() || st.size <= 0n || st.size > BigInt(maxBytes)) return null;
+    const mtimeMs = Number(st.mtimeMs);
+    const sig = fileSig(st);
+    if (checkStat && !checkStat({ mtimeMs, sig, size: st.size })) return null;
+    const cap = Math.min(maxBytes, Number(st.size)) + 1;
+    const buf = Buffer.allocUnsafe(cap);
+    let total = 0;
+    while (total < cap) {
+      const n = readSync(fd, buf, total, cap - total, null);
+      if (n <= 0) break;
+      total += n;
+    }
+    if (total === 0 || total > maxBytes) return null;
+    return { bytes: buf.subarray(0, total), mtimeMs, sig };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+}
+
+const UNSAFE_SVG_TAG_RE =
+  /<\s*(?:[a-z0-9_.-]+:)?(?:script|iframe|object|embed|applet|frame|frameset|meta|link|base|form|input|button|textarea|select|animate\w*|set|handler|listener|audio|video)\b/i;
+const UNSAFE_SVG_ATTR_RE = /\bon[a-z]{2,32}\s*=/i;
+const UNSAFE_SVG_DECL_RE = /<!\s*(?:doctype|entity)\b|<\?\s*xml-stylesheet\b/i;
+const UNSAFE_SVG_URI_RE = /(?:javascript|vbscript)\s*:|data\s*:\s*(?!image\/(?:png|jpeg|jpg|gif|webp)\s*;base64,)/i;
+const SVG_ATTR_HREF_RE = /\b(?:xlink:)?(?:href|src|action|formaction)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+const SVG_CSS_URL_RE = /@import\b|\burl\s*\(\s*(?:"([^"]*)"|'([^']*)'|([^)]+))\s*\)/gi;
+
+/** Strict safe-SVG check: preserves safe Mermaid `<foreignObject>` while rejecting active/external/XXE payloads. */
+export function isSafeSvg(bytes: Buffer): boolean {
+  if (bytes.length === 0 || bytes.length > MAX_SVG_BYTES) return false;
+  const text = bytes.toString("utf8").replace(/^\uFEFF/, "");
+  if (UNSAFE_SVG_DECL_RE.test(text)) return false;
+
+  // Strip leading whitespace, XML declarations, and XML comments cleanly (linear scan, no ReDoS).
+  let pos = 0;
+  while (pos < text.length) {
+    while (pos < text.length && /\s/.test(text[pos]!)) pos++;
+    if (text.startsWith("<?xml", pos)) {
+      const end = text.indexOf("?>", pos + 5);
+      if (end < 0) return false;
+      pos = end + 2;
+      continue;
+    }
+    if (text.startsWith("<!--", pos)) {
+      const end = text.indexOf("-->", pos + 4);
+      if (end < 0) return false;
+      pos = end + 3;
+      continue;
+    }
+    break;
+  }
+  const rootSlice = text.slice(pos, pos + 64);
+  if (!/^<svg(?:[\s>]|$)/i.test(rootSlice)) return false;
+
+  if (UNSAFE_SVG_TAG_RE.test(text)) return false;
+  if (UNSAFE_SVG_ATTR_RE.test(text)) return false;
+  if (UNSAFE_SVG_URI_RE.test(text)) return false;
+
+  // Reject any href/xlink:href/src pointing outside local `#fragment` or safe raster base64 data URIs,
+  // and reject HTML character entities inside URI attributes (prevents `&#x6a;avascript:` bypasses).
+  SVG_ATTR_HREF_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = SVG_ATTR_HREF_RE.exec(text)) !== null) {
+    const val = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+    if (!val) continue;
+    if (/&#/.test(val)) return false;
+    if (val.startsWith("#")) continue;
+    if (/^data:image\/(?:png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(val)) continue;
+    return false;
+  }
+
+  // Reject `@import` or CSS `url(...)` pointing outside local `#fragment`.
+  SVG_CSS_URL_RE.lastIndex = 0;
+  while ((m = SVG_CSS_URL_RE.exec(text)) !== null) {
+    if (m[0]!.toLowerCase().startsWith("@import")) return false;
+    const val = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+    if (!val || val.startsWith("#")) continue;
+    return false;
+  }
+
+  return true;
+}
+
+/** Sniff image MIME type from file header (and strict safe-SVG check for SVG). */
 export function detectMimeType(bytes: Buffer, filePath: string, mimeHint?: string): string | null {
   if (bytes.length === 0 || bytes.length > MAX_PICTURE) return null;
   if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) {
@@ -138,10 +284,8 @@ export function detectMimeType(bytes: Buffer, filePath: string, mimeHint?: strin
     return "image/webp";
   }
   const isSvgHint = /\.svg$/i.test(filePath) || mimeHint?.toLowerCase() === "image/svg+xml";
-  if (isSvgHint) {
-    const head = bytes.subarray(0, Math.min(bytes.length, 4096)).toString("utf8");
-    if (/^\s*<!doctype\s+html/i.test(head) || /^\s*<html[\s>]/i.test(head)) return null;
-    if (/<svg[\s>]/i.test(head)) return "image/svg+xml";
+  if (isSvgHint && isSafeSvg(bytes)) {
+    return "image/svg+xml";
   }
   return null;
 }
@@ -252,7 +396,8 @@ const SKIP_URL_SCHEME = /^(?:https?|data|blob|mailto|team-asset|javascript):/i;
 /** Extract image file paths from free-form text (tool output, args, command line). */
 export function extractCandidatePaths(text: string, cwd: string | null, limit = MAX_CANDIDATES_PER_TOOL): string[] {
   if (!text) return [];
-  const slice = text.length > MAX_SCAN_TEXT ? text.slice(-MAX_SCAN_TEXT) : text;
+  const rawSlice = text.length > MAX_SCAN_TEXT ? text.slice(-MAX_SCAN_TEXT) : text;
+  const slice = rawSlice.includes("\x1b") ? rawSlice.replace(ANSI_CSI_RE, "") : rawSlice;
   const out: string[] = [];
   const seen = new Set<string>();
 
@@ -447,7 +592,17 @@ export type MediaTrackerOptions = {
   onAsyncUpdate?: (info: { toolId?: string; newToolImages?: ImageFile[] }) => void;
 };
 
-type ThumbJob = { mediaId: string; srcPath: string; destPath: string };
+type ThumbJob = { mediaId: string; srcPath: string; destPath: string; mimeType: string };
+
+function trimSet(set: Set<string>, max = MAX_PROCESSED_SET): void {
+  if (set.size <= max) return;
+  const drop = Math.floor(max / 2);
+  let i = 0;
+  for (const key of set) {
+    set.delete(key);
+    if (++i >= drop) break;
+  }
+}
 
 export class MediaTracker {
   private cwd: string;
@@ -546,6 +701,15 @@ export class MediaTracker {
   noteToolStarted(item: ToolItem): void {
     if (this.toolStarts.has(item.id)) return;
     const startMs = Date.now();
+    // Prune stale entries from aborted/lost tools so baseline Maps cannot leak indefinitely.
+    for (const [id, entry] of this.toolStarts) {
+      if (startMs - entry.startMs > TOOL_START_TTL_MS) this.toolStarts.delete(id);
+    }
+    while (this.toolStarts.size >= MAX_TOOL_STARTS) {
+      const oldest = this.toolStarts.keys().next().value;
+      if (oldest === undefined) break;
+      this.toolStarts.delete(oldest);
+    }
     let base: Map<string, string>;
     if (canRunTierB(item)) {
       base = scanCwdImagesSync(this.cwd);
@@ -706,35 +870,31 @@ export class MediaTracker {
     for (const abs of candidates) {
       if (tierAHits >= MAX_IMAGES_PER_TOOL) break;
       const isWriteTarget = explicitWriteTarget !== null && abs === explicitWriteTarget;
-      let st;
-      try {
-        st = statSync(abs, { bigint: true });
-      } catch {
-        continue;
-      }
-      if (!st.isFile() || st.size <= 0n || st.size > BigInt(MAX_PICTURE)) continue;
-      const mtimeMs = Number(st.mtimeMs);
-      // History write/edit targets are accepted even if modified slightly later; all other paths must satisfy the freshness window.
-      if (!isWriteTarget || opts.live) {
-        if (mtimeMs < minMtime || mtimeMs > maxMtime) continue;
-      }
-      // If we have a live pre-command baseline and an untracked file did not change at all since before the tool ran, skip it.
-      // Tracked files (`bySource.has(abs)`) are always re-hashed in case they were overwritten within the same filesystem tick.
-      const sig = fileSig(st);
-      if (opts.live && startInfo && !isWriteTarget && !this.bySource.has(abs)) {
-        if (startInfo.baseline.get(abs) === sig) continue;
-      }
+      const loaded = readRegularImageFile(abs, MAX_PICTURE, (st) => {
+        // History write/edit targets are accepted even if modified slightly later; all other paths must satisfy the freshness window.
+        if (!isWriteTarget || opts.live) {
+          if (st.mtimeMs < minMtime || st.mtimeMs > maxMtime) return false;
+        }
+        // If we have a live pre-command baseline and an untracked file did not change at all since before the tool ran, skip it.
+        // Tracked files (`bySource.has(abs)`) are always re-hashed in case they were overwritten within the same filesystem tick.
+        if (opts.live && startInfo && !isWriteTarget && !this.bySource.has(abs)) {
+          if (startInfo.baseline.get(abs) === st.sig) return false;
+        }
+        return true;
+      });
+      if (!loaded) continue;
       const res = this.ingestDiskFile({
         absPath: abs,
         itemId: item.id,
         origin: isWriteTarget ? "write" : origin,
-        ts: Math.round(mtimeMs) || endMs,
+        ts: Math.round(loaded.mtimeMs) || endMs,
         label,
         autoTrigger: true,
+        preloadedBytes: loaded.bytes,
       });
       if (res) {
         tierAHits++;
-        this.baseline.set(abs, sig);
+        this.baseline.set(abs, loaded.sig);
         if (this.attachToTool(item, res.stagedPath, res.size)) {
           addedToolFiles.push({ path: res.stagedPath, size: res.size });
         }
@@ -803,14 +963,9 @@ export class MediaTracker {
     label?: string;
     autoTrigger: boolean;
   }): { item: MediaItem; stagedPath: string; size: ImageSize | null } | null {
-    let bytes: Buffer;
-    try {
-      const st = statSync(p.stagedPath);
-      if (!st.isFile() || st.size <= 0 || st.size > MAX_PICTURE) return null;
-      bytes = readFileSync(p.stagedPath);
-    } catch {
-      return null;
-    }
+    const loaded = readRegularImageFile(p.stagedPath, MAX_PICTURE);
+    if (!loaded) return null;
+    const bytes = loaded.bytes;
     const mimeType = detectMimeType(bytes, p.stagedPath);
     if (!mimeType) return null;
     const size = mimeType === "image/svg+xml" ? svgSize(bytes) : imageSize(bytes);
@@ -866,15 +1021,10 @@ export class MediaTracker {
     label?: string;
     autoTrigger: boolean;
     minDim?: number;
+    preloadedBytes?: Buffer;
   }): { item: MediaItem; stagedPath: string; size: ImageSize | null } | null {
-    let bytes: Buffer;
-    try {
-      const st = statSync(p.absPath);
-      if (!st.isFile() || st.size <= 0 || st.size > MAX_PICTURE) return null;
-      bytes = readFileSync(p.absPath);
-    } catch {
-      return null;
-    }
+    const bytes = p.preloadedBytes ?? readRegularImageFile(p.absPath, MAX_PICTURE)?.bytes ?? null;
+    if (!bytes) return null;
     const mimeType = detectMimeType(bytes, p.absPath);
     if (!mimeType) return null;
     const size = mimeType === "image/svg+xml" ? svgSize(bytes) : imageSize(bytes);
@@ -899,8 +1049,9 @@ export class MediaTracker {
       return { item: existing, stagedPath: existing.path, size: existing.size };
     }
 
-    const name = safeBasename(p.absPath, `image${extname(p.absPath) || ".png"}`);
-    const stagedPath = this.stageBytes(hash, name, bytes) ?? p.absPath;
+    const name = safeBasename(p.absPath, `image${MIME_TO_EXT[mimeType] ?? ".png"}`);
+    const diskName = safeDiskFilename(name, mimeType);
+    const stagedPath = this.stageBytes(hash, diskName, bytes) ?? p.absPath;
 
     const item = this.recordNew({
       hash,
@@ -919,13 +1070,16 @@ export class MediaTracker {
     return { item, stagedPath: item.path, size: item.size };
   }
 
-  private stageBytes(hash: string, name: string, bytes: Buffer): string | null {
+  private stageBytes(hash: string, diskName: string, bytes: Buffer): string | null {
     if (!this.imageDir) return null;
     try {
       const folder = join(this.imageDir, `gallery-${hash.slice(0, 16)}`);
-      const dest = join(folder, name);
+      const dest = join(folder, diskName);
       mkdirSync(folder, { recursive: true, mode: 0o700 });
-      if (!existsSync(dest)) writeFileSync(dest, bytes, { mode: 0o600 });
+      if (!existsSync(dest)) {
+        writeFileSync(dest, bytes, { mode: 0o600 });
+        try { chmodSync(dest, 0o600); } catch {}
+      }
       return dest;
     } catch (e) {
       this.log(`media stage failed: ${e instanceof Error ? e.message : String(e)}`);
@@ -1001,6 +1155,10 @@ export class MediaTracker {
       }
     }
 
+    trimSet(this.processedTools);
+    trimSet(this.processedUsers);
+    trimSet(this.processedAssistantPaths);
+
     this.dirty = true;
     this.maybeEnqueueThumb(item, p.hash);
     return item;
@@ -1009,7 +1167,10 @@ export class MediaTracker {
   private maybeEnqueueThumb(item: MediaItem, hash: string): void {
     if (!this.generateThumbs || !this.magickAvailable || !this.imageDir) return;
     if (item.mimeType === "image/svg+xml") return;
+    if (!MIME_TO_MAGICK_CODER[item.mimeType]) return;
     if (!item.size || (item.size.w <= THUMB_THRESHOLD && item.size.h <= THUMB_THRESHOLD)) return;
+    // Refuse to pass any path containing ImageMagick metacharacters (`[]:@%` / control chars).
+    if (/[\x00-\x1f[\]:@%]/.test(item.path)) return;
 
     const ext = item.mimeType === "image/jpeg" ? "jpg" : "png";
     const folder = join(this.imageDir, `gallery-${hash.slice(0, 16)}`);
@@ -1018,7 +1179,7 @@ export class MediaTracker {
       item.thumbPath = destPath;
       return;
     }
-    this.thumbQueue.push({ mediaId: item.id, srcPath: item.path, destPath });
+    this.thumbQueue.push({ mediaId: item.id, srcPath: item.path, destPath, mimeType: item.mimeType });
     this.pumpThumbQueue();
   }
 
@@ -1027,6 +1188,8 @@ export class MediaTracker {
     while (this.thumbRunning < THUMB_CONCURRENCY && this.thumbQueue.length > 0) {
       const job = this.thumbQueue.shift()!;
       const gen = this.generation;
+      const coder = MIME_TO_MAGICK_CODER[job.mimeType];
+      if (!coder || /[\x00-\x1f[\]:@%]/.test(job.srcPath)) continue;
       this.thumbRunning++;
       try {
         mkdirSync(join(job.destPath, ".."), { recursive: true, mode: 0o700 });
@@ -1035,14 +1198,19 @@ export class MediaTracker {
         continue;
       }
       const tmpPath = `${job.destPath}.tmp.${process.pid}.${Date.now()}`;
+      const inputSpec = job.mimeType === "image/gif" ? `${coder}:${job.srcPath}[0]` : `${coder}:${job.srcPath}`;
+      const outCoder = job.destPath.endsWith(".jpg") ? "jpeg" : "png";
       const args = [
-        `${job.srcPath}[0]`,
+        "-limit", "memory", "128MiB",
+        "-limit", "map", "256MiB",
+        "-limit", "time", "6",
+        inputSpec,
         "-auto-orient",
         "-thumbnail",
         `${THUMB_MAX_DIM}x${THUMB_MAX_DIM}>`,
         "-strip",
         ...(job.destPath.endsWith(".jpg") ? ["-quality", "82"] : []),
-        tmpPath,
+        `${outCoder}:${tmpPath}`,
       ];
       execFile("magick", args, { timeout: 8000 }, (err) => {
         this.thumbRunning--;
@@ -1054,7 +1222,9 @@ export class MediaTracker {
           }
         } else if (!this.disposed && gen === this.generation) {
           try {
+            try { chmodSync(tmpPath, 0o600); } catch {}
             renameSync(tmpPath, job.destPath);
+            try { chmodSync(job.destPath, 0o600); } catch {}
             const target = this.items.find((m) => m.id === job.mediaId);
             if (target && !target.thumbPath) {
               target.thumbPath = job.destPath;

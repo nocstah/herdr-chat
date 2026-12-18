@@ -331,3 +331,57 @@ test("Chat host publishes state.media for markdown pictures and tool outputs", a
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("Hardening: SVG validation blocks scripts/namespaced/XXE/external hrefs while allowing safe Mermaid SVG", () => {
+  const safeSvg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 40"><rect width="120" height="40"/><foreignObject width="80" height="20"><div xmlns="http://www.w3.org/1999/xhtml">Node A</div></foreignObject></svg>');
+  assert.equal(detectMimeType(safeSvg, "diagram.svg"), "image/svg+xml");
+
+  const unsafePayloads = [
+    '<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+    '<svg xmlns:x="http://www.w3.org/2000/svg"><x:script>alert(1)</x:script></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"></svg>',
+    '<!DOCTYPE svg [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]><svg>&xxe;</svg>',
+    '<?xml-stylesheet type="text/xsl" href="https://evil.test/x.xsl"?><svg></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><image href="https://evil.test/beacon.png"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><a href="&#x6a;avascript:alert(1)">x</a></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><animate attributeName="href" to="javascript:alert(1)"/></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><style>@import url("https://evil.test/s.css");</style></svg>',
+  ];
+  for (const raw of unsafePayloads) {
+    assert.equal(detectMimeType(Buffer.from(raw), "evil.svg"), null, `should reject: ${raw}`);
+  }
+});
+
+test("Hardening: staged filenames strip ImageMagick metacharacters and ANSI escapes are stripped from candidate output", () => {
+  const root = mkdtempSync(join(tmpdir(), "herdr-media-harden-"));
+  try {
+    const cwd = join(root, "cwd");
+    const imgDir = join(root, "img");
+    mkdirSync(cwd, { recursive: true });
+    const weirdFile = join(cwd, "chart[1]:@%.png");
+    writeFileSync(weirdFile, png(64, 48, 7));
+
+    const tracker = new MediaTracker({ cwd, imageDir: imgDir, generateThumbs: false });
+    const fullOutput = `\x1b[32mSaved "${weirdFile}"\x1b[0m`;
+    const tool: ToolItem = {
+      id: "t-weird",
+      kind: "tool",
+      name: "Bash",
+      title: "Generate chart",
+      detail: { type: "bash", command: "python plot.py" },
+      output: fullOutput,
+      ts: Date.now(),
+      done: true,
+    } as any;
+    tracker.onToolEnded(tool, fullOutput, { live: true });
+    const snap = tracker.snapshot();
+    assert.equal(snap.length, 1);
+    assert.ok(!/[\[\]:@%]/.test(snap[0]!.path), `staged path must be metachar-free: ${snap[0]!.path}`);
+    assert.ok(existsSync(snap[0]!.path));
+
+    const extracted = extractCandidatePaths(`\x1b[32m./plot_ok.png\x1b[0m`, cwd);
+    assert.deepEqual(extracted, [join(cwd, "plot_ok.png")]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

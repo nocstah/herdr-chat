@@ -266,22 +266,30 @@ export class Viewer {
   want(cx) {
     const b = this.bucketFor(this.z);
     if (this.buckets.has(b) || this.writing.has(b)) return;
-    this.writing.add(b);
+    const targetAbs = this.abs;
+    const targetNatural = this.natural;
+    const targetBuckets = this.buckets;
+    const targetWriting = this.writing;
+    const cachedSource = this.source;
+    targetWriting.add(b);
     cx.spawn(async (cx) => {
       try {
-        const text = this.source ?? (this.source = (await readTextFile(this.abs)) ?? "");
-        const out = scaledSvg(text, this.natural, b);
+        const text = cachedSource ?? ((await readTextFile(targetAbs)) ?? "");
+        if (this.abs !== targetAbs) return;
+        if (this.source == null) this.source = text;
+        const out = scaledSvg(text, targetNatural, b);
         if (!out) throw new Error("no <svg> root to scale");
         const dir = `${stateDir()}/zoom`;
-        const file = `${dir}/${hash(this.abs)}-${this.abs.split("/").pop().replace(/\.svg$/i, "")}@${b}x.svg`;
+        const file = `${dir}/${hash(targetAbs)}-${targetAbs.split("/").pop().replace(/\.svg$/i, "")}@${b}x.svg`;
         await fs.mkdir(dir, { recursive: true });
         await fs.writeFile(file, out);
+        if (this.abs !== targetAbs || this.buckets !== targetBuckets) return;
         const rel = homeRel(file, appHome());
-        if (rel) this.buckets.set(b, rel);
+        if (rel) targetBuckets.set(b, rel);
       } catch (e) {
-        this.bucketError = String(e?.message ?? e);
+        if (this.abs === targetAbs) this.bucketError = String(e?.message ?? e);
       } finally {
-        this.writing.delete(b);
+        targetWriting.delete(b);
         this.debug.mark();
         cx.notify();
       }
@@ -350,10 +358,20 @@ export class Viewer {
       .children(this.under && this.under.scale !== b ? [placed(this.under.scale)] : [])
       .child(placed(b));
     const filmstrip = multi
-      ? h_flex().id("viewer-filmstrip").flex_none().w_full().h(52).px(4).gap(6).items_center().justify_center().overflow_x_scroll()
+      ? h_flex().id("viewer-filmstrip").flex_none().w_full().h(52).px(4).gap(6).items_center()
+          .when(this.images.length <= 10, (e) => e.justify_center())
+          .when(this.images.length > 10, (e) => e.justify_start())
+          .overflow_x_scroll()
           .children(this.images.map((im, i) => {
             const active = i === this.index;
             const src = im.thumbPath || im.path;
+            let tw = 42;
+            let th = 40;
+            if (im.w > 0 && im.h > 0) {
+              const s = Math.min(42 / im.w, 40 / im.h);
+              tw = Math.max(8, Math.round(im.w * s));
+              th = Math.max(8, Math.round(im.h * s));
+            }
             return h_flex().id(`viewer-thumb-${i}`).w(46).h(44).flex_none().rounded(6).p(1).overflow_hidden().cursor_pointer()
               .items_center().justify_center().bg(alpha(t.foreground, 0.05))
               .border_1().border_color(active ? t.accent : t.border)
@@ -361,7 +379,7 @@ export class Viewer {
               .hover((s) => s.border_color(t.accent))
               .tooltip(`${i + 1}/${this.images.length} · ${im.name || im.path.split("/").pop()}`)
               .on_click((_e, cx) => { this.loadIndex(i, cx); this.want(cx); cx.notify(); })
-              .child(image(src).w(42).h(40));
+              .child(image(src).w(tw).h(th));
           }))
       : null;
     return v_flex().id("viewer").size_full().bg(t.background).p(16).gap(10)
