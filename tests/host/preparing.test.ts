@@ -60,9 +60,16 @@ test("preparingProgress: advances monotonically across startup stages and expose
   assert.equal(slowDirect.showTerminal, false);
   assert.equal(slowDirect.detail, null);
 
-  // Shared guest chats show shared-chat labels
+  // Shared guest chats show shared-chat labels, offline/reconnect stages, and slow diagnostic hint
   const sharedConn = preparingProgress({ connStatus: "connecting", isShared: true, elapsedMs: 200 });
   assert.equal(sharedConn.label, "Connecting to shared chat…");
+  assert.equal(sharedConn.detail, null);
+  const sharedSlow = preparingProgress({ connStatus: "connecting", isShared: true, elapsedMs: 4000 });
+  assert.match(sharedSlow.detail ?? "", /log|cancel/i);
+  const sharedOff = preparingProgress({ connStatus: "connecting", isShared: true, sharedPhase: "host_offline", sharedHostName: "Box", elapsedMs: 500 });
+  assert.equal(sharedOff.label, "Waiting for Box…");
+  const sharedReconn = preparingProgress({ connStatus: "connecting", isShared: true, sharedPhase: "relay_reconnecting", elapsedMs: 500 });
+  assert.equal(sharedReconn.label, "Reconnecting to Team Chat relay…");
   const sharedLoad = preparingProgress({ connStatus: "connected", isShared: true, elapsedMs: 400 });
   assert.equal(sharedLoad.label, "Loading shared chat…");
 });

@@ -10,6 +10,9 @@ export const COVER_SHARED = "inapse-spaces.chat-preparing";
 /** Wait before offering the "Show terminal" escape hatch during initial load. */
 export const ESCAPE_HATCH_MS = 3500;
 
+/** Wait before showing reassuring slow-connection guidance on a shared guest chat. */
+export const SHARED_SLOW_MS = 3000;
+
 /** Max age for an active launcher cover before ignoring it as stale. */
 export const COVER_MAX_AGE_MS = 15_000;
 
@@ -54,6 +57,9 @@ export function preparingProgress({
   hasPlace = false,
   isView = false,
   isShared = false,
+  sharedPhase = null,
+  sharedDetail = null,
+  sharedHostName = null,
   providerName = "the agent",
   elapsedMs = 0,
   prevProgress = 0,
@@ -68,6 +74,14 @@ export function preparingProgress({
       floor = 0.78;
       ceil = 0.94;
       label = "Loading shared chat…";
+    } else if (sharedPhase === "host_offline") {
+      floor = 0.30;
+      ceil = 0.72;
+      label = sharedHostName ? `Waiting for ${sharedHostName}…` : "Host computer is offline…";
+    } else if (sharedPhase === "relay_reconnecting") {
+      floor = 0.30;
+      ceil = 0.72;
+      label = "Reconnecting to Team Chat relay…";
     } else {
       floor = 0.30;
       ceil = 0.72;
@@ -97,7 +111,10 @@ export function preparingProgress({
   const prev = Number.isFinite(prevProgress) ? Math.max(0, Math.min(0.95, prevProgress)) : 0;
   const progress = Math.max(prev, raw);
   const showTerminal = Boolean(isView && ms >= ESCAPE_HATCH_MS);
-  const detail = showTerminal ? "Taking longer than usual — the agent may be waiting in its terminal." : null;
+  const cleanSharedDetail = typeof sharedDetail === "string" && sharedDetail.trim() ? sharedDetail.trim() : null;
+  const detail = isShared
+    ? (cleanSharedDetail ?? (ms >= SHARED_SLOW_MS ? "Taking longer than usual — open the log below to diagnose, or cancel to remove this tab." : null))
+    : (showTerminal ? "Taking longer than usual — the agent may be waiting in its terminal." : null);
   return { progress, label, detail, showTerminal };
 }
 

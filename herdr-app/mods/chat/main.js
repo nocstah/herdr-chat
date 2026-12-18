@@ -94,7 +94,7 @@ import { bare, machineOf, qualify } from "./machines.js";
 import { getDoc, hideHost, locate } from "./hostpane.js";
 import { SHORTCUTS, actionName, errors as keyErrors, keyHint, loadShortcuts, shortcuts, withKey } from "./shortcuts.js";
 import { keepKeys } from "./keymap.js";
-import { Connection, hostSide, hostTerminal, readConfig, runsHost } from "./connection.js";
+import { Connection, hostSide, hostTerminal, readConfig, readSharedStatus, runsHost } from "./connection.js";
 import { KEEP_ITEMS, MAX_VIEW_ITEMS, Store, TRIM_AT } from "./store.js";
 import { OVERSCAN, Timeline, appZoom } from "./timeline.js";
 import { TOOL_PREVIEW, asLines, findMark, lineOf, planProgress, row, toolOutputSpec } from "./cards.js";
@@ -105,7 +105,7 @@ import { findAutoRan, localFolderCandidates, oneLine as bangLine, pickLocalSpace
 import { Find, searchLoaded } from "./find.js";
 import { buildRows, cardLive, defaultOpen, groupCards, plainProgress } from "./rows.js";
 import { space } from "./space.js";
-import { ACTIVITY_HEIGHT_MIN, activityDrawer, backgroundStrip, clampActivityHeight, effortLabel, emptyState, micButton, planStrip, plusButton, preparingState, queueChips, queueLabels, underRow, widgetTray } from "./chrome.js";
+import { ACTIVITY_HEIGHT_MIN, activityDrawer, backgroundStrip, clampActivityHeight, effortLabel, emptyState, micButton, planStrip, plusButton, preparingState, queueChips, queueLabels, sharedUnavailableState, underRow, widgetTray } from "./chrome.js";
 import { SwarmPanel, swarmDrawer, swarmModal, swarmStrip } from "./swarm.js";
 import { ArtifactReviewPanel, artifactDialogCard, artifactModal, artifactStrip } from "./artifacts.js";
 import { BtwPane, btwStrip } from "./btw.js";
@@ -171,7 +171,7 @@ import { GLASS_SHARED, glassColumnPalette, glassTint, resolveChatGlass } from ".
 import { ChatPet } from "./pet.js";
 import { DEFAULT_REPLY_STYLE, REPLY_STYLE_SHARED, normalizeReplyStyle, plainDisplayOf } from "./plain-prune.js";
 import { COVER_SHARED, READY_SHARED, isChatPreparing, isCoveredByLauncher, preparingProgress } from "./preparing.js";
-import { SHARED_PANES, buildSharedPaneEntry, mergeSharedPaneMap, nextSharedStatus, removeSharedPaneEntry } from "./teammate.js";
+import { SHARED_PANES, buildSharedPaneEntry, formatSharedDiagnostics, mergeSharedPaneMap, nextSharedStatus, removeSharedPaneEntry, resolveSharedConnState } from "./teammate.js";
 
 const COL_MAX = 800;
 const APP_READ_AFTER_ECHO = 380; // ms from seeing a label echo to just before the app's next read (beforeAppRead)
@@ -252,6 +252,8 @@ export default class HerdrChat extends View {
     this.sharedChat = p.shared && typeof p.shared === "object" ? p.shared : null;
     this.sharedEndedReason = null;
     this.sharedEndedMessage = null;
+    this.sharedLogOpen = false;
+    this.sharedStatusDiag = null;
     this._sharedJoinedAt = Date.now();
     this._sharedTracker = { wasWorking: false, done: false, statusKey: null, statusAt: this._sharedJoinedAt };
     this._sharedPaneId = null;
@@ -513,6 +515,14 @@ export default class HerdrChat extends View {
       handOver: p.afterPid ? { pid: p.afterPid, model: p.model ?? null, thinking: p.thinking ?? null } : null,
       attachOnly: Boolean(this.sub || this.sharedChat),
       shared: Boolean(this.sharedChat),
+      sharedExpiresAt: () => this.sharedMeta()?.expiresAt ?? null,
+      onSharedDiag: (res, st) => {
+        this.sharedStatusDiag = st ?? null;
+        if (res?.status === "stopped" && res.reason && !this.sharedEndedReason) {
+          this.sharedEndedReason = res.reason;
+          this.sharedEndedMessage = res.error ?? null;
+        }
+      },
       attach: this.viewAttach, // the host runs on the terminal's machine: its own name for it
       place: () => this.findPlace(),
       // A chat in another machine's space: its host runs there (machines.js). Shared guest chats always connect locally to ViewerShareBridge.
@@ -541,6 +551,8 @@ export default class HerdrChat extends View {
           if (this.closed || this.store.loaded) break;
           if (!this.isPreparing() || this.isCoveredByLauncher()) continue;
           if (appWindow()?.visible === false) continue;
+          const curTab = focused()?.tab ?? null;
+          if (this.place?.tab && curTab && curTab !== this.place.tab) continue;
           cx.notify();
         }
       });
@@ -1178,9 +1190,10 @@ export default class HerdrChat extends View {
     if (!this.sharedChat || this.peekMode || this.closed || !me?.pane) return;
     if (typeof herdr.checking === "function" && herdr.checking()) return;
     const m = this.sharedMeta();
-    const ended = Boolean(this.sharedEndedReason || m?.endedReason || this.conn?.status === "stopped" || this.conn?.status === "failed");
-    const working = !ended && Boolean(this.store?.working?.());
-    const blocked = !ended && !working && Boolean(m?.hostApproval || this.store?.state?.dialog);
+    const health = this.sharedHealth();
+    const ended = health.ended;
+    const working = !ended && health.connState === "live" && Boolean(this.store?.working?.());
+    const blocked = !ended && health.connState === "live" && !working && Boolean(m?.hostApproval || this.store?.state?.dialog);
     const shown = Boolean(focused()?.tab === me.tab && appWindow()?.active !== false);
     const st = nextSharedStatus(this._sharedTracker, { working, blocked, ended, shown, now: Date.now() });
     this._sharedTracker = st;
@@ -1199,7 +1212,10 @@ export default class HerdrChat extends View {
       providerName: this.providerName(),
       status: st.status,
       ended,
-      endedReason: this.sharedEndedReason || m?.endedReason || (this.conn?.status === "failed" ? "disconnected" : null),
+      endedReason: health.endedReason,
+      connState: health.connState,
+      connDetail: health.connDetail,
+      loaded: Boolean(this.store?.loaded),
       statusAt: st.statusAt,
       joinedAt: this._sharedJoinedAt,
     });
@@ -2022,6 +2038,18 @@ export default class HerdrChat extends View {
   send(cx, mode = "auto") {
     if (this.isSharedReadOnly()) {
       return this.flash("View-only shared chat: ask the host to enable Collaborate", cx);
+    }
+    if (this.sharedChat) {
+      const h = this.sharedHealth();
+      if (h.ended || h.connState === "failed") {
+        return this.flash(h.connDetail || "This shared chat is no longer connected", cx);
+      }
+      if (h.connState === "host_offline") {
+        return this.flash(`${this.sharedMeta()?.hostName || "Host"}'s computer is offline — wait for it to reconnect`, cx);
+      }
+      if (h.connState === "reconnecting" || h.connState === "connecting") {
+        return this.flash("Connecting to shared chat… try again once connected", cx);
+      }
     }
     if (this.composer.chips.some((c) => c.pending && (c.kind === "paste" || c.kind === "file" || this.remoteMachine()))) {
       return this.flash("Uploading attachments… try again once finished", cx);
@@ -4447,7 +4475,16 @@ export default class HerdrChat extends View {
     this.pressIn();
     if (this.pastePreviewId || this.artifacts?.modalOpen || this.swarm?.modal || this.swarm?.startOpen) return;
     const sel = this.activeSelectionText();
-    this.openContextMenu(sel ? messageMenuItems(sel, null) : []);
+    const copyItems = sel ? messageMenuItems(sel, null) : [];
+    if (this.sharedChat) {
+      copyItems.push({
+        id: "copy-shared-diag",
+        label: "Copy connection diagnostics",
+        text: this.sharedDiagLines().join("\n"),
+        icon: "info",
+      });
+    }
+    this.openContextMenu(copyItems);
   }
 
   /** @param {{ it: any, text: string, original?: string | null }} look @param {string | null} [selection] */
@@ -5490,6 +5527,9 @@ export default class HerdrChat extends View {
       case "peek:close": return this.closePeek();
       case "shared:leave": return this.leaveShared(cx);
       case "shared:close": return this.closeSharedTab();
+      case "shared:retry": return this.retryShared(cx);
+      case "shared:toggle-log": return this.toggleSharedLog(cx);
+      case "shared:copy-diag": return this.copySharedDiagnostics(cx);
       case "stop": return this.abort(cx);
       case "restart":
         if (this.conn.status === "stopped" || this.conn.status === "failed") { this.byeAt = null; this.conn.restart(); }
@@ -5917,6 +5957,9 @@ export default class HerdrChat extends View {
     owners.delete(this.uid);
     // A sub-agent's host is its parent's: closing its peek or its tab leaves it running.
     if (this.sub || this.sharedChat || hostTerminal(this.chat)?.parent) {
+      if (this.sharedChat && this.conn?.link && this.conn.status === "connected") {
+        try { this.conn.link.send({ t: "req", id: "leave-close", op: "leave" }).catch?.(() => {}); } catch {}
+      }
       this.conn?.close();
       return;
     }
@@ -6005,14 +6048,29 @@ export default class HerdrChat extends View {
     return this.store?.state?.shared ?? this.sharedChat;
   }
 
+  sharedHealth(now = Date.now()) {
+    return resolveSharedConnState({
+      connStatus: this.conn?.status ?? "connecting",
+      connError: this.conn?.error ?? null,
+      loaded: Boolean(this.store?.loaded),
+      sharedEndedReason: this.sharedEndedReason,
+      sharedEndedMessage: this.sharedEndedMessage,
+      sharedReason: this.conn?.sharedReason ?? null,
+      meta: this.sharedMeta(),
+      sharedStatus: this.sharedStatusDiag ?? this.conn?.sharedStatus ?? null,
+      now,
+    });
+  }
+
   isSharedReadOnly() {
     const m = this.sharedMeta();
     return Boolean(this.sharedChat && m?.role !== "collaborate");
   }
 
-  sharedRemaining(expiresAt) {
+  sharedRemaining(expiresAt, ended = false) {
     if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt) || expiresAt <= 0) return null;
     const secs = Math.round((expiresAt - Date.now()) / 1000);
+    if (secs <= -15 || (secs <= 0 && ended)) return "expired";
     if (secs <= 0) return "expiring";
     if (secs < 60) return "<1m left";
     const mins = Math.round(secs / 60);
@@ -6020,6 +6078,131 @@ export default class HerdrChat extends View {
     const hrs = Math.floor(mins / 60);
     const rem = mins % 60;
     return rem ? `${hrs}h ${rem}m left` : `${hrs}h left`;
+  }
+
+  sharedDiagLines(now = Date.now()) {
+    const m = this.sharedMeta();
+    const h = this.sharedHealth(now);
+    return formatSharedDiagnostics({
+      chat: this.chat,
+      hostName: m?.hostName ?? "",
+      providerName: this.providerName(),
+      title: m?.sessionTitle || this.displayName(),
+      connStatus: this.conn?.status ?? "connecting",
+      connError: this.conn?.error ?? null,
+      connState: h.connState,
+      endedReason: h.endedReason,
+      endedMessage: this.sharedEndedMessage ?? h.connDetail,
+      expiresAt: m?.expiresAt ?? null,
+      loaded: Boolean(this.store?.loaded),
+      elapsedMs: now - (this.openedAt ?? now),
+      logLines: this.logLines,
+      sharedStatus: this.sharedStatusDiag ?? this.conn?.sharedStatus ?? null,
+      now,
+    });
+  }
+
+  sharedUnavailableInfo(now = Date.now()) {
+    const m = this.sharedMeta();
+    const h = this.sharedHealth(now);
+    const host = m?.hostName || "The host";
+    const reason = h.endedReason || this.conn?.sharedReason || null;
+    const exp = typeof m?.expiresAt === "number" && Number.isFinite(m.expiresAt) && m.expiresAt > 0 ? m.expiresAt : null;
+    let expNote = null;
+    if (exp && now > exp) {
+      const mins = Math.max(1, Math.round((now - exp) / 60000));
+      expNote = `Expired ${mins >= 120 ? `${Math.round(mins / 60)}h` : `${mins}m`} ago`;
+    }
+    const subtitle = [
+      m?.hostName ? `Shared by ${m.hostName}` : "Shared session",
+      this.providerName(),
+      expNote,
+    ].filter(Boolean).join(" · ");
+
+    if (reason === "expired") {
+      return {
+        title: "Share link expired",
+        subtitle,
+        message: `${host}'s share link has expired. Remove this tab, or ask ${host} to share a new link.`,
+        tone: "muted",
+        retryable: false,
+      };
+    }
+    if (reason === "kicked") {
+      return {
+        title: "Removed from shared session",
+        subtitle,
+        message: this.sharedEndedMessage || `You were removed from this shared chat by ${host}.`,
+        tone: "warn",
+        retryable: false,
+      };
+    }
+    if (reason === "host_disconnected" || reason === "host_timeout") {
+      return {
+        title: `${host}'s computer went offline`,
+        subtitle,
+        message: this.sharedEndedMessage || `${host}'s computer disconnected from the Team Chat relay and the share closed. Remove this tab and re-join once they are back online.`,
+        tone: "warn",
+        retryable: false,
+      };
+    }
+    if (reason === "chat_ended" || reason === "share_ended" || reason === "host_shutdown" || reason === "not_found" || reason === "left") {
+      return {
+        title: reason === "left" ? "Left shared session" : "Shared session ended",
+        subtitle,
+        message: this.sharedEndedMessage || h.connDetail || `${host} ended this shared session.`,
+        tone: "muted",
+        retryable: false,
+      };
+    }
+    if (reason === "bridge_gone") {
+      return {
+        title: "Shared session disconnected",
+        subtitle,
+        message: this.conn?.error || "The local viewer bridge for this shared session is no longer running (the share may have ended, expired, or this tab survived a restart). Remove this tab and re-join from Team Chat if it is still live.",
+        tone: "warn",
+        retryable: true,
+      };
+    }
+    return {
+      title: "Could not connect to shared session",
+      subtitle,
+      message: this.sharedEndedMessage || this.conn?.error || h.connDetail || "Unable to connect to the shared session.",
+      tone: "error",
+      retryable: true,
+    };
+  }
+
+  retryShared(cx) {
+    if (!this.sharedChat) return;
+    this.sharedEndedReason = null;
+    this.sharedEndedMessage = null;
+    this.preparingBarMax = 0;
+    this.openedAt = Date.now();
+    this.log("shared: manual retry requested");
+    this.conn.restart();
+    this.publishShared();
+    this.debug.mark();
+    cx?.notify?.();
+  }
+
+  toggleSharedLog(cx) {
+    this.sharedLogOpen = !this.sharedLogOpen;
+    if (this.sharedLogOpen && this.chat) {
+      cx?.spawn?.(async (cx2) => {
+        const st = await readSharedStatus(this.chat);
+        if (st) this.sharedStatusDiag = st;
+        cx2?.notify?.();
+      });
+    }
+    this.debug.mark();
+    cx?.notify?.();
+  }
+
+  copySharedDiagnostics(cx) {
+    const text = this.sharedDiagLines().join("\n");
+    cx?.write_to_clipboard?.(text);
+    this.flash("Copied connection diagnostics", cx);
   }
 
   leaveShared(cx) {
@@ -6032,40 +6215,90 @@ export default class HerdrChat extends View {
 
   closeSharedTab() {
     const me = this.resolvePane?.() ?? this.myPane();
-    if (me?.tab) run("tab.close", { id: me.tab });
-    else if (me?.pane) run("pane.close", { pane: me.pane });
+    const sharedPane = me?.pane ?? this._sharedPaneId ?? this.place?.pane ?? null;
+    if (sharedPane && this.sharedChat) {
+      try {
+        const { changed, next } = removeSharedPaneEntry(shared(SHARED_PANES), sharedPane);
+        if (changed) setShared(SHARED_PANES, next);
+      } catch {}
+    }
+    const allPanes = panes() ?? [];
+    const tabId = me?.tab ?? this.place?.tab ?? null;
+    const siblings = tabId && sharedPane ? allPanes.filter((p) => p?.tab === tabId && p.pane !== sharedPane) : [];
+    if (tabId && siblings.length === 0) run("tab.close", { id: tabId });
+    else if (sharedPane) run("pane.close", { pane: sharedPane });
   }
 
   sharedBar(t) {
     const m = this.sharedMeta();
     if (!m) return null;
+    const h = this.sharedHealth();
     const collab = m.role === "collaborate";
     const working = this.store.working();
-    const ended = Boolean(this.sharedEndedReason || m.endedReason || this.conn.status === "stopped");
-    const roleColor = ended ? t.dim : collab ? t.ansi2 : t.accent;
-    const roleLabel = ended ? "Ended" : collab ? `Collaborating as ${m.viewerName || "you"}` : "View only";
+    const ended = h.ended;
+    const failed = h.connState === "failed";
+    const connecting = h.connState === "connecting";
+    const hostOffline = h.connState === "host_offline";
+    const reconnecting = h.connState === "reconnecting";
+    const roleColor = ended
+      ? t.dim
+      : (failed || hostOffline || reconnecting)
+        ? t.blocked
+        : connecting
+          ? t.muted
+          : collab
+            ? t.ansi2
+            : t.accent;
+    const roleLabel = ended
+      ? (h.endedReason === "expired" ? "Expired" : "Ended")
+      : failed
+        ? "Disconnected"
+        : hostOffline
+          ? "Host offline"
+          : reconnecting
+            ? "Reconnecting…"
+            : connecting
+              ? "Connecting…"
+              : collab
+                ? `Collaborating as ${m.viewerName || "you"}`
+                : "View only";
     const people = Array.isArray(m.participants) ? m.participants : [];
     const peopleTip = people.length
       ? people.map((p) => `${p.name} (${p.role === "host" ? "host" : p.role})`).join(" · ")
       : `Shared by ${m.hostName || "host"}`;
-    const left = !ended ? this.sharedRemaining(m.expiresAt) : null;
+    const left = !ended ? this.sharedRemaining(m.expiresAt, ended || failed) : null;
+    const actionLabel = ended || failed ? "Remove" : connecting ? "Cancel" : "Leave";
+    const actionWhat = ended || failed || connecting ? "shared:close" : "shared:leave";
+    const dotEl = (connecting || reconnecting)
+      ? spinner(11, reconnecting ? t.blocked : t.accent)
+      : working && h.connState === "live"
+        ? spinner(11, t.accent)
+        : div().w(10).flex_none().text_color(ended ? t.dim : (failed || hostOffline) ? t.blocked : t.ansi2).child(ended ? "·" : "●");
     return h_flex().id("shared-bar").flex_none().h(36).w_full().px(12).gap(8).items_center()
       .bg(t.surface).border_b_1().border_color(t.border).text_size(12)
-      .child(working && !ended ? spinner(11, t.accent) : div().w(10).flex_none().text_color(ended ? t.dim : t.ansi2).child(ended ? "·" : "●"))
+      .child(dotEl)
       .child(div().truncate().font_semibold().text_color(t.foreground).child(m.sessionTitle || this.displayName()))
       .child(div().flex_none().text_color(t.dim).child(`Shared by ${m.hostName || "host"}`))
       .child(h_flex().id("shared-role-pill").flex_none().h(22).px(8).items_center().rounded(6)
         .bg(alpha(roleColor, 0.14)).border_1().border_color(alpha(roleColor, 0.34))
         .text_size(11).font_medium().text_color(roleColor).child(roleLabel))
-      .when(people.length > 0, (e) => e.child(div().id("shared-people").flex_none().px(6).py(2).rounded(5).bg(t.raised)
+      .when(people.length > 0 && h.connState === "live", (e) => e.child(div().id("shared-people").flex_none().px(6).py(2).rounded(5).bg(t.raised)
         .text_size(11).text_color(t.muted).tooltip(peopleTip).child(`${people.length} online`)))
-      .when(Boolean(left), (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(left)))
+      .when(Boolean(left), (e) => e.child(div().flex_none().text_size(11).text_color(left === "expired" ? t.blocked : t.dim).child(left)))
       .child(div().flex_1())
+      .when(hostOffline || reconnecting || failed || ended, (e) => e.child(
+        div().id("shared-bar-diag").flex_none().px(7).py(3).rounded(6).border_1().border_color(t.input)
+          .text_size(11.5).text_color(t.muted).cursor_pointer()
+          .hover((x) => x.bg(t.hover).text_color(t.foreground))
+          .tooltip("Copy non-secret connection diagnostics")
+          .on_click((_e, cx) => this.control("shared:copy-diag", cx))
+          .child("Copy log"),
+      ))
       .child(div().id("shared-leave").flex_none().px(8).py(3).rounded(6).border_1().border_color(t.input)
         .text_size(11.5).text_color(t.muted).cursor_pointer()
         .hover((x) => x.bg(t.hover).text_color(t.foreground))
-        .on_click((_e, cx) => this.control(ended ? "shared:close" : "shared:leave", cx))
-        .child(ended ? "Close tab" : "Leave"));
+        .on_click((_e, cx) => this.control(actionWhat, cx))
+        .child(actionLabel));
   }
 
   sharedApprovalCard(t) {
@@ -6182,16 +6415,39 @@ export default class HerdrChat extends View {
     // Silent background host auto-restart on install: hide transient reconnect/stop flicker for up to 10 s.
     const silentUpdate = Boolean(this.healing?.from === "update" && Date.now() - this.healing.at < 10_000);
     if (silentUpdate && (c.status === "stopped" || c.status === "starting" || c.status === "connecting" || c.status === "reconnecting")) return null;
-    if (this.sharedChat && (this.sharedEndedReason || this.sharedMeta()?.endedReason || c.status === "stopped" || c.status === "failed")) {
-      const reason = this.sharedEndedMessage
-        ?? (this.sharedEndedReason === "kicked"
-          ? "You were removed from this shared chat by the host."
-          : this.sharedEndedReason === "expired"
-            ? "This share link expired."
-            : this.sharedEndedReason === "chat_ended"
-              ? "The shared chat ended on the host PC."
-              : c.error || "The host ended this share.");
-      return row(t.muted, icon("info", 13), reason, [["shared-close-btn", "Close tab", "shared:close"]]);
+    if (this.sharedChat) {
+      if (!this.store.loaded) return null; // centered preparingState or sharedUnavailableState owns initial load/failure UX
+      const h = this.sharedHealth();
+      if (h.ended || h.connState === "failed") {
+        const reason = this.sharedEndedMessage
+          ?? (h.endedReason === "kicked"
+            ? "You were removed from this shared chat by the host."
+            : h.endedReason === "expired"
+              ? "This share link expired."
+              : h.endedReason === "host_disconnected" || h.endedReason === "host_timeout"
+                ? `${this.sharedMeta()?.hostName || "The host"}'s computer went offline.`
+                : h.endedReason === "chat_ended"
+                  ? "The shared chat ended on the host PC."
+                  : h.connDetail || c.error || "The host ended this share.");
+        return row(t.muted, icon("info", 13), reason, [
+          ["shared-close-btn", "Remove tab", "shared:close"],
+          ["shared-banner-diag", "Copy log", "shared:copy-diag"],
+        ]);
+      }
+      if (h.connState === "host_offline") {
+        const host = this.sharedMeta()?.hostName || "The host";
+        return row(t.blocked, icon("alert", 13), `${host}'s computer disconnected — waiting for it to reconnect…`, [
+          ["shared-offline-leave", "Leave", "shared:leave"],
+          ["shared-offline-diag", "Copy log", "shared:copy-diag"],
+        ]);
+      }
+      if (h.connState === "reconnecting") {
+        return row(t.blocked, spinner(12), h.connDetail || "Reconnecting to Team Chat relay…", [
+          ["shared-reconn-leave", "Leave", "shared:leave"],
+          ["shared-reconn-diag", "Copy log", "shared:copy-diag"],
+        ]);
+      }
+      return null;
     }
     if (this.sub && (c.status === "stopped" || c.status === "failed")) return row(t.muted, icon("info", 13), "The sub-agent ended. Its parent started it and ends it; the session is kept.");
     if (c.status === "stopped" && this.byeAt) return row(t.muted, icon("info", 13), "This chat was closed: its session moved to another chat (Take over there).", restart("Reopen here"));
@@ -6223,7 +6479,7 @@ export default class HerdrChat extends View {
   // Initial load before the host's first snapshot arrives: holds a centered preparing view so the
   // composer never flashes at the bottom of the pane and then jumps to the center.
   isPreparing() {
-    const sharedEnded = Boolean(this.sharedChat && (this.sharedEndedReason || this.sharedMeta()?.endedReason));
+    const sharedEnded = Boolean(this.sharedChat && this.sharedHealth().ended);
     return isChatPreparing({
       loaded: this.store.loaded,
       connStatus: this.conn?.status ?? "connecting",
@@ -6244,11 +6500,23 @@ export default class HerdrChat extends View {
 
   /** Computes strictly monotonic progress and stage label for the centered preparing screen. */
   preparingInfo() {
+    const sh = this.sharedChat ? this.sharedHealth() : null;
+    const sharedPhase = sh?.connState === "host_offline"
+      ? "host_offline"
+      : sh?.connState === "reconnecting"
+        ? "relay_reconnecting"
+        : null;
+    const sharedDetail = this.sharedChat
+      ? (sh?.connDetail && sh.connDetail !== "Connecting to shared chat…" ? sh.connDetail : null)
+      : null;
     const info = preparingProgress({
       connStatus: this.conn?.status ?? "connecting",
       hasPlace: Boolean(this.place || this.peekMode || this.sharedChat),
       isView: Boolean(this.view),
       isShared: Boolean(this.sharedChat),
+      sharedPhase,
+      sharedDetail,
+      sharedHostName: this.sharedChat ? (this.sharedMeta()?.hostName || null) : null,
       providerName: this.providerName(),
       elapsedMs: Date.now() - (this.openedAt ?? Date.now()),
       prevProgress: this.preparingBarMax ?? 0,
@@ -6791,6 +7059,11 @@ export default class HerdrChat extends View {
       const prep = this.preparingInfo();
       return this.hud(root.child(v_flex().flex_1().min_h(0).justify_center().pb(40)
         .child(this.column(preparingState(this, t, prep)))), t, floats, c);
+    }
+
+    if (this.sharedChat && !this.store.loaded) {
+      return this.hud(root.child(v_flex().flex_1().min_h(0).justify_center().pb(40)
+        .child(this.column(sharedUnavailableState(this, t, this.sharedUnavailableInfo())))), t, floats, c);
     }
 
     const petCfg = shared("herdr.pet");

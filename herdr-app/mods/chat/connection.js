@@ -2,10 +2,22 @@ import { appHome, hc, readTextFile, terminals } from "herdr";
 import { openLink } from "./transport.js";
 import { forget, reach, readRemoteText, remoteInstall } from "./machines.js";
 import { DEFAULT_PROVIDER, MOD, message } from "./util.js";
-import { connectOnce } from "./connection-logic.js";
+import { connectOnce, evaluateSharedEnsureHost } from "./connection-logic.js";
 
 export const stateDir = () => `${appHome()}/data/herdr-chat`;
 export const registryPath = (chat) => `${stateDir()}/chats/${chat}.json`;
+export const sharedStatusPath = (chat) => `${stateDir()}/shared-status/${chat}.json`;
+
+export async function readSharedStatus(chat) {
+  if (!chat) return null;
+  try {
+    const text = await readTextFile(sharedStatusPath(chat));
+    const parsed = text ? JSON.parse(text) : null;
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * The install a chat's host runs from: this computer's (null), or, for a chat
@@ -109,6 +121,11 @@ export class Connection {
     this.welcome = null;
     this.connects = 0;
     this.openedAt = Date.now();
+    this.lastDialError = null;
+    this.missingRegLogged = false;
+    this.sharedStatus = null;
+    this.sharedReason = null;
+    this.lastSharedDiagKey = null;
     // Start a host when none runs: on open, and after Restart. Once a host
     // answered, its going away shows "host stopped" instead (main.js).
     this.autoStart = true;
@@ -120,6 +137,15 @@ export class Connection {
     this.startedHostAt = 0;
     this.staleEntryKey = null;
     this.attempt = 0;
+    this.openedAt = Date.now();
+    this.lastDialError = null;
+    this.missingRegLogged = false;
+    this.sharedReason = null;
+    this.lastSharedDiagKey = null;
+    if (this.o.shared) {
+      this.status = "connecting";
+      this.error = "Connecting to shared chat…";
+    }
   }
 
   /** How long until the next look: soon while the chat's host comes up (it waits for its first connection, or for a
@@ -145,6 +171,10 @@ export class Connection {
       // there too, and the code views it makes (syncCode's cx.new) come out released.
       await cx.sleep(0);
       while (!this.closed) {
+        if (this.o.shared && (this.startFailed || this.status === "stopped")) {
+          await cx.sleep(300);
+          continue;
+        }
         try {
           await this.once(cx);
         } catch (e) {
@@ -205,7 +235,28 @@ export class Connection {
     const live = hostTerminal(this.o.chat);
     // A shared guest chat attaches only to its local ViewerShareBridge; never spawns a host.
     if (this.o.shared) {
-      this.set(this.connects ? "stopped" : "connecting", this.connects ? "Disconnected from shared chat" : "Connecting to shared chat…", cx);
+      const st = await readSharedStatus(this.o.chat);
+      this.sharedStatus = st;
+      const now = Date.now();
+      const res = evaluateSharedEnsureHost({
+        connects: this.connects,
+        hasRegistry: Boolean(entry && (entry.wsPort || entry.port)),
+        wsPort: entry?.wsPort ?? null,
+        elapsedMs: Math.max(0, now - this.openedAt),
+        expiresAt: this.o.sharedExpiresAt?.() ?? st?.expiresAt ?? null,
+        sharedStatus: st,
+        lastDialError: this.lastDialError,
+        now,
+      });
+      this.sharedReason = res.reason;
+      const diagKey = `${res.status}:${res.reason}:${res.diagMessage}`;
+      if (diagKey !== this.lastSharedDiagKey) {
+        this.lastSharedDiagKey = diagKey;
+        this.o.log?.(`shared: ${res.status} (${res.diagMessage})`);
+      }
+      if (res.stopRetries) this.startFailed = true;
+      this.o.onSharedDiag?.(res, st, cx);
+      this.set(res.status, res.error, cx);
       return;
     }
     // A sub-agent's chat only attaches: its host is the parent's to start and end.

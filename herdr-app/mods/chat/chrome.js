@@ -931,25 +931,50 @@ export function branchChip(v, t, { width }) {
     .child(div().min_w(0).truncate().child(name));
 }
 
-// A new chat: the agent's name and the folder it runs in.
+// A new chat: the agent's name and the folder it runs in (or host attribution for shared sessions).
 export function emptyState(v, t) {
   const s = v.store.state;
-  const cwd = (s.cwd || v.cwd || "").replace(v.homeDir, "~");
+  const m = v.sharedChat ? v.sharedMeta?.() : null;
+  const sub = v.sharedChat
+    ? [m?.hostName ? `Shared by ${m.hostName}` : "Shared session", m?.sessionTitle || null].filter(Boolean).join(" · ")
+    : (s.cwd || v.cwd || "").replace(v.homeDir, "~");
   return v_flex().items_center().gap(6).pb(20)
     .child(h_flex().gap(10).items_center().text_color(t.foreground)
       .child(providerIcon(v.providerId(), 26))
       .child(div().text_size(28).font_semibold().child(v.providerName())))
-    .child(div().text_size(12.5).text_color(t.dim).child(cwd));
+    .when(Boolean(sub), (e) => e.child(div().max_w(460).truncate().text_size(12.5).text_color(t.dim).child(sub)));
+}
+
+function sharedDiagBox(lines, t) {
+  const list = Array.isArray(lines) && lines.length ? lines : ["No connection events recorded yet."];
+  return v_flex().id("shared-diag-log").w_full().max_h(180).p(9).gap(3).rounded(8)
+    .bg(t.background).border_1().border_color(alpha(t.border, 0.85)).overflow_y_scrollbar()
+    .font_family(monoFont()).text_size(10.5).line_height("15px").text_color(t.muted)
+    .children(list.map((line, i) => div().id(`shared-diag-line-${i}`).whitespace_normal().child(line)));
+}
+
+function sharedCardBtn(t, id, label, what, v, { primary = false, danger = false } = {}) {
+  const bg = primary ? t.solid : t.raised;
+  const fg = primary ? t.solid_foreground : (danger ? t.blocked : t.foreground);
+  const border = primary ? t.solid : (danger ? alpha(t.blocked, 0.45) : t.input);
+  return h_flex().id(id).flex_none().h(26).px(10).gap(5).items_center().rounded(6).cursor_pointer()
+    .bg(bg).border_1().border_color(border).text_size(12).font_medium().text_color(fg)
+    .hover((x) => (primary ? x.opacity(0.88) : x.bg(t.hover)))
+    .on_click((_e, cx) => v.control(what, cx))
+    .child(label);
 }
 
 // Initial load before the host's first snapshot arrives: centered with emptyState so the
 // composer never flashes at the bottom of the pane and then jumps up to the center.
 export function preparingState(v, t, info) {
-  const cardW = Math.max(200, Math.min(340, v.colW()));
+  const isShared = Boolean(v.sharedChat);
+  const logOpen = Boolean(isShared && v.sharedLogOpen);
+  const cardW = Math.max(200, Math.min(isShared ? (logOpen ? 500 : 380) : 340, v.colW()));
   const trackW = Math.max(120, cardW - 32);
   const ratio = Math.max(0, Math.min(1, Number(info?.progress) || 0.25));
   const fillW = Math.max(12, Math.min(trackW, Math.round(trackW * ratio)));
   const pct = Math.round(ratio * 100);
+  const diagLines = logOpen && typeof v.sharedDiagLines === "function" ? v.sharedDiagLines() : [];
   return v_flex().id("chat-preparing").items_center().gap(18)
     .child(emptyState(v, t))
     .child(v_flex().id("chat-preparing-card").w(cardW).px(16).py(14).gap(10).rounded(12)
@@ -961,10 +986,43 @@ export function preparingState(v, t, info) {
         .child(div().flex_none().text_size(11.5).text_color(t.dim).child(`${pct}%`)))
       .child(div().id("chat-preparing-track").w(trackW).h(5).rounded(3).bg(alpha(t.border, 0.7)).overflow_hidden()
         .child(div().id("chat-preparing-bar").h_full().w(fillW).rounded(3).bg(t.accent)))
-      .when(Boolean(info?.detail), (e) => e.child(div().text_size(11.5).text_color(t.dim).whitespace_normal().child(info.detail)))
+      .when(Boolean(info?.detail), (e) => e.child(div().id("chat-preparing-detail").text_size(11.5).text_color(t.dim).whitespace_normal().child(info.detail)))
+      .when(isShared, (e) => e.child(h_flex().pt(2).gap(6).items_center()
+        .child(sharedCardBtn(t, "preparing-shared-log", logOpen ? "Hide log" : "Connection log", "shared:toggle-log", v))
+        .when(logOpen, (r) => r.child(sharedCardBtn(t, "preparing-shared-copy-diag", "Copy log", "shared:copy-diag", v)))
+        .child(div().flex_1())
+        .child(sharedCardBtn(t, "preparing-shared-cancel", "Cancel & remove", "shared:close", v, { danger: true }))))
+      .when(logOpen, (e) => e.child(sharedDiagBox(diagLines, t)))
       .when(Boolean(info?.showTerminal && v.view), (e) => e.child(h_flex().pt(2).justify_end()
         .child(h_flex().id("preparing-show-terminal").h(26).px(10).gap(6).items_center().rounded(6).cursor_pointer()
           .bg(t.raised).border_1().border_color(t.input).text_size(12).text_color(t.foreground)
           .hover((x) => x.bg(t.hover)).on_click((_e, cx) => v.control("view:terminal", cx))
           .child(icon("terminal", 12).text_color(t.muted)).child("Show terminal")))));
+}
+
+// Centered status & diagnostics card shown when a joined shared session fails, expires, or ends
+// before its initial snapshot ever loaded (replaces rendering an empty timeline + dead composer).
+export function sharedUnavailableState(v, t, info) {
+  const logOpen = Boolean(v.sharedLogOpen);
+  const cardW = Math.max(260, Math.min(500, v.colW()));
+  const tone = info?.tone === "error" ? t.ansi1 : info?.tone === "warn" ? t.blocked : t.muted;
+  const diagLines = logOpen && typeof v.sharedDiagLines === "function" ? v.sharedDiagLines() : [];
+  return v_flex().id("shared-unavailable").items_center().gap(16)
+    .child(emptyState(v, t))
+    .child(v_flex().id("shared-unavailable-card").w(cardW).px(16).py(15).gap(11).rounded(12)
+      .border_1().border_color(alpha(tone, 0.42)).bg(t.surface)
+      .child(h_flex().w_full().items_center().gap(8)
+        .child(icon(info?.tone === "error" || info?.tone === "warn" ? "alert" : "info", 15).text_color(tone))
+        .child(div().id("shared-unavailable-title").flex_1().min_w(0).text_size(13.5).font_semibold().text_color(t.foreground)
+          .child(info?.title ?? "Shared session unavailable")))
+      .when(Boolean(info?.subtitle), (e) => e.child(div().text_size(11.5).text_color(t.dim).whitespace_normal().child(info.subtitle)))
+      .child(div().id("shared-unavailable-message").text_size(12.5).line_height("18px").text_color(t.muted).whitespace_normal()
+        .child(info?.message ?? "This shared session is no longer connected."))
+      .child(h_flex().pt(2).gap(6).items_center().flex_wrap()
+        .child(sharedCardBtn(t, "shared-unavail-log", logOpen ? "Hide log" : "Connection log", "shared:toggle-log", v))
+        .child(sharedCardBtn(t, "shared-unavail-copy", "Copy diagnostics", "shared:copy-diag", v))
+        .child(div().flex_1())
+        .when(Boolean(info?.retryable), (r) => r.child(sharedCardBtn(t, "shared-unavail-retry", "Retry", "shared:retry", v)))
+        .child(sharedCardBtn(t, "shared-unavail-remove", "Remove tab", "shared:close", v, { primary: true })))
+      .when(logOpen, (e) => e.child(sharedDiagBox(diagLines, t))));
 }

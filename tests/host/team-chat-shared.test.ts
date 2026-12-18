@@ -1,15 +1,23 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { Timeline } from "../../host/timeline.ts";
-// @ts-expect-error plain JS mod helper
 import {
   SHARED_PANES,
   buildSharedPaneEntry,
+  formatSharedDiagnostics,
   mergeSharedPaneMap,
   nextSharedStatus,
   removeSharedPaneEntry,
+  resolveSharedConnState,
   unwrapTeammate,
+  // @ts-expect-error plain JS mod helper
 } from "../../herdr-app/mods/chat/teammate.js";
+import {
+  SHARED_DIAL_TIMEOUT_MS,
+  SHARED_MISSING_TIMEOUT_MS,
+  evaluateSharedEnsureHost,
+  // @ts-expect-error plain JS mod helper
+} from "../../herdr-app/mods/chat/connection-logic.js";
 
 describe("Team Chat Sharing support in herdr-chat", () => {
   it("records teammate user items cleanly in Timeline", () => {
@@ -113,5 +121,125 @@ describe("Team Chat Sharing support in herdr-chat", () => {
     const r1 = removeSharedPaneEntry(m2.next, "p-shared");
     assert.equal(r1.changed, true);
     assert.deepEqual(r1.next, {});
+  });
+
+  it("evaluates shared connection timeouts, expiry, host_offline, and ended status so tabs never hang at 72%", () => {
+    const now = 1_800_000_000_000;
+
+    // 1. Expired share (e.g. tab survived overnight restart) stops immediately on first tick
+    const exp = evaluateSharedEnsureHost({
+      connects: 0,
+      hasRegistry: false,
+      elapsedMs: 100,
+      expiresAt: now - 3_600_000,
+      now,
+    });
+    assert.equal(exp.status, "stopped");
+    assert.equal(exp.reason, "expired");
+    assert.equal(exp.stopRetries, true);
+    assert.equal(exp.retryable, false);
+
+    // 2. Persisted bridge ended status surfaces exact host_disconnected reason immediately
+    const endedHost = evaluateSharedEnsureHost({
+      connects: 0,
+      hasRegistry: false,
+      elapsedMs: 150,
+      sharedStatus: { state: "ended", endedReason: "host_disconnected", endedMessage: "The host computer went offline." },
+      now,
+    });
+    assert.equal(endedHost.status, "stopped");
+    assert.equal(endedHost.reason, "host_disconnected");
+    assert.match(endedHost.error, /host computer went offline/i);
+    assert.equal(endedHost.stopRetries, true);
+
+    // 3. Missing registry transitions to failed after SHARED_MISSING_TIMEOUT_MS instead of spinning forever
+    const waiting = evaluateSharedEnsureHost({ connects: 0, hasRegistry: false, elapsedMs: 1500, now });
+    assert.equal(waiting.status, "connecting");
+    assert.equal(waiting.stopRetries, false);
+
+    const timedOut = evaluateSharedEnsureHost({ connects: 0, hasRegistry: false, elapsedMs: SHARED_MISSING_TIMEOUT_MS + 100, now });
+    assert.equal(timedOut.status, "failed");
+    assert.equal(timedOut.reason, "bridge_gone");
+    assert.equal(timedOut.stopRetries, true);
+
+    // 4. Unresponsive registry transitions to failed after SHARED_DIAL_TIMEOUT_MS with dial error
+    const refused = evaluateSharedEnsureHost({
+      connects: 0,
+      hasRegistry: true,
+      wsPort: 45123,
+      elapsedMs: SHARED_DIAL_TIMEOUT_MS + 100,
+      lastDialError: "ECONNREFUSED",
+      now,
+    });
+    assert.equal(refused.status, "failed");
+    assert.equal(refused.reason, "bridge_unresponsive");
+    assert.match(refused.error, /ECONNREFUSED/);
+
+    // 5. Fresh host_offline bridge status stays connecting/reconnecting with clear message
+    const offline = evaluateSharedEnsureHost({
+      connects: 1,
+      hasRegistry: true,
+      elapsedMs: 20_000,
+      sharedStatus: { state: "host_offline", lastError: "Host computer is offline.", updatedAt: now - 3000 },
+      now,
+    });
+    assert.equal(offline.status, "reconnecting");
+    assert.equal(offline.reason, "host_offline");
+    assert.equal(offline.stopRetries, false);
+  });
+
+  it("resolves shared connection states and formats non-secret diagnostics cleanly", () => {
+    const now = 1_800_000_000_000;
+    const expired = resolveSharedConnState({
+      connStatus: "connecting",
+      loaded: false,
+      meta: { expiresAt: now - 600_000 },
+      now,
+    });
+    assert.equal(expired.ended, true);
+    assert.equal(expired.endedReason, "expired");
+    assert.equal(expired.connState, "ended");
+
+    const hostOff = resolveSharedConnState({
+      connStatus: "connected",
+      loaded: true,
+      meta: { connectionState: "host_offline", connectionDetail: "Host disconnected — waiting…" },
+      now,
+    });
+    assert.equal(hostOff.connState, "host_offline");
+    assert.equal(hostOff.ended, false);
+
+    const entry = buildSharedPaneEntry({
+      chat: "shared-1234567890ab",
+      pane: "p-conn",
+      meta: { hostName: "Box", sessionTitle: "Debug", provider: "antigravity" },
+      connState: "connecting",
+      connDetail: "Dialing https://relay.example/s/abc#SECRETKEY12345678901234567890",
+      loaded: false,
+    });
+    assert.equal(entry.connState, "connecting");
+    assert.equal(entry.loaded, false);
+    assert.equal(JSON.stringify(entry).includes("SECRETKEY"), false, "redacts #fragments from connDetail");
+
+    const diag = formatSharedDiagnostics({
+      chat: "shared-1234567890ab",
+      hostName: "Box",
+      providerName: "Antigravity",
+      title: "Debug",
+      connStatus: "failed",
+      connState: "failed",
+      endedReason: "bridge_gone",
+      expiresAt: now - 7_200_000,
+      loaded: false,
+      elapsedMs: 9000,
+      logLines: ["10:00:01.000 shared registry missing"],
+      sharedStatus: { state: "ended", relayHost: "relay.ts.net:10000", events: [{ at: now - 1000, level: "warn", event: "host_offline", detail: "grace 60s" }] },
+      now,
+    });
+    const joined = diag.join("\n");
+    assert.match(joined, /Host: Box/);
+    assert.match(joined, /expired 2h ago/);
+    assert.match(joined, /host_offline: grace 60s/);
+    assert.match(joined, /shared registry missing/);
   });
 });
