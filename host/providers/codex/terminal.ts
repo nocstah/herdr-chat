@@ -271,7 +271,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     if (ev.type === "model" && ev.model.id !== this.modelNow) {
       this.modelNow = ev.model.id;
       const m = codexModels(this.home()).find((x) => x.id === ev.model.id);
-      this.host?.emit({ type: "capabilities", capabilities: { thinkingLevels: m?.efforts ?? [] } });
+      this.host?.emit({ type: "capabilities", capabilities: { thinkingLevels: m?.efforts ?? [], defaultThinking: m?.defaultEffort ?? null } });
     } else if (ev.type === "thinking") this.effortNow = ev.level;
   }
 
@@ -977,7 +977,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
       sessionId: this.thread,
       configDir: this.home(),
       model: this.modelNow,
-      thinking: this.effortNow,
+      thinking: this.effortNow === "persistent" ? null : this.effortNow,
       terminalView: true,
     };
   }
@@ -1027,7 +1027,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
   async listModels(): Promise<AgentModel[]> {
     return codexModels(this.home())
       .filter((m) => m.listed || m.id === this.modelNow)
-      .map((m) => ({ provider: "openai", id: m.id, name: m.name, reasoning: m.efforts.length > 0, enabled: true }));
+      .map((m) => ({ provider: "openai", id: m.id, name: m.name, reasoning: m.efforts.length > 0, enabled: true, ...(m.efforts.includes("persistent") ? { persistent: true } : {}) }));
   }
 
   /** The Codex TUI's process in the terminal (the foreground, or one under it). */
@@ -1064,8 +1064,17 @@ export class CodexTerminalAdapter implements ProviderAdapter {
       const after = await this.screenText();
       const answer = after === null ? null : modelAnswer(newLines(before, after));
       if (answer && "refused" in answer) throw new Error(`Codex: ${answer.refused}`);
-      if (answer || (done && Date.now() - sentAt > 1000)) return;
+      if (answer) return;
+      if (done && Date.now() - sentAt > 1000) {
+        const expected = /--reasoning=(\S+)$/.exec(line)?.[1];
+        if (expected && (expected === "persistent" || this.effortNow === "persistent")
+            && (!after || readCodexStatusBar(after)?.effort !== expected)) {
+          throw new Error("Codex did not confirm the change to Persistent mode. Check the terminal before sending.");
+        }
+        return;
+      }
     }
+    throw new Error("Codex did not confirm the model change.");
   }
 
   async setModel(_provider: string, id: string): Promise<void> {
@@ -1081,6 +1090,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
 
   async setThinking(level: string): Promise<void> {
     const m = this.modelNow ? codexModels(this.home()).find((x) => x.id === this.modelNow) : undefined;
+    if (level === "persistent" && !m?.efforts.includes(level)) throw new Error("This model does not offer Persistent mode.");
     if (m?.efforts.length && !m.efforts.includes(level)) throw new Error(`${m.name} has ${m.efforts.join(", ")}.`);
     await this.typeModelCommand(`/model --reasoning=${level}`);
     this.emit({ type: "thinking", level });

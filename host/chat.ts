@@ -21,7 +21,7 @@ import type { GitState } from "./git.ts";
 import { SessionCatalog } from "./sessions.ts";
 import type { SessionList } from "./sessions.ts";
 import { loadImages } from "./clipboard.ts";
-import type { Attachments } from "./attachments.ts";
+import { withAudioNames, type Attachments } from "./attachments.ts";
 import type { ImageFile } from "./imagesize.ts";
 import { Renderer, diffLines } from "./render.ts";
 import { prepareModUi } from "./modui.ts";
@@ -523,12 +523,13 @@ export type ChatOptions = {
  * item, shown at send time (a queued one shows in the queue until delivered).
  * `text` and `images` (paths) are what was sent, for taking a queued one back.
  */
-type Sent = { source: UserSource; from?: string; item?: string; text: string; images: string[]; echo?: boolean; noBang?: boolean; counted?: boolean; clientSendId?: string };
+type Sent = { source: UserSource; from?: string; item?: string; text: string; images: string[]; audio?: string[]; echo?: boolean; noBang?: boolean; counted?: boolean; clientSendId?: string };
 /** A follow-up (message, `!command`, or new-tab run) the host holds until the run settles. */
 type Held = {
   id: string;
   text: string;
   images: string[];
+  audio?: string[];
   from?: string;
   echo?: boolean;
   noBang?: boolean;
@@ -593,6 +594,7 @@ export class Chat {
   private statsAgain = false;
   private lockedFile: string | null = null;
   private sessionId: string | null = null;
+  private beforePersistent: string | null = null;
   private files: FileIndex;
   private git: GitWatch;
   private catalog: SessionCatalog;
@@ -665,6 +667,10 @@ export class Chat {
       forkTask: Boolean(a.agentForkTask),
     });
     const kept = new Set(["copy", "plain", "full", "fork", "btw"]);
+    if (a.id === "codex") {
+      kept.add("persistent");
+      kept.add("goal");
+    }
     return mergeCommands(this.opts.view ? builtin.filter((c) => kept.has(c.name)) : builtin, this.agentCommands);
   }
 
@@ -1261,7 +1267,10 @@ export class Chat {
         return;
       case "session": {
         const patch: Partial<ChatState> = {};
-        if (ev.id !== undefined) this.sessionId = ev.id;
+        if (ev.id !== undefined && ev.id !== this.sessionId) {
+          this.beforePersistent = null;
+          this.sessionId = ev.id;
+        }
         if (ev.name !== undefined) patch.sessionName = ev.name;
         if (ev.file !== undefined) patch.sessionFile = ev.file;
         this.set(patch);
@@ -1271,9 +1280,14 @@ export class Chat {
         return;
       }
       case "model":
+        if (ev.model.id !== this.state.model?.id) {
+          this.beforePersistent = null;
+          if (this.state.thinking === "persistent") this.set({ thinking: null });
+        }
         this.set({ model: ev.model });
         return;
       case "thinking":
+        if (ev.level !== "persistent") this.beforePersistent = ev.level;
         this.set({ thinking: ev.level });
         return;
       case "permission_mode":
@@ -1388,7 +1402,7 @@ export class Chat {
   private publishQueue(): void {
     const ev = this.agentQueue;
     const steering = ev.steering;
-    const followUp = [...ev.followUp, ...this.held.map((h) => h.text)];
+    const followUp = [...ev.followUp, ...this.held.map((h) => withAudioNames(h.text, h.audio))];
     if (!steering.length && !followUp.length) {
       this.set({ queue: { steering: [], followUp: [] } });
       return;
@@ -1479,6 +1493,7 @@ export class Chat {
       {
         text: h.text,
         images: h.images,
+        audio: h.audio,
         mode: "auto",
         source: "queued",
         from: h.from,
@@ -1821,10 +1836,32 @@ export class Chat {
   /** `onRejected`: the agent refused the message after it was sent (the timeline item is gone again). */
   /** `echo: false`: no message of the person's on the timeline and no run of the chat's: what the agent writes
    *  for it shows instead (the terminal view's `!command`, a Bash card from Claude Code's own records). */
-  async send(args: { text?: string; images?: string[]; mode?: string; source?: UserSource; from?: string; echo?: boolean; noBang?: boolean; clientSendId?: string }, opts: { onRejected?: () => void; waitForDelivery?: boolean } = {}): Promise<{ disposition: string }> {
-    const text = String(args.text ?? "");
+  async send(args: { text?: string; images?: string[]; audio?: string[]; mode?: string; source?: UserSource; from?: string; echo?: boolean; noBang?: boolean; clientSendId?: string }, opts: { onRejected?: () => void; waitForDelivery?: boolean } = {}): Promise<{ disposition: string }> {
+    let text = String(args.text ?? "");
     const imagePaths = Array.isArray(args.images) ? args.images.map(String) : [];
-    if (!text.trim() && !imagePaths.length) throw new Error("Nothing to send");
+    const audio = Array.isArray(args.audio) && args.audio.length ? this.opts.attachments.audioPaths(args.audio.map(String)) : undefined;
+    if (audio && !this.state.capabilities.audio) throw new Error("Select a model that accepts audio or remove the recording.");
+    if (!text.trim() && !imagePaths.length && !audio) throw new Error("Nothing to send");
+    // Handle local controls before queuing. A follow-up carries the task alone,
+    // and a report or another client's message cannot change the effort here.
+    if (this.adapter.id === "codex" && (!args.source || args.source === "composer")) {
+      const command = text.trim();
+      const toggle = /^\/persistent(?:\s+(on|off))?$/.exec(command);
+      const goal = this.state.capabilities.thinkingLevels.includes("persistent")
+        ? /^\/goal(?:\s+([\s\S]*))?$/.exec(command) : null;
+      const control = goal && /^(?:edit|pause|resume|clear)$/.test(goal[1] ?? "");
+      if (control && !this.opts.view) throw new Error("Use /persistent off to leave Persistent mode.");
+      if (!toggle && /^\/persistent(?:\s|$)/.test(command)) throw new Error("Use /persistent, /persistent on or /persistent off.");
+      if (toggle && (audio || imagePaths.length)) throw new Error("Use the effort picker to keep your attachments.");
+      if (toggle || (goal && !control)) {
+        const task = goal?.[1] ?? "";
+        if (/^[!/]/.test(task)) throw new Error("Send /goal on its own, then send the task as a message.");
+        const on = goal ? true : toggle?.[1] ? toggle[1] === "on" : this.state.thinking !== "persistent";
+        await this.setPersistent(on);
+        if (!task && !imagePaths.length && !audio) return { disposition: "handled" };
+        text = task;
+      }
+    }
     const trimmed = text.trim();
     const isBang = !args.noBang && !/[\r\n]/.test(trimmed) && trimmed.length <= 4000 && /^!\s*([^\s=!].*)$/.test(trimmed);
     // A follow-up while working (or a `!command` in a terminal view while working): the host holds it and sends it when the run settles.
@@ -1834,7 +1871,7 @@ export class Chat {
       this.held.push({
         id: randomUUID(),
         text,
-        images: imagePaths,
+        images: imagePaths, audio,
         ...(args.from ? { from: args.from } : {}),
         ...(echo === false ? { echo: false } : {}),
         ...(args.noBang ? { noBang: true } : {}),
@@ -1843,7 +1880,8 @@ export class Chat {
       this.publishQueue();
       return { disposition: "queued" };
     }
-    const parsed = imagePaths.length ? null : parseBuiltin(text, this.state.commands.filter((c) => c.source === "builtin"));
+    const parsed = imagePaths.length || audio ? null : parseBuiltin(text, this.state.commands.filter((c) =>
+      c.source === "builtin" && c.name !== "persistent" && c.name !== "goal"));
     // `/fork <task>` where it's the agent's own command goes to the agent as typed.
     const builtin = parsed && !(parsed.name === "fork" && parsed.rest && this.adapter.agentForkTask) ? parsed : null;
     if (builtin) {
@@ -1874,13 +1912,13 @@ export class Chat {
     const sent: Sent = {
       source,
       text,
-      images: imagePaths,
+      images: imagePaths, audio,
       counted,
       ...(args.from ? { from: args.from } : {}),
       ...(args.clientSendId ? { clientSendId: args.clientSendId } : {}),
     };
     if (!working && shows) {
-      const shown = this.withSkill(message);
+      const shown = this.withSkill(withAudioNames(message, audio));
       sent.item = this.timeline.addUser(shown.text, images.length, source, args.from, Date.now(), images, shown.skill).id;
       this.urgent();
     }
@@ -1918,7 +1956,7 @@ export class Chat {
         }
       }
     };
-    const reply = agent.prompt({ id, text: message, images, mode, busy: working, ...(args.noBang ? { noBang: true } : {}) }).then((d) => {
+    const reply = agent.prompt({ id, text: message, images, ...(audio ? { audio } : {}), mode, busy: working, ...(args.noBang ? { noBang: true } : {}) }).then((d) => {
       if (isCommand) this.clearCommandHint();
       if (d.disposition === "handled") {
         undo();
@@ -2046,7 +2084,7 @@ export class Chat {
   }
 
   /** Takes a queued message out of its lane: a held follow-up, or one the agent lets go of. Its text and images are returned. */
-  private async takeQueued(id: string): Promise<{ lane: "steer" | "followUp"; text: string; images: string[]; from?: string; echo?: boolean; noBang?: boolean; kind?: QueueKind }> {
+  private async takeQueued(id: string): Promise<{ lane: "steer" | "followUp"; text: string; images: string[]; audio?: string[]; from?: string; echo?: boolean; noBang?: boolean; kind?: QueueKind }> {
     if (!id) throw new Error("Which message? Pass `message`: its id from state.queue");
     const i = this.held.findIndex((h) => h.id === id);
     if (i >= 0) {
@@ -2055,7 +2093,7 @@ export class Chat {
       return {
         lane: "followUp",
         text: h!.text,
-        images: h!.images,
+        images: h!.images, audio: h!.audio,
         ...(h!.from ? { from: h!.from } : {}),
         ...(h!.echo === false ? { echo: false } : {}),
         ...(h!.noBang ? { noBang: true } : {}),
@@ -2072,7 +2110,7 @@ export class Chat {
     if (!(await this.adapter.removeQueued(id))) throw new Error(`Too late: ${this.agent} already took that message.`);
     this.unconfirmed.delete(id);
     this.publishQueue();
-    return { lane, text: sent.text, images: sent.images, ...(sent.from ? { from: sent.from } : {}) };
+    return { lane, text: sent.text, images: sent.images, audio: sent.audio, ...(sent.from ? { from: sent.from } : {}) };
   }
 
   /** queue_remove: the row's ×. */
@@ -2082,11 +2120,11 @@ export class Chat {
   }
 
   /** queue_edit: a click on the row. It leaves the queue; its text and images go back to the composer, and sending again re-queues it. */
-  async queueEdit(id: string): Promise<{ text: string; images: string[] }> {
+  async queueEdit(id: string): Promise<{ text: string; images: string[]; audio?: string[] }> {
     const held = this.held.find((h) => h.id === id);
     if (held?.kind === "tab") throw new Error("Queued new-tab commands can be run now or removed, not edited in the composer.");
     const m = await this.takeQueued(id);
-    return { text: m.text, images: m.images };
+    return { text: m.text, images: m.images, ...(m.audio ? { audio: m.audio } : {}) };
   }
 
   /** queue_move: the row's ⇄. A follow-up becomes a steer now; a steer the agent gives back waits for the run's end. */
@@ -2099,7 +2137,7 @@ export class Chat {
     const inLane = to === "steer" ? this.agentQueue.steeringIds?.includes(id) : this.held.some((h) => h.id === id) || this.agentQueue.followUpIds?.includes(id);
     if (inLane) return {};
     const m = await this.takeQueued(id);
-    const args = { text: m.text, images: m.images, ...(m.from ? { from: m.from } : {}), ...(m.echo === false ? { echo: false } : {}), ...(m.noBang ? { noBang: true } : {}) };
+    const args = { text: m.text, images: m.images, audio: m.audio, ...(m.from ? { from: m.from } : {}), ...(m.echo === false ? { echo: false } : {}), ...(m.noBang ? { noBang: true } : {}) };
     if (to === "steer") await this.send({ ...args, mode: "steer" });
     else await this.send({ ...args, mode: "followUp" }); // held while working; sent now if the run just ended
     return {};
@@ -2123,6 +2161,7 @@ export class Chat {
   async queueFork(id: string): Promise<ForkToTabPlan> {
     if (!id) throw new Error("Which message? Pass `message`: its id from state.queue");
     const held = this.held.find((h) => h.id === id);
+    if (held?.audio || this.unconfirmed.get(id)?.audio) throw new Error("Edit the queued message to remove its audio before forking it.");
     if (held?.kind === "tab" || held?.kind === "bang") {
       throw new Error("Commands can't be forked into a new conversation tab.");
     }
@@ -2199,7 +2238,20 @@ export class Chat {
     this.refreshStats();
   }
 
+  private async setPersistent(on: boolean): Promise<void> {
+    const { thinkingLevels, defaultThinking } = this.state.capabilities;
+    if (!thinkingLevels.includes("persistent")) throw new Error("Select a model with Persistent mode in /model first.");
+    if (on === (this.state.thinking === "persistent")) return;
+    const level = on ? "persistent" : [this.beforePersistent, defaultThinking, ...thinkingLevels]
+      .find((v) => v && v !== "persistent" && thinkingLevels.includes(v));
+    if (!level) throw new Error("Choose another model to leave Persistent mode.");
+    await this.setThinking(level);
+  }
+
   async setThinking(level: string): Promise<void> {
+    if (this.adapter.id === "codex" && (level === "persistent" || this.state.thinking === "persistent") && this.busy) {
+      throw new Error("Finish or stop the current turn before changing Persistent mode.");
+    }
     await this.requireAgent().setThinking(level);
   }
 
@@ -2339,7 +2391,7 @@ export class Chat {
 
   /** detach_file: the file chip's ✕. Only copies inside this chat's attachments folder are removed, never while a held or queued message references them. */
   detachFile(path: string): Record<string, never> {
-    if (![...this.held, ...this.unconfirmed.values()].some((m) => m.images.includes(path) || m.text.includes(path))) {
+    if (![...this.held, ...this.unconfirmed.values()].some((m) => m.images.includes(path) || m.audio?.includes(path) || m.text.includes(path))) {
       this.opts.attachments.remove(path);
     }
     return {};
@@ -2634,6 +2686,7 @@ export class Chat {
         return this.send({
           text: a.text,
           images: a.images,
+          audio: a.audio,
           mode: a.mode,
           source: a.source === "external" ? "external" : a.source === "teammate" ? "teammate" : "composer",
           from: typeof a.from === "string" ? a.from : undefined,

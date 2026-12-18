@@ -2,7 +2,7 @@
 // (or an uploaded file copied from another machine) is a file of the chat's own, so
 // the chat can show it before it's sent and keep it alive for queued messages. They
 // live with the chat, not one host.
-import { chmodSync, copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { lstatSync, chmodSync, copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { clipboardImage, readImage } from "./clipboard.ts";
@@ -22,6 +22,16 @@ function shortened(name: string): string {
   let stem = [...name.slice(0, name.length - ext.length)];
   while (stem.length && Buffer.byteLength(stem.join("") + ext) > MAX_NAME_BYTES) stem.pop();
   return stem.join("") + ext;
+}
+
+/** A display-only label for recordings, including audio-only messages.
+ * Omit the private directory, staging prefix and any remote URL or data. */
+export function withAudioNames(text: string, paths?: string[]): string {
+  if (!paths?.length) return text;
+  return [text, ...paths.map((p) => {
+    const name = basename(p).replace(/^\d+-[a-f0-9]{6}-/, "").replace(/[\x00-\x1f\x7f]/g, "");
+    return name ? `[Audio: ${name}]` : "[Audio]";
+  })].filter(Boolean).join("\n");
 }
 
 export class Attachments {
@@ -103,6 +113,21 @@ export class Attachments {
     const out = this.newPath(fileName);
     writeFileSync(out, bytes, { mode: 0o600 });
     return { path: out, name: fileName, sizeBytes: bytes.length };
+  }
+
+  /** Only explicit attachment copies in this chat can become native input.
+   * Never interpret a typed @path or a model's text as permission to upload. */
+  audioPaths(paths: string[]): string[] {
+    const unique = [...new Set(paths)];
+    let size = 0;
+    for (const path of unique) {
+      if (dirname(path) !== this.dir || !/\.(?:mp3|wav)$/i.test(path)) throw new Error("Attach an MP3 or WAV to this chat first.");
+      const st = lstatSync(path);
+      if (!st.isFile() || !st.size) throw new Error("Attach a non-empty audio file.");
+      size += st.size;
+      if (size > MAX_FILE_BYTES) throw new Error("Audio attachments exceed 32 MiB.");
+    }
+    return unique;
   }
 
   /** Reserves a `0o700`-parented `.md` path inside this chat's attachments folder for a prepared document. */

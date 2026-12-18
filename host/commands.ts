@@ -47,6 +47,10 @@ export function builtins(ctx: BuiltinContext): Command[] {
   };
   out.push(B("model", "Choose the model", "client", "[provider/id]"));
   if (caps.thinkingLevels.length) out.push(B("thinking", "Choose the thinking level (effort)", "client", "[level]"));
+  if (n === "Codex" && caps.thinkingLevels.includes("persistent")) {
+    out.push(B("persistent", "Toggle Persistent mode for this chat · uses more tokens", "host", "[on|off]"));
+    out.push(B("goal", "Enable Persistent mode and optionally send a task", "host", "[task]"));
+  }
   if (caps.compact) out.push(B("compact", "Compact the conversation", "host", caps.compactInstructions ? "[instructions]" : undefined));
   out.push(B("new", "Start a new session", "host"));
   out.push(B("clear", "Start a new session (alias of /new)", "host"));

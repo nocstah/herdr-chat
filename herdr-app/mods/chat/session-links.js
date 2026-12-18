@@ -121,7 +121,7 @@ function taskFromTitle(title, a, cwd) {
     const rest = [];
     let structured = false;
     for (const part of parts) {
-      if (/^Context \d+% used$/.test(part) || /^\S+ (none|minimal|low|medium|high|xhigh|max)$/.test(part)) structured = true;
+      if (/^Context \d+% used$/.test(part) || /^\S+ (none|minimal|low|medium|high|xhigh|max|ultra|persistent)$/.test(part)) structured = true;
       else if (!/^[0-9a-f]{8}-[0-9a-f]{4}-/.test(part)) rest.push(part);
     }
     if (structured) live = cleanTitle(rest.join(" | "));

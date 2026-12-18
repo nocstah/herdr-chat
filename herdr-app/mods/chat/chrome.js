@@ -193,11 +193,17 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
   drawn.push("model");
   // The effort: the agent's own picker where it has one; in the terminal view, the TUI's /model (where Claude Code sets it).
   const pickEffort = !isShared && caps?.thinkingLevels?.length > 0;
-  const effort = effortLabel(s.thinking) ?? (pickEffort ? "Effort" : null);
-  if (effort && !small) {
-    right.push(underChip("chip-thinking", t, { color: t.dim,
-      tip: isShared ? `Effort: ${effort} (controlled by host)` : pickEffort ? withKey(withKey(`Effort: ${effort} · /thinking`, "effort"), "cycleEffort") : `Effort: ${effort} · /model in ${v.providerName()} changes it`,
-      ...(isShared ? {} : { onClick: (_e, cx) => v.control(pickEffort ? "chip:thinking" : "chip:model", cx) }) }).child(effort));
+  const persistent = s.provider === "codex" && s.thinking === "persistent";
+  const supportsPersistent = s.provider === "codex" && caps?.thinkingLevels?.includes("persistent");
+  const effort = persistent ? "∞ Persistent" : effortLabel(s.thinking) ?? (pickEffort ? "Effort" : null);
+  if (effort && (!small || persistent || (supportsPersistent && !tiny))) {
+    right.push(underChip("chip-thinking", t, { color: persistent ? t.accent : t.dim,
+      tip: !isShared && supportsPersistent
+        ? withKey(persistent ? "Persistent mode · /persistent to restore previous effort" : `Effort: ${effort} · choose effort or Persistent mode`, "effort")
+        : isShared ? `Effort: ${effort} (controlled by host)` : pickEffort ? withKey(withKey(`Effort: ${effort} · /thinking`, "effort"), "cycleEffort") : `Effort: ${effort} · /model in ${v.providerName()} changes it`,
+      ...(isShared ? {} : { onClick: (_e, cx) => v.control(pickEffort ? "chip:thinking" : "chip:model", cx) }) })
+      .when(persistent, (e) => e.bg(alpha(t.accent, 0.13)))
+      .child(small && persistent ? "∞" : effort));
     drawn.push("thinking");
   }
   const modes = isShared ? [] : (caps?.permissionModes ?? []);

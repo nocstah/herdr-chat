@@ -434,6 +434,36 @@ test("a fork's conversation shows its source's turns before its own", async () =
   }
 });
 
+test("the chat toggles Persistent in the attached TUI and waits for confirmation before changing effort", async () => {
+  const r = rig();
+  const chat = new Chat({ chat: "astra-test", cwd: join(r.d, "proj"), session: null,
+    adapter: r.adapter, terminal: null, view: "t5", attachments: new Attachments(join(r.d, "attachments")), log: m => r.logs.push(m) });
+  try {
+    const model = "gpt-6.3-astra";
+    writeFileSync(join(r.d, "codex", "models_cache.json"), JSON.stringify({ models: [
+      { slug: model, display_name: "GPT-6.3-Astra", visibility: "list", default_reasoning_level: "medium",
+        supported_reasoning_levels: ["low", "medium", "high", "persistent"].map(effort => ({ effort })) },
+    ] }));
+    r.write(A, [["session_meta", { id: A }], ["turn_context", { model, effort: "high", cwd: "/proj" }]]);
+    const prompt = (level: string) => "› Ask Codex to do anything\n\n  GPT-6.3-Astra " + level + " · /proj\n  ? for shortcuts";
+    r.screen(prompt("high"));
+    r.event({ terminals: [{ address: "t5", state: "live", foreground: { pid: 4242, name: "codex", argv: ["codex"] }, status: { app: "codex", state: "idle" } }] });
+    chat.start();
+    await until("Astra effort", () => chat.state.phase === "idle" && chat.state.thinking === "high" &&
+      chat.state.commands.some(c => c.name === "persistent" && c.source === "builtin"));
+    for (const level of ["persistent", "high"]) {
+      const picked = chat.send({ text: "/persistent" });
+      await until("model command", () => r.calls().some(row => row.at(-1) === "/model --reasoning=" + level));
+      assert.notEqual(chat.state.thinking, level);
+      r.screen("• Model changed to " + model + " " + level + " for this session only\n\n" + prompt(level));
+      assert.equal((await picked).disposition, "handled");
+      assert.equal(chat.state.thinking, level);
+      assert.notEqual(r.adapter.btwContext().thinking, "persistent");
+    }
+    assert.equal(r.calls().length, 2);
+  } finally { await chat.shutdown(); r.done(); }
+});
+
 test("the view's model picker: Codex's own catalog, a pick typed as /model with its effort, a refusal Codex prints, and the trip back from a screen", async () => {
   const r = rig();
   try {

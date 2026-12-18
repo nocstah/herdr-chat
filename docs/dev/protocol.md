@@ -221,6 +221,7 @@ type ToolDetail =
   - The mod shows them with `image()`, using a path relative to the app home when it can.
   - Base64 never goes over the wire.
 - **Attachments** (the composer's images, `host/attachments.ts`):
+  - When `capabilities.audio` is true, `send.audio` accepts MP3 and WAV paths returned by `attach_file` with `copy: true` in the same chat (32 MiB combined). The host sends them as `localAudio` with the prompt or steer. File mentions remain text. Queue edits return the paths and the timeline shows only file names.
   - A pasted image (`clipboard_image`) and a copy of a dropped one (`attach_image`) are files of the chat's own: `<stateDir>/attachments/<chat>/`. The app's `image()` and viewer take only files under its home, so this is what lets the composer show an image before it's sent. The chip holds that path, and `send` sends it.
   - They live with the chat, not one host. The chip's ✕ removes one (`detach_image`). Sending keeps it: a queued message taken back (`queue_edit`) and an agent without image input (`[Image available at: …]`) read it later.
   - `detach_image` keeps a file a held follow-up or a queued steer lists. The bundled composer never holds such a path (`send` clears it, `queue_edit` takes the message out of its lane first), so this guards other clients, and only as far as the host remembers queued messages (`unconfirmed` forgets its oldest past 100).
@@ -243,11 +244,11 @@ type ToolDetail =
 
 | op | args | data | notes |
 |---|---|---|---|
-| `send` | `text`, `images?: string[]` (abs paths), `mode?: "auto"\|"steer"\|"followUp"` | `{disposition: "started"\|"queued"\|"handled"\|"pending"}` | `auto`: steer while working, else prompt. `followUp` while working: held by the host until the run settles (v3.2). A leading `/name` that is a host built-in runs that built-in. Pi's prompt reply can come late or never (an extension command waiting on a dialog or `custom()`), so the host answers with Pi's `disposition` if it arrives within 1.5 s, else `pending`. Later failures arrive as a toast + notice |
+| `send` | `text`, `images?: string[]` (abs paths), `audio?: string[]`, `mode?: "auto"\|"steer"\|"followUp"` | `{disposition: "started"\|"queued"\|"handled"\|"pending"}` | `auto`: steer while working, else prompt. `followUp` while working: held by the host until the run settles (v3.2). A leading `/name` that is a host built-in runs that built-in. Pi's prompt reply can come late or never (an extension command waiting on a dialog or `custom()`), so the host answers with Pi's `disposition` if it arrives within 1.5 s, else `pending`. Later failures arrive as a toast + notice |
 | `abort` | | `{restored: string[]}` | `clear_queue` then `abort`. `restored` is the queued text, for the composer: the steers, then the follow-ups |
 | `dialog_answer` | `dialog`, one of `value` / `confirmed` / `cancelled: true` | `{}` | |
 | `ack_editor_text` | | `{}` | clears `state.editorText` |
-| `models` | | `{models: {provider,id,name,reasoning,enabled}[]}` | `enabled` = in the user's `enabledModels` |
+| `models` | | `{models: {provider,id,name,reasoning,enabled,persistent?:boolean}[]}` | `enabled` = in the user's `enabledModels` |
 | `set_model` | `provider`, `modelId` (or `model: "provider/id"`) | `{}` | not `id`: that is the request's own id |
 | `set_thinking` | `level` | `{}` | |
 | `await_prompt` | | `{back: boolean}` | the terminal view: after a command the chat typed opened a screen in the TUI, answers once the TUI shows its prompt again (`back: true`); `false` when it opened nothing there, a newer wait replaced this one, or after 15 min. Other agents: `{back: false}` at once |
@@ -277,6 +278,8 @@ type ToolDetail =
 |---|---|---|
 | `model` | client | opens the model picker (`models` / `set_model`) |
 | `thinking` | client | opens the thinking picker (`set_thinking`) |
+| `persistent` | host | On supported Codex models, toggle Persistent for this chat while idle. Optional `on` or `off`. Restore the previous supported effort or the model default on exit. |
+| `goal` | host | On supported Codex models, enable Persistent. An optional task becomes a message. |
 | `compact` | host | `compact` with the rest of the line as instructions |
 | `new` (alias `clear`) | host | `new_session` |
 | `name` | host | `set_name` |
@@ -342,6 +345,8 @@ capabilities: {
   steer: boolean;                     // a message mid-run is folded into the current run
   followUp: boolean;                  // a message mid-run can wait for the run to end
   thinkingLevels: string[];           // the picker's levels for the current model; [] = no picker
+  defaultThinking?: string | null;    // Codex model default, when known
+  audio?: boolean;                    // native Codex model accepts localAudio
   permissions: boolean;               // the agent asks for approval itself (permission dialogs)
   permissionModes: { id: string; label: string; description?: string }[];  // [] = no mode chip
   extensionUi: boolean;               // statuses/widgets can arrive (Pi extensions)
@@ -540,7 +545,7 @@ Held follow-ups can always be taken back.
 | op | args | data | notes |
 |---|---|---|---|
 | `queue_remove` | `message` (an id from `state.queue`) | `{}` | the row's ×. Errors: "That message is no longer queued", "<Agent> can't take back a message it already has…", "Too late: <Agent> already took that message." |
-| `queue_edit` | `message` | `{text, images: string[]}` | the row leaves the queue; the client puts `text` and the image paths in the composer. Sending again queues it anew |
+| `queue_edit` | `message` | `{text, images: string[], audio?: string[]}` | the row leaves the queue; the client puts `text` and the image paths in the composer. Sending again queues it anew |
 | `queue_move` | `message`, `to: "steer" \| "followUp"` | `{}` | the row's ⇄. A follow-up is sent as a steer now; a steer the agent gives back joins the follow-ups' tail. Already in that lane: nothing happens |
 | `queue_send_now` | `message?` (optional id from `state.queue`) | `{sent: boolean}` | the steering lane's "Send immediately" button: asks the agent to deliver queued steering message(s) now (Antigravity TUI's `alt+m` / custom send-immediately key, Claude Code TUI's `ctrl+x ctrl+s`, Claude Code RPC's `interrupt {send_now: true}` when `interrupt_send_now_v1` is advertised). `{sent: false}` when nothing is waiting |
 

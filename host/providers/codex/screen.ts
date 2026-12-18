@@ -274,6 +274,9 @@ export function readCodexActivity(screen: string): { text: string | null; shells
       break;
     }
   }
+  // Only the live footer below the composer can put a run to sleep.
+  const sleeping = lines.slice(end + 1, end + 5).some((l) => /(?:^|\s)∞ Sleeping\s*$/.test(l))
+    && readCodexStatusBar(screen)?.effort === "persistent";
   const start = Math.max(0, end - 18);
   let shells = 0;
   for (let i = end - 1; i >= start; i--) {
@@ -286,6 +289,7 @@ export function readCodexActivity(screen: string): { text: string | null; shells
     const m = WORKING_LINE_RE.exec(trimmed);
     if (!m) continue;
     if (m[3]) shells = Number(BACKGROUND_RE.exec(m[3])?.[1] ?? shells);
+    if (sleeping) return { text: "∞ Sleeping", shells };
     let headline = m[1]!.replace(/\s+/g, " ").trim();
     if (!headline) continue;
     const elapsed = ELAPSED_IN_PAREN_RE.exec(m[2]!.trim())?.[1]?.replace(/\s+/g, " ").trim() ?? null;
@@ -317,7 +321,7 @@ export function readCodexActivity(screen: string): { text: string | null; shells
     const base = detail ? `${headline}: ${detail}` : headline;
     return { text: elapsed ? `${base} · ${elapsed}` : base, shells, ...(tip ? { tip } : {}) };
   }
-  return { text: null, shells };
+  return { text: sleeping ? "∞ Sleeping" : null, shells };
 }
 
 const EFFORT_WORDS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "default"]);

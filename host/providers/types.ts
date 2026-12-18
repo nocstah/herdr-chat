@@ -52,6 +52,10 @@ export type Capabilities = {
   followUp: boolean;
   /** The picker's levels for the current model; [] = no picker. */
   thinkingLevels: string[];
+  /** The catalog's fallback when leaving per-chat Persistent mode. */
+  defaultThinking?: string | null;
+  /** Local audio blocks for models that advertise audio input. */
+  audio?: boolean;
   /** The agent asks for approval itself (`ask` kind "permission"). */
   permissions: boolean;
   /** [] = no mode chip. */
@@ -330,7 +334,7 @@ export type PromptMode = "auto" | "steer" | "followUp";
 export type Disposition = "started" | "handled" | "queued" | (string & {});
 
 export type AgentCommand = { name: string; description: string; source: "extension" | "prompt" | "skill" };
-export type AgentModel = { provider: string; id: string; name: string; reasoning: boolean; enabled: boolean };
+export type AgentModel = { persistent?: boolean; provider: string; id: string; name: string; reasoning: boolean; enabled: boolean };
 /**
  * A saved session. `cwd`: the folder it ran in (null when the agent doesn't say);
  * `messageCount`: null when the agent's list doesn't count them (Codex).
@@ -405,7 +409,7 @@ export interface ProviderAdapter {
 
   // ---- turns
   /** `id`: the host's id for this message; the adapter puts it on the message's echo (`user_message.clientId`) and queue entries. */
-  prompt(p: { id: string; text: string; images: ImageBlock[]; mode: PromptMode; busy: boolean; noBang?: boolean }): Promise<{ disposition: Disposition }>;
+  prompt(p: { id: string; text: string; images: ImageBlock[]; audio?: string[]; mode: PromptMode; busy: boolean; noBang?: boolean }): Promise<{ disposition: Disposition }>;
   /** Drops queued messages and returns their text (for the composer). Called before `abort`. */
   clearQueue(): Promise<string[]>;
   /**

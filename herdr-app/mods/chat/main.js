@@ -105,7 +105,7 @@ import { findAutoRan, localFolderCandidates, oneLine as bangLine, pickLocalSpace
 import { Find, searchLoaded } from "./find.js";
 import { buildRows, cardLive, defaultOpen, groupCards, plainProgress } from "./rows.js";
 import { space } from "./space.js";
-import { ACTIVITY_HEIGHT_MIN, activityDrawer, backgroundStrip, clampActivityHeight, emptyState, micButton, planStrip, plusButton, preparingState, queueChips, queueLabels, underRow, widgetTray } from "./chrome.js";
+import { ACTIVITY_HEIGHT_MIN, activityDrawer, backgroundStrip, clampActivityHeight, effortLabel, emptyState, micButton, planStrip, plusButton, preparingState, queueChips, queueLabels, underRow, widgetTray } from "./chrome.js";
 import { SwarmPanel, swarmDrawer, swarmModal, swarmStrip } from "./swarm.js";
 import { ArtifactReviewPanel, artifactDialogCard, artifactModal, artifactStrip } from "./artifacts.js";
 import { BtwPane, btwStrip } from "./btw.js";
@@ -159,7 +159,7 @@ const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 // The terminal view: commands whose result shows in the chat (its records have it); any other opens a screen in the TUI.
 // Not /usage or /cost (its alias): Claude Code's opens its Settings screen on the Usage tab and writes nothing to the
 // transcript, and Codex's /usage shows in the terminal only.
-const VIEW_IN_PLACE = new Set(["compact", "clear", "context", "init", "review", "memory", "export", "new", "plan", "goal", "grill-me", "learn", "boost", "swarm", "btw", "reload", "clone"]);
+const VIEW_IN_PLACE = new Set(["persistent", "compact", "clear", "context", "init", "review", "memory", "export", "new", "plan", "goal", "grill-me", "learn", "boost", "swarm", "btw", "reload", "clone"]);
 
 // A model provider's name for the model picker's scope tabs: its id with the dashes
 // out. The agent names its providers (two Claude Code logins are two providers, so an
@@ -1774,7 +1774,7 @@ export default class HerdrChat extends View {
     if (this.isSharedReadOnly()) {
       return this.flash("View-only shared chat: ask the host to enable Collaborate", cx);
     }
-    if (this.composer.chips.some((c) => c.pending && (c.kind === "paste" || this.remoteMachine()))) {
+    if (this.composer.chips.some((c) => c.pending && (c.kind === "paste" || c.kind === "file" || this.remoteMachine()))) {
       return this.flash("Uploading attachments… try again once finished", cx);
     }
     if (hasConvertingDocs(this.composer.chips)) {
@@ -1795,9 +1795,11 @@ export default class HerdrChat extends View {
     if (message === null) return this.flash("One skill per message: remove the other pill", cx);
     const rawText = message.replace(/\s+$/, "");
     const images = this.composer.chips.filter((c) => c.kind !== "file" && c.kind !== "paste").map((c) => c.path);
-    const files = this.composer.chips.filter((c) => c.kind === "file").map((c) => chipSendPath(c));
+    const files = this.composer.chips.filter((c) => c.kind === "file" && !c.audio).map((c) => chipSendPath(c));
+    const audio = this.composer.chips.filter((c) => c.kind === "file" && c.audio).map((c) => chipSendPath(c));
+    if (audio.length && !this.caps()?.audio) return this.flash("Select an audio model or remove the recording", cx);
     const pastes = this.composer.pasteChips();
-    const hasAttachments = images.length > 0 || files.length > 0 || pastes.length > 0;
+    const hasAttachments = images.length > 0 || audio.length > 0 || files.length > 0 || pastes.length > 0;
     if (!rawText.trim() && !hasAttachments) {
       const emptyEnter = resolveEmptyComposerEnter({
         mode,
@@ -1840,6 +1842,19 @@ export default class HerdrChat extends View {
       return this.openThinkingPicker(cx);
     }
     const codexView = this.view && this.providerId() === "codex";
+    if (this.sharedChat && this.providerId() === "codex" && m?.[1] === "goal" && this.thinkingLevels().includes("persistent")) {
+      return this.flash("Only the host can change Persistent mode", cx);
+    }
+    if (this.providerId() === "codex" && m?.[1] === "persistent") {
+      if (this.sharedChat) return this.flash("Only the host can change Persistent mode", cx);
+      if (hasAttachments) return this.flash("Use the effort picker to keep your attachments", cx);
+      if (!this.commandList().some((c) => c.name === "persistent" && c.source === "builtin")) {
+        return this.flash("Choose a model with Persistent mode in /model first", cx);
+      }
+      if (!/^(on|off)?$/.test(m[2].trim())) return this.flash("Use /persistent, /persistent on or /persistent off", cx);
+      this.composer.clear();
+      return this.fire("send", { text: rawText }, cx);
+    }
     if (codexView && !hasAttachments && m?.[1] === "swarm" && m[2].trim()) {
       this.pastePreviewId = null;
       this.composer.clear();
@@ -1883,6 +1898,7 @@ export default class HerdrChat extends View {
       text,
       chips: snapshotChips,
       images,
+      audio,
       files,
       pastes: snapshotChips.filter((c) => c.kind === "paste"),
       mode,
@@ -1956,6 +1972,7 @@ export default class HerdrChat extends View {
           clientSendId: draft.id,
           text: draft.text,
           ...(draft.images.length ? { images: draft.images } : {}),
+          ...(draft.audio?.length ? { audio: draft.audio } : {}),
           mode: draft.mode,
           ...(draft.bang ? { echo: false } : {}),
           ...(draft.noBang ? { noBang: true } : {}),
@@ -2178,6 +2195,9 @@ export default class HerdrChat extends View {
     if (name === "model") {
       if (rest) {
         const [provider, ...id] = rest.split("/");
+        if (!id.length && this.providerId() === "codex") {
+          return this.fire("set_model", { provider: this.store.state.model?.provider || "openai", modelId: rest }, cx);
+        }
         return this.fire("set_model", id.length ? { provider, modelId: id.join("/") } : { model: rest }, cx);
       }
       return this.openModelPicker(cx);
@@ -2408,13 +2428,15 @@ export default class HerdrChat extends View {
       let from = chip.path;
       let attached = false;
       try {
+        const audio = this.caps()?.audio === true && /\.(?:mp3|wav)$/i.test(chip.path);
         if (remote) from = await this.putForHost(chip.path, "file");
-        const d = await this.req("attach_file", { path: from, ...(remote ? { copy: true } : {}) }, cx);
+        const d = await this.req("attach_file", { path: from, ...(remote || audio ? { copy: true } : {}) }, cx);
         if (this.composer.chips.includes(chip)) {
           const resolved = d.path ?? from;
           Object.assign(chip, { path: resolved, rawPath: resolved, label: d.name ?? chip.label, isDir: Boolean(d.isDir) });
+          if (audio) Object.assign(chip, { audio: true, label: `Audio · ${chip.label}` });
           attached = !chip.isDir;
-        } else if (remote && d.path) {
+        } else if ((remote || audio) && d.path) {
           this.req("detach_file", { path: d.path }).catch(() => {});
         }
       } catch (e) {
@@ -3257,7 +3279,8 @@ export default class HerdrChat extends View {
   // The next thinking level (effort) the current model allows, wrapping around.
   cycleEffort(cx) {
     if (!this.hasThinking()) return this.flash(`${this.providerName()} has no thinking levels for this model`, cx);
-    const levels = this.thinkingLevels();
+    // Persistent is opt-in, never an incidental step while cycling effort.
+    const levels = this.thinkingLevels().filter((l) => l !== "persistent" || this.providerId() !== "codex");
     if (!levels.length) return this.flash(`${this.providerName()} has no thinking levels for this model`, cx);
     const next = levels[(levels.indexOf(this.store.state.thinking) + 1) % levels.length]; // unknown or unset: the first
     this.flash(`Thinking: ${next}`, cx);
@@ -3346,6 +3369,10 @@ export default class HerdrChat extends View {
           this.composer.history = null;
           this.composer.set(now.trim() ? `${now}\n\n${d?.text ?? ""}` : d?.text ?? "");
           for (const p of d?.images ?? []) this.composer.addChip(p);
+          for (const p of d?.audio ?? []) {
+            const label = "Audio · " + p.split("/").pop().replace(/^\d+-[a-f0-9]{6}-/, "");
+            Object.assign(this.composer.addChip(p, { kind: "file", label }), { audio: true });
+          }
           this.editingQueued = { lane };
           this.composer.focus();
           const hint = keyHint("steer");
@@ -3456,7 +3483,7 @@ export default class HerdrChat extends View {
         // The terminal view of a TUI whose models the host can't list (Claude Code): its own picker, in the terminal.
         if (this.view && !models.length) return this.viewCommand("model", cx);
         const rows = (provider) => models.filter((m) => !provider || m.provider === provider)
-          .map((m) => ({ value: `${m.provider}/${m.id}`, label: m.name || m.id, detail: `${m.provider}/${m.id}${m.enabled ? "" : " · not enabled"}`, current: cur && cur.provider === m.provider && cur.id === m.id, m }));
+          .map((m) => ({ value: `${m.provider}/${m.id}`, label: m.name || m.id, ...(m.persistent ? { meta: "∞ Persistent" } : {}), detail: `${m.provider}/${m.id}${m.enabled ? "" : " · not enabled"}`, current: cur && cur.provider === m.provider && cur.id === m.id, m }));
         // One tab per provider, after All, so a model is picked from one account at a
         // time. In id order: the agent lists its models in no order the tabs can keep.
         const providers = [...new Set(models.map((m) => m.provider))].sort();
@@ -3481,7 +3508,12 @@ export default class HerdrChat extends View {
 
   openThinkingPicker(cx) {
     const cur = this.store.state.thinking ?? "off";
-    const items = this.thinkingLevels().map((l) => ({ value: l, label: l, current: l === cur }));
+    const codex = this.providerId() === "codex";
+    const items = this.thinkingLevels().map((l) => ({
+      value: l, current: l === cur,
+      label: codex && l === "persistent" ? "∞ Persistent" : codex ? effortLabel(l) ?? l : l,
+      detail: codex && l === "persistent" ? "Keep working on long tasks · higher usage" : "",
+    }));
     this.openPicker(new Picker("thinking", "Thinking level", items, (it, cx) => {
       this.closePicker(cx);
       this.fire("set_thinking", { level: it.value }, cx);
@@ -5882,6 +5914,9 @@ export default class HerdrChat extends View {
     if (s.dialog) return { text: "Waiting for you", waiting: true, since: null };
     if (s.phase === "compacting") return { text: "Compacting…", since: null };
     if (s.phase !== "working") return null;
+    if (s.provider === "codex" && s.activityText === "∞ Sleeping") {
+      return { text: "∞ Sleeping · send a message to steer", since: null };
+    }
     // Plain mode: what the agent last said it was doing, else the kind of step at work, in plain words
     // (the work group above it stays folded, so no raw command or path shows).
     if (this.isPlainMode()) return { text: plainProgress(this.store.items) ?? this.plainStep() ?? "Working", since: null };

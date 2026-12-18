@@ -9,6 +9,7 @@
 // A subagent's thread (collabAgentToolCall spawnAgent → receiverThreadIds)
 // maps every event to `parent: <the spawn call id>`.
 import type { NormalizedEvent, AssistantBlock, ImageBlock, Usage, PlanStep, SkillRef } from "../types.ts";
+import { withAudioNames } from "../../attachments.ts";
 
 type Rec = Record<string, any>;
 
@@ -50,6 +51,7 @@ function num(v: unknown): number | undefined {
 export function userContent(content: unknown, readImage?: (p: string) => ImageBlock | null): { text: string; images: number; imageBlocks: ImageBlock[]; skill?: SkillRef } {
   const parts: Rec[] = Array.isArray(content) ? content : [];
   const texts: string[] = [];
+  const audio: string[] = [];
   const imageBlocks: ImageBlock[] = [];
   let images = 0;
   let skill: SkillRef | undefined;
@@ -57,6 +59,7 @@ export function userContent(content: unknown, readImage?: (p: string) => ImageBl
     if (!p || typeof p !== "object") continue;
     if (p.type === "text" && typeof p.text === "string") texts.push(p.text);
     else if (p.type === "skill" && typeof p.name === "string" && !skill) skill = { name: p.name, command: p.name, ...(typeof p.path === "string" ? { path: p.path } : {}) };
+    else if (p.type === "audio" || p.type === "localAudio") audio.push(p.type === "localAudio" ? str(p.path) ?? "" : "");
     else if (p.type === "localImage") {
       images++;
       const b = typeof p.path === "string" ? readImage?.(p.path) : null;
@@ -74,7 +77,7 @@ export function userContent(content: unknown, readImage?: (p: string) => ImageBl
     const t = text.trimStart();
     if (t === lead || t.startsWith(lead + " ") || t.startsWith(lead + "\n")) text = t.slice(lead.length).trim();
   }
-  return { text, images, imageBlocks, ...(skill ? { skill } : {}) };
+  return { text: withAudioNames(text, audio), images, imageBlocks, ...(skill ? { skill } : {}) };
 }
 
 /** What a tool card shows as its arguments (the item without its state). */

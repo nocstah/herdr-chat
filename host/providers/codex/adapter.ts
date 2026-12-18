@@ -18,6 +18,7 @@ import type { RolloutPlan } from "./rollout.ts";
 import type { TokenUsage } from "./map.ts";
 import { stripAnsi } from "../../ansi.ts";
 import { AgentError } from "../types.ts";
+import { withAudioNames } from "../../attachments.ts";
 import { CODEX_TOOLS } from "./tools.ts";
 import { mcpFailureNotice } from "../mcp.ts";
 import { agentEnv } from "../env.ts";
@@ -201,7 +202,7 @@ export class CodexAdapter implements ProviderAdapter {
   private aborting = false;
   private interruptPending = false;
   private steering: { text: string; clientId: string }[] = [];
-  private followUps: { id: string; text: string; images: ImageBlock[] }[] = [];
+  private followUps: { id: string; text: string; images: ImageBlock[]; audio?: string[] }[] = [];
   private retryAttempt = 0;
   private compacting: { resolve: () => void; reject: (e: Error) => void; turn: string | null; ended: boolean } | null = null;
 
@@ -391,22 +392,28 @@ export class CodexAdapter implements ProviderAdapter {
     return id ? this.models.find((m) => m.id === id || m.model === id) : undefined;
   }
 
+  private efforts(m: Rec | undefined): string[] {
+    return Array.isArray(m?.supportedReasoningEfforts)
+      ? m.supportedReasoningEfforts.flatMap((e: Rec) => typeof e?.reasoningEffort === "string" ? [e.reasoningEffort] : []) : [];
+  }
+
   private emitModel(): void {
     const id = this.settings.model;
     if (!id) return;
     const m = this.modelInfo(id);
     const usage = this.thread ? this.mapper.usage.get(this.thread) : undefined;
-    const efforts: string[] = Array.isArray(m?.supportedReasoningEfforts) ? m!.supportedReasoningEfforts.map((e: Rec) => String(e.reasoningEffort)) : [];
+    const efforts = this.efforts(m);
     const info: ModelInfo = {
       provider: this.settings.modelProvider || "openai", id, name: str(m?.displayName) ?? id, reasoning: true,
       contextWindow: num(usage?.modelContextWindow) ?? null, input: Array.isArray(m?.inputModalities) ? m!.inputModalities.map(String) : ["text", "image"],
     };
     const effort = this.settings.effort ?? str(m?.defaultReasoningEffort) ?? null;
-    const key = JSON.stringify([info, efforts, effort]);
+    const key = JSON.stringify([info, efforts, effort, m?.defaultReasoningEffort]);
     if (key === this.emittedModel) return;
     this.emittedModel = key;
     this.emit({ type: "model", model: info });
-    this.emit({ type: "capabilities", capabilities: { thinkingLevels: efforts.length ? efforts : effort ? [effort] : [], images: info.input.includes("image") } });
+    this.emit({ type: "capabilities", capabilities: { thinkingLevels: efforts.length ? efforts : effort && effort !== "persistent" ? [effort] : [],
+      defaultThinking: str(m?.defaultReasoningEffort) ?? null, images: info.input.includes("image"), audio: info.input.includes("audio") } });
     if (effort) this.emit({ type: "thinking", level: effort });
   }
 
@@ -542,6 +549,9 @@ export class CodexAdapter implements ProviderAdapter {
     if (!known) return;
     if (method === "item/started" || method === "item/agentMessage/delta" || method === "item/reasoning/summaryTextDelta") this.endRetry(true);
     const item: Rec | undefined = p.item;
+    if (mine && item?.type === "sleep" && (method === "item/started" || method === "item/completed")) {
+      this.emit({ type: "activity_text", text: method === "item/started" ? "∞ Sleeping" : null });
+    }
     if (mine && method === "item/completed" && item?.type === "userMessage") this.onUserEcho(item);
     if (method === "item/started" && item?.type === "contextCompaction" && mine && this.compacting) {
       // Our manual compaction: its start is already shown.
@@ -676,7 +686,7 @@ export class CodexAdapter implements ProviderAdapter {
     const next = this.followUps.shift();
     if (!next) return false;
     this.emitQueue();
-    this.sendTurn(next.text, next.images, next.id).catch((e) => {
+    this.sendTurn(next.text, next.images, next.id, next.audio).catch((e) => {
       this.emit({ type: "notice", level: "error", source: "queue", text: `Codex rejected a queued message: ${errText(e)}` });
       this.settle(false);
     });
@@ -693,7 +703,7 @@ export class CodexAdapter implements ProviderAdapter {
 
   private emitQueue(): void {
     this.emit({
-      type: "queue_changed", steering: this.steering.map((s) => s.text), followUp: this.followUps.map((f) => f.text),
+      type: "queue_changed", steering: this.steering.map((s) => s.text), followUp: this.followUps.map((f) => withAudioNames(f.text, f.audio)),
       steeringIds: this.steering.map((s) => s.clientId), followUpIds: this.followUps.map((f) => f.id),
     });
   }
@@ -962,7 +972,10 @@ export class CodexAdapter implements ProviderAdapter {
   // ---------------------------------------------------------------- commands
 
   /** Text and images → Codex `UserInput[]`; `/skill` and `/prompt` lines are expanded like Codex's TUI. */
-  private buildInput(text: string, images: ImageBlock[]): Rec[] {
+  private buildInput(text: string, images: ImageBlock[], audio?: string[]): Rec[] {
+    if (audio?.length && !this.modelInfo(this.settings.model)?.inputModalities?.includes("audio")) {
+      throw new Error("Select a model with audio input before sending this recording.");
+    }
     let body = text;
     const extra: Rec[] = [];
     const m = /^\/([\w:.-]+)(?:\s+([\s\S]*))?$/.exec(text.trim());
@@ -977,6 +990,7 @@ export class CodexAdapter implements ProviderAdapter {
     const input: Rec[] = [];
     if (body) input.push({ type: "text", text: body, text_elements: [] });
     input.push(...extra);
+    for (const path of audio ?? []) input.push({ type: "localAudio", path });
     if (images.length) {
       const dir = join(tmpdir(), "herdr-chat-codex-images");
       mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -990,10 +1004,10 @@ export class CodexAdapter implements ProviderAdapter {
   }
 
   /** turn/start; resolves with the turn id once Codex accepted it. `id`: the host's message id, which Codex puts on the echo as `clientId`. */
-  private async sendTurn(text: string, images: ImageBlock[], id: string): Promise<string | null> {
+  private async sendTurn(text: string, images: ImageBlock[], id: string, audio?: string[]): Promise<string | null> {
     const proc = this.require();
     const threadId = this.requireThread();
-    const params: Rec = { threadId, input: this.buildInput(text, images), clientUserMessageId: id, ...this.turnOverrides };
+    const params: Rec = { threadId, input: this.buildInput(text, images, audio), clientUserMessageId: id, ...this.turnOverrides };
     // Thinking is invisible unless a summary is asked for; ask once (it sticks), unless the user chose one.
     if (!this.settings.summary) params.summary = "auto";
     const p = proc.request("turn/start", params, 60_000);
@@ -1016,10 +1030,10 @@ export class CodexAdapter implements ProviderAdapter {
     }
   }
 
-  async prompt(p: { id: string; text: string; images: ImageBlock[]; mode: PromptMode; busy: boolean }): Promise<{ disposition: Disposition }> {
+  async prompt(p: { id: string; text: string; images: ImageBlock[]; audio?: string[]; mode: PromptMode; busy: boolean }): Promise<{ disposition: Disposition }> {
     this.require();
     if (this.compacting || (p.busy && p.mode === "followUp")) {
-      this.followUps.push({ id: p.id, text: p.text, images: p.images });
+      this.followUps.push({ id: p.id, text: p.text, images: p.images, audio: p.audio });
       this.emitQueue();
       return { disposition: "queued" };
     }
@@ -1028,10 +1042,10 @@ export class CodexAdapter implements ProviderAdapter {
       const turn = this.activeTurn;
       if (turn) {
         const clientId = p.id;
-        this.steering.push({ text: p.text, clientId });
+        this.steering.push({ text: withAudioNames(p.text, p.audio), clientId });
         this.emitQueue();
         try {
-          await this.require().request("turn/steer", { threadId: this.thread, expectedTurnId: turn, input: this.buildInput(p.text, p.images), clientUserMessageId: clientId }, 30_000);
+          await this.require().request("turn/steer", { threadId: this.thread, expectedTurnId: turn, input: this.buildInput(p.text, p.images, p.audio), clientUserMessageId: clientId }, 30_000);
           return { disposition: "queued" };
         } catch (e) {
           const i = this.steering.findIndex((s) => s.clientId === clientId);
@@ -1043,12 +1057,12 @@ export class CodexAdapter implements ProviderAdapter {
           this.emit({ type: "run_cause", text: "Started by a message sent as the last turn ended." });
         }
       } else if (this.runOpen) {
-        this.followUps.push({ id: p.id, text: p.text, images: p.images });
+        this.followUps.push({ id: p.id, text: p.text, images: p.images, audio: p.audio });
         this.emitQueue();
         return { disposition: "queued" };
       }
     }
-    await this.sendTurn(p.text, p.images, p.id);
+    await this.sendTurn(p.text, p.images, p.id, p.audio);
     return { disposition: "started" };
   }
 
@@ -1222,7 +1236,7 @@ export class CodexAdapter implements ProviderAdapter {
     }
     return this.models
       .filter((m) => !m.hidden || m.id === this.settings.model)
-      .map((m) => ({ provider: this.settings.modelProvider || "openai", id: String(m.id), name: String(m.displayName ?? m.id), reasoning: true, enabled: true }));
+      .map((m) => ({ provider: this.settings.modelProvider || "openai", id: String(m.id), name: String(m.displayName ?? m.id), reasoning: true, enabled: true, ...(this.efforts(m).includes("persistent") ? { persistent: true } : {}) }));
   }
 
   async commands(): Promise<AgentCommand[]> {
@@ -1296,8 +1310,8 @@ export class CodexAdapter implements ProviderAdapter {
     await this.modelsLoaded;
     const m = this.modelInfo(id);
     if (this.models.length && !m) throw new Error(`Codex has no model "${id}"`);
-    const efforts: string[] = Array.isArray(m?.supportedReasoningEfforts) ? m!.supportedReasoningEfforts.map((e: Rec) => String(e.reasoningEffort)) : [];
-    const effort = this.settings.effort && (!efforts.length || efforts.includes(this.settings.effort)) ? this.settings.effort : str(m?.defaultReasoningEffort) ?? null;
+    const efforts = this.efforts(m);
+    const effort = this.settings.effort && ((!efforts.length && this.settings.effort !== "persistent") || efforts.includes(this.settings.effort)) ? this.settings.effort : str(m?.defaultReasoningEffort) ?? null;
     const patch: Rec = { model: id, ...(effort ? { effort } : {}) };
     if (this.settings.collaborationMode === "plan") patch.collaborationMode = this.collaboration("plan", id, effort);
     await this.updateSettings(patch, patch);
@@ -1306,7 +1320,8 @@ export class CodexAdapter implements ProviderAdapter {
 
   async setThinking(level: string): Promise<void> {
     const m = this.modelInfo(this.settings.model);
-    const efforts: string[] = Array.isArray(m?.supportedReasoningEfforts) ? m!.supportedReasoningEfforts.map((e: Rec) => String(e.reasoningEffort)) : [];
+    const efforts = this.efforts(m);
+    if (level === "persistent" && !efforts.includes(level)) throw new Error("This model does not offer Persistent mode.");
     if (efforts.length && !efforts.includes(level)) throw new Error(`${m?.displayName ?? this.settings.model} supports ${efforts.join(", ")}`);
     const patch: Rec = { effort: level };
     if (this.settings.collaborationMode === "plan") patch.collaborationMode = this.collaboration("plan", this.settings.model, level);
@@ -1465,7 +1480,7 @@ export class CodexAdapter implements ProviderAdapter {
       sessionFile: this.threadFile,
       sessionId: this.thread,
       model: this.settings.model,
-      thinking: this.settings.effort,
+      thinking: this.settings.effort === "persistent" ? null : this.settings.effort,
       terminalView: false,
     };
   }

@@ -345,3 +345,13 @@ test("Codex 0.177.4 Folder access / Trust this folder dialog parses as an approv
   ]);
   assert.equal(codexAtPrompt(trust), false);
 });
+
+test("Persistent sleep is taken only from Codex's live footer", () => {
+  const screen = ["• Working (2m 15s • esc to interrupt)", "", "› Ask Codex to do anything",
+    "  GPT-6.3-Astra persistent fast · /fixture", "  ? for shortcuts      ∞ Sleeping"].join("\n");
+  assert.deepEqual(readCodexStatusBar(screen), { modelLabel: "GPT-6.3-Astra", effort: "persistent", tier: "Fast" });
+  assert.equal(readCodexWorkingStatus(screen), "∞ Sleeping");
+  assert.equal(readCodexWorkingStatus(screen.replace("∞ Sleeping", "∞ Persistent (2m 15s)")), "Working · 2m 15s");
+  assert.equal(readCodexWorkingStatus(screen.replace("persistent fast", "high")), "Working · 2m 15s");
+  assert.equal(readCodexWorkingStatus(screen + "\n› next\n  GPT-6.3-Astra high · /fixture"), "Working · 2m 15s");
+});

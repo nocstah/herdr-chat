@@ -247,6 +247,13 @@ async function runStep(a, step) {
   ensureActive(a);
   const t = a.thread;
   if (step.wait !== undefined) return wait(a, step.wait);
+  if (step.sleep !== undefined) {
+    const item = { type: "sleep", id: uid(), durationMs: step.sleep };
+    itemStarted(a, item);
+    await wait(a, step.sleep);
+    itemCompleted(a, item);
+    return;
+  }
   if (step.text !== undefined) {
     const item = { type: "agentMessage", id: uid("msg_"), text: "", phase: step.phase ?? "final_answer", memoryCitation: null, delivery: null, questions: null };
     itemStarted(a, item);
