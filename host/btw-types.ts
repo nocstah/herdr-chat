@@ -87,6 +87,8 @@ export const BTW_MAX_QUESTION_CHARS = 4_000;
 export const BTW_MAX_EXCHANGES = 20;
 export const BTW_MAX_THREADS = 16;
 export const BTW_MAX_ANSWER_CHARS = 32_000;
+/** Side questions answering at once, over every thread: each is an agent process of its own. */
+export const BTW_MAX_RUNNING = 4;
 
 /**
  * Parse a `/btw` command line.

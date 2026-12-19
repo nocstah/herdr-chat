@@ -2689,7 +2689,7 @@ export class Chat {
     this.media.dispose();
     this.plain.reset();
     this.docPrep.cancelAll();
-    this.btw.dispose();
+    void this.btw.dispose();
     this.stopHandoffWatch();
     for (const s of this.sinks) s.bye("shutdown");
     await this.stopAgent();
@@ -2697,6 +2697,14 @@ export class Chat {
   }
 
   // ---------------------------------------------------------------- /btw side questions
+
+  /**
+   * The host is ending: stops the side questions still answering and deletes their copies of the conversation.
+   * Settles when that is done. (Antigravity's are its adapter's, ended with the agent.)
+   */
+  disposeBtw(): Promise<void> {
+    return this.btw.dispose();
+  }
 
   async btwAsk(question: string): Promise<{ thread: BtwThread; btw: BtwState | null }> {
     const thread = this.adapter.btwAsk ? await this.adapter.btwAsk(question) : await this.btw.ask(question);

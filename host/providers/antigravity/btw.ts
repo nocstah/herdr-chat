@@ -25,7 +25,8 @@ import { extractUserText, modelInfoOf } from "./items.ts";
 import type { AgyModelGroup } from "./models.ts";
 import { ANTIGRAVITY_TOOLS, decodeToolArgs } from "./tools.ts";
 import type { ForkToTabPlan } from "../types.ts";
-import { parseBtwCommand } from "../../btw-types.ts";
+import { sideAgentEnv } from "../env.ts";
+import { BTW_MAX_RUNNING, parseBtwCommand } from "../../btw-types.ts";
 import type {
   BtwExchange,
   BtwRunner,
@@ -479,7 +480,9 @@ function defaultRunner(
   return new Promise((resolve) => {
     const child = spawn(command, args, {
       cwd: opts.cwd,
-      env: opts.env ? { ...process.env, ...opts.env } : process.env,
+      // Without Herdr's hook variables (sideAgentEnv), or the side agent's own Herdr hook would report this
+      // chat's pane as working, done or blocked.
+      env: sideAgentEnv(opts.env ?? {}),
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
@@ -487,28 +490,49 @@ function defaultRunner(
     let timedOut = false;
     let aborted = false;
     let done = false;
+    let killTimer: NodeJS.Timeout | null = null;
+    let hardStop: NodeJS.Timeout | null = null;
     const MAX_BYTES = 16 * 1024 * 1024;
 
     const finish = (exitCode: number | null) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      if (hardStop) clearTimeout(hardStop);
       opts.signal?.removeEventListener("abort", onAbort);
       resolve({ stdout, stderr, exitCode, timedOut, aborted });
     };
 
-    const onAbort = () => {
-      aborted = true;
+    // SIGTERM, then SIGKILL for an agent that ignores it, then no more waiting for `close`: a process the
+    // agent started can hold the pipes open.
+    const terminate = () => {
       try {
         child.kill("SIGTERM");
       } catch {}
+      if (killTimer) return;
+      killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+        hardStop = setTimeout(() => {
+          child.stdout.destroy();
+          child.stderr.destroy();
+          finish(child.exitCode);
+        }, 1000);
+        hardStop.unref();
+      }, 1500);
+      killTimer.unref();
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      terminate();
     };
 
     const timer = setTimeout(() => {
       timedOut = true;
-      try {
-        child.kill("SIGTERM");
-      } catch {}
+      terminate();
     }, opts.timeoutMs);
     timer.unref();
 
@@ -582,6 +606,8 @@ export class AgyBtwManager {
   private tuiTurn: Promise<unknown> = Promise.resolve();
   /** Thread id currently waiting for `annotations/<convId>.pbtxt` to reveal its newly opened native side cascade. */
   private pendingNativeThreadId: string | null = null;
+  /** A native question stopped before its side cascade was known: that cascade, when it shows up, is not a thread. */
+  private stoppedNative: { until: number; question: string } | null = null;
   private disposed = false;
   private generation = 0;
 
@@ -652,6 +678,7 @@ export class AgyBtwManager {
     this.sideStatKeys.clear();
     this.titles = {};
     this.pendingNativeThreadId = null;
+    this.stoppedNative = null;
   }
 
   private publish(force = false): void {
@@ -692,6 +719,7 @@ export class AgyBtwManager {
         if (this.dismissedSideIds.has(sideId)) continue;
         const already = this.threads.find((t) => t.sideId === sideId);
         if (!already) {
+          if (!opts.initialLoad && !this.knownSideIds.has(sideId) && this.dropStoppedNative(sideId)) continue;
           // If we just sent `/btw` into the TUI and are waiting for its cascade id, bind directly onto
           // that optimistic thread instead of creating a duplicate second thread!
           const pending =
@@ -716,6 +744,9 @@ export class AgyBtwManager {
             via: "agent",
             fallbackQuestion: this.titles[sideId] || "Side question",
           });
+          // No transcript, and not a question just asked in the TUI (whose transcript is on its way): nothing
+          // says it is being answered, so it is not shown as asking. It is looked at again when the annotations change.
+          if (!parsed?.exchanges.length && !isNewExternal) continue;
           const exchanges: BtwExchange[] =
             parsed && parsed.exchanges.length > 0
               ? parsed.exchanges
@@ -760,11 +791,69 @@ export class AgyBtwManager {
 
     // Refresh any tracked side conversation whose transcript files changed on disk.
     for (const thread of this.threads) {
-      if (!thread.sideId) continue;
-      this.syncThreadTranscript(thread, Boolean(opts.force));
+      if (thread.sideId) this.syncThreadTranscript(thread, Boolean(opts.force));
+      this.settleStale(thread);
     }
 
     this.publish();
+  }
+
+  /**
+   * A question nobody answers any more: unanswered in its transcript (the agent was stopped, or crashed), no
+   * run of ours behind it, and untouched for longer than an answer may take. Shown as failed, not as asking:
+   * a thread that asks for ever also refuses every follow-up.
+   */
+  private settleStale(thread: BtwThread): void {
+    const last = thread.exchanges.at(-1);
+    if (!last || last.state !== "asking" || this.inflight.has(thread.id)) return;
+    if (Date.now() - thread.updatedAt <= (this.opts.answerTimeoutMs ?? ANSWER_TIMEOUT_MS)) return;
+    last.state = "error";
+    last.error = "This side question was not finished.";
+    last.endedAt = thread.updatedAt;
+  }
+
+  /**
+   * Whether `sideId` is the cascade of a native question that was stopped before Antigravity named it, showing
+   * up late. It is then dismissed: shown, it would be a thread the person had just closed. Told apart by its
+   * question once its transcript is there; before that, it is taken for the stopped one unless another native
+   * question waits for a cascade of its own.
+   */
+  private dropStoppedNative(sideId: string): boolean {
+    const stopped = this.stoppedNative;
+    if (!stopped || !this.dataDir) return false;
+    if (Date.now() > stopped.until) {
+      this.stoppedNative = null;
+      return false;
+    }
+    const first = readBtwTranscript(this.dataDir, sideId, { cwd: this.opts.cwd })?.exchanges[0]?.question;
+    if (first === undefined ? this.pendingNativeThreadId !== null : oneLine(first, Infinity) !== stopped.question) return false;
+    this.stoppedNative = null;
+    this.knownSideIds.add(sideId);
+    this.dismissedSideIds.add(sideId);
+    return true;
+  }
+
+  /**
+   * Called as a thread's run is stopped. True when Esc belongs in the TUI: a native question it still answers.
+   * One answered meanwhile gets none: Esc would act on whatever the TUI shows now.
+   */
+  private stopsNative(thread: BtwThread, op: InflightOp): boolean {
+    if (op.kind !== "tui") return false;
+    if (!thread.sideId && this.pendingNativeThreadId === thread.id) {
+      // Its `/btw` went to the TUI, which has not named the cascade yet: see dropStoppedNative.
+      this.stoppedNative = {
+        until: Date.now() + (this.opts.openTimeoutMs ?? OPEN_TIMEOUT_MS) + 3_000,
+        question: oneLine(thread.exchanges[0]?.question ?? "", Infinity),
+      };
+    }
+    this.syncThreadTranscript(thread);
+    return thread.exchanges.at(-1)?.state === "asking";
+  }
+
+  private checkRunning(): void {
+    if (this.inflight.size >= BTW_MAX_RUNNING) {
+      throw new Error(`Wait for a side question to finish first (${BTW_MAX_RUNNING} are running).`);
+    }
   }
 
   private syncThreadTranscript(thread: BtwThread, force = false): void {
@@ -785,13 +874,14 @@ export class AgyBtwManager {
     if (!parsed || parsed.exchanges.length === 0) return;
 
     // Merge parsed transcript exchanges onto thread, preserving any optimistic in-flight follow-up
-    // whose USER_INPUT hasn't been written to disk yet.
+    // whose USER_INPUT hasn't been written to disk yet. An exchange already on the thread is updated in
+    // place: the run that asked it holds that object, and settles it (a timeout, a failed fallback) by it.
     const merged: BtwExchange[] = parsed.exchanges.map((ex, idx) => {
       const prev = thread.exchanges[idx];
-      return {
-        ...ex,
-        via: prev?.via ?? thread.via,
-      };
+      if (!prev) return { ...ex, via: thread.via };
+      // What the host settled itself stands until the transcript has an outcome of its own.
+      if (prev.state !== "asking" && ex.state === "asking") return prev;
+      return Object.assign(prev, ex, { via: prev.via ?? thread.via });
     });
     const lastExisting = thread.exchanges.at(-1);
     if (
@@ -855,6 +945,7 @@ export class AgyBtwManager {
     if (question.length > MAX_QUESTION_CHARS) {
       throw new Error(`Side question is too long (max ${MAX_QUESTION_CHARS} characters).`);
     }
+    this.checkRunning();
 
     const gen = this.generation;
     const now = Date.now();
@@ -983,7 +1074,7 @@ export class AgyBtwManager {
             return "bound";
           }
           const after = readIds();
-          const found = after.find((id) => !before.has(id) && !this.knownSideIds.has(id));
+          const found = after.find((id) => !before.has(id) && !this.knownSideIds.has(id) && !this.dropStoppedNative(id));
           if (found) {
             this.knownSideIds.add(found);
             thread.sideId = found;
@@ -1055,12 +1146,15 @@ export class AgyBtwManager {
     }
     const thread = this.threads.find((t) => t.id === threadId || t.sideId === threadId);
     if (!thread) throw new Error("That side question is no longer open.");
+    // Its conversation is the new tab's now: a follow-up here would write into it beside that tab's agent.
+    if (thread.promoted) throw new Error("This side question moved to its own tab.");
     if (thread.exchanges.some((e) => e.state === "asking") || (this.inflight.has(thread.id) && thread.exchanges.at(-1)?.state === "asking")) {
       throw new Error("Wait for the current side question to finish first.");
     }
     if (thread.exchanges.length >= MAX_EXCHANGES) {
       throw new Error(`Reached the ${MAX_EXCHANGES}-turn limit for one side question. Start a new /btw.`);
     }
+    this.checkRunning();
 
     const gen = this.generation;
     const now = Date.now();
@@ -1255,7 +1349,7 @@ export class AgyBtwManager {
 
     if (res.exitCode !== 0 || (!parsedOut.response && parsedOut.error)) {
       exchange.state = "error";
-      exchange.error = parsedOut.error || res.stderr.trim() || "Antigravity could not answer the side question.";
+      exchange.error = parsedOut.error || res.stderr.trim().slice(0, 400) || "Antigravity could not answer the side question.";
       exchange.endedAt = Date.now();
       thread.updatedAt = Date.now();
       this.publish(true);
@@ -1392,9 +1486,10 @@ export class AgyBtwManager {
     if (!thread) return;
     const op = this.inflight.get(thread.id);
     if (op) {
+      const esc = this.stopsNative(thread, op);
       op.controller.abort();
       this.inflight.delete(thread.id);
-      if (op.kind === "tui") {
+      if (esc) {
         await this.opts.cancelTui?.().catch(() => {});
       }
     }
@@ -1419,9 +1514,10 @@ export class AgyBtwManager {
     const [thread] = this.threads.splice(idx, 1);
     const op = this.inflight.get(thread!.id);
     if (op) {
+      const esc = this.stopsNative(thread!, op);
       op.controller.abort();
       this.inflight.delete(thread!.id);
-      if (op.kind === "tui") {
+      if (esc) {
         await this.opts.cancelTui?.().catch(() => {});
       }
     }
@@ -1443,9 +1539,10 @@ export class AgyBtwManager {
   async closeAll(): Promise<void> {
     this.generation++;
     let needTuiCancel = false;
-    for (const op of this.inflight.values()) {
+    for (const [id, op] of this.inflight) {
+      const thread = this.threads.find((t) => t.id === id);
+      if (thread ? this.stopsNative(thread, op) : op.kind === "tui") needTuiCancel = true;
       op.controller.abort();
-      if (op.kind === "tui") needTuiCancel = true;
     }
     this.inflight.clear();
     if (needTuiCancel) {

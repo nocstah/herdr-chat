@@ -43,6 +43,9 @@ herdr-chat-host clipboard-image --out <file>
   (this computer's clipboard image saved as a PNG, {path} as JSON, path null when it holds none: a chat whose host
    runs on another machine sends it there)`;
 
+/** How long the host's exit waits for the /btw side questions to end and their copies to be deleted. */
+const BTW_EXIT_WAIT_MS = 4_000;
+
 function die(msg: string): never {
   process.stderr.write(`herdr-chat-host: ${msg}\n`);
   process.exit(2);
@@ -206,9 +209,13 @@ async function serve(a: Args, extra: { hint?: string; warning?: string | null } 
     shuttingDown = true;
     log("shutting down");
     watch?.stop();
+    // Side questions (/btw) still answering are stopped and their copies of the conversation deleted, while
+    // the agent stops. Waited for, but not for long: an agent that will not end must not keep the host from exiting.
+    const btwGone = chat.disposeBtw().catch(() => {});
     try {
       await chat.stopAgent();
     } catch {}
+    await Promise.race([btwGone, new Promise((r) => setTimeout(r, BTW_EXIT_WAIT_MS))]);
     chat.releaseLock();
     save({ pid: null, port: null, wsPort: null });
     if (!view) term.status("idle");

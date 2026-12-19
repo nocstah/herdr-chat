@@ -1,8 +1,15 @@
 // Split-right `/btw` side-chat pane (`props.btw`) and parent-chat compact strip.
 //
-// Styled and wired to behave like a native `HerdrChat` pane:
-//   - Matching glass background + smoothstep text-column scrim (`COL_MAX = 800`, `glass.json` fallback)
-//   - Native empty state (centered icon, title, floating composer) and bottom floating `composer-card` + `underRow`
+// It is drawn as a chat pane, so the two side by side read as one design, and marked as the side chat:
+//   - No bar of its own. The layout's pane header names the pane ("/btw · <chat>") and closes it, as it does for the chat
+//     beside it; a layout without pane headers gets a close button in the row under the composer.
+//   - What marks it: the `/btw` badge in the composer, the composer's accent border, and "Read-only" where the main
+//     chat shows its permission mode.
+//   - Its controls sit where the main chat keeps its own (chrome.js underRow): under the composer, a new side
+//     question on the left; "Full chat" (promote), the mode and the model on the right. The side threads are chips
+//     above the composer, shown once there is more than one.
+//   - Matching glass background + smoothstep text-column scrim (`COL_MAX = 800`, `glass.json` fallback), the empty
+//     state (centered title, roomy composer) and the reply composer of composer.js, at the same sizes.
 //   - Native `cards.js` / `rich.js` conversation visuals: right-aligned user bubbles (`verbatimUserMarkdown`),
 //     collapsible thinking rails, collapsible work-group tool rows, host-highlighted code cards + mermaid + tables
 //   - Native keyboard & selection ergonomics: `Enter` sends (`HerdrChatComposer`), `Shift+Enter` newline,
@@ -14,7 +21,7 @@ import { randomBytes } from "crypto";
 import * as fs from "fs/promises";
 import { div } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, Scrollbar, Textarea, TextareaState, TextView } from "gpui-base";
-import { appHome, exec, focused, home, keys, openOverlay, panes, run, setShared, shared, spaces, theme } from "herdr";
+import { appHome, exec, focused, home, keys, layout, openOverlay, panes, run, setShared, shared, spaces, theme } from "herdr";
 import { Connection } from "./connection.js";
 import { keepKeys } from "./keymap.js";
 import { actionName, bindShortcuts, keyHint, loadShortcuts } from "./shortcuts.js";
@@ -33,11 +40,14 @@ import { fileLink, resolveFilePath } from "./paths.js";
 import { openFile } from "./files.js";
 import { copyField } from "./composer.js";
 import { resolveChatGlass, GLASS_SHARED, glassColumnPalette } from "./glass.js";
+import { modelLabel } from "./model-label.js";
 import { MOD, PROVIDER_NAMES, absTime, alpha, beginChatFrame, endChatFrame, homeRel, icon, message, monoFont, plural, providerIcon, relTime, spinner } from "./util.js";
 import {
   BTW_PANES_SHARED,
   BTW_QUOTE_SHARED,
   btwEngineLabel,
+  btwExchangeStopped,
+  btwPaneName,
   btwStatusSummary,
   btwThreadLabel,
   canPromoteBtwThread,
@@ -46,6 +56,7 @@ import {
   formatBtwSelectionQuote,
   formatBtwThreadQuote,
   pickActiveBtwThread,
+  reconcileBtwSelection,
   registerBtwPane,
   summarizeBtwTools,
   unregisterBtwPane,
@@ -115,6 +126,7 @@ export class BtwPane {
 
     /** @type {{ threads: any[], activeId: string | null } | null} */
     this.btw = null;
+    this.btwLoaded = false; // the host's first state has arrived
     this.selectedId = this.p.threadId ?? null;
     this.composingNew = Boolean(this.p.composeNew);
     /** @type {Set<string>} */
@@ -141,9 +153,14 @@ export class BtwPane {
     this.rootFocus = cx.focus_handle();
     this.scroll = ScrollHandle.new();
     this.inputFocused = false;
-    this.inputPlaceholder = "Ask a side question…";
     this.input = null;
-    this.createInput(this.inputPlaceholder);
+    this.createInput();
+    // The layout frames this pane with a header (its name, a close button): the pane then draws no close of its own.
+    this.paneHeader = false;
+    this.paneHeaderAt = 0;
+    this.connSince = Date.now();
+    this.connWas = "connecting";
+    this.discarding = false;
 
     this.conn = new Connection({
       chat: this.parentChat,
@@ -171,10 +188,10 @@ export class BtwPane {
     });
   }
 
-  createInput(placeholder) {
-    const old = this.input;
-    this.inputPlaceholder = placeholder;
-    const ta = TextareaState.new({ placeholder });
+  // One text field for the pane's whole life. Its placeholder is drawn by the pane (renderPane): the app keeps
+  // drawing a field's first placeholder, so a field recreated with other words went on saying the old ones.
+  createInput() {
+    const ta = TextareaState.new({});
     ta.set_auto_grow(1, 8);
     ta.on("change", (_e, cx) => cx.notify());
     ta.on("focus", (_e, cx) => {
@@ -187,21 +204,25 @@ export class BtwPane {
       cx.notify();
     });
     this.input = ta;
-    if (old) {
-      try { old.release?.(); } catch {}
-    }
   }
 
-  syncPlaceholder(want, cx) {
-    if (this.closed || !this.input || this.inputPlaceholder === want) return;
-    if (String(this.input.value?.() ?? "") !== "") return;
-    const wasFocused = this.inputFocused;
-    this.createInput(want);
-    if (wasFocused) {
-      cx.timer.after(0, () => {
-        if (!this.closed) this.input?.focus?.();
-      });
-    }
+  // Whether the shown layout frames its panes with a header. Read on the pane's timer, never while drawing
+  // (a view that reads layout() in render redraws on every layout change).
+  refreshPaneHeader() {
+    const now = Date.now();
+    if (now - this.paneHeaderAt < 2000) return false;
+    this.paneHeaderAt = now;
+    let found = false;
+    /** @param {any} n */
+    const walk = (n) => {
+      if (found || !n || n.hidden) return;
+      if (n.content?.pane?.header && typeof n.content.pane.header === "object") { found = true; return; }
+      for (const c of n.children ?? []) walk(c);
+    };
+    try { walk(layout()); } catch {}
+    if (found === this.paneHeader) return false;
+    this.paneHeader = found;
+    return true;
   }
 
   focusInput() {
@@ -271,22 +292,17 @@ export class BtwPane {
   }
 
   applyBtw(next) {
-    const prevIds = new Set((this.btw?.threads ?? []).map((t) => t.id));
+    const prevIds = (this.btw?.threads ?? []).map((t) => t.id);
     this.btw = next && Array.isArray(next.threads) && next.threads.length ? next : null;
-    if (this.btw) {
-      const added = this.btw.threads.find((t) => !prevIds.has(t.id));
-      if (added) {
-        this.selectedId = added.id;
-        this.composingNew = false;
-        this.followBottom = true;
-      } else if (this.selectedId && !this.btw.threads.some((t) => t.id === this.selectedId)) {
-        this.selectedId = this.btw.activeId ?? this.btw.threads[this.btw.threads.length - 1]?.id ?? null;
-      } else if (!this.selectedId && !this.composingNew) {
-        this.selectedId = this.btw.activeId ?? this.btw.threads[this.btw.threads.length - 1]?.id ?? null;
-      }
-    } else {
-      this.selectedId = null;
+    const first = !this.btwLoaded;
+    this.btwLoaded = true;
+    if (!this.btw && prevIds.length > 0 && !this.discarding && !this.closingExplicit && !this.closed) {
+      this.flashText = { text: "The main chat discarded its side threads", at: Date.now(), err: true };
     }
+    const sel = reconcileBtwSelection({ prevIds, btw: this.btw, selectedId: this.selectedId, composingNew: this.composingNew, first });
+    this.selectedId = sel.selectedId;
+    this.composingNew = sel.composingNew;
+    if (sel.follow) this.followBottom = true;
   }
 
   activeThread() {
@@ -312,7 +328,7 @@ export class BtwPane {
           this.publishPane();
           if (!this.renamedPane) {
             this.renamedPane = true;
-            run("pane.rename", { pane: hit.pane, name: "/btw" });
+            run("pane.rename", { pane: hit.pane, name: btwPaneName(this.parentName) });
           }
           cx.notify();
         }
@@ -346,6 +362,15 @@ export class BtwPane {
     } else {
       this.publishPane();
     }
+    if (this.refreshPaneHeader()) changed = true;
+    const connNow = this.conn.status;
+    if (connNow !== this.connWas) {
+      this.connWas = connNow;
+      this.connSince = Date.now();
+      changed = true;
+    } else if (connNow !== "connected" && connNow !== "stopped" && connNow !== "failed" && Date.now() - this.connSince < 2500) {
+      changed = true; // the "Reconnecting…" hint appears after a moment, with no record to redraw it
+    }
     if (this.flashText && Date.now() - this.flashText.at > 4500) {
       this.flashText = null;
       changed = true;
@@ -365,9 +390,16 @@ export class BtwPane {
     if (changed) cx.notify();
   }
 
-  flash(text, cx) {
-    this.flashText = text ? { text, at: Date.now() } : null;
+  /** A line in the hint's place for a few seconds; `err` draws it in the warning colour. */
+  flash(text, cx, err = false) {
+    this.flashText = text ? { text, at: Date.now(), err: Boolean(err) } : null;
     cx?.notify?.();
+  }
+
+  /** What went wrong, in the person's words where the cause is the link to the main chat. */
+  fail(e, cx, prefix = "") {
+    const offline = this.conn?.status !== "connected";
+    this.flash(offline ? "Not connected to the main chat" : `${prefix}${message(e)}`, cx, true);
   }
 
   req(op, args = {}, opts) {
@@ -458,7 +490,7 @@ export class BtwPane {
       cx.write_to_clipboard(text);
       this.flash(`Copied ${plural(text.length, "character")}`, cx);
     } else {
-      this.flash("Nothing selected to copy", cx);
+      this.flash("Nothing selected to copy", cx, true);
     }
   }
 
@@ -540,7 +572,7 @@ export class BtwPane {
     const active = this.activeThread();
     const activeAsking = Boolean(active?.exchanges?.some((e) => e.state === "asking"));
     if (active && activeAsking) {
-      return this.flash("Wait for this answer to finish, or click + New for another question", cx);
+      return this.flash("Wait for this answer, or start a new side question with + New", cx, true);
     }
     this.input.set_value("");
     this.submitting = true;
@@ -549,7 +581,8 @@ export class BtwPane {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        if (active && !this.composingNew) {
+        // A promoted thread carries on in its own tab: what is typed under it is a new side question.
+        if (active && !active.promoted && !this.composingNew) {
           const d = await this.req("btw_follow", { thread: active.id, question: text });
           if (d?.btw) this.applyBtw(d.btw);
         } else {
@@ -559,11 +592,12 @@ export class BtwPane {
           if (d?.thread?.id) this.selectedId = d.thread.id;
         }
       } catch (e) {
-        this.input?.set_value?.(text);
-        this.flash(message(e), cx);
+        // The text goes back only into a field the person hasn't typed into since.
+        if (!this.closed && !String(this.input?.value?.() ?? "")) this.input?.set_value?.(text);
+        this.fail(e, cx);
       } finally {
         this.submitting = false;
-        this.input?.focus?.();
+        if (!this.closed) this.input?.focus?.();
         cx.notify();
       }
     });
@@ -577,13 +611,21 @@ export class BtwPane {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const d = thread && thread.exchanges.length > 1
+        const follow = Boolean(thread && !thread.promoted && thread.exchanges.length > 1);
+        const d = follow
           ? await this.req("btw_follow", { thread: thread.id, question: q })
           : await this.req("btw_ask", { question: q });
         if (d?.btw) this.applyBtw(d.btw);
         if (d?.thread?.id) this.selectedId = d.thread.id;
+        // A first question asked again starts a new thread: the failed one it replaces goes, or each retry would
+        // leave another dead thread among the chips.
+        if (!follow && thread?.id && !thread.promoted && d?.thread?.id && d.thread.id !== thread.id) {
+          const gone = await this.req("btw_close", { thread: thread.id }).catch(() => null);
+          if (gone?.btw !== undefined) this.applyBtw(gone.btw);
+          this.selectedId = d.thread.id;
+        }
       } catch (e) {
-        this.flash(message(e), cx);
+        this.fail(e, cx);
       } finally {
         this.submitting = false;
         cx.notify();
@@ -599,7 +641,7 @@ export class BtwPane {
         const d = await this.req("btw_cancel", { thread: active.id });
         if (d?.btw !== undefined) this.applyBtw(d.btw);
       } catch (e) {
-        this.flash(message(e), cx);
+        this.fail(e, cx);
       }
       cx.notify();
     });
@@ -623,12 +665,15 @@ export class BtwPane {
   }
 
   closeThread(id, cx) {
+    this.discarding = true;
     cx.spawn(async (cx) => {
       try {
         const d = await this.req("btw_close", { thread: id });
         if (d?.btw !== undefined) this.applyBtw(d.btw);
       } catch (e) {
-        this.flash(message(e), cx);
+        this.fail(e, cx);
+      } finally {
+        this.discarding = false;
       }
       cx.notify();
     });
@@ -699,7 +744,7 @@ export class BtwPane {
             ...(plan.folder || this.cwd ? { folder: plan.folder || this.cwd } : {}),
             argv: plan.argv,
           });
-          this.flash("Promoted to a full chat tab", cx);
+          this.flash("Opened as a full chat in a new tab", cx);
         } else if (plan?.kind === "chat") {
           const chat = `c-${randomBytes(4).toString("hex")}`;
           run("tab.new", {
@@ -714,12 +759,12 @@ export class BtwPane {
               ...(plan.forkFrom ? { forkFrom: plan.forkFrom } : {}),
             },
           });
-          this.flash("Promoted to a full chat tab", cx);
+          this.flash("Opened as a full chat in a new tab", cx);
         } else {
-          this.flash("Couldn't open promoted chat tab", cx);
+          this.flash("Couldn't open the full chat's tab", cx, true);
         }
       } catch (e) {
-        this.flash(`Promote failed: ${message(e)}`, cx);
+        this.fail(e, cx, "Couldn't open as a full chat: ");
       } finally {
         this.promoting = false;
         cx.notify();
@@ -730,15 +775,28 @@ export class BtwPane {
   closePane(cx) {
     if (this.closingExplicit) return;
     this.closingExplicit = true;
-    const myPane = this.place?.pane ?? null;
     const parentPane = this.parentPane;
-    cx.spawn(async () => {
+    cx.spawn(async (cx) => {
       try {
         if (this.conn?.status === "connected") {
           await this.req("btw_pane_closed", {}, { timeout: 2500 });
         }
       } catch {}
-      if (myPane) run("pane.close", { pane: myPane });
+      // Its own pane, looked up when the pane closes before the first lookup placed it. Never an unnamed
+      // pane.close: that would close whichever pane has the keyboard.
+      let myPane = this.place?.pane ?? null;
+      if (!myPane) {
+        try {
+          const live = panes();
+          myPane = (await allModPanes(MOD)).find((x) => x.props?.btw?.id === this.btwId && live.some((p) => p.pane === x.pane))?.pane ?? null;
+        } catch {}
+      }
+      if (!myPane) {
+        this.closingExplicit = false;
+        this.flash("Couldn't find this pane to close it", cx, true);
+        return;
+      }
+      run("pane.close", { pane: myPane });
       if (parentPane && panes().some((p) => p.pane === parentPane)) {
         run("pane.focus", { pane: parentPane });
       }
@@ -753,7 +811,8 @@ export class BtwPane {
     } catch {}
     if (!this.closingExplicit && this.conn?.status === "connected") {
       try {
-        this.conn.link?.send({ t: "req", id: 999999, op: "btw_pane_closed" });
+        // Fire and forget (the view is going away): its own id, outside the connection's `m<n>` ids.
+        this.conn.link?.send({ t: "req", id: `btw-closed-${this.btwId}`, op: "btw_pane_closed" })?.catch?.(() => {});
       } catch {}
     }
     this.input?.release?.();
@@ -767,7 +826,7 @@ export class BtwPane {
 
   enlarge(path, size, cx) {
     const rel = homeRel(path, appHome());
-    if (!rel) return this.flash("Can't show a file outside the app's folder", cx);
+    if (!rel) return this.flash("Can't show a file outside the app's folder", cx, true);
     const w = Math.min(1400, Math.max(320, (size?.w ?? 900) + 48));
     const h = Math.min(1000, Math.max(240, (size?.h ?? 600) + 80));
     openOverlay({ mod: MOD, kind: "dialog", width: 0.85, height: 0.85, props: { viewer: { path: rel, w: size?.w ?? null, h: size?.h ?? null, want: [w, h] } } });
@@ -869,9 +928,13 @@ export class BtwPane {
     const active = this.activeThread();
     const activeAsking = Boolean(active?.exchanges?.some((e) => e.state === "asking"));
     const canPromote = canPromoteBtwThread(active);
-    const answeredCount = (active?.exchanges ?? []).filter((e) => e.state === "answered" && e.answer?.trim()).length;
-    const wantPlaceholder = active && !this.composingNew ? "Ask a follow-up…" : "Ask a side question…";
-    this.syncPlaceholder(wantPlaceholder, cx);
+    const wantPlaceholder = activeAsking
+      ? "Answering…"
+      : active?.promoted
+        ? "Ask a new side question…"
+        : active
+          ? "Ask a follow-up…"
+          : "Ask a side question…";
     const textNow = String(this.input?.value?.() ?? "");
     const typed = Boolean(textNow.trim());
     const canSend = typed && !this.submitting && !activeAsking;
@@ -890,179 +953,82 @@ export class BtwPane {
       }
     }
 
-    // ---- top header (matches subBar / sharedBar: 34px, calm, clean) ----
-    const barBtn = (id, label, { ic = null, tip = null, disabled = false, activeStyle = false, onClick } = {}) =>
-      h_flex()
-        .id(id)
-        .flex_none()
-        .h(24)
-        .px(7)
-        .gap(4)
-        .items_center()
-        .rounded(6)
-        .text_size(11.5)
-        .font_medium()
-        .when(!disabled, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)))
-        .when(disabled, (e) => e.opacity(0.42))
-        .when(activeStyle && !disabled, (e) => e.bg(alpha(t.accent, 0.14)).text_color(t.accent))
-        .when(!activeStyle || disabled, (e) => e.text_color(t.muted))
-        .when(Boolean(tip), (e) => e.tooltip(tip))
-        .when(!disabled && Boolean(onClick), (e) => e.on_click(onClick))
-        .when(Boolean(ic), (e) => e.child(icon(ic, 12)))
-        .when(Boolean(label), (e) => e.child(label));
+    // ---- No bar of its own: the layout's pane header names the pane ("/btw"). What the old bar held sits around the
+    // composer, where the main chat keeps its own (chrome.js underRow): new on the left, the mode on the right.
+    const colW = this.colW();
+    const tiny = colW < 240;
+    const small = tiny || colW < 340;
+    const chip = (id, { tip = null, onClick = null, color = null, disabled = false } = {}) => {
+      let el = h_flex().id(id).flex_none().h(24).px(6).gap(5).items_center().rounded(6).text_size(12.5).text_color(color ?? t.muted);
+      if (disabled) el = el.opacity(0.45);
+      else if (onClick) el = el.cursor_pointer().hover((x) => x.bg(t.hover).text_color(t.foreground)).on_click(onClick);
+      if (tip) el = el.tooltip(tip);
+      return el;
+    };
 
-    // Avoid subscribing BtwPane.render to global panes(); focusParent() verifies live existence on click.
-    const parentClickable = Boolean(this.parentName && this.parentPane && this.conn.status !== "stopped" && this.conn.status !== "failed");
-    const header = h_flex()
-      .id("btw-header")
-      .flex_none()
-      .h(34)
-      .w_full()
-      .px(12)
-      .gap(8)
-      .items_center()
-      .bg(t.surface)
-      .border_b_1()
-      .border_color(t.border)
-      .text_size(12)
-      .child(activeAsking ? spinner(12, t.working ?? t.accent) : providerIcon(this.provider, 14))
-      .child(div().flex_none().font_semibold().text_color(t.foreground).child("/btw"))
-      .when(Boolean(this.parentName), (e) =>
-        e.child(
-          h_flex()
-            .id("btw-parent-link")
-            .min_w(0)
-            .max_w(220)
-            .h(22)
-            .px(5)
-            .rounded(5)
-            .items_center()
-            .text_size(11.5)
-            .text_color(t.dim)
-            .when(parentClickable, (el) =>
-              el.cursor_pointer()
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .tooltip(`Focus ${this.parentName}`)
-                .on_click(() => this.focusParent()),
-            )
-            .child(div().min_w(0).truncate().child(`from ${this.parentName}`)),
-        ),
-      )
-      .child(
-        div()
-          .flex_none()
-          .px(6)
-          .py(1)
-          .rounded(5)
-          .bg(alpha(active?.promoted ? t.ansi2 : t.accent, 0.13))
-          .text_size(10.5)
-          .font_medium()
-          .text_color(active?.promoted ? t.ansi2 : t.accent)
-          .child(active?.promoted ? "Promoted" : "Read-only"),
-      )
-      .child(div().flex_1())
-      .when(threads.length > 0, (e) =>
-        e.child(
-          barBtn("btw-new-btn", "New", {
-            ic: "plus",
-            tip: "Start a new side question",
-            activeStyle: this.composingNew,
-            onClick: (_e, cx) => this.startNew(cx),
-          }),
-        ),
-      )
-      .when(Boolean(active && answeredCount > 1), (e) =>
-        e.child(
-          barBtn("btw-quote-all-btn", "Quote all", {
-            ic: "quote",
-            tip: "Quote this entire side thread into the main chat composer",
-            onClick: (_e, cx) => this.quoteToMain(formatBtwThreadQuote(active), cx),
-          }),
-        ),
-      )
-      .when(Boolean(active), (e) =>
-        e.child(
-          barBtn("btw-promote-btn", this.promoting ? "Opening…" : "↗ Full chat", {
-            tip: active.promoted
-              ? "Already promoted to a full chat"
-              : canPromote
-                ? "Promote this read-only side thread into a full-tool chat tab"
-                : "Available once the side answer finishes",
-            disabled: !canPromote || this.promoting,
-            onClick: (_e, cx) => this.promoteActive(cx),
-          }),
-        ),
-      )
-      .child(
-        barBtn("btw-close-pane", "", {
-          ic: "x",
-          tip: "Close pane and discard unpromoted ephemeral side sessions",
-          onClick: (_e, cx) => this.closePane(cx),
-        }),
-      );
-
-    // ---- slim thread switcher (only when >1 thread or composing new alongside existing) ----
-    const threadTabs =
-      threads.length > 1 || (threads.length > 0 && this.composingNew)
-        ? h_flex()
-            .id("btw-thread-tabs")
-            .flex_none()
-            .w_full()
-            .h(32)
-            .px(10)
-            .gap(5)
-            .items_center()
-            .overflow_x_scroll()
-            .bg(alpha(t.surface, 0.82))
-            .border_b_1()
-            .border_color(t.border)
-            .children(
-              threads.map((th) => {
-                const isActive = !this.composingNew && active?.id === th.id;
-                const last = th.exchanges?.[th.exchanges.length - 1];
-                const asking = last?.state === "asking";
-                const err = last?.state === "error";
-                return h_flex()
-                  .id(`btw-tab-${th.id}`)
-                  .flex_none()
-                  .h(22)
-                  .pl(8)
-                  .pr(4)
-                  .gap(5)
-                  .items_center()
-                  .rounded(6)
-                  .border_1()
-                  .border_color(isActive ? alpha(t.accent, 0.45) : alpha(t.border, 0.7))
-                  .bg(isActive ? alpha(t.accent, 0.14) : alpha(t.background, 0.65))
-                  .text_size(11.5)
-                  .text_color(isActive ? t.foreground : t.muted)
-                  .cursor_pointer()
-                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                  .on_click((_e, cx) => this.selectThread(th.id, cx))
-                  .when(asking, (e) => e.child(spinner(10, t.working ?? t.accent)))
-                  .when(!asking && err, (e) => e.child(div().w(6).h(6).rounded(3).bg(t.ansi1)))
-                  .child(div().max_w(160).truncate().child(btwThreadLabel(th)))
-                  .child(
-                    h_flex()
-                      .id(`btw-tab-x-${th.id}`)
-                      .w(15)
-                      .h(15)
-                      .items_center()
-                      .justify_center()
-                      .rounded(4)
-                      .text_color(t.dim)
-                      .hover((s) => s.bg(alpha(t.ansi1, 0.16)).text_color(t.ansi1))
-                      .tooltip("Discard this side thread")
-                      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-                      .on_click((_e, cx) => {
-                        cx.stop_propagation();
-                        this.closeThread(th.id, cx);
-                      })
-                      .child(icon("x", 10)),
-                  );
-              }),
-            )
-        : null;
+    // ---- The side threads, as chips above the composer: only when there is more than one to choose from.
+    const showThreads = threads.length > 1 || (threads.length > 0 && this.composingNew);
+    const threadRow = showThreads
+      ? h_flex()
+          .id("btw-threads")
+          .w_full()
+          .min_w(0)
+          .h(26)
+          .gap(5)
+          .items_center()
+          .overflow_x_scroll()
+          .children(
+            threads.map((th) => {
+              const isActive = !this.composingNew && active?.id === th.id;
+              const last = th.exchanges?.[th.exchanges.length - 1];
+              const asking = last?.state === "asking";
+              const err = last?.state === "error" && !btwExchangeStopped(last);
+              // Chips share the row as tabs do: they narrow (to a floor) before the row starts to scroll.
+              return h_flex()
+                .id(`btw-tab-${th.id}`)
+                .flex_shrink(1)
+                .min_w(72)
+                .max_w(220)
+                .h(24)
+                .pl(8)
+                .pr(4)
+                .gap(5)
+                .items_center()
+                .rounded(6)
+                .border_1()
+                .border_color(isActive ? alpha(t.accent, 0.45) : alpha(t.border, 0.7))
+                .bg(isActive ? alpha(t.accent, 0.14) : alpha(t.surface, 0.7))
+                .text_size(11.5)
+                .text_color(isActive ? t.foreground : t.muted)
+                .cursor_pointer()
+                .hover((x) => x.bg(t.hover).text_color(t.foreground))
+                .tooltip(btwThreadLabel(th, 160))
+                .on_click((_e, cx) => this.selectThread(th.id, cx))
+                .when(asking, (e) => e.child(spinner(10, t.working ?? t.accent)))
+                .when(!asking && err, (e) => e.child(div().w(6).h(6).rounded(3).bg(t.ansi1)))
+                .child(div().flex_1().min_w(0).truncate().child(btwThreadLabel(th, 40)))
+                .child(
+                  h_flex()
+                    .id(`btw-tab-x-${th.id}`)
+                    .flex_none()
+                    .w(16)
+                    .h(16)
+                    .items_center()
+                    .justify_center()
+                    .rounded(4)
+                    .text_color(t.dim)
+                    .hover((x) => x.bg(alpha(t.ansi1, 0.16)).text_color(t.ansi1))
+                    .tooltip("Discard this side thread")
+                    .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                    .on_click((_e, cx) => {
+                      cx.stop_propagation();
+                      this.closeThread(th.id, cx);
+                    })
+                    .child(icon("x", 10)),
+                );
+            }),
+          )
+      : null;
 
     const connBanner =
       this.conn.status === "stopped" || this.conn.status === "failed"
@@ -1080,7 +1046,22 @@ export class BtwPane {
                 .text_size(12.5)
                 .text_color(t.foreground)
                 .child(icon("alert", 13).text_color(t.blocked))
-                .child(div().flex_1().min_w(0).child("The parent chat host disconnected.")),
+                .child(div().flex_1().min_w(0).child("The main chat ended, so this side chat can't ask anything more."))
+                .child(
+                  h_flex()
+                    .id("btw-ended-close")
+                    .flex_none()
+                    .h(24)
+                    .px(8)
+                    .items_center()
+                    .rounded(6)
+                    .border_1()
+                    .border_color(alpha(t.blocked, 0.4))
+                    .cursor_pointer()
+                    .hover((x) => x.bg(alpha(t.blocked, 0.14)))
+                    .on_click((_e, cx) => this.closePane(cx))
+                    .child("Close"),
+                ),
             ),
           )
         : null;
@@ -1090,6 +1071,7 @@ export class BtwPane {
     const taWrap = shieldTyping(
       div()
         .id("btw-composer-box")
+        .relative()
         .w_full()
         .min_w(0)
         .when(compact, (e) => e.flex_1())
@@ -1103,6 +1085,21 @@ export class BtwPane {
           if (!copyField(this.input, cx)) this.copySelectedText(cx);
         })
         .on_action("herdrchat_paste", (_e, cx) => this.pasteIntoInput(cx))
+        // The placeholder, under the field (whose own background is clear) so the caret draws over it.
+        .when(!textNow, (e) =>
+          e.child(
+            div()
+              .absolute()
+              .top(compact ? 10 : 13)
+              .left(compact ? 8 : 16)
+              .right(4)
+              .truncate()
+              .text_size(14)
+              .line_height(LINE_H)
+              .text_color(t.dim)
+              .child(wantPlaceholder),
+          ),
+        )
         .child(
           Textarea.new(this.input)
             .w_full()
@@ -1110,7 +1107,7 @@ export class BtwPane {
             .line_height(LINE_H)
             .text_color(t.foreground)
             .bg(alpha(t.background, 0))
-            .when(compact, (e) => e.pl(16).pr(4).py(10))
+            .when(compact, (e) => e.pl(8).pr(4).py(10))
             .when(!compact, (e) => e.px(16).pt(13).pb(8)),
         ),
     );
@@ -1133,20 +1130,43 @@ export class BtwPane {
       .on_click((_e, cx) => (stopBtn ? this.cancelActive(cx) : this.submit(cx)))
       .child(icon(stopBtn ? "square" : "arrow-up", stopBtn ? 11 : 15));
 
+    // What marks the composer as the side chat's: the command that opened it.
+    const badge = div()
+      .id("btw-badge")
+      .flex_none()
+      .h(20)
+      .px(6)
+      .flex()
+      .items_center()
+      .rounded(5)
+      .bg(alpha(t.accent, 0.13))
+      .font_family(c.mono)
+      .text_size(11.5)
+      .font_medium()
+      .text_color(t.accent)
+      .tooltip(this.parentName ? `Side question about ${this.parentName}: read-only, the main chat carries on` : "Side question: read-only, the main chat carries on")
+      .child("/btw");
+
+    const connStatus = this.conn.status;
+    const offline = connStatus === "stopped" || connStatus === "failed";
+    const waitingConn = !offline && connStatus !== "connected" && now - this.connSince > 1500;
+    const promoted = Boolean(active?.promoted);
     const hintText = this.flashText?.text
-      ?? (activeAsking
-        ? "Answering read-only… · Esc stops"
-        : active?.promoted
-          ? "Promoted · session kept on disk"
-          : `${btwEngineLabel(this.provider, active?.via)} · closing discards`);
-    const hintColor = this.flashText ? t.blocked : t.dim;
+      ?? (waitingConn
+        ? "Reconnecting to the main chat…"
+        : activeAsking
+          ? "Answering · Esc stops"
+          : promoted
+            ? "Promoted · carries on in its own tab"
+            : `${btwEngineLabel(this.provider, active?.via).replace(/ · read-only$/, "")} · discarded when closed`);
+    const hintColor = this.flashText ? (this.flashText.err ? t.blocked : t.muted) : t.dim;
 
     const composerCard = v_flex()
       .id("btw-composer-card")
       .w_full()
       .rounded(compact ? 14 : 18)
       .border_1()
-      .border_color(this.inputFocused ? alpha(t.foreground, 0.2) : t.input)
+      .border_color(this.inputFocused ? alpha(t.accent, 0.55) : alpha(t.accent, 0.3))
       .bg(t.surface)
       .shadow_sm()
       .cursor_text()
@@ -1159,6 +1179,7 @@ export class BtwPane {
             .min_w(0)
             .items_end()
             .cursor_text()
+            .child(div().id("btw-badge-wrap").flex_none().pl(10).pb(12).child(badge))
             .child(taWrap)
             .child(div().id("btw-send-wrap").flex_none().pr(6).pb(6).on_mouse_down("left", stopDown).child(sendBtn)),
         ),
@@ -1167,23 +1188,117 @@ export class BtwPane {
         e.child(taWrap).child(
           h_flex()
             .id("btw-composer-bar")
-            .h(42)
-            .pl(14)
+            .h(44)
+            .pl(12)
             .pr(8)
             .gap(8)
             .items_center()
             .cursor_text()
+            .child(badge)
             .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(hintColor).child(hintText))
             .child(sendBtn),
         ),
       );
 
-    // underRow matching HerdrChat: folder on left, hint in middle (when compact), model on right.
+    // ---- Under the composer, laid out as the main chat's row (chrome.js underRow): on the left a new side question,
+    // the folder and what the keys do now; on the right the way out to a full chat, the mode (read-only) and the model.
     const cwdDisplay = (this.cwd || "").replace(this.homeDir, "~");
     const folderName = cwdDisplay === "~" || cwdDisplay === "/" ? cwdDisplay : cwdDisplay.split("/").filter(Boolean).at(-1) ?? cwdDisplay;
     const latestModel = active?.exchanges?.slice().reverse().find((e) => e.model)?.model ?? this.parentModel;
-    const modelText = shortModelName(latestModel);
-    const narrow = this.colW() < 340;
+    const modelText = latestModel ? modelLabel(shortModelName(latestModel)) : null;
+    const modeColor = promoted ? t.ansi2 : t.accent;
+    const left = [];
+    if (threads.length > 0) {
+      left.push(
+        chip("btw-new", {
+          tip: this.composingNew ? "Asking a new side question (Esc goes back)" : "New side question (this one stays open)",
+          color: this.composingNew ? t.accent : t.muted,
+          onClick: (_e, cx) => this.startNew(cx),
+        })
+          .when(this.composingNew, (e) => e.bg(alpha(t.accent, 0.14)))
+          .child(icon("plus", 14))
+          .when(!small, (e) => e.child("New")),
+      );
+    }
+    if (cwdDisplay) {
+      left.push(
+        chip("btw-folder", {
+          tip: `${cwdDisplay} · click to copy`,
+          onClick: (_e, cx) => {
+            cx.write_to_clipboard(this.cwd || cwdDisplay);
+            this.flash("Copied folder path", cx);
+          },
+        })
+          .flex_shrink(1)
+          .min_w(0)
+          .child(icon("folder", 13))
+          .when(!tiny, (e) => e.child(div().min_w(0).max_w(Math.max(60, Math.round(colW * 0.3))).truncate().child(folderName))),
+      );
+    }
+    // What the keys do now, or a flash. A narrow pane keeps it only for what matters (a flash, an answer on its
+    // way, a lost link).
+    // The first question's roomy card has the line inside it.
+    if (compact && !tiny && (!small || this.flashText || activeAsking || waitingConn)) {
+      left.push(div().id("btw-hint").flex_1().min_w(0).px(6).truncate().text_size(11.5).text_color(hintColor).tooltip(hintText).child(hintText));
+    }
+    const right = [];
+    if (active) {
+      right.push(
+        chip("btw-promote", {
+          tip: promoted
+            ? "Already a full chat"
+            : canPromote
+              ? "Open this side thread as a full chat in a new tab (with tools; its session is kept)"
+              : "Available once the answer is in",
+          disabled: !canPromote || this.promoting,
+          onClick: (_e, cx) => this.promoteActive(cx),
+        })
+          .child(icon("maximize", 12))
+          .when(!small, (e) => e.child(this.promoting ? "Opening…" : "Full chat")),
+      );
+    }
+    right.push(
+      h_flex()
+        .id("btw-mode")
+        .flex_none()
+        .h(24)
+        .pl(4)
+        .pr(2)
+        .items_center()
+        .tooltip(promoted
+          ? "Promoted: this thread also runs as a full chat in its own tab"
+          : "Read-only: a side question can read files and search, but not edit or run commands that change things")
+        .child(
+          div().px(6).h(20).flex().items_center().rounded(5).bg(alpha(modeColor, 0.13)).text_size(11).font_medium().text_color(modeColor)
+            .child(promoted ? "Promoted" : "Read-only"),
+        ),
+    );
+    if (modelText) {
+      right.push(
+        div().id("btw-model").flex_none().h(24).px(6).flex().items_center().text_size(12.5).text_color(t.foreground)
+          .tooltip(`${this.providerName} · ${latestModel}`)
+          .child(div().max_w(small ? 90 : 160).truncate().child(modelText)),
+      );
+    }
+    // The layout's pane header closes the pane; a layout without one gets the close here.
+    if (!this.paneHeader) {
+      right.push(
+        h_flex()
+          .id("btw-close-pane")
+          .flex_none()
+          .w(24)
+          .h(24)
+          .items_center()
+          .justify_center()
+          .rounded(6)
+          .text_color(t.dim)
+          .cursor_pointer()
+          .hover((x) => x.bg(t.hover).text_color(t.foreground))
+          .tooltip("Close the side chat (side threads that weren't promoted are discarded)")
+          .on_click((_e, cx) => this.closePane(cx))
+          .child(icon("x", 12)),
+      );
+    }
     const underRow = h_flex()
       .id("btw-under-row")
       .w_full()
@@ -1192,55 +1307,10 @@ export class BtwPane {
       .gap(8)
       .items_center()
       .overflow_hidden()
-      .child(
-        h_flex()
-          .flex_1()
-          .min_w(0)
-          .gap(4)
-          .items_center()
-          .overflow_hidden()
-          .when(Boolean(cwdDisplay), (e) =>
-            e.child(
-              h_flex()
-                .id("btw-folder")
-                .flex_none()
-                .h(24)
-                .px(6)
-                .gap(5)
-                .items_center()
-                .rounded(6)
-                .text_size(12)
-                .text_color(t.muted)
-                .cursor_pointer()
-                .hover((s) => s.bg(t.hover).text_color(t.foreground))
-                .tooltip(`${cwdDisplay} · click to copy`)
-                .on_click((_e, cx) => {
-                  cx.write_to_clipboard(this.cwd || cwdDisplay);
-                  this.flash("Copied folder path", cx);
-                })
-                .child(icon("folder", 12.5))
-                .when(!narrow, (el) => el.child(div().max_w(140).truncate().child(folderName))),
-            ),
-          )
-          .when(compact, (e) =>
-            e.child(div().flex_1().min_w(0).px(4).truncate().text_size(11.5).text_color(hintColor).child(hintText)),
-          ),
-      )
-      .when(Boolean(modelText), (e) =>
-        e.child(
-          div()
-            .flex_none()
-            .h(24)
-            .px(6)
-            .flex()
-            .items_center()
-            .text_size(12)
-            .text_color(t.muted)
-            .child(div().max_w(150).truncate().child(modelText)),
-        ),
-      );
+      .child(h_flex().flex_1().min_w(0).gap(2).items_center().overflow_hidden().children(left))
+      .child(h_flex().flex_none().gap(0).items_center().children(right));
 
-    const composerBlock = v_flex().w_full().gap(6).child(composerCard).child(underRow);
+    const composerBlock = v_flex().w_full().gap(8).children([threadRow, composerCard, underRow].filter(Boolean));
 
     // ---- root element (matching HerdrChat root) ----
     let root = v_flex()
@@ -1271,8 +1341,6 @@ export class BtwPane {
       .on_mouse_down("left", () => this.pressIn())
       .on_mouse_down("right", () => this.openPaneMenu())
       .on_mouse_down_out(() => { this.keysElsewhere = true; })
-      .child(header)
-      .when(Boolean(threadTabs), (e) => e.child(threadTabs))
       .when(Boolean(connBanner), (e) => e.child(connBanner));
 
     // ---- empty state (matches HerdrChat emptyState + centered composer) ----
@@ -1328,7 +1396,7 @@ export class BtwPane {
       .w_full()
       .overflow_y_scroll()
       .track_scroll(this.scroll)
-      .py(12)
+      .pb(12)
       .on_scroll_wheel((e, cx) => {
         try {
           const off = this.scroll.offset();
@@ -1424,7 +1492,7 @@ export class BtwPane {
         div()
           .relative()
           .flex_none()
-          .pt(14)
+          .pt(20)
           .pb(6)
           .child(this.column(composerBlock))
           .when(Boolean(selPill || latestPill), (e) =>
@@ -1670,7 +1738,36 @@ export class BtwPane {
     }
 
     // 5. Error banner (with Retry)
-    const errorBox = isErr
+    // A question the person stopped is not a failure: a quiet line with "Ask again", not the red box.
+    const stopped = btwExchangeStopped(ex);
+    const stoppedRow = stopped
+      ? h_flex()
+          .id(`btw-stopped-${idx}`)
+          .w_full()
+          .gap(8)
+          .items_center()
+          .text_size(12.5)
+          .text_color(t.dim)
+          .child(div().child("Stopped"))
+          .child(
+            h_flex()
+              .id(`btw-retry-${idx}`)
+              .flex_none()
+              .h(22)
+              .px(6)
+              .gap(4)
+              .items_center()
+              .rounded(6)
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover).text_color(t.foreground))
+              .tooltip("Ask this question again")
+              .on_click((_e, cx) => this.retryExchange(ex, thread, cx))
+              .child(icon("rotate", 11))
+              .child("Ask again"),
+          )
+      : null;
+
+    const errorBox = isErr && !stopped
       ? h_flex()
           .w_full()
           .px(10)
@@ -1711,7 +1808,13 @@ export class BtwPane {
       model,
       dur,
     ].filter(Boolean);
+    // A narrow pane keeps the time (the model is named under the composer) and shorter words on the buttons.
+    const metaFull = metaParts.join(" · ");
+    const narrowCol = c.colW < 440;
+    const metaText = narrowCol ? (dur || metaFull) : metaFull;
 
+    const answered = (thread.exchanges ?? []).filter((e) => e.state === "answered" && e.answer?.trim());
+    const wholeThread = answered.length > 1 && answered[answered.length - 1] === ex;
     const actionsRow =
       ex.state === "answered" && hasAnswer
         ? h_flex()
@@ -1734,7 +1837,26 @@ export class BtwPane {
                 .tooltip("Quote this Q&A into the main chat composer")
                 .on_click((_e, cx) => this.quoteToMain(formatBtwQuote(ex), cx))
                 .child(icon("quote", 12))
-                .child("Quote to main"),
+                .child(c.colW < 340 ? "Quote" : "Quote to main"),
+            )
+            // Under a thread's last answer, once it has more than one: the whole thread as one quote.
+            .when(wholeThread, (e) =>
+              e.child(
+                h_flex()
+                  .id(`btw-quote-all-${idx}`)
+                  .h(22)
+                  .px(6)
+                  .gap(5)
+                  .items_center()
+                  .rounded(6)
+                  .text_size(11.5)
+                  .text_color(t.dim)
+                  .cursor_pointer()
+                  .hover((s) => s.bg(t.hover).text_color(t.foreground))
+                  .tooltip("Quote this whole side thread into the main chat composer")
+                  .on_click((_e, cx) => this.quoteToMain(formatBtwThreadQuote(thread), cx, "Quoted the thread into main chat composer"))
+                  .child("Whole thread"),
+              ),
             )
             .child(copyButton(`msg:${exKey}`, ex.answer, c, { size: 12, label: "Copy", tip: "Copy Markdown" }))
             .child(copyButton(`chat:${exKey}`, () => formatForChat(ex.answer), c, {
@@ -1744,13 +1866,28 @@ export class BtwPane {
               tip: "Copy clean plain text for chat apps (Telegram, WhatsApp, Slack)",
               doneTip: "Copied for chat",
             }))
-            .child(div().flex_1())
-            .when(metaParts.length > 0, (e) =>
-              e.child(div().text_size(11.5).text_color(t.dim).child(metaParts.join(" · "))),
+            // The model and the time take what room is left, cut short in a narrow pane (the words are in the tip).
+            .child(
+              h_flex()
+                .flex_1()
+                .min_w(0)
+                .justify_end()
+                .when(Boolean(metaText), (e) =>
+                  e.child(
+                    div()
+                      .id(`btw-meta-${idx}`)
+                      .min_w(0)
+                      .truncate()
+                      .text_size(11.5)
+                      .text_color(t.dim)
+                      .tooltip(metaFull)
+                      .child(metaText),
+                  ),
+                ),
             )
         : null;
 
-    const assistantParts = [thinkingEl, toolGroupEl, answerBody, errorBox, actionsRow].filter(Boolean);
+    const assistantParts = [thinkingEl, toolGroupEl, answerBody, stoppedRow, errorBox, actionsRow].filter(Boolean);
 
     return v_flex()
       .id(`btw-ex-${idx}`)

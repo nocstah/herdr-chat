@@ -793,8 +793,16 @@ async function control(rec) {
 
 // ---------- stdin ----------
 for (const r of replay?.pre ?? []) out(structuredClone({ ...r.rec, session_id: sessionId }));
+// Print mode with a plain prompt (`-p` without `--input-format stream-json`, as the host's /btw fork runs the
+// CLI): the whole of stdin is one prompt. Its turn's records go out, then the process ends, as the CLI's does.
+const PLAIN = flag("--input-format") !== "stream-json" && !replay;
+let plain = "";
 let buf = Buffer.alloc(0);
 process.stdin.on("data", (chunk) => {
+  if (PLAIN) {
+    plain += chunk.toString("utf8");
+    return;
+  }
   buf = Buffer.concat([buf, chunk]);
   let i;
   while ((i = buf.indexOf(10)) >= 0) {
@@ -837,6 +845,16 @@ process.stdin.on("data", (chunk) => {
   }
 });
 process.stdin.on("end", () => {
+  if (PLAIN && plain.trim()) {
+    log({ type: "_plain", prompt: plain });
+    runTurn({ uuid: uuid(), content: plain.trim(), priority: "next" })
+      .catch((e) => process.stderr.write(`fake-claude: ${e?.stack ?? e}\n`))
+      .finally(() => {
+        cleanup();
+        process.exit(0);
+      });
+    return;
+  }
   cleanup();
   // The real CLI exits 1 when its last turn was aborted; 0 otherwise.
   process.exit(0);

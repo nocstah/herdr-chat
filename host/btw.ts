@@ -3,7 +3,8 @@
 // Each provider forks the active conversation headlessly in read-only mode so side
 // questions work mid-turn without interrupting or mutating the main conversation:
 //   - Claude Code: `claude -p --resume <id> --fork-session --session-id <new> --output-format stream-json --tools Read,Grep,Glob`
-//                  with `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`; cleanup unlinks `<new>.jsonl` (+ `<new>/`).
+//                  with `--strict-mcp-config` (no MCP servers: theirs are tools too, and not read-only ones)
+//                  and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`; cleanup unlinks `<new>.jsonl` (+ `<new>/`).
 //   - Codex:       `codex exec --json --skip-git-repo-check -s read-only fork <thread> -`
 //                  and `resume <copyId> -` for follow-ups; cleanup runs `codex delete --force <copyId>`.
 //   - Pi:          `pi -p --fork <session> --session-dir <scratchDir> --mode json --tools read,grep,find,ls --no-extensions -- <prompt>`
@@ -32,11 +33,13 @@ import { CLAUDE_TOOLS } from "./providers/claude/tools.ts";
 import { CODEX_TOOLS } from "./providers/codex/tools.ts";
 import { PI_TOOLS } from "./providers/pi/tools.ts";
 import { sessionDirs as piSessionDirs } from "./providers/pi/sessions.ts";
+import { sideAgentEnv } from "./providers/env.ts";
 import type { ForkToTabPlan } from "./providers/types.ts";
 import {
   BTW_MAX_ANSWER_CHARS,
   BTW_MAX_EXCHANGES,
   BTW_MAX_QUESTION_CHARS,
+  BTW_MAX_RUNNING,
   BTW_MAX_THREADS,
   buildForkedFollowPrompt,
   buildForkedSidePrompt,
@@ -83,6 +86,8 @@ type StreamState = {
 
 type InflightEntry = {
   controller: AbortController;
+  /** Settles when the run has returned, so its agent process has ended. */
+  done: Promise<void>;
 };
 
 export type BtwManagerOptions = {
@@ -443,10 +448,14 @@ export function applyPiStreamLine(line: string, st: StreamState, cwd: string): b
 
 const MAX_STDOUT_BYTES = 4 * 1024 * 1024;
 const MAX_STDERR_BYTES = 512 * 1024;
+/** After SIGKILL, how long the runner still waits for the child's `close`. */
+const HARD_STOP_MS = 1_000;
 
 export function defaultStreamRunner(command: string, args: string[], opts: BtwRunnerOptions): Promise<BtwRunnerResult> {
   return new Promise((resolve) => {
-    const env: Record<string, string | undefined> = { ...process.env, ...(opts.env ?? {}) };
+    // Without Herdr's hook variables (sideAgentEnv), or the side agent's own Herdr hook would report this
+    // chat's pane as working, done or blocked.
+    const env = sideAgentEnv(opts.env ?? {});
     if (opts.env && "NODE_OPTIONS" in opts.env && !opts.env.NODE_OPTIONS) delete env.NODE_OPTIONS;
 
     const child = spawn(command, args, {
@@ -467,11 +476,20 @@ export function defaultStreamRunner(command: string, args: string[], opts: BtwRu
     let aborted = false;
     let settled = false;
     let killEscalation: NodeJS.Timeout | null = null;
+    let hardStop: NodeJS.Timeout | null = null;
 
     const terminate = () => {
       try { child.kill("SIGTERM"); } catch {}
+      if (killEscalation) return;
       killEscalation = setTimeout(() => {
         try { child.kill("SIGKILL"); } catch {}
+        // `close` waits for the pipes, which a process the agent started can hold open: stop waiting for it.
+        hardStop = setTimeout(() => {
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          finish(child.exitCode);
+        }, HARD_STOP_MS);
+        hardStop.unref();
       }, 1500);
       killEscalation.unref();
     };
@@ -481,6 +499,7 @@ export function defaultStreamRunner(command: string, args: string[], opts: BtwRu
       settled = true;
       clearTimeout(timer);
       if (killEscalation) clearTimeout(killEscalation);
+      if (hardStop) clearTimeout(hardStop);
       opts.signal?.removeEventListener("abort", onAbort);
       if (lineBuf.trim() && opts.onStdoutLine) {
         try { opts.onStdoutLine(lineBuf); } catch {}
@@ -556,6 +575,8 @@ export class BtwManager {
   private activeId: string | null = null;
   private leftovers = new Map<string, Leftover>(); // threadId -> Leftover
   private inflight = new Map<string, InflightEntry>(); // threadId -> AbortController
+  /** Runs still ending and copies still being deleted: what `dispose()` waits for. */
+  private pending = new Set<Promise<unknown>>();
   private seq = 0;
   private generation = 0;
   private disposed = false;
@@ -625,6 +646,7 @@ export class BtwManager {
     if (!["claude", "codex", "pi"].includes(ctx.provider)) {
       throw new Error(`/btw is not supported for ${ctx.provider}.`);
     }
+    this.checkRunning();
 
     const gen = this.generation;
     const now = Date.now();
@@ -668,10 +690,13 @@ export class BtwManager {
     }
     const thread = this.threads.find((t) => t.id === threadId || t.sideId === threadId);
     if (!thread) throw new Error("That side question is no longer open.");
+    // Its copy is the new tab's conversation now: a follow-up here would fork the main chat a second time.
+    if (thread.promoted) throw new Error("This side question moved to its own tab.");
     if (thread.exchanges.some((e) => e.state === "asking")) throw new Error("Wait for the current side question to finish first.");
     if (thread.exchanges.length >= BTW_MAX_EXCHANGES) {
       throw new Error(`Reached the ${BTW_MAX_EXCHANGES}-turn limit for one side question. Start a new /btw.`);
     }
+    this.checkRunning();
 
     const ctx = this.opts.getContext();
     const gen = this.generation;
@@ -701,17 +726,18 @@ export class BtwManager {
   async cancel(threadId: string): Promise<void> {
     const thread = this.threads.find((t) => t.id === threadId || t.sideId === threadId);
     if (!thread) return;
+    const last = thread.exchanges.at(-1);
+    if (last && last.state === "asking" && thread.exchanges.length === 1) {
+      // close() stops the run itself, and deletes the copy once the run has ended.
+      await this.close(thread.id);
+      return;
+    }
     const entry = this.inflight.get(thread.id);
     if (entry) {
       entry.controller.abort();
       this.inflight.delete(thread.id);
     }
-    const last = thread.exchanges.at(-1);
     if (last && last.state === "asking") {
-      if (thread.exchanges.length === 1) {
-        await this.close(thread.id);
-        return;
-      }
       last.state = "error";
       last.error = "Canceled.";
       last.endedAt = Date.now();
@@ -732,7 +758,7 @@ export class BtwManager {
     const left = this.leftovers.get(thread!.id);
     if (left) {
       this.leftovers.delete(thread!.id);
-      if (!thread!.promoted) void this.cleanupLeftover(left);
+      if (!thread!.promoted) void this.discard(left, entry);
     }
     if (this.activeId === thread!.id) {
       this.activeId = this.threads.length ? this.threads[Math.min(idx, this.threads.length - 1)]!.id : null;
@@ -744,14 +770,17 @@ export class BtwManager {
   async closeAll(): Promise<void> {
     this.generation++;
     for (const entry of this.inflight.values()) entry.controller.abort();
-    this.inflight.clear();
     const cleanups: Promise<void>[] = [];
     for (const thread of this.threads) {
       const left = this.leftovers.get(thread.id);
       if (left && !thread.promoted) {
-        cleanups.push(this.cleanupLeftover(left));
+        // A thread still answering: its copy is deleted once the run has ended, which this call does not wait for.
+        const entry = this.inflight.get(thread.id);
+        const gone = this.discard(left, entry);
+        if (!entry) cleanups.push(gone);
       }
     }
+    this.inflight.clear();
     this.leftovers.clear();
     this.threads = [];
     this.activeId = null;
@@ -825,7 +854,11 @@ export class BtwManager {
     void this.closeAll();
   }
 
-  dispose(): void {
+  /**
+   * Stops every run and deletes the copies. The promise settles when the runs have ended and the copies are
+   * gone: the host's exit waits for it (main.ts), other callers need not.
+   */
+  dispose(): Promise<void> {
     this.disposed = true;
     if (this.streamTimer) {
       clearTimeout(this.streamTimer);
@@ -833,14 +866,41 @@ export class BtwManager {
     }
     this.generation++;
     for (const entry of this.inflight.values()) entry.controller.abort();
-    this.inflight.clear();
     for (const thread of this.threads) {
       const left = this.leftovers.get(thread.id);
-      if (left && !thread.promoted) void this.cleanupLeftover(left);
+      if (left && !thread.promoted) void this.discard(left, this.inflight.get(thread.id));
     }
+    this.inflight.clear();
     this.leftovers.clear();
     this.threads = [];
     this.activeId = null;
+    return this.settled();
+  }
+
+  private async settled(): Promise<void> {
+    while (this.pending.size) await Promise.allSettled([...this.pending]);
+  }
+
+  private track(work: Promise<unknown>): void {
+    this.pending.add(work);
+    const forget = () => void this.pending.delete(work);
+    work.then(forget, forget);
+  }
+
+  /**
+   * Deletes a thread's copy, after its run when one is still going: an agent that is still ending writes its
+   * copy once more, which would put a file deleted now back.
+   */
+  private discard(left: Leftover, entry?: InflightEntry): Promise<void> {
+    const gone = entry ? entry.done.then(() => this.cleanupLeftover(left)) : this.cleanupLeftover(left);
+    this.track(gone);
+    return gone;
+  }
+
+  private checkRunning(): void {
+    if (this.inflight.size >= BTW_MAX_RUNNING) {
+      throw new Error(`Wait for a side question to finish first (${BTW_MAX_RUNNING} are running).`);
+    }
   }
 
   private trimThreads(): void {
@@ -852,7 +912,7 @@ export class BtwManager {
         const left = this.leftovers.get(dropped.id);
         if (left) {
           this.leftovers.delete(dropped.id);
-          if (!dropped.promoted) void this.cleanupLeftover(left);
+          if (!dropped.promoted) void this.discard(left);
         }
       }
     }
@@ -869,8 +929,10 @@ export class BtwManager {
   ): Promise<void> {
     const controller = new AbortController();
     const signal = controller.signal;
-    const entry: InflightEntry = { controller };
+    let ended!: () => void;
+    const entry: InflightEntry = { controller, done: new Promise<void>((r) => (ended = r)) };
     this.inflight.set(thread.id, entry);
+    this.track(entry.done);
 
     const timeoutMs = this.opts.answerTimeoutMs ?? ANSWER_TIMEOUT_MS;
     const st: StreamState = {
@@ -891,8 +953,12 @@ export class BtwManager {
       let env: Record<string, string> | undefined;
       let parseLine: (line: string) => boolean;
       let leftoverCandidate: Leftover | null = null;
+      // This turn's Codex copy, once Codex has named it, and whether its thread holds it (closing the thread then deletes it).
+      let codexLeft = null as Extract<Leftover, { kind: "codex" }> | null;
+      let codexOnThread = false;
       const since = Date.now() - CLOCK_SLACK_MS;
-      const prompt = isFollow ? buildForkedFollowPrompt(exchange.question) : buildForkedSidePrompt(exchange.question);
+      // A follow-up whose thread has no copy on disk forks the conversation again: it is then asked as a first question.
+      let prompt = isFollow ? buildForkedFollowPrompt(exchange.question) : buildForkedSidePrompt(exchange.question);
 
       if (ctx.provider === "claude") {
         command = command || "claude";
@@ -919,6 +985,7 @@ export class BtwManager {
             "--include-partial-messages",
             "--tools", CLAUDE_READ_TOOLS,
             "--disable-slash-commands",
+            "--strict-mcp-config",
             ...(ctx.model ? ["--model", ctx.model] : []),
             ...(ctx.thinking ? ["--effort", ctx.thinking] : []),
           ];
@@ -927,6 +994,8 @@ export class BtwManager {
             ? basename(ctx.sessionFile, ".jsonl")
             : null;
           const canFork = Boolean(parentId && UUID_RE.test(parentId));
+          // A chat with no conversation yet has nothing to fork: the question is then asked on its own.
+          prompt = buildForkedSidePrompt(exchange.question);
           let copyId = this.newId();
           while (copyId === parentId || findClaudeSessionFile(configDir, copyId) !== null) {
             copyId = this.newId();
@@ -952,6 +1021,7 @@ export class BtwManager {
             "--include-partial-messages",
             "--tools", CLAUDE_READ_TOOLS,
             "--disable-slash-commands",
+            "--strict-mcp-config",
             ...(ctx.model ? ["--model", ctx.model] : []),
             ...(ctx.thinking ? ["--effort", ctx.thinking] : []),
           ];
@@ -972,8 +1042,12 @@ export class BtwManager {
         ];
         if (isFollow && existing?.kind === "codex") {
           args = [...execBase, "resume", existing.id, "-"];
+          // The copy keeps the `since` of the turn that made it: this turn's would disown it at cleanup.
+          codexLeft = existing;
+          codexOnThread = true;
         } else {
           const parentId = threadIdOf(ctx.sessionFile, ctx.sessionId);
+          prompt = buildForkedSidePrompt(exchange.question);
           args = parentId ? [...execBase, "fork", parentId, "-"] : [...execBase, "-"];
         }
         stdin = prompt;
@@ -1005,7 +1079,9 @@ export class BtwManager {
         }
         env = agentDir ? { PI_CODING_AGENT_DIR: agentDir } : undefined;
         const copyFile = isFollow ? findPiCopyFile(scratchDir) : null;
-        const parentSession = !isFollow && ctx.sessionFile && existsSync(ctx.sessionFile) ? ctx.sessionFile : null;
+        // No copy in the scratch folder (the first question failed before Pi wrote one): fork the conversation again.
+        const parentSession = !copyFile && ctx.sessionFile && existsSync(ctx.sessionFile) ? ctx.sessionFile : null;
+        if (!copyFile) prompt = buildForkedSidePrompt(exchange.question);
         args = [
           "-p",
           ...(copyFile ? ["--session", copyFile] : parentSession ? ["--fork", parentSession] : []),
@@ -1021,6 +1097,29 @@ export class BtwManager {
         parseLine = (line) => applyPiStreamLine(line, st, runCwd);
       }
 
+      // Codex names its copy in `thread.started`. It goes on the thread at once: closing the thread or the host's
+      // exit while Codex still answers then deletes it.
+      const noteCodexCopy = (): void => {
+        if (ctx.provider !== "codex" || !st.threadId || codexLeft?.id === st.threadId) return;
+        const parentId = threadIdOf(ctx.sessionFile, ctx.sessionId);
+        if (st.threadId === parentId) return;
+        const codexHome = ctx.configDir || defaultCodexHome(this.home);
+        codexLeft = {
+          kind: "codex",
+          id: st.threadId,
+          parentId,
+          home: ctx.configDir && ctx.configDir !== join(this.home, ".codex") ? ctx.configDir : null,
+          command,
+          cwd: runCwd,
+          proofPath: findCodexRollout(codexHome, st.threadId) ?? join(codexHome, "sessions", `rollout-${st.threadId}.jsonl`),
+          since,
+        };
+        codexOnThread = !(signal.aborted || gen !== this.generation || this.disposed);
+        if (!codexOnThread) return;
+        this.leftovers.set(thread.id, codexLeft);
+        thread.sideId = st.threadId;
+      };
+
       const res = await this.runner(command, args, {
         cwd: runCwd,
         env,
@@ -1029,7 +1128,9 @@ export class BtwManager {
         signal,
         onStdoutLine: (line) => {
           if (signal.aborted || gen !== this.generation || this.disposed) return;
-          if (!parseLine(line)) return;
+          const changed = parseLine(line);
+          noteCodexCopy();
+          if (!changed) return;
           exchange.answer = capBtwAnswer(st.answer);
           exchange.thinking = st.thinking.trim() || null;
           exchange.tools = st.tools.map((t) => ({ ...t }));
@@ -1045,27 +1146,15 @@ export class BtwManager {
       }
 
       // Record Codex's newly created thread id for follow-ups & cleanup (even if aborted, so it gets cleaned up!).
-      if (ctx.provider === "codex" && st.threadId) {
-        const parentId = threadIdOf(ctx.sessionFile, ctx.sessionId);
-        if (st.threadId !== parentId) {
-          const codexHome = ctx.configDir || defaultCodexHome(this.home);
-          const rollout = findCodexRollout(codexHome, st.threadId) ?? join(codexHome, "sessions", `rollout-${st.threadId}.jsonl`);
-          const codexLeft: Leftover = {
-            kind: "codex",
-            id: st.threadId,
-            parentId,
-            home: ctx.configDir && ctx.configDir !== join(this.home, ".codex") ? ctx.configDir : null,
-            command,
-            cwd: runCwd,
-            proofPath: rollout,
-            since,
-          };
-          if (signal.aborted || res.aborted || gen !== this.generation || this.disposed) {
-            void this.cleanupLeftover(codexLeft);
-            return;
-          }
-          this.leftovers.set(thread.id, codexLeft);
-          thread.sideId = st.threadId;
+      noteCodexCopy();
+      if (codexLeft) {
+        const rollout = findCodexRollout(ctx.configDir || defaultCodexHome(this.home), codexLeft.id);
+        if (rollout) codexLeft.proofPath = rollout;
+        // Closed before Codex named its copy: no thread holds it, so it is deleted here. One a thread holds is
+        // deleted by whatever closes that thread; a cancelled follow-up keeps its thread, and so its copy.
+        if (!codexOnThread) {
+          void this.discard(codexLeft);
+          return;
         }
       }
 
@@ -1094,6 +1183,7 @@ export class BtwManager {
         return;
       }
 
+      this.dropMissingCopy(thread);
       for (const t of st.tools) if (t.status === "running") t.status = "done";
       exchange.tools = st.tools.map((t) => ({ ...t }));
       exchange.thinking = st.thinking.trim() || null;
@@ -1114,9 +1204,16 @@ export class BtwManager {
       }
 
       const finalText = (st.finalAnswer ?? st.answer).trim();
-      if (st.error || (res.exitCode !== 0 && !finalText)) {
+      // An agent that ended badly without a finished answer (it crashed, or was killed) leaves what it had
+      // written, shown as a failed answer rather than a finished one.
+      if (st.error || (res.exitCode !== 0 && !st.finalAnswer)) {
         exchange.state = "error";
-        exchange.error = st.error || res.stderr.trim().slice(0, 400) || `${providerLabel(ctx.provider)} exited with code ${res.exitCode ?? "?"}.`;
+        exchange.answer = capBtwAnswer(st.answer);
+        const how = res.exitCode === null ? "it was killed" : `exit code ${res.exitCode}`;
+        exchange.error = st.error
+          || (finalText ? `${providerLabel(ctx.provider)} stopped before it finished answering (${how}).` : "")
+          || res.stderr.trim().slice(0, 400)
+          || `${providerLabel(ctx.provider)} exited with code ${res.exitCode ?? "?"}.`;
         exchange.endedAt = Date.now();
         thread.updatedAt = Date.now();
         this.opts.log(`btw ${ctx.provider} failed: exit=${res.exitCode}`);
@@ -1144,6 +1241,7 @@ export class BtwManager {
       this.publish(true);
     } catch (e) {
       if (signal.aborted || gen !== this.generation || this.disposed) return;
+      this.dropMissingCopy(thread);
       exchange.state = "error";
       exchange.error = e instanceof Error ? e.message : String(e);
       exchange.endedAt = Date.now();
@@ -1151,7 +1249,20 @@ export class BtwManager {
       this.publish(true);
     } finally {
       if (this.inflight.get(thread.id) === entry) this.inflight.delete(thread.id);
+      ended();
     }
+  }
+
+  /**
+   * A question that failed before Claude Code wrote its copy leaves no session to resume. The copy is
+   * forgotten, so that a follow-up forks the conversation again.
+   */
+  private dropMissingCopy(thread: BtwThread): void {
+    const left = this.leftovers.get(thread.id);
+    if (left?.kind !== "claude") return;
+    if (findClaudeSessionFile(left.configDir, left.id) || existsSync(left.proofPath)) return;
+    this.leftovers.delete(thread.id);
+    thread.sideId = null;
   }
 
   private async cleanupLeftover(left: Leftover): Promise<void> {
@@ -1173,11 +1284,12 @@ export class BtwManager {
         const sessionsPrefix = join(codexHome, "sessions") + sep;
         if (!rollout.startsWith(sessionsPrefix) || !basename(rollout).endsWith(`-${left.id}.jsonl`)) return;
         if (isOwnedPath(rollout, left.since) !== "ours") return;
-        await this.runner(left.command || "codex", ["delete", "--force", left.id], {
+        const res = await this.runner(left.command || "codex", ["delete", "--force", left.id], {
           cwd: this.home,
           env: left.home ? { CODEX_HOME: left.home } : undefined,
           timeoutMs: 30_000,
         });
+        if (res.exitCode !== 0) this.opts.log(`btw cleanup (codex): delete ${left.id} failed: exit=${res.exitCode}${res.timedOut ? " (timed out)" : ""}`);
         return;
       }
       if (left.kind === "pi") {

@@ -11,3 +11,14 @@ export function agentEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv 
   delete env.HERDR_ENV;
   return env;
 }
+
+/**
+ * A `/btw` side agent's environment: without Herdr's hook variables, as the chat's agent runs, but not marked
+ * as it (no HERDR_CHAT_HOST). A hook takes that mark to mean the chat shows an approval card beside it and
+ * waits long for a device's answer; a side agent has no card, so its hook must give up soon and let it answer.
+ */
+export function sideAgentEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const env = agentEnv(extra);
+  if (extra.HERDR_CHAT_HOST === undefined) delete env.HERDR_CHAT_HOST;
+  return env;
+}

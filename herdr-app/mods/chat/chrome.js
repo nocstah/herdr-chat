@@ -17,6 +17,7 @@ import { verbatimPlainMarkdown } from "./paste.js";
 import { activityRowIds, visibleActivityEntries } from "./selcopy.js";
 import { appZoom } from "./timeline.js";
 import { galleryChromeChip } from "./gallery.js";
+import { modelLabel } from "./model-label.js";
 
 export const ACTIVITY_HEIGHT_DEFAULT = 240;
 export const ACTIVITY_HEIGHT_MIN = 48;
@@ -111,12 +112,8 @@ const cap = (s) => String(s).charAt(0).toUpperCase() + String(s).slice(1);
 export const effortLabel = (level) => (level && level !== "default" ? EFFORT_LABELS[level] ?? cap(level) : null);
 export const modeLabel = (id, modes) => (id ? modes?.find((m) => m.id === id)?.label ?? MODE_LABELS[id] ?? cap(id) : null);
 
-// "claude-opus-5-5" (a terminal's transcript names the model by its id) → "Opus 5.5"; "Claude Haiku 4.5" →
-// "Haiku 4.5", as the Claude app says them; any other name as it is.
-export function modelLabel(name) {
-  const id = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?(?:\[1m\])?$/i.exec(String(name));
-  return id ? `${cap(id[1].toLowerCase())} ${id[2]}${id[3] ? `.${id[3]}` : ""}` : shortModel(name);
-}
+// The model's name as the Claude app says it (model-label.js, shared with the /btw pane).
+export { modelLabel };
 
 function underChip(id, t, { tip, onClick, color } = {}) {
   let el = h_flex().id(id).h(24).px(6).gap(5).items_center().rounded(6).text_size(12.5).text_color(color ?? t.muted).flex_none();
@@ -304,10 +301,6 @@ export function micButton(v, t, { side = 30 } = {}) {
     .on_click((_e, cx) => v.control("dictate", cx)).child(icon("mic", 15));
 }
 
-// "Claude Haiku 4.5" → "Haiku 4.5"; "GPT-5.6 Luna" → "GPT-5.6 Luna" (no vendor word to drop).
-function shortModel(name) {
-  return String(name).replace(/^(Claude|Anthropic|OpenAI|Google)\s+/i, "");
-}
 
 const STATUS_LABELS = { "codex-mode": "Mode", "codex-tier": "Service tier", "codex-limits": "Usage limits", "codex-tip": "Codex tip" };
 function statusesPopover(v, t) {

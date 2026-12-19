@@ -108,7 +108,7 @@ import { ACTIVITY_HEIGHT_MIN, activityDrawer, backgroundStrip, clampActivityHeig
 import { SwarmPanel, swarmDrawer, swarmModal, swarmStrip } from "./swarm.js";
 import { ArtifactReviewPanel, artifactDialogCard, artifactModal, artifactStrip } from "./artifacts.js";
 import { BtwPane, btwStrip } from "./btw.js";
-import { BTW_PANES_SHARED, BTW_QUOTE_SHARED, findLiveBtwPane, parseBtwInput } from "./btw-logic.js";
+import { BTW_PANES_SHARED, BTW_QUOTE_SHARED, btwQuoteStale, btwSplitPending, findLiveBtwPane, parseBtwInput } from "./btw-logic.js";
 import { pendingArtifactsOf } from "./artifact-logic.js";
 import { RecapReplies } from "./recap-replies.js";
 import { DEFAULT_RECAP_FOOTER, DEFAULT_RECAP_REPLIES, RECAP_FOOTER_SHARED, RECAP_REPLIES_SHARED, normalizeRecapFooterMode, resolveActivityAutoCollapse, resolvePlanAutoCollapse } from "./recap-replies-logic.js";
@@ -2661,6 +2661,12 @@ export default class HerdrChat extends View {
       cx.notify();
       return;
     }
+    // A pane split a moment ago hasn't published itself yet (it looks up its own pane first): a second /btw must
+    // not split another. Its question, if it had one, was asked above and shows in that pane.
+    if (btwSplitPending(this.btwPanePending)) {
+      cx.notify();
+      return;
+    }
     const me = this.resolvePane() ?? this.myPane();
     if (!me || this.peekMode) {
       if (!q) this.flash("Open this chat in a tab to split a /btw pane", cx);
@@ -2668,6 +2674,9 @@ export default class HerdrChat extends View {
     }
     const btwId = `btw-${randomBytes(4).toString("hex")}`;
     this.btwPanePending = { btwId, at: Date.now() };
+    // The pane that was here is replaced, not closed: the late "it closed" check below must not discard what the
+    // new pane is about to show (a question asked again right after closing the old pane).
+    this.knownBtwPane = null;
     this.btwPaneGoneAt = 0;
     run("pane.split", {
       direction: "right",
@@ -2694,8 +2703,15 @@ export default class HerdrChat extends View {
   /** Picks up a quote sent from the split-right `/btw` pane and appends it into the main composer. */
   consumeBtwQuote(cx) {
     if (this.isSharedReadOnly()) return false;
-    const q = /** @type {{ id?: string, chat?: string, text?: string } | null} */ (shared(BTW_QUOTE_SHARED));
-    if (!q || q.chat !== this.chat || !q.id || q.id === this.lastBtwQuoteId) return false;
+    const q = /** @type {{ id?: string, chat?: string, text?: string, at?: number } | null} */ (shared(BTW_QUOTE_SHARED));
+    if (!q) return false;
+    // A quote nobody picked up (its chat closed, or showed its terminal face): dropped, by whichever chat sees it,
+    // so it can't land in a composer minutes later.
+    if (btwQuoteStale(q, Date.now())) {
+      setShared(BTW_QUOTE_SHARED, null);
+      return false;
+    }
+    if (q.chat !== this.chat || !q.id || q.id === this.lastBtwQuoteId) return false;
     this.lastBtwQuoteId = q.id;
     setShared(BTW_QUOTE_SHARED, null);
     const body = String(q.text ?? "").trim();
