@@ -385,3 +385,73 @@ test("Hardening: staged filenames strip ImageMagick metacharacters and ANSI esca
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("MediaTracker surfaces Read-referenced images with origin='read', autoTrigger=false, inline attachment, and matching sourceGroup on overwrite", () => {
+  const root = mkdtempSync(join(tmpdir(), "herdr-media-read-"));
+  try {
+    const cwd = join(root, "cwd");
+    const imgDir = join(root, "img");
+    mkdirSync(join(cwd, "shots"), { recursive: true });
+    mkdirSync(imgDir, { recursive: true });
+    const shotPath = join(cwd, "shots", "screen.png");
+    writeFileSync(shotPath, png(100, 80, 11));
+    // Make it stale (1 hour old) to prove Read tools do NOT require freshness mtime
+    const oldDate = new Date(Date.now() - 3600_000);
+    utimesSync(shotPath, oldDate, oldDate);
+
+    const tracker = new MediaTracker({ cwd, imageDir: imgDir, generateThumbs: false });
+    const readTool: ToolItem = {
+      id: "r1",
+      kind: "tool",
+      ts: Date.now(),
+      toolCallId: "rc1",
+      name: "read",
+      title: "Read shots/screen.png",
+      status: "done",
+      args: '{"path":"shots/screen.png"}',
+      output: "",
+      outputTruncated: false,
+      detail: { type: "read", path: shotPath },
+    };
+    const added = tracker.onToolEnded(readTool, "", { live: true });
+    assert.equal(added.length, 1);
+    assert.equal(readTool.imageFiles?.length, 1, "Read tool gets inline thumbnail attached");
+
+    let snap = tracker.snapshot();
+    assert.equal(snap.length, 1);
+    assert.equal(snap[0]!.origin, "read");
+    assert.equal(snap[0]!.autoTrigger, false);
+    assert.match(snap[0]!.sourceGroup ?? "", /^sg-[0-9a-f]{12}$/);
+    const sg1 = snap[0]!.sourceGroup;
+
+    // Now overwrite shots/screen.png via a command -> revision 2 shares the exact same sourceGroup!
+    const writeCmd: ToolItem = {
+      id: "w1",
+      kind: "tool",
+      ts: Date.now(),
+      toolCallId: "wc1",
+      name: "bash",
+      title: "$ python edit.py shots/screen.png",
+      status: "done",
+      args: '{"command":"python edit.py shots/screen.png"}',
+      output: "Updated shots/screen.png",
+      outputTruncated: false,
+      detail: { type: "bash", command: "python edit.py shots/screen.png" },
+    };
+    tracker.noteToolStarted(writeCmd);
+    writeFileSync(shotPath, png(100, 80, 88));
+    tracker.onToolEnded(writeCmd, "Updated shots/screen.png", { live: true });
+
+    snap = tracker.snapshot();
+    assert.equal(snap.length, 2);
+    assert.equal(snap[0]!.revision, 1);
+    assert.equal(snap[1]!.revision, 2);
+    assert.equal(snap[1]!.origin, "command");
+    assert.equal(snap[1]!.autoTrigger, true);
+    assert.equal(snap[1]!.sourceGroup, sg1, "v1 and v2 share identical opaque sourceGroup");
+
+    tracker.dispose();
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

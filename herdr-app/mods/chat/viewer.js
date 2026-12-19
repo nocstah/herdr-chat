@@ -25,12 +25,18 @@
 import { div, image } from "gpui-kit";
 import * as fs from "fs/promises";
 import { h_flex, v_flex } from "gpui-base";
-import { appHome, closeOverlay, nextCommand, props, readTextFile, setShared, theme } from "herdr";
+import { appHome, closeOverlay, exec, nextCommand, props, readTextFile, setShared, theme } from "herdr";
 import { stateDir } from "./connection.js";
 import { Debug } from "./debug.js";
 import { alpha, homeRel, icon } from "./util.js";
 import { MAC } from "./platform.js";
-import { GALLERY_JUMP_SHARED, formatDims } from "./gallery-logic.js";
+import {
+  GALLERY_JUMP_SHARED,
+  GALLERY_QUOTE_SHARED,
+  copyImageFileToClipboard,
+  findComparePair,
+  formatDims,
+} from "./gallery-logic.js";
 
 const MIN = 0.1;
 const MAX = 8;
@@ -45,9 +51,10 @@ const UNDER_MS = 2000; // the previous bucket stays under a new one this long
 export class Viewer {
   constructor(v, cx) {
     this.chat = v.chat ?? null;
+    this.readOnly = Boolean(v.readOnly);
     const rawList = Array.isArray(v.images) && v.images.length
       ? v.images.filter((x) => x && typeof x.path === "string" && x.path)
-      : [{ path: v.path, w: v.w ?? null, h: v.h ?? null, name: v.name ?? null, label: v.label ?? null, itemId: v.itemId ?? null, sourcePath: v.sourcePath ?? null, revision: v.revision ?? null }];
+      : [{ path: v.path, w: v.w ?? null, h: v.h ?? null, name: v.name ?? null, label: v.label ?? null, itemId: v.itemId ?? null, sourcePath: v.sourcePath ?? null, sourceGroup: v.sourceGroup ?? null, mimeType: v.mimeType ?? null, revision: v.revision ?? null }];
     this.images = rawList;
     this.index = Math.max(0, Math.min(rawList.length - 1, Number.isInteger(v.index) ? v.index : 0));
     const [W, H] = v.want ?? [900, 600];
@@ -55,9 +62,13 @@ export class Viewer {
     this.drag = null;
     this.wheels = 0;
     this.copiedUntil = 0;
+    this.copiedImgUntil = 0;
+    this.compareMode = v.compare ? "side" : null; // null | "side" | "blink"
+    this.blinkBefore = false;
     this.focus = cx.focus_handle();
     this.debug = new Debug(cx, "viewer", () => this.dump());
     this.loadIndex(this.index, cx, { initial: true });
+    if (this.compareMode && !this.comparePair()) this.compareMode = null;
     cx.spawn(async (cx) => {
       await cx.sleep(30);
       this.focus.focus();
@@ -84,6 +95,37 @@ export class Viewer {
     return this.images[this.index] ?? this.images[0];
   }
 
+  comparePair() {
+    return findComparePair(this.images, this.current());
+  }
+
+  cycleCompare() {
+    const pair = this.comparePair();
+    if (!pair) {
+      this.compareMode = null;
+      this.blinkBefore = false;
+      return false;
+    }
+    if (!this.compareMode) this.compareMode = "side";
+    else if (this.compareMode === "side") { this.compareMode = "blink"; this.blinkBefore = false; }
+    else { this.compareMode = null; this.blinkBefore = false; }
+    this.debug.mark();
+    return true;
+  }
+
+  toggleBlink() {
+    const pair = this.comparePair();
+    if (!pair) return false;
+    if (this.compareMode !== "blink") {
+      this.compareMode = "blink";
+      this.blinkBefore = true;
+    } else {
+      this.blinkBefore = !this.blinkBefore;
+    }
+    this.debug.mark();
+    return true;
+  }
+
   loadIndex(idx, cx, { initial = false } = {}) {
     const clamped = Math.max(0, Math.min(this.images.length - 1, idx));
     if (!initial && clamped === this.index) return;
@@ -100,6 +142,8 @@ export class Viewer {
     this.x = 0;
     this.y = 0;
     this.drag = null;
+    this.blinkBefore = false;
+    if (this.compareMode && !this.comparePair()) this.compareMode = null;
     this.source = null;
     this.buckets = new Map([[1, this.path]]); // scale → rel path of a written copy
     this.writing = new Set();
@@ -192,6 +236,10 @@ export class Viewer {
       this.loadIndex(0, cx);
     } else if (k === "end" && this.images.length > 1) {
       this.loadIndex(this.images.length - 1, cx);
+    } else if (k === "c" || k === "C") {
+      if (!this.cycleCompare()) return false;
+    } else if (k === " " || k === "space") {
+      if (!this.toggleBlink()) return false;
     } else return false;
     this.lastKey = k;
     return true;
@@ -317,46 +365,99 @@ export class Viewer {
       .child(image(this.buckets.get(scale) ?? this.path).size_full());
     const cur = this.current();
     const multi = this.images.length > 1;
+    const pair = this.comparePair();
+    const compareActive = Boolean(pair && this.compareMode);
     const title = cur.name || this.path.split("/").pop();
     const dims = formatDims(this.natural);
     const copied = Date.now() < this.copiedUntil;
+    const copiedImg = Date.now() < this.copiedImgUntil;
     const pct = Math.round(this.z * 100);
-    const btn = (id, label, tip, onClick) => h_flex().id(id).h(26).min_w(26).px(8).gap(5).justify_center().items_center().rounded(6).cursor_pointer()
-      .text_size(12).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
+    const btn = (id, label, tip, onClick, { active = false } = {}) => h_flex().id(id).h(26).min_w(26).px(8).gap(5).justify_center().items_center().rounded(6).cursor_pointer()
+      .text_size(12).text_color(active ? t.accent : t.muted)
+      .when(active, (e) => e.bg(alpha(t.accent, 0.14)).font_medium())
+      .hover((s) => s.bg(t.hover).text_color(t.foreground)).tooltip(tip)
       .on_click((_e, cx) => { onClick(cx); this.want(cx); cx.notify(); }).child(label);
-    const frame = div().id("viewer-frame").flex_1().min_h(0).w_full().relative().overflow_hidden().rounded(8)
-      .bg(alpha(t.foreground, 0.04)).border_1().border_color(alpha(t.border, 0.5))
-      .when(Boolean(this.drag), (e) => e.cursor_grabbing()).when(!this.drag, (e) => e.cursor_grab())
-      .on_size_change((sz, cx) => {
-        if (this.frame.measured && Math.abs(sz.width - this.frame.w) < 0.5 && Math.abs(sz.height - this.frame.h) < 0.5) return;
-        this.frame = { w: sz.width, h: sz.height, measured: true };
-        if (this.fit) this.refit(); else this.clamp();
-        this.debug.mark();
-        cx.notify();
-      })
-      .on_scroll_wheel((e, cx) => {
-        const p = local(e);
-        this.wheel(e.delta.x, e.delta.y, e.modifiers.platform || e.modifiers.control, p.x, p.y);
-        cx.stop_propagation();
-        cx.notify();
-      })
-      .on_pinch((e, cx) => {
-        if (!e.delta) return;
-        const p = local(e);
-        this.zoomTo(this.z * Math.min(2, Math.max(0.5, Math.exp(e.delta))), p.x, p.y);
-        this.want(cx);
-        cx.stop_propagation();
-        cx.notify();
-      })
-      .on_mouse_down("left", (e, cx) => {
-        this.focus.focus();
-        const p = local(e);
-        this.dragStart(p.x, p.y);
-        this.dragOrigin = { x: e.position.x - p.x, y: e.position.y - p.y }; // the frame's window position
-        cx.notify();
-      })
-      .children(this.under && this.under.scale !== b ? [placed(this.under.scale)] : [])
-      .child(placed(b));
+
+    const fitInBox = (im, maxW, maxH) => {
+      const iw = im?.w > 0 ? im.w : 1600;
+      const ih = im?.h > 0 ? im.h : 1000;
+      const k = Math.min(Math.max(40, maxW) / iw, Math.max(40, maxH) / ih, 2);
+      return { w: Math.max(16, Math.round(iw * k)), h: Math.max(16, Math.round(ih * k)) };
+    };
+
+    let frame;
+    if (compareActive && this.compareMode === "side") {
+      const halfW = Math.max(160, Math.floor((this.frame.w - 28) / 2));
+      const paneH = Math.max(160, Math.floor(this.frame.h - 24));
+      const bSz = fitInBox(pair.before, halfW - 16, paneH - 34);
+      const aSz = fitInBox(pair.after, halfW - 16, paneH - 34);
+      const sidePane = (id, labelText, accent, im, sz) => v_flex().id(id).flex_1().h_full().min_w(0).relative().rounded(8).overflow_hidden()
+        .bg(alpha(t.foreground, 0.04)).border_1().border_color(accent ? alpha(t.accent, 0.45) : alpha(t.border, 0.6))
+        .items_center().justify_center().p(10)
+        .child(div().absolute().top(8).left(8).px(7).py(2).rounded(5)
+          .bg(accent ? t.accent : alpha(t.background, 0.88)).border_1().border_color(accent ? t.accent : t.border)
+          .text_size(11).font_medium().text_color(accent ? t.background : t.foreground).child(labelText))
+        .child(image(im.path).w(sz.w).h(sz.h));
+      frame = h_flex().id("viewer-frame").flex_1().min_h(0).w_full().gap(10).p(6).rounded(8)
+        .bg(alpha(t.foreground, 0.02)).border_1().border_color(alpha(t.border, 0.5))
+        .on_size_change((sz, cx) => {
+          if (this.frame.measured && Math.abs(sz.width - this.frame.w) < 0.5 && Math.abs(sz.height - this.frame.h) < 0.5) return;
+          this.frame = { w: sz.width, h: sz.height, measured: true };
+          cx.notify();
+        })
+        .child(sidePane("viewer-cmp-before", `Before · v${pair.before.revision ?? 1}`, false, pair.before, bSz))
+        .child(sidePane("viewer-cmp-after", `After · v${pair.after.revision ?? 2}`, true, pair.after, aSz));
+    } else {
+      const blinkTarget = compareActive && this.compareMode === "blink"
+        ? (this.blinkBefore ? pair.before : pair.after)
+        : null;
+      const blinkEl = blinkTarget
+        ? div().absolute().left(Math.round(this.x)).top(Math.round(this.y)).w(W).h(H)
+            .child(image(blinkTarget.path).size_full())
+        : null;
+      frame = div().id("viewer-frame").flex_1().min_h(0).w_full().relative().overflow_hidden().rounded(8)
+        .bg(alpha(t.foreground, 0.04)).border_1().border_color(alpha(t.border, 0.5))
+        .when(Boolean(this.drag), (e) => e.cursor_grabbing()).when(!this.drag, (e) => e.cursor_grab())
+        .on_size_change((sz, cx) => {
+          if (this.frame.measured && Math.abs(sz.width - this.frame.w) < 0.5 && Math.abs(sz.height - this.frame.h) < 0.5) return;
+          this.frame = { w: sz.width, h: sz.height, measured: true };
+          if (this.fit) this.refit(); else this.clamp();
+          this.debug.mark();
+          cx.notify();
+        })
+        .on_scroll_wheel((e, cx) => {
+          const p = local(e);
+          this.wheel(e.delta.x, e.delta.y, e.modifiers.platform || e.modifiers.control, p.x, p.y);
+          cx.stop_propagation();
+          cx.notify();
+        })
+        .on_pinch((e, cx) => {
+          if (!e.delta) return;
+          const p = local(e);
+          this.zoomTo(this.z * Math.min(2, Math.max(0.5, Math.exp(e.delta))), p.x, p.y);
+          this.want(cx);
+          cx.stop_propagation();
+          cx.notify();
+        })
+        .on_mouse_down("left", (e, cx) => {
+          this.focus.focus();
+          const p = local(e);
+          this.dragStart(p.x, p.y);
+          this.dragOrigin = { x: e.position.x - p.x, y: e.position.y - p.y }; // the frame's window position
+          cx.notify();
+        })
+        .children(blinkEl ? [blinkEl] : (this.under && this.under.scale !== b ? [placed(this.under.scale), placed(b)] : [placed(b)]))
+        .when(Boolean(blinkTarget), (e) => e.child(
+          h_flex().id("viewer-blink-pill").absolute().top(10).left(10).h(26).px(10).gap(6).items_center().rounded(6).cursor_pointer()
+            .bg(this.blinkBefore ? alpha(t.background, 0.9) : t.accent)
+            .border_1().border_color(this.blinkBefore ? t.border : t.accent)
+            .text_size(11.5).font_medium().text_color(this.blinkBefore ? t.foreground : t.background)
+            .tooltip("Press Space or click to blink between Before & After")
+            .on_click((_e, cx) => { cx.stop_propagation(); this.toggleBlink(); cx.notify(); })
+            .child(this.blinkBefore ? `Before · v${pair.before.revision ?? 1}` : `After · v${pair.after.revision ?? 2}`)
+            .child(div().text_size(10.5).opacity(0.8).child("· Space to flip")),
+        ));
+    }
     const filmstrip = multi
       ? h_flex().id("viewer-filmstrip").flex_none().w_full().h(52).px(4).gap(6).items_center()
           .when(this.images.length <= 10, (e) => e.justify_center())
@@ -403,18 +504,60 @@ export class Viewer {
         .child(div().id("viewer-title").flex_none().max_w(220).truncate().text_size(12).font_medium().text_color(t.foreground).tooltip(cur.label || title).child(title))
         .when(cur.revision != null, (e) => e.child(div().flex_none().px(5).py(1).rounded(4).bg(t.raised).text_size(10.5).text_color(t.muted).child(`v${cur.revision}`)))
         .when(Boolean(dims), (e) => e.child(div().flex_none().pl(4).text_size(11).text_color(t.dim).child(dims)))
-        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).pl(8).child(`${MAC ? "⌘" : "Ctrl+"} scroll to zoom · drag to pan · 0 fit${multi ? " · ←/→ switch" : ""}`))
+        .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).pl(8).child(
+          compareActive
+            ? `Comparing v${pair.before.revision ?? 1} ↔ v${pair.after.revision ?? 2} · C switch mode · Space blink`
+            : `${MAC ? "⌘" : "Ctrl+"} scroll to zoom · drag to pan · 0 fit${multi ? " · ←/→ switch" : ""}${pair ? " · C compare" : ""}`,
+        ))
+        .when(Boolean(pair), (e) => e.child(
+          btn("viewer-compare", h_flex().gap(4).items_center().child(icon("arrow-left-right", 12)).child(
+            this.compareMode === "side" ? "Side" : this.compareMode === "blink" ? "Blink" : `Compare`,
+          ), "Compare revisions (C: Side-by-Side / Blink / Single · Space: Blink)", () => {
+            this.cycleCompare();
+          }, { active: compareActive }),
+        ))
+        .when(Boolean(this.chat && !this.readOnly), (e) => e.child(
+          btn("viewer-quote", h_flex().gap(4).items_center().child(icon("quote", 12)).child("Ask"), "Reference this image in your reply", () => {
+            setShared(GALLERY_QUOTE_SHARED, {
+              chat: this.chat,
+              name: cur.name || title,
+              sourcePath: cur.sourcePath ?? null,
+              revision: cur.revision ?? null,
+              at: Date.now(),
+            });
+            closeOverlay(props()?.overlay);
+          }),
+        ))
         .when(Boolean(cur.itemId && this.chat), (e) => e.child(
           btn("viewer-jump", h_flex().gap(4).items_center().child(icon("corner-up-right", 12)).child("Command"), "Jump to command in chat", () => {
             setShared(GALLERY_JUMP_SHARED, { chat: this.chat, itemId: cur.itemId, at: Date.now() });
             closeOverlay(props()?.overlay);
           }),
         ))
+        .child(btn("viewer-copy-img", h_flex().gap(4).items_center().child(icon(copiedImg ? "check" : "image", 12)).child(copiedImg ? "Copied" : "Copy"), "Copy image to clipboard", (cx) => {
+          const absTarget = this.abs;
+          const mimeTarget = cur.mimeType ?? null;
+          cx.spawn(async (cx) => {
+            const ok = await copyImageFileToClipboard(exec, absTarget, mimeTarget, { mac: MAC });
+            if (ok) {
+              this.copiedImgUntil = Date.now() + 1500;
+              cx.notify();
+              await cx.sleep(1550);
+              cx.notify();
+            } else {
+              cx.write_to_clipboard(cur.sourcePath || absTarget);
+              this.copiedUntil = Date.now() + 1500;
+              cx.notify();
+              await cx.sleep(1550);
+              cx.notify();
+            }
+          });
+        }, { active: copiedImg }))
         .child(btn("viewer-copy", h_flex().gap(4).items_center().child(icon(copied ? "check" : "copy", 12)).child(copied ? "Copied" : "Path"), "Copy image path", (cx) => {
           cx.write_to_clipboard(cur.sourcePath || this.abs);
           this.copiedUntil = Date.now() + 1500;
           cx.spawn(async (cx) => { await cx.sleep(1550); cx.notify(); });
-        }))
+        }, { active: copied }))
         .child(div().w(4))
         .child(btn("viewer-out", "−", "Zoom out (-)", () => this.zoomTo(this.z / STEP)))
         .child(btn("viewer-pct", `${pct} %`, "Fit (0)", () => this.refit()).min_w(52))

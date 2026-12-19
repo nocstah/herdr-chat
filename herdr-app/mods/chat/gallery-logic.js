@@ -4,8 +4,11 @@
 
 export const DEFAULT_IMAGE_GALLERY = "auto";
 export const IMAGE_GALLERY_MODES = ["auto", "manual", "off"];
+export const DEFAULT_INLINE_IMAGES = "always";
+export const INLINE_IMAGES_MODES = ["always", "when-closed"];
 export const IMAGE_GALLERY_SHARED = "herdr-chat.image-gallery";
 export const GALLERY_JUMP_SHARED = "herdr-chat.gallery-jump";
+export const GALLERY_QUOTE_SHARED = "herdr-chat.gallery-quote";
 export const GALLERY_PANES_SHARED = "herdr-chat.gallery-panes";
 export const GALLERY_TOGGLE_SHARED = "herdr-chat.gallery-toggle";
 export const PANE_GALLERY_SWITCH_SHARED = "inapse-pane.gallery-switch";
@@ -17,6 +20,16 @@ export const GALLERY_WIDTH_MAX = 520;
 /** @param {unknown} raw @returns {"auto" | "manual" | "off"} */
 export function normalizeImageGalleryMode(raw) {
   return raw === "auto" || raw === "manual" || raw === "off" ? raw : DEFAULT_IMAGE_GALLERY;
+}
+
+/** @param {unknown} raw @returns {"always" | "when-closed"} */
+export function normalizeInlineImagesMode(raw) {
+  return raw === "always" || raw === "when-closed" ? raw : DEFAULT_INLINE_IMAGES;
+}
+
+/** True for newly produced agent/command/markdown outputs (excludes user attachments & read-only references). */
+export function isOutputMedia(m) {
+  return Boolean(m && m.origin !== "user" && m.origin !== "read");
 }
 
 /** @param {unknown} rawW @param {number} [outerW] */
@@ -74,6 +87,65 @@ export function formatBytes(bytes) {
   if (bytes < 1024) return `${Math.round(bytes)} B`;
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** Infer image MIME type from explicit hint or filename extension. */
+export function inferImageMime(mimeType, filePath = "") {
+  if (typeof mimeType === "string" && /^image\/[a-z0-9.+-]+$/i.test(mimeType)) return mimeType.toLowerCase();
+  const p = String(filePath || "").toLowerCase();
+  if (p.endsWith(".jpg") || p.endsWith(".jpeg")) return "image/jpeg";
+  if (p.endsWith(".webp")) return "image/webp";
+  if (p.endsWith(".gif")) return "image/gif";
+  if (p.endsWith(".svg")) return "image/svg+xml";
+  return "image/png";
+}
+
+/**
+ * Copy a local image file's bytes to the OS clipboard using `wl-copy` / `xclip` on Linux or `osascript`/`sips` on macOS.
+ * Passes all paths and MIME strings strictly as positional `argv` parameters (never interpolated into shell code).
+ */
+export async function copyImageFileToClipboard(execFn, absPath, mimeType, { mac = false } = {}) {
+  if (typeof execFn !== "function" || typeof absPath !== "string" || !absPath || absPath.includes("\0")) return false;
+  const mime = inferImageMime(mimeType, absPath);
+  try {
+    if (mac) {
+      const script = [
+        'f="$1"; m="$2"; tmp=""',
+        'if [ "$m" != "image/png" ]; then tmp=$(mktemp /tmp/herdr-clip-XXXXXX.png) && sips -s format png "$f" --out "$tmp" >/dev/null 2>&1 && f="$tmp"; fi',
+        'osascript -e "on run argv" -e "set the clipboard to (read (POSIX file (item 1 of argv)) as «class PNGf»)" -e "end run" "$f" >/dev/null 2>&1',
+        'rc=$?; [ -n "$tmp" ] && rm -f "$tmp"; exit $rc',
+      ].join("; ");
+      const res = await execFn("sh", ["-c", script, "_", absPath, mime], { on: "", timeout: 5000 });
+      return res?.exit === 0 || res?.code === 0 || res?.ok === true;
+    }
+    // Linux: prefer wl-copy on Wayland, else xclip on X11; redirect stdio so background clipboard holders never block exec.
+    const script = [
+      'm="$1"; f="$2"',
+      'if [ -n "$WAYLAND_DISPLAY" ] && command -v wl-copy >/dev/null 2>&1; then',
+      '  wl-copy --type "$m" < "$f" >/dev/null 2>&1',
+      'elif [ -n "$DISPLAY" ] && command -v xclip >/dev/null 2>&1; then',
+      '  xclip -selection clipboard -t "$m" -i "$f" >/dev/null 2>&1',
+      'else',
+      '  exit 127',
+      'fi',
+    ].join("\n");
+    const res = await execFn("sh", ["-c", script, "_", mime, absPath], { on: "", timeout: 4000 });
+    return res?.exit === 0 || res?.code === 0 || res?.ok === true;
+  } catch {
+    return false;
+  }
+}
+
+/** Build a concise composer reference snippet for quoting an image into a reply. */
+export function formatImageQuoteRef(m, cwd = "") {
+  const raw = m?.sourcePath || m?.name || "image";
+  let shown = String(raw);
+  if (cwd && m?.sourcePath) {
+    const normCwd = String(cwd).replace(/\/+$/, "") + "/";
+    if (shown.startsWith(normCwd)) shown = shown.slice(normCwd.length);
+  }
+  const rev = m?.revision != null ? ` (v${m.revision})` : "";
+  return `\`${shown}\`${rev} `;
 }
 
 /** Derive gallery items from timeline items when connected to an older host without `state.media`. */
@@ -148,11 +220,48 @@ export function resolveSessionMedia(state, items) {
   return collectFallbackMedia(items);
 }
 
-/** Filter and order media newest-first (`"outputs"` excludes user attachments; `"all"` keeps everything). */
+/** Filter and order media newest-first (`"outputs"` excludes user attachments & read references; `"all"` keeps everything). */
 export function filterGalleryMedia(media, filter = "outputs") {
   if (!Array.isArray(media) || !media.length) return [];
-  const list = filter === "all" ? media.filter(Boolean) : media.filter((m) => m && m.origin !== "user");
+  const list = filter === "all" ? media.filter(Boolean) : media.filter(isOutputMedia);
   return [...list].reverse();
+}
+
+/** Group ordered gallery items into command/turn sections preserving order. */
+export function groupGalleryByTurn(list) {
+  if (!Array.isArray(list) || !list.length) return [];
+  const groups = [];
+  for (const m of list) {
+    if (!m) continue;
+    const itemId = m.itemId || "";
+    const key = itemId || `single:${m.id}`;
+    const prev = groups[groups.length - 1];
+    if (prev && prev.key === key) {
+      prev.items.push(m);
+    } else {
+      const label = m.label || (m.origin === "user" ? "User attachment" : m.origin === "read" ? "Referenced image" : m.origin === "markdown" ? "Reply image" : "Output");
+      groups.push({ key, itemId, label, origin: m.origin, items: [m] });
+    }
+  }
+  return groups;
+}
+
+/**
+ * Find before/after comparison siblings for a versioned image (matching `sourceGroup`, falling back to `sourcePath`).
+ * Returns `null` when fewer than 2 revisions exist in `list`.
+ */
+export function findComparePair(list, current) {
+  if (!current || !Array.isArray(list) || list.length < 2) return null;
+  const groupKey = current.sourceGroup || current.sourcePath || null;
+  if (!groupKey) return null;
+  const siblings = list
+    .filter((m) => m && (m.sourceGroup || m.sourcePath) === groupKey)
+    .sort((a, b) => (a.revision ?? 0) - (b.revision ?? 0) || (a.ts ?? 0) - (b.ts ?? 0));
+  if (siblings.length < 2) return null;
+  const curIdx = siblings.findIndex((m) => (m.id && current.id ? m.id === current.id : m.path === current.path));
+  if (curIdx < 0) return { siblings, before: siblings[siblings.length - 2], after: siblings[siblings.length - 1] };
+  if (curIdx > 0) return { siblings, before: siblings[curIdx - 1], after: siblings[curIdx] };
+  return { siblings, before: siblings[0], after: siblings[1] };
 }
 
 /** Find an image's index in `list` by staged path, thumbPath, sourcePath, or dedup alias. */
@@ -175,6 +284,8 @@ export function createGalleryState() {
     filter: "outputs",
     layout: "grid",
     selectedId: null,
+    highlightItemId: null,
+    highlightOnly: false,
     limit: 40,
     seenIds: new Set(),
     knownIds: new Set(),

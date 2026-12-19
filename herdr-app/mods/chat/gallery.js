@@ -7,8 +7,11 @@ import { alpha, icon, relTime } from "./util.js";
 import { keyHint } from "./shortcuts.js";
 import {
   filterGalleryMedia,
+  findComparePair,
   formatBytes,
   formatDims,
+  groupGalleryByTurn,
+  isOutputMedia,
   unseenGalleryCount,
 } from "./gallery-logic.js";
 
@@ -101,9 +104,14 @@ export function galleryPanel(v, t, c, { docked = true, width = 340, maxH = 320, 
   const allMedia = v.sessionMedia();
   const outputs = filterGalleryMedia(allMedia, "outputs");
   const allItems = filterGalleryMedia(allMedia, "all");
-  const shown = g.filter === "all" ? allItems : outputs;
+  const baseShown = g.filter === "all" ? allItems : outputs;
+  const hasHighlight = Boolean(g.highlightItemId && baseShown.some((m) => m.itemId === g.highlightItemId));
+  const shown = hasHighlight && g.highlightOnly
+    ? baseShown.filter((m) => m.itemId === g.highlightItemId)
+    : baseShown;
   const effMode = v.imageGalleryMode();
   const autoOn = effMode === "auto";
+  const inlineAlways = v.inlineImagesMode() !== "when-closed";
   const now = c.now ?? Date.now();
   const key = keyHint("toggleGallery");
 
@@ -119,17 +127,23 @@ export function galleryPanel(v, t, c, { docked = true, width = 340, maxH = 320, 
       ? "Auto-open is Manual: badge pulses on new images · click to enable Auto-open"
       : "Image gallery auto-trigger is Off · click to enable Auto-open";
 
+  const inlineTip = inlineAlways
+    ? "Inline thumbnails stay visible in chat even while gallery is open · click to hide them while gallery is open"
+    : "Inline thumbnails hide while gallery is open · click to always show inline thumbnails";
+
   const header = v_flex().flex_none().border_b_1().border_color(alpha(t.border, 0.7)).px(10).pt(8).pb(7).gap(6)
     .when(showDockTabs, (e) => e.child(
       h_flex().gap(4).pb(2).items_center()
         .child(segPill("dock-tab-gallery", `Gallery (${outputs.length})`, true, t, (_e, cx) => v.control("dock:tab:gallery", cx)))
         .child(segPill("dock-tab-mod", "Plugin", false, t, (_e, cx) => v.control("dock:tab:mod", cx))),
     ))
-    .child(h_flex().gap(6).items_center()
+    .child(h_flex().gap(5).items_center()
       .child(icon("image", 13.5).text_color(t.accent))
       .child(div().text_size(12.5).font_medium().text_color(t.foreground).child("Gallery"))
       .child(div().px(6).py(1).rounded(10).bg(t.raised).text_size(11).text_color(t.muted).child(String(shown.length)))
       .child(div().flex_1())
+      .child(tinyBtn("gallery-inline-toggle", inlineAlways ? "eye" : "eye-off", inlineTip, t,
+        (_e, cx) => v.control("gallery:toggle-inline", cx), { active: inlineAlways }))
       .child(h_flex().id("gallery-auto-toggle").h(22).px(7).gap(4).flex_none().items_center().rounded(6).cursor_pointer()
         .text_size(11)
         .when(autoOn, (e) => e.bg(alpha(t.accent, 0.14)).text_color(t.accent).font_medium())
@@ -147,7 +161,20 @@ export function galleryPanel(v, t, c, { docked = true, width = 340, maxH = 320, 
       .child(div().flex_1())
       .child(h_flex().gap(2).p(2).rounded(7).bg(alpha(t.foreground, 0.04))
         .child(segPill("gallery-layout-grid", "Grid", g.layout !== "detail", t, (_e, cx) => v.control("gallery:layout:grid", cx)))
-        .child(segPill("gallery-layout-detail", "Detail", g.layout === "detail", t, (_e, cx) => v.control("gallery:layout:detail", cx)))));
+        .child(segPill("gallery-layout-detail", "Detail", g.layout === "detail", t, (_e, cx) => v.control("gallery:layout:detail", cx)))))
+    .when(hasHighlight, (e) => e.child(
+      h_flex().id("gallery-turn-bar").h(24).px(7).gap(6).items_center().rounded(6)
+        .bg(alpha(t.accent, 0.1)).border_1().border_color(alpha(t.accent, 0.35))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.accent).font_medium()
+          .child(g.highlightOnly ? "Showing focused turn" : "Focused turn highlighted"))
+        .child(h_flex().id("gallery-turn-only").h(18).px(6).items_center().rounded(5).cursor_pointer()
+          .text_size(10.5)
+          .when(g.highlightOnly, (x) => x.bg(t.accent).text_color(t.background).font_medium())
+          .when(!g.highlightOnly, (x) => x.bg(alpha(t.accent, 0.16)).text_color(t.accent))
+          .on_click((_e, cx) => v.control("gallery:toggle-turn-only", cx))
+          .child("This turn"))
+        .child(tinyBtn("gallery-turn-clear", "x", "Clear turn focus", t, (_e, cx) => v.control("gallery:clear-highlight", cx))),
+    ));
 
   let body;
   if (!shown.length) {
@@ -171,6 +198,9 @@ export function galleryPanel(v, t, c, { docked = true, width = 340, maxH = 320, 
     const meta = [dims, sz, active.ts ? relTime(active.ts, now) : null].filter(Boolean).join(" · ");
     const previewH = docked ? Math.min(280, Math.max(160, Math.round(innerW * 0.72))) : 160;
     const isNew = g.newBatchIds.has(active.id);
+    const comparePair = findComparePair(allMedia, active);
+    const copiedImg = c.copied(`gal-img:${active.id}`);
+    const copiedPath = c.copied(`gal:${active.id}`);
 
     const detailMain = v_flex().w_full().gap(8)
       .child(div().id(`gal-detail-hit-${active.id}`).relative().w_full().rounded(8).overflow_hidden().border_1().border_color(t.border).cursor_pointer()
@@ -179,6 +209,10 @@ export function galleryPanel(v, t, c, { docked = true, width = 340, maxH = 320, 
         .child(previewImage(`gal-detail-${active.id}`, active, innerW, previewH, c, { rounded: 7 }))
         .when(isNew, (e) => e.child(
           div().absolute().top(6).left(6).px(6).py(1).rounded(4).bg(t.accent).text_size(10).font_medium().text_color(t.background).child("NEW"),
+        ))
+        .when(!isNew && active.origin === "read", (e) => e.child(
+          div().absolute().top(6).left(6).px(6).py(1).rounded(4).bg(alpha(t.background, 0.82)).border_1().border_color(t.border)
+            .text_size(10).font_medium().text_color(t.muted).child("READ"),
         ))
         .when(active.revision != null, (e) => e.child(
           div().absolute().top(6).right(6).px(6).py(1).rounded(4).bg(alpha(t.background, 0.85)).border_1().border_color(t.border)
@@ -198,6 +232,22 @@ export function galleryPanel(v, t, c, { docked = true, width = 340, maxH = 320, 
           .hover((s) => s.bg(alpha(t.accent, 0.24)))
           .on_click((_e, cx) => v.enlarge(active.path, active.size, cx))
           .child(icon("maximize", 11.5)).child("Zoom"))
+        .when(Boolean(comparePair), (e) => e.child(
+          h_flex().id(`gal-act-compare-${active.id}`).h(24).px(8).gap(5).items_center().rounded(6).cursor_pointer()
+            .bg(alpha(t.accent, 0.12)).border_1().border_color(alpha(t.accent, 0.35)).text_size(11.5).font_medium().text_color(t.accent)
+            .hover((s) => s.bg(alpha(t.accent, 0.22)))
+            .tooltip(`Compare v${comparePair.before.revision ?? 1} ↔ v${comparePair.after.revision ?? 2}`)
+            .on_click((_e, cx) => v.enlarge(active.path, active.size, cx, { compare: true }))
+            .child(icon("arrow-left-right", 11.5)).child(`v${comparePair.before.revision ?? 1}↔v${comparePair.after.revision ?? 2}`),
+        ))
+        .when(!c.readOnly, (e) => e.child(
+          h_flex().id(`gal-act-ask-${active.id}`).h(24).px(8).gap(5).items_center().rounded(6).cursor_pointer()
+            .bg(t.raised).border_1().border_color(t.border).text_size(11.5).text_color(t.muted)
+            .hover((s) => s.bg(t.hover).text_color(t.foreground))
+            .tooltip("Reference this image in your next message")
+            .on_click((_e, cx) => v.quoteImage(active, cx))
+            .child(icon("quote", 11.5)).child("Ask"),
+        ))
         .when(Boolean(active.itemId), (e) => e.child(
           h_flex().id(`gal-act-jump-${active.id}`).h(24).px(8).gap(5).items_center().rounded(6).cursor_pointer()
             .bg(t.raised).border_1().border_color(t.border).text_size(11.5).text_color(t.muted)
@@ -206,9 +256,12 @@ export function galleryPanel(v, t, c, { docked = true, width = 340, maxH = 320, 
             .on_click((_e, cx) => v.jumpToItem(active.itemId, cx))
             .child(icon("corner-up-right", 11.5)).child("Command"),
         ))
-        .child(tinyBtn(`gal-act-copy-${active.id}`, c.copied(`gal:${active.id}`) ? "check" : "copy", "Copy image path", t,
+        .child(tinyBtn(`gal-act-copyimg-${active.id}`, copiedImg ? "check" : "image", "Copy image to clipboard", t,
+          (_e, cx) => v.copyImageToClipboard(active, cx),
+          { active: copiedImg }))
+        .child(tinyBtn(`gal-act-copy-${active.id}`, copiedPath ? "check" : "copy", "Copy image path", t,
           (_e, cx) => v.copy(`gal:${active.id}`, active.sourcePath || active.path, cx),
-          { active: c.copied(`gal:${active.id}`) }))
+          { active: copiedPath }))
         .when(Boolean(active.sourcePath) && !v.sharedChat && !v.remoteMachine(), (e) => e.child(
           tinyBtn(`gal-act-open-${active.id}`, "folder", `Open ${active.name}`, t,
             (_e, cx) => v.openFile(active.sourcePath, null, cx, { mustExist: true })),
@@ -233,54 +286,96 @@ export function galleryPanel(v, t, c, { docked = true, width = 340, maxH = 320, 
   } else {
     const visible = shown.slice(0, g.limit);
     const remaining = shown.length - visible.length;
-    const rows = [];
-    for (let i = 0; i < visible.length; i += cols) {
-      const slice = visible.slice(i, i + cols);
-      rows.push(h_flex().w_full().gap(gap).items_start().children(slice.map((m) => {
-        const isNew = g.newBatchIds.has(m.id);
-        const dims = formatDims(m.size);
-        const copied = c.copied(`gal:${m.id}`);
-        const sub = [dims, m.label ? m.label : m.ts ? relTime(m.ts, now) : null].filter(Boolean).join(" · ");
+    const groups = groupGalleryByTurn(visible);
+    const showGroupHeaders = groups.length > 1 || hasHighlight;
 
-        return v_flex().id(`gal-card-${m.id}`).w(cardW).flex_none().rounded(9).overflow_hidden()
-          .bg(t.surface).border_1().border_color(isNew ? alpha(t.accent, 0.55) : t.border)
-          .hover((s) => s.border_color(alpha(t.accent, 0.7)))
-          .child(div().id(`gal-hit-${m.id}`).relative().w_full().cursor_pointer()
-            .tooltip(`${m.name}${dims ? ` (${dims})` : ""} · Click to zoom`)
-            .on_click((_e, cx) => {
-              v.galleryState = { ...v.galleryState, selectedId: m.id };
-              v.enlarge(m.path, m.size, cx);
-            })
-            .child(previewImage(`gal-img-${m.id}`, m, cardW - 2, thumbH, c, { rounded: 0 }))
-            .when(isNew, (e) => e.child(
-              div().absolute().top(5).left(5).px(5).py(1).rounded(4).bg(t.accent)
-                .text_size(9.5).font_medium().text_color(t.background).child("NEW"),
-            ))
-            .when(m.revision != null, (e) => e.child(
-              div().absolute().top(5).right(5).px(5).py(1).rounded(4).bg(alpha(t.background, 0.85))
-                .border_1().border_color(t.border).text_size(9.5).font_medium().text_color(t.foreground).child(`v${m.revision}`),
-            )))
-          .child(v_flex().px(7).py(6).gap(2)
-            .child(h_flex().gap(4).items_center()
-              .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.foreground).child(m.name))
-              .when(Boolean(m.itemId), (e) => e.child(
-                tinyBtn(`gal-jump-${m.id}`, "corner-up-right", "Jump to command", t, (_e, cx) => {
-                  cx.stop_propagation();
-                  v.jumpToItem(m.itemId, cx);
-                }),
-              ))
-              .child(tinyBtn(`gal-copy-${m.id}`, copied ? "check" : "copy", "Copy path", t, (_e, cx) => {
+    const renderCard = (m) => {
+      const isNew = g.newBatchIds.has(m.id);
+      const isFocused = Boolean(g.highlightItemId && m.itemId === g.highlightItemId);
+      const dims = formatDims(m.size);
+      const copiedImg = c.copied(`gal-img:${m.id}`);
+      const comparePair = findComparePair(allMedia, m);
+      const sub = [dims, !showGroupHeaders && m.label ? m.label : m.ts ? relTime(m.ts, now) : null].filter(Boolean).join(" · ");
+
+      return v_flex().id(`gal-card-${m.id}`).w(cardW).flex_none().rounded(9).overflow_hidden()
+        .bg(t.surface).border_1()
+        .border_color(isFocused ? t.accent : isNew ? alpha(t.accent, 0.55) : t.border)
+        .hover((s) => s.border_color(alpha(t.accent, 0.7)))
+        .child(div().id(`gal-hit-${m.id}`).relative().w_full().cursor_pointer()
+          .tooltip(`${m.name}${dims ? ` (${dims})` : ""} · Click to zoom`)
+          .on_click((_e, cx) => {
+            v.galleryState = { ...v.galleryState, selectedId: m.id };
+            v.enlarge(m.path, m.size, cx);
+          })
+          .child(previewImage(`gal-img-${m.id}`, m, cardW - 2, thumbH, c, { rounded: 0 }))
+          .when(isNew, (e) => e.child(
+            div().absolute().top(5).left(5).px(5).py(1).rounded(4).bg(t.accent)
+              .text_size(9.5).font_medium().text_color(t.background).child("NEW"),
+          ))
+          .when(!isNew && m.origin === "read", (e) => e.child(
+            div().absolute().top(5).left(5).px(5).py(1).rounded(4).bg(alpha(t.background, 0.82))
+              .border_1().border_color(t.border).text_size(9.5).font_medium().text_color(t.muted).child("READ"),
+          ))
+          .when(m.revision != null, (e) => e.child(
+            div().absolute().top(5).right(5).px(5).py(1).rounded(4).bg(alpha(t.background, 0.85))
+              .border_1().border_color(t.border).text_size(9.5).font_medium().text_color(t.foreground).child(`v${m.revision}`),
+          )))
+        .child(v_flex().px(7).py(6).gap(2)
+          .child(h_flex().gap(2).items_center()
+            .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_medium().text_color(t.foreground).child(m.name))
+            .when(Boolean(comparePair), (e) => e.child(
+              tinyBtn(`gal-cmp-${m.id}`, "arrow-left-right", `Compare v${comparePair.before.revision ?? 1} ↔ v${comparePair.after.revision ?? 2}`, t, (_e, cx) => {
                 cx.stop_propagation();
-                v.copy(`gal:${m.id}`, m.sourcePath || m.path, cx);
-              }, { active: copied })))
-            .when(Boolean(sub), (e) => e.child(
-              div().id(`gal-sub-${m.id}`).w_full().truncate().text_size(10.5).text_color(t.dim).tooltip(sub).child(sub),
-            )));
-      })));
-    }
+                v.galleryState = { ...v.galleryState, selectedId: m.id };
+                v.enlarge(m.path, m.size, cx, { compare: true });
+              }, { active: true }),
+            ))
+            .when(!c.readOnly, (e) => e.child(
+              tinyBtn(`gal-ask-${m.id}`, "quote", "Reference in reply", t, (_e, cx) => {
+                cx.stop_propagation();
+                v.quoteImage(m, cx);
+              }),
+            ))
+            .child(tinyBtn(`gal-copyimg-${m.id}`, copiedImg ? "check" : "copy", "Copy image", t, (_e, cx) => {
+              cx.stop_propagation();
+              v.copyImageToClipboard(m, cx);
+            }, { active: copiedImg }))
+            .when(Boolean(m.itemId), (e) => e.child(
+              tinyBtn(`gal-jump-${m.id}`, "corner-up-right", "Jump to command", t, (_e, cx) => {
+                cx.stop_propagation();
+                v.jumpToItem(m.itemId, cx);
+              }),
+            )))
+          .when(Boolean(sub), (e) => e.child(
+            div().id(`gal-sub-${m.id}`).w_full().truncate().text_size(10.5).text_color(t.dim).tooltip(sub).child(sub),
+          )));
+    };
+
+    const sections = groups.map((grp, gIdx) => {
+      const grpFocused = Boolean(g.highlightItemId && grp.itemId === g.highlightItemId);
+      const rows = [];
+      for (let i = 0; i < grp.items.length; i += cols) {
+        rows.push(h_flex().w_full().gap(gap).items_start().children(grp.items.slice(i, i + cols).map(renderCard)));
+      }
+      if (!showGroupHeaders) {
+        return v_flex().id(`gal-grp-${gIdx}`).w_full().gap(gap).children(rows);
+      }
+      return v_flex().id(`gal-grp-${gIdx}`).w_full().gap(6)
+        .when(gIdx > 0, (e) => e.pt(4))
+        .child(h_flex().id(`gal-grph-${gIdx}`).h(20).px(4).gap(5).items_center().rounded(5)
+          .when(Boolean(grp.itemId), (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)))
+          .when(grpFocused, (e) => e.bg(alpha(t.accent, 0.12)))
+          .on_click((_e, cx) => { if (grp.itemId) v.jumpToItem(grp.itemId, cx); })
+          .child(div().flex_1().min_w(0).truncate().font_family(c.mono).text_size(10.5)
+            .text_color(grpFocused ? t.accent : t.dim).when(grpFocused, (e) => e.font_medium())
+            .tooltip(grp.label).child(grp.label))
+          .child(div().flex_none().text_size(10).text_color(t.dim).child(String(grp.items.length)))
+          .when(Boolean(grp.itemId), (e) => e.child(icon("corner-up-right", 10).text_color(grpFocused ? t.accent : t.dim))))
+        .children(rows);
+    });
 
     body = v_flex().id("gallery-grid-scroll").flex_1().min_h(0).overflow_y_scroll().p(10).gap(gap)
-      .children(rows)
+      .children(sections)
       .when(remaining > 0, (e) => e.child(
         h_flex().id("gallery-more").w_full().h(28).items_center().justify_center().rounded(7).cursor_pointer()
           .bg(t.raised).border_1().border_color(t.border).text_size(11.5).text_color(t.muted)
@@ -302,7 +397,7 @@ export function galleryPanel(v, t, c, { docked = true, width = 340, maxH = 320, 
 /** Chrome footer chip (`[🖼 N]`) with subtle unseen accent dot when closed and new outputs arrived. */
 export function galleryChromeChip(v, t) {
   const media = v.sessionMedia();
-  const outputsCount = media.filter((m) => m && m.origin !== "user").length;
+  const outputsCount = media.filter(isOutputMedia).length;
   const totalCount = media.length;
   const count = outputsCount || totalCount;
   const open = Boolean(v.galleryState?.open);

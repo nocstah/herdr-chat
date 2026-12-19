@@ -32,7 +32,7 @@ import { imageSize, type ImageFile, type ImageSize } from "./imagesize.ts";
 import { MAX_PICTURE, pictureFiles } from "./render.ts";
 import type { AssistantItem, Item, ToolItem, UserItem } from "./timeline.ts";
 
-export type MediaOrigin = "command" | "tool_result" | "write" | "markdown" | "user";
+export type MediaOrigin = "command" | "tool_result" | "write" | "read" | "markdown" | "user";
 
 export type MediaItem = {
   id: string;
@@ -41,6 +41,8 @@ export type MediaItem = {
   path: string;
   thumbPath?: string;
   sourcePath?: string;
+  /** Opaque revision group key derived from `sourcePath` so `v1`/`v2` pairs match cleanly without exposing paths. */
+  sourceGroup?: string;
   /** Additional staged paths (e.g., inline markdown copy or tool_result copy) that share identical bytes. */
   aliases?: string[];
   name: string;
@@ -133,6 +135,10 @@ const BULK_ARCHIVE_CMDS = new Set(["tar", "unzip", "7z", "7za", "unrar", "rsync"
 
 function sha1Hex(buf: Buffer): string {
   return createHash("sha1").update(buf).digest("hex");
+}
+
+function sourceGroupFor(sourcePath: string): string {
+  return `sg-${createHash("sha1").update(sourcePath).digest("hex").slice(0, 12)}`;
 }
 
 function safeBasename(name: string, fallback: string): string {
@@ -461,7 +467,13 @@ function toolLabel(item: ToolItem): string {
   if (item.detail.type === "bash") return compactLabel(`$ ${item.detail.command}`) ?? item.name;
   if (item.detail.type === "write") return compactLabel(`Write ${basename(item.detail.path)}`) ?? item.name;
   if (item.detail.type === "edit") return compactLabel(`Edit ${basename(item.detail.path)}`) ?? item.name;
+  if (item.detail.type === "read") return compactLabel(`Read ${basename(item.detail.path)}`) ?? item.name;
   return compactLabel(item.name) ?? "Tool";
+}
+
+function isReadLikeTool(item: ToolItem): boolean {
+  if (item.detail.type === "read") return true;
+  return /^(?:read|read_file|view_file|view_image)$/i.test(item.name.trim());
 }
 
 function toolOrigin(item: ToolItem): MediaOrigin {
@@ -807,6 +819,7 @@ export class MediaTracker {
     const addedToolFiles: ImageFile[] = [];
 
     // Source 1: explicit tool_result imageFiles (already saved under imageDir by Timeline).
+    const readTool = isReadLikeTool(item);
     if (item.imageFiles?.length) {
       const sourceHint = item.detail.type === "read" || item.detail.type === "write" || item.detail.type === "edit"
         ? item.detail.path
@@ -819,13 +832,47 @@ export class MediaTracker {
           stagedPath: f.path,
           sourcePath: sourceHint && item.imageFiles.length === 1 ? sourceHint : undefined,
           itemId: item.id,
-          origin: "tool_result",
+          origin: readTool ? "read" : "tool_result",
           name: displayName,
           ts: endMs,
           label,
-          autoTrigger: true,
+          autoTrigger: !readTool,
         });
       }
+    }
+
+    // Referenced / read images: attach compact inline thumbnails & list under Gallery -> All without auto-triggering.
+    if (item.status !== "declined" && readTool) {
+      const readCands: string[] = [];
+      const seenRead = new Set<string>();
+      const addReadCand = (p: string) => {
+        if (readCands.length >= MAX_IMAGES_PER_TOOL) return;
+        const abs = p.startsWith("~/") ? join(homedir(), p.slice(2)) : isAbsolute(p) ? p : resolve(this.cwd, p);
+        if (!PICTURE_EXT.test(abs) || seenRead.has(abs)) return;
+        seenRead.add(abs);
+        readCands.push(abs);
+      };
+      if (item.detail.type === "read" && item.detail.path) addReadCand(item.detail.path);
+      if (item.args) {
+        for (const p of extractCandidatePaths(item.args, this.cwd, MAX_IMAGES_PER_TOOL)) addReadCand(p);
+      }
+      for (const abs of readCands) {
+        const loaded = readRegularImageFile(abs, MAX_PICTURE);
+        if (!loaded) continue;
+        const res = this.ingestDiskFile({
+          absPath: abs,
+          itemId: item.id,
+          origin: "read",
+          ts: endMs,
+          label,
+          autoTrigger: false,
+          preloadedBytes: loaded.bytes,
+        });
+        if (res && this.attachToTool(item, res.stagedPath, res.size)) {
+          addedToolFiles.push({ path: res.stagedPath, size: res.size });
+        }
+      }
+      return addedToolFiles;
     }
 
     if (item.status === "declined" || !canRunTierA(item)) return addedToolFiles;
@@ -982,14 +1029,18 @@ export class MediaTracker {
           changed = true;
         }
       }
-      // Upgrade metadata if a richer source arrives (e.g., command/markdown with real filename vs tool_result).
-      if (existing.origin === "user" && p.origin !== "user") {
+      // Upgrade metadata if a richer source arrives (e.g., command/markdown with real filename vs user/read).
+      if ((existing.origin === "user" || existing.origin === "read") && p.origin !== "user" && p.origin !== "read") {
         existing.origin = p.origin;
         existing.autoTrigger = existing.autoTrigger || p.autoTrigger;
         changed = true;
       }
       if (!existing.sourcePath && p.sourcePath) {
         existing.sourcePath = p.sourcePath;
+        existing.sourceGroup = sourceGroupFor(p.sourcePath);
+        changed = true;
+      } else if (existing.sourcePath && !existing.sourceGroup) {
+        existing.sourceGroup = sourceGroupFor(existing.sourcePath);
         changed = true;
       }
       if (changed) this.dirty = true;
@@ -1037,10 +1088,18 @@ export class MediaTracker {
       let changed = false;
       if (!existing.sourcePath) {
         existing.sourcePath = p.absPath;
+        existing.sourceGroup = sourceGroupFor(p.absPath);
+        changed = true;
+      } else if (!existing.sourceGroup) {
+        existing.sourceGroup = sourceGroupFor(existing.sourcePath);
         changed = true;
       }
-      if (existing.origin === "tool_result" && (p.origin === "command" || p.origin === "write")) {
+      if (
+        (existing.origin === "tool_result" || existing.origin === "read" || existing.origin === "user") &&
+        (p.origin === "command" || p.origin === "write")
+      ) {
         existing.origin = p.origin;
+        existing.autoTrigger = existing.autoTrigger || p.autoTrigger;
         existing.name = safeBasename(p.absPath, existing.name);
         if (p.label) existing.label = p.label;
         changed = true;
@@ -1117,7 +1176,7 @@ export class MediaTracker {
       itemId: p.itemId,
       origin: p.origin,
       path: p.stagedPath,
-      ...(p.sourcePath ? { sourcePath: p.sourcePath } : {}),
+      ...(p.sourcePath ? { sourcePath: p.sourcePath, sourceGroup: sourceGroupFor(p.sourcePath) } : {}),
       name: p.name,
       mimeType: p.mimeType,
       size: p.size,

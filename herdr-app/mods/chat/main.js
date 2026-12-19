@@ -114,8 +114,10 @@ import { RecapReplies } from "./recap-replies.js";
 import { DEFAULT_RECAP_FOOTER, DEFAULT_RECAP_REPLIES, RECAP_FOOTER_SHARED, RECAP_REPLIES_SHARED, normalizeRecapFooterMode, resolveActivityAutoCollapse, resolvePlanAutoCollapse } from "./recap-replies-logic.js";
 import {
   DEFAULT_IMAGE_GALLERY,
+  DEFAULT_INLINE_IMAGES,
   GALLERY_JUMP_SHARED,
   GALLERY_PANES_SHARED,
+  GALLERY_QUOTE_SHARED,
   GALLERY_TOGGLE_SHARED,
   GALLERY_WIDTH_DEFAULT,
   GALLERY_WIDTH_MIN,
@@ -124,11 +126,16 @@ import {
   PANE_GALLERY_SWITCH_SHARED,
   clampGalleryWidth,
   closeGalleryState,
+  copyImageFileToClipboard,
   createGalleryState,
   dismissNarrowGalleryNotice,
   filterGalleryMedia,
+  findComparePair,
   findGalleryIndex,
+  formatImageQuoteRef,
+  isOutputMedia,
   normalizeImageGalleryMode,
+  normalizeInlineImagesMode,
   openGalleryState,
   resolveSessionMedia,
   syncGalleryMedia,
@@ -800,6 +807,7 @@ export default class HerdrChat extends View {
     if (this.swarm?.tick(cx)) changed = true;
     if (this.consumeBtwQuote(cx)) changed = true;
     if (this.consumeGalleryJump(cx)) changed = true;
+    if (this.consumeGalleryQuote(cx)) changed = true;
     if (this.consumeGalleryToggle(cx)) changed = true;
     if (this.checkBtwPaneClosed(cx)) changed = true;
     // The background strip's times move on once a second while something runs; an opened row reads its detail again.
@@ -1320,12 +1328,97 @@ export default class HerdrChat extends View {
     }
   }
 
+  inlineImagesMode() {
+    return normalizeInlineImagesMode(this.prefs?.inlineImages);
+  }
+
+  toggleInlineImages(cx) {
+    const next = this.inlineImagesMode() === "always" ? "when-closed" : "always";
+    this.prefs.inlineImages = next;
+    savePrefs(this.prefs);
+    this.flash(
+      next === "always"
+        ? "Inline chat thumbnails always shown"
+        : "Inline chat thumbnails hidden while gallery is open",
+      cx,
+    );
+    this.debug.mark();
+    cx.notify();
+  }
+
   openGallery(cx) {
     this.galleryState = openGalleryState(this.galleryState, this.sessionMedia());
     this.rightDockTab = "gallery";
     this.publishGalleryPane();
     this.debug.mark();
     cx.notify();
+  }
+
+  openGalleryForItem(itemId, cx) {
+    const media = this.sessionMedia();
+    const outputs = filterGalleryMedia(media, "outputs");
+    const allItems = filterGalleryMedia(media, "all");
+    const inOutputs = outputs.some((m) => m.itemId === itemId);
+    const inAll = allItems.some((m) => m.itemId === itemId);
+    let nextFilter = this.galleryState.filter;
+    if (!inOutputs && inAll) nextFilter = "all";
+    const pool = nextFilter === "all" ? allItems : outputs;
+    const match = pool.find((m) => m.itemId === itemId);
+    const opened = openGalleryState({ ...this.galleryState, filter: nextFilter }, media);
+    this.galleryState = {
+      ...opened,
+      filter: nextFilter,
+      highlightItemId: itemId || null,
+      highlightOnly: false,
+      ...(match ? { selectedId: match.id } : {}),
+    };
+    this.rightDockTab = "gallery";
+    this.publishGalleryPane();
+    this.debug.mark();
+    cx.notify();
+  }
+
+  quoteImage(m, cx) {
+    if (!m || this.isSharedReadOnly()) return;
+    const snippet = formatImageQuoteRef(m, this.cwd);
+    const cur = this.composer.value ?? "";
+    const sep = cur && !/\s$/.test(cur) ? " " : "";
+    this.composer.set(`${cur}${sep}${snippet}`);
+    this.composer.focus();
+    this.flash(`Referenced ${m.name || "image"} in composer`, cx);
+    this.debug.mark();
+    cx.notify();
+  }
+
+  copyImageToClipboard(m, cx) {
+    if (!m) return;
+    const rel = this.imageRel(m.path);
+    const absTarget = rel ? `${appHome().replace(/\/$/, "")}/${rel}` : m.sourcePath || m.path;
+    const key = `gal-img:${m.id}`;
+    cx.spawn(async (cx) => {
+      const ok = await copyImageFileToClipboard(exec, absTarget, m.mimeType, { mac: MAC });
+      if (ok) {
+        this.copiedAt.set(key, Date.now());
+        this.flash(`Copied ${m.name || "image"} to clipboard`, cx);
+        cx.notify();
+        await cx.sleep(1550);
+        if (Date.now() - (this.copiedAt.get(key) ?? 0) >= 1500) {
+          this.copiedAt.delete(key);
+          cx.notify();
+        }
+      } else {
+        this.copy(`gal:${m.id}`, m.sourcePath || m.path, cx);
+      }
+    });
+  }
+
+  consumeGalleryQuote(cx) {
+    const q = /** @type {{ chat?: string, name?: string, sourcePath?: string | null, revision?: number | null, at?: number } | null} */ (shared(GALLERY_QUOTE_SHARED));
+    if (!q || q.chat !== this.chat || !q.at || q.at === this.lastGalleryQuoteAt) return false;
+    this.lastGalleryQuoteAt = q.at;
+    setShared(GALLERY_QUOTE_SHARED, null);
+    this.quoteImage(q, cx);
+    return true;
   }
 
   closeGallery(cx) {
@@ -1425,7 +1518,7 @@ export default class HerdrChat extends View {
       return;
     }
     const media = this.sessionMedia();
-    const outputsCount = media.filter((m) => m && m.origin !== "user").length;
+    const outputsCount = media.filter(isOutputMedia).length;
     const count = outputsCount || media.length;
     const open = Boolean(this.galleryState?.open);
     const unseen = unseenGalleryCount(this.galleryState, media);
@@ -4514,7 +4607,7 @@ export default class HerdrChat extends View {
   }
 
   // An image or diagram, big, in a dialog over the window (wired to the full session gallery when matched).
-  enlarge(path, size, cx) {
+  enlarge(path, size, cx, opts = {}) {
     const rel = this.imageRel(path);
     if (!rel) return this.flash(this.remoteMachine() && this.remoteHome ? "That image is still on its way from the other machine" : "Can't show a file outside the app's folder", cx);
     const w = Math.min(1400, Math.max(320, (size?.w ?? 900) + 48));
@@ -4526,7 +4619,13 @@ export default class HerdrChat extends View {
     const preferAll = this.galleryState?.filter === "all";
     const primary = preferAll ? allOrdered : outputs;
     const secondary = preferAll ? outputs : allOrdered;
-    const pool = findGalleryIndex(primary, path) >= 0 ? primary : findGalleryIndex(secondary, path) >= 0 ? secondary : [];
+    let pool = findGalleryIndex(primary, path) >= 0 ? primary : findGalleryIndex(secondary, path) >= 0 ? secondary : [];
+    if (opts?.compare && pool !== allOrdered) {
+      const targetItem = pool.find((m) => m && (m.path === path || m.thumbPath === path || m.sourcePath === path || m.aliases?.includes(path)));
+      if (targetItem && !findComparePair(pool, targetItem) && findComparePair(allOrdered, targetItem)) {
+        pool = allOrdered;
+      }
+    }
     const viewerImages = [];
     let activeIdx = 0;
     for (const m of pool) {
@@ -4542,15 +4641,19 @@ export default class HerdrChat extends View {
         activeIdx = viewerImages.length;
       }
       viewerImages.push({
+        id: m.id ?? null,
         path: mRel,
         ...(tRel ? { thumbPath: tRel } : {}),
         w: m.size?.w ?? null,
         h: m.size?.h ?? null,
         name: m.name,
         label: m.label ?? null,
+        mimeType: m.mimeType ?? null,
         revision: m.revision ?? null,
         itemId: m.itemId ?? null,
         sourcePath: m.sourcePath ?? null,
+        sourceGroup: m.sourceGroup ?? null,
+        ts: m.ts ?? 0,
       });
     }
     openOverlay({
@@ -4565,6 +4668,8 @@ export default class HerdrChat extends View {
           h: size?.h ?? null,
           want: [w, h],
           chat: this.chat,
+          readOnly: this.isSharedReadOnly(),
+          compare: Boolean(opts?.compare),
           ...(viewerImages.length > 1 ? { images: viewerImages, index: activeIdx } : viewerImages.length === 1 ? { images: viewerImages, index: 0 } : {}),
         },
       },
@@ -5529,6 +5634,15 @@ export default class HerdrChat extends View {
           if (sub === "toggle-auto") {
             const next = this.imageGalleryMode() === "auto" ? "manual" : "auto";
             return this.setImageGalleryMode(next, cx);
+          }
+          if (sub === "toggle-inline") return this.toggleInlineImages(cx);
+          if (sub === "toggle-turn-only") {
+            this.galleryState = { ...this.galleryState, highlightOnly: !this.galleryState.highlightOnly };
+            break;
+          }
+          if (sub === "clear-highlight") {
+            this.galleryState = { ...this.galleryState, highlightItemId: null, highlightOnly: false };
+            break;
           }
           if (sub === "filter:outputs" || sub === "filter:all") {
             const filter = sub.slice(7);
@@ -6756,7 +6870,7 @@ export default class HerdrChat extends View {
       resolveSession: (/** @type {string} */ tok, /** @type {string} */ before) => this.cachedSessionIndex().resolve(tok, before),
       openSession: (/** @type {string} */ addr, /** @type {import("gpui-kit").Context} */ cx) => this.openSession(addr, cx),
       setHover: (id, on, cx) => this.setHover(id, on, cx), svgHover: this.svgHover ?? null, findItem: this.find?.current?.id ?? this.jumpHighlightId ?? null,
-      galleryOpen: Boolean(this.galleryState?.open), openGallery: (cx) => this.openGallery(cx),
+      galleryOpen: Boolean(this.galleryState?.open), inlineImages: this.inlineImagesMode(), openGallery: (cx) => this.openGallery(cx), openGalleryForItem: (itemId, cx) => this.openGalleryForItem(itemId, cx),
       setSvgHover: (key, on, cx) => this.setSvgHover(key, on, cx), groupOpen: (id) => this.groups.get(id),
       groupAnim: (id) => this.groupAnims.get(id) ?? null, groupMeasured: (id, h, cx) => this.groupMeasured(id, h, cx),
       modelName: (m) => this.modelName(m), showCost: this.caps()?.cost !== false,
@@ -6813,6 +6927,7 @@ export default class HerdrChat extends View {
     this.renders = (this.renders ?? 0) + 1;
     this.consumeBtwQuote(cx);
     this.consumeGalleryJump(cx);
+    this.consumeGalleryQuote(cx);
     this.consumeGalleryToggle(cx);
     this.publishGalleryPane();
     const t = theme();
@@ -7395,9 +7510,10 @@ function loadPrefs() {
       widgetsOpen: p.widgetsOpen ?? {},
       activityHeight: Number.isFinite(actH) && actH >= ACTIVITY_HEIGHT_MIN ? Math.round(actH) : null,
       galleryWidth: Number.isFinite(galW) && galW >= GALLERY_WIDTH_MIN ? Math.round(galW) : null,
+      inlineImages: normalizeInlineImagesMode(p.inlineImages),
     };
   } catch {
-    return { hiddenStatuses: [], widgetsOpen: {}, activityHeight: null, galleryWidth: null };
+    return { hiddenStatuses: [], widgetsOpen: {}, activityHeight: null, galleryWidth: null, inlineImages: DEFAULT_INLINE_IMAGES };
   }
 }
 

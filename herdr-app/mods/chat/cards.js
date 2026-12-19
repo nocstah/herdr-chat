@@ -572,6 +572,19 @@ export function tool(it, c, { flat = false } = {}) {
     .when(d.type === "edit" && (added != null || removed != null), (e) => e.child(h_flex().flex_none().gap(6).font_family(c.mono).text_size(11.5)
       .child(div().text_color(t.ansi2).child(`+${added ?? 0}`)).child(div().text_color(t.ansi1).child(`−${removed ?? 0}`))))
     .when(d.type === "bash" && d.exitCode != null && d.exitCode !== 0, (e) => e.child(chip(`exit ${d.exitCode}`, t.ansi1, t)))
+    .when(Boolean(it.images?.length), (e) => e.child(
+      h_flex().id(`tool-imgs-${it.id}`).flex_none().h(18).px(5).gap(3).items_center().rounded(5).cursor_pointer()
+        .bg(alpha(t.accent, 0.12)).text_size(10.5).text_color(t.accent)
+        .hover((x) => x.bg(alpha(t.accent, 0.22)))
+        .tooltip(`${plural(it.images.length, "image")} · show in gallery`)
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          if (c.openGalleryForItem) c.openGalleryForItem(it.id, cx);
+          else c.openGallery?.(cx);
+        })
+        .child(icon("image", 10).text_color(t.accent))
+        .child(String(it.images.length)),
+    ))
     .when(it.durationMs != null && it.durationMs >= 100, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(it.durationMs))))
     .when(!flat || it.status !== "done", (e) => e.child(statusIcon(it.status, t)));
   const isUserBash = String(it.toolCallId ?? "").startsWith("you-") && d.type === "bash";
@@ -596,11 +609,12 @@ export function tool(it, c, { flat = false } = {}) {
           .child(it.outputTruncated ? "Show full output" : `Show all ${plural(lines.length, "line")}`)));
     }
   }
+  const showInline = !c.galleryOpen || c.inlineImages !== "when-closed";
   if (flat) {
     const under = [
       ...(body ? [body] : []),
       ...(open && it.status === "declined" ? [div().py(4).text_size(11.5).text_color(t.blocked).child("Declined: not run")] : []),
-      ...(it.images?.length ? [div().py(4).child(images(it.images, it.imageSizes, it.id, c))] : []),
+      ...((open || showInline) && it.images?.length ? [div().py(4).child(images(it.images, it.imageSizes, it.id, c))] : []),
     ];
     return v_flex().child(head)
       .when(under.length > 0, (e) => e.child(v_flex().ml(9).mt(2).mb(6).pl(14).border_l_1().border_color(t.border).gap(6).children(under)));
@@ -609,7 +623,7 @@ export function tool(it, c, { flat = false } = {}) {
     .border_color(it.status === "error" ? alpha(t.ansi1, 0.45) : it.status === "declined" ? alpha(t.blocked, 0.45) : t.border).bg(t.surface)
     .child(head).children(body ? [body] : [])
     .when(it.status === "declined", (e) => e.child(div().border_t_1().border_color(c.line).px(10).py(5).text_size(11.5).text_color(t.blocked).child("Declined: not run")))
-    .children(it.images?.length ? [div().px(10).pb(10).child(images(it.images, it.imageSizes, it.id, c))] : []);
+    .children((open || showInline) && it.images?.length ? [div().px(10).pb(10).child(images(it.images, it.imageSizes, it.id, c))] : []);
 }
 
 function toolOutputParts(parts, { key, boxKey, lines, first, headFirst, color, raw, truncated = false, itemId = null }, c) {
@@ -736,7 +750,7 @@ function group(r, c) {
   const plain = Boolean(c.plainMode);
   const open = c.groupOpen(r.id) ?? defaultOpen(r);
   const members = groupCards(r, open, c.children, plain);
-  const gImgs = !plain ? groupImagesOf(r.items) : [];
+  const gImgs = groupImagesOf(r.items);
   const headText = plain
     ? (s.running ? (c.plainStep || "Working…") : s.ms != null && s.ms >= 1000 ? `Worked for ${duration(s.ms)}` : "Worked")
     : s.text;
@@ -744,10 +758,10 @@ function group(r, c) {
     ? h_flex().id(`grp-imgs-${r.id}`).flex_none().h(20).px(6).gap(4).items_center().rounded(6).cursor_pointer()
         .bg(alpha(t.accent, 0.12)).text_size(11).text_color(t.accent)
         .hover((x) => x.bg(alpha(t.accent, 0.22)))
-        .tooltip(c.galleryOpen ? `${plural(gImgs.length, "image")} · click to zoom` : `${plural(gImgs.length, "image")} · click to open gallery`)
+        .tooltip(`${plural(gImgs.length, "image")} · click to show in gallery`)
         .on_click((_e, cx) => {
           cx.stop_propagation();
-          if (c.galleryOpen) c.enlarge(gImgs[0].path, gImgs[0].size, cx);
+          if (c.openGalleryForItem) c.openGalleryForItem(gImgs[0].itemId, cx);
           else c.openGallery?.(cx);
         })
         .child(icon("image", 11).text_color(t.accent))
@@ -763,10 +777,11 @@ function group(r, c) {
     .when(Boolean(imgPill), (e) => e.child(imgPill))
     .when(!plain && s.ms != null && s.ms >= 1000 && !s.running, (e) => e.child(div().flex_none().text_size(11.5).text_color(t.dim).child(duration(s.ms))))
     .child(statusIcon(s.failed ? "error" : s.declined ? "declined" : s.running ? "running" : "done", t, 12));
-  // When collapsed and the right-side gallery is closed, show a compact inline thumbnail strip
-  // directly beneath "Ran X commands" so command images are visible without expanding the group.
+  // Show a compact inline thumbnail strip directly beneath collapsed work groups (including Plain mode)
+  // whenever inlineImages is "always" (default) or the right-side gallery is closed.
+  const showCollapsedStrip = !open && gImgs.length > 0 && (c.inlineImages !== "when-closed" || !c.galleryOpen);
   let collapsedStrip = null;
-  if (!open && !c.galleryOpen && gImgs.length > 0) {
+  if (showCollapsedStrip) {
     const shown = gImgs.slice(0, 4);
     const extra = gImgs.length - shown.length;
     collapsedStrip = h_flex().id(`grp-strip-${r.id}`).pl(22).pt(3).pb(4).gap(6).items_center().flex_wrap()
@@ -783,7 +798,10 @@ function group(r, c) {
           .bg(t.surface).border_1().border_color(t.border).text_size(11.5).font_medium().text_color(t.muted)
           .hover((x) => x.bg(t.hover).text_color(t.foreground))
           .tooltip(`Open gallery to view all ${gImgs.length} images`)
-          .on_click((_e, cx) => c.openGallery?.(cx))
+          .on_click((_e, cx) => {
+            if (c.openGalleryForItem) c.openGalleryForItem(gImgs[0].itemId, cx);
+            else c.openGallery?.(cx);
+          })
           .child(`+${extra}`),
       ));
   }

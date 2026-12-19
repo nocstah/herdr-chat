@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 // @ts-expect-error: plain JS mod loaded directly
-import { DEFAULT_IMAGE_GALLERY, GALLERY_WIDTH_DEFAULT, GALLERY_WIDTH_MAX, GALLERY_WIDTH_MIN, clampGalleryWidth, closeGalleryState, collectFallbackMedia, createGalleryState, dismissNarrowGalleryNotice, filterGalleryMedia, findGalleryIndex, normalizeImageGalleryMode, openGalleryState, resolveHomeRel, resolveSessionMedia, syncGalleryMedia, unseenGalleryCount } from "../../herdr-app/mods/chat/gallery-logic.js";
+import { DEFAULT_IMAGE_GALLERY, DEFAULT_INLINE_IMAGES, GALLERY_WIDTH_DEFAULT, GALLERY_WIDTH_MAX, GALLERY_WIDTH_MIN, clampGalleryWidth, closeGalleryState, collectFallbackMedia, copyImageFileToClipboard, createGalleryState, dismissNarrowGalleryNotice, filterGalleryMedia, findComparePair, findGalleryIndex, formatImageQuoteRef, groupGalleryByTurn, normalizeImageGalleryMode, normalizeInlineImagesMode, openGalleryState, resolveHomeRel, resolveSessionMedia, syncGalleryMedia, unseenGalleryCount } from "../../herdr-app/mods/chat/gallery-logic.js";
 // @ts-expect-error: plain JS mod loaded directly
 import { DEFAULT_IMAGE_GALLERY as FF_DEFAULT_IMAGE_GALLERY, imageGalleryOf, withImageGallery } from "../../herdr-app/mods/new-chat/first-face.js";
 
@@ -120,4 +120,54 @@ test("resolveHomeRel handles direct appHome paths and shared data/herdr-chat acr
   assert.equal(resolveHomeRel(`${mainHome}/../../etc/passwd`, mainHome), null);
   assert.equal(resolveHomeRel(`${mainHome}/data\\herdr-chat\\x.png`, mainHome), null);
   assert.equal(resolveHomeRel(`${mainHome}/data/herdr-chat/x.png\0.png`, mainHome), null);
+});
+
+test("read origin exclusion, turn grouping, compare pairing, inline density, quote ref, and clipboard arg safety", async () => {
+  assert.equal(DEFAULT_INLINE_IMAGES, "always");
+  assert.equal(normalizeInlineImagesMode("when-closed"), "when-closed");
+  assert.equal(normalizeInlineImagesMode("bogus"), "always");
+
+  const media = [
+    { id: "m1", itemId: "t1", origin: "read", path: "/a/1.png", sourceGroup: "sg-aaa", revision: 1, name: "hero.png", label: "Read hero.png", ts: 10, autoTrigger: false },
+    { id: "m2", itemId: "t2", origin: "command", path: "/a/2.png", sourceGroup: "sg-aaa", revision: 2, name: "hero.png", label: "$ render.py", ts: 20, autoTrigger: true },
+    { id: "m3", itemId: "t2", origin: "command", path: "/a/3.png", name: "alt.png", label: "$ render.py", ts: 21, autoTrigger: true },
+    { id: "m4", itemId: "u1", origin: "user", path: "/a/4.png", name: "paste.png", ts: 30, autoTrigger: false },
+  ];
+  const outputs = filterGalleryMedia(media, "outputs");
+  assert.deepEqual(outputs.map((m: any) => m.id), ["m3", "m2"], "outputs excludes both user and read origins");
+  const all = filterGalleryMedia(media, "all");
+  assert.deepEqual(all.map((m: any) => m.id), ["m4", "m3", "m2", "m1"]);
+
+  const groups = groupGalleryByTurn(all);
+  assert.equal(groups.length, 3);
+  assert.equal(groups[1].itemId, "t2");
+  assert.equal(groups[1].items.length, 2);
+
+  const pairFromV2 = findComparePair(all, media[1]);
+  assert.ok(pairFromV2);
+  assert.equal(pairFromV2.before.id, "m1");
+  assert.equal(pairFromV2.after.id, "m2");
+  const pairFromV1 = findComparePair(all, media[0]);
+  assert.ok(pairFromV1);
+  assert.equal(pairFromV1.before.id, "m1");
+  assert.equal(pairFromV1.after.id, "m2");
+  assert.equal(findComparePair(all, media[2]), null);
+
+  assert.equal(formatImageQuoteRef({ name: "hero.png", sourcePath: "/proj/out/hero.png", revision: 2 }, "/proj"), "`out/hero.png` (v2) ");
+
+  const calls: Array<{ cmd: string; args: string[] }> = [];
+  const ok = await copyImageFileToClipboard(
+    async (cmd: string, args: string[]) => {
+      calls.push({ cmd, args });
+      return { exit: 0 };
+    },
+    "/tmp/a'$(whoami).png",
+    "image/png",
+  );
+  assert.equal(ok, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.cmd, "sh");
+  assert.equal(calls[0]!.args[3], "image/png");
+  assert.equal(calls[0]!.args[4], "/tmp/a'$(whoami).png");
+  assert.ok(!calls[0]!.args[1]!.includes("whoami"), "path must never be interpolated into shell script");
 });
