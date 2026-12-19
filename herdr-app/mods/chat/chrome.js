@@ -199,7 +199,8 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
   right.push(underChip("chip-model", t, { tip: modelTip, color: t.foreground, ...(isShared ? {} : { onClick: (_e, cx) => v.control("chip:model", cx) }) })
     .child(div().max_w(small ? 90 : 160).truncate().child(name ? modelLabel(name) : "Model")));
   drawn.push("model");
-  // The effort: the agent's own picker where it has one; in the terminal view, the TUI's /model (where Claude Code sets it).
+  // The effort: the chat's picker where the agent lists its levels (Claude Code's view sets it on the TUI's /effort
+  // slider, for this session only); a view without levels opens the model picker, where such a TUI sets it.
   const pickEffort = !isShared && caps?.thinkingLevels?.length > 0;
   const persistent = s.provider === "codex" && s.thinking === "persistent";
   const supportsPersistent = s.provider === "codex" && caps?.thinkingLevels?.includes("persistent");

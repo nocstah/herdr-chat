@@ -10,7 +10,7 @@ import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, writeF
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ClaudeTerminalAdapter, bannerModel, effortShown, modelIdOf, modelSet, readModelPicker } from "../../host/providers/claude/terminal.ts";
+import { ClaudeTerminalAdapter, bannerModel, effortSet, effortShown, modelIdOf, modelSet, readEffortSlider, readModelPicker } from "../../host/providers/claude/terminal.ts";
 import { sessionPath } from "../../host/providers/claude/sessions.ts";
 import { facesIn, unhide } from "../../host/panewatch.ts";
 import type { NormalizedEvent } from "../../host/providers/types.ts";
@@ -57,7 +57,7 @@ if (cmd === "events") {
   setInterval(pump, 20);
 } else if (cmd === "read") {
   // The screen the test wrote (Claude Code's dialogs are read from it); with cursor.json, the screen for where
-  // its cursor is (one per row), which up and down move.
+  // its cursor is (one per row), which up and down move (left and right on a slider).
   let text = "";
   try {
     const c = JSON.parse(fs.readFileSync(dir + "/cursor.json", "utf8"));
@@ -69,8 +69,10 @@ if (cmd === "events") {
 } else {
   if (cmd === "keys" && fs.existsSync(dir + "/cursor.json")) {
     const c = JSON.parse(fs.readFileSync(dir + "/cursor.json", "utf8"));
-    for (const k of rest) c.at = k === "down" ? Math.min(c.at + 1, c.screens.length - 1) : k === "up" ? Math.max(c.at - 1, 0) : c.at;
-    fs.writeFileSync(dir + "/cursor.json", JSON.stringify(c));
+    for (const k of rest) c.at = k === "down" || k === "right" ? Math.min(c.at + 1, c.screens.length - 1) : k === "up" || k === "left" ? Math.max(c.at - 1, 0) : c.at;
+    // Esc closes the picker or slider: the screen under it shows again.
+    if (rest.includes("esc")) fs.rmSync(dir + "/cursor.json");
+    else fs.writeFileSync(dir + "/cursor.json", JSON.stringify(c));
   }
   fs.appendFileSync(dir + "/calls.jsonl", JSON.stringify([cmd, ...rest]) + "\\n");
   process.stdout.write("{}\\n");
@@ -740,6 +742,182 @@ test("Claude Code's /model picker read off the screen, and the effort beside its
   assert.equal(effortShown("  ◉ xHigh effort ←/→ to adjust\n"), null);
   assert.equal(modelSet("<local-command-stdout>Set model to `Sonnet 5.5` for this session only</local-command-stdout>"), "claude-sonnet-5-5");
   assert.equal(modelSet("Set model to Sonnet 5.5 for this session only"), "claude-sonnet-5-5");
+});
+
+// Claude Code 2.1.352's /effort slider, its marker over level `at`; `levels` for a model with fewer, and without `s`,
+// a Claude Code that can't set an effort for this session only. Over max, which is never saved, Enter is the key.
+const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const effortSlider = (at: number, sessionOnly = true, levels = EFFORTS) => {
+  const gaps = ["", "     ", "     ", "     ", "      "];
+  const labels = levels.map((l, i) => gaps[i] + l).join("");
+  const mid = levels.map((l, i) => labels.indexOf(l, i ? labels.indexOf(levels[i - 1]!) + levels[i - 1]!.length : 0) + Math.floor((l.length - 1) / 2));
+  const bar = "─".repeat(labels.length).split("");
+  bar[mid[at]!] = "▲";
+  const pad = " ".repeat(24);
+  const max = levels[at] === "max";
+  return [
+    "❯ /effort",
+    "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔",
+    "  Effort",
+    "",
+    `${pad}Faster                             Smarter`,
+    `${pad}${bar.join("")}      Ultracode  off`,
+    `${pad}${labels}      tab to toggle`,
+    "",
+    max ? "   May use excessive tokens resulting in long response times or overthinking. Use sparingly for the hardest" : "                               ~2.5x the estimated cost of medium (the default)",
+    max ? "   tasks. (~5.2x)" : "",
+    !sessionOnly ? "  ←/→ to adjust · enter to save · esc to cancel"
+      : max ? "  ←/→ to adjust · enter to use this session only · esc to cancel" : "  ←/→ to adjust · s to use this session only · enter to save · esc to cancel",
+  ].join("\n");
+};
+
+test("Claude Code's /effort slider read off the screen, and its answer", () => {
+  // As 2.1.352 draws it, the marker over xhigh.
+  const drawn = [
+    "  Effort",
+    "",
+    "                        Faster                             Smarter",
+    "                        ──────────────────────────────▲───────────      Ultracode  off",
+    "                        low     medium     high     xhigh      max      tab to toggle",
+    "",
+    "                               ~2.5x the estimated cost of medium (the default)",
+    "",
+    "  ←/→ to adjust · s to use this session only · enter to save · esc to cancel",
+  ].join("\n");
+  assert.deepEqual(readEffortSlider(drawn), { levels: EFFORTS, at: 3, sessionKey: "s" });
+  assert.deepEqual(EFFORTS.map((_, i) => readEffortSlider(effortSlider(i))!.at), [0, 1, 2, 3, 4]);
+  // Over max there is no `s`: Enter sets it for this session only. A Claude Code without either can only save.
+  assert.deepEqual(EFFORTS.map((_, i) => readEffortSlider(effortSlider(i))!.sessionKey), ["s", "s", "s", "s", "enter"]);
+  assert.equal(readEffortSlider(effortSlider(2, false))!.sessionKey, null);
+  assert.deepEqual(readEffortSlider(effortSlider(2, true, ["low", "medium", "high", "max"])), { levels: ["low", "medium", "high", "max"], at: 2, sessionKey: "s" });
+  // /model's picker has an effort line of its own, and the prompt its effort: neither is the slider.
+  assert.equal(readEffortSlider(modelPicker(1)), null);
+  assert.equal(readEffortSlider("            ◐ medium · /effort\n────\n❯ \n"), null);
+  assert.equal(effortSet("<local-command-stdout>Set effort level to medium (this session only): Balanced approach with standard implementation and testing</local-command-stdout>"), "medium");
+  assert.equal(effortSet("Set effort level to xhigh: Deeper reasoning"), "xhigh");
+  assert.equal(effortSet("Cancelled"), null);
+  assert.equal(effortSet("Set model to Sonnet 5.5 for this session only"), null);
+});
+
+test("the effort picked in the chat is for this session only (/effort's slider, its `s`), and one set in the TUI shows at once", async () => {
+  process.env.HERDR_CHAT_BANNER_MS = "50";
+  const r = rig();
+  const levels = () => r.events.filter((e) => e.type === "thinking").map((e: any) => e.level);
+  try {
+    const S1 = "11111111-1111-4111-8111-111111111111";
+    r.register(S1);
+    r.event({ terminals: [{ address: "t9", state: "live", foreground: { pid: r.pid, name: "claude", argv: ["claude"] }, status: { app: "claude", state: "idle" } }] });
+    await r.adapter.start(null, r.host);
+    const prompt0 = [" ▐▛███▛█   Claude Code v2.1.352", "▝▜██████▀  Fable 5.2 with xhigh effort · Claude Ultra", " ▝▝   ▝▝   ~/proj", "", "❯ "].join("\n");
+    const tip = "                 /buddy\n────\n❯ \n"; // the prompt's line shows a tip in the effort's place
+    writeFileSync(join(r.d, "screen.txt"), prompt0);
+    await until("the banner's effort", () => levels().length === 1);
+    assert.deepEqual(levels(), ["xhigh"]);
+    assert.deepEqual(r.adapter.capabilities.thinkingLevels, EFFORTS, "the chat's effort picker has Claude Code's levels");
+
+    await r.adapter.setThinking("xhigh"); // the one it runs: nothing typed
+    assert.equal(r.calls().length, 0);
+
+    const cursorFile = join(r.d, "cursor.json");
+    const openSlider = (at: number, sessionOnly = true, names = EFFORTS) => writeFileSync(cursorFile, JSON.stringify({ at, screens: names.map((_, i) => effortSlider(i, sessionOnly, names)) }));
+    const closeSlider = (screen: string) => {
+      rmSync(cursorFile, { force: true });
+      writeFileSync(join(r.d, "screen.txt"), screen);
+    };
+    const called = (...c: string[]) => r.calls().some((x) => JSON.stringify(x) === JSON.stringify(c));
+    const typed = (from = 0) => r.calls().slice(from).map((c) => c.slice(3).join(" "));
+    const said = (content: string) => rec({ type: "user", message: { role: "user", content } });
+    const out = (text: string) => rec({ type: "system", subtype: "local_command", content: `<local-command-stdout>${text}</local-command-stdout>` });
+    /** A pick started: `/effort` typed, its slider not open yet. */
+    const pick = async (level: string) => {
+      const from = r.calls().length;
+      const done = r.adapter.setThinking(level);
+      void done.catch(() => {});
+      await until("/effort typed", () => r.calls().length > from);
+      return { from, done };
+    };
+
+    // A pick: /effort opens its slider, the marker steps left to medium, and `s` sets it for this session only.
+    const set = r.adapter.setThinking("medium");
+    await until("/effort typed", () => called("send", "--json", "t9", "/effort"));
+    await assert.rejects(r.adapter.prompt({ id: "u-x", text: "hi", images: [], mode: "steer", busy: false }), /changing its model or effort/);
+    openSlider(3);
+    await until("s pressed", () => called("keys", "--json", "t9", "s"));
+    assert.deepEqual(typed(), ["/effort", "left left", "s"]);
+    closeSlider(tip); // the transcript's answer says it
+    r.write(S1, [
+      { ...said("<local-command-caveat>The command below was run directly in Claude Code, not sent to you as a request.</local-command-caveat>"), isMeta: true },
+      said("<command-name>/effort</command-name>\n<command-message>effort</command-message>\n<command-args></command-args>"),
+      said("<local-command-stdout>Set effort level to medium (this session only): Balanced approach with standard implementation and testing</local-command-stdout>"),
+    ]);
+    await set;
+    assert.deepEqual(levels(), ["xhigh", "medium"]);
+
+    // One the person sets in the TUI (its slider, or `/effort high` typed): its answer moves the chat's chip, before any reply.
+    r.write(S1, [out("Set effort level to high: Comprehensive implementation with extensive testing")]);
+    await until("the TUI's own effort", () => levels().at(-1) === "high");
+
+    // Up to max, where the slider has no `s`: Enter sets it for this session only. No answer in the transcript yet:
+    // the prompt's line says it.
+    const up = await pick("max");
+    openSlider(2);
+    await until("enter pressed", () => typed(up.from).includes("enter"));
+    assert.deepEqual(typed(up.from), ["/effort", "right right", "enter"]);
+    closeSlider("            ◉ max · /effort\n────\n❯ \n");
+    await up.done;
+    assert.equal(levels().at(-1), "max");
+
+    // That pick's answer lands late, while the next pick waits for its slider: it isn't the next one's.
+    const down = await pick("high");
+    r.write(S1, [out("Set effort level to max (this session only): Maximum capability with deepest reasoning")]);
+    await new Promise((res) => setTimeout(res, 250));
+    openSlider(4);
+    await until("s pressed", () => typed(down.from).includes("s"));
+    assert.deepEqual(typed(down.from), ["/effort", "left left", "s"]);
+    closeSlider(tip);
+    r.write(S1, [out("Set effort level to high (this session only): Comprehensive implementation with extensive testing")]);
+    await down.done;
+    assert.equal(levels().at(-1), "high");
+
+    // A model with fewer levels: the chat's picker lists the slider's from then on, and Esc closes the slider, nothing set.
+    const fewer = ["low", "medium", "high", "max"];
+    const none = await pick("xhigh");
+    openSlider(2, true, fewer);
+    await assert.rejects(none.done, /effort levels for this model are low, medium, high, max/);
+    assert.deepEqual(typed(none.from), ["/effort", "esc"]);
+    assert.deepEqual((r.events.filter((e) => e.type === "capabilities").at(-1) as any).capabilities, { thinkingLevels: fewer });
+    r.write(S1, [out("Cancelled")]);
+
+    // A Claude Code whose slider has no `s`: Esc closes it, nothing saved.
+    const old = await pick("low");
+    openSlider(2, false, fewer);
+    await assert.rejects(old.done, /can't set an effort for this session only/);
+    assert.deepEqual(typed(old.from), ["/effort", "left left", "esc"]);
+    r.write(S1, [out("Cancelled")]);
+
+    // A model without effort levels answers with words, and no slider opens: its words are the error.
+    const flat = await pick("low");
+    r.write(S1, [out("Effort is not supported by this model")]);
+    await assert.rejects(flat.done, /Claude Code: Effort is not supported by this model/);
+    assert.deepEqual(typed(flat.from), ["/effort"]);
+
+    // A slider the person has open in the terminal: nothing is typed into it.
+    openSlider(1);
+    let from = r.calls().length;
+    await assert.rejects(r.adapter.setThinking("low"), /has a picker open in its terminal/);
+    assert.equal(r.calls().length, from);
+    closeSlider(tip);
+    assert.equal(levels().at(-1), "high", "nothing changed since");
+
+    // While it works, no slider: the pick waits.
+    r.status("working");
+    await new Promise((res) => setTimeout(res, 150));
+    from = r.calls().length;
+    await assert.rejects(r.adapter.setThinking("low"), /pick the effort when it's done/);
+    assert.equal(r.calls().length, from);
+  } finally {
+    r.done();
+  }
 });
 
 test("the model from the first moment: the banner names it before any reply, and the chat's pick is for this session only (/model's picker, its `s`)", async () => {

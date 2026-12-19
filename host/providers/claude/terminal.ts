@@ -66,12 +66,17 @@ const BANNER_MS = () => num(process.env.HERDR_CHAT_BANNER_MS, 750);
 /** How long /model's picker is waited for, and then its answer in the transcript. */
 const PICKER_MS = 5000;
 const MODEL_SET_MS = 8000;
+/** After the screen showed a pick, how long its answer in the transcript is still waited for. */
+const ANSWER_LATE_MS = 1500;
+/** How long a picker that was just closed may take to leave the screen. */
+const SCREEN_CLEAR_MS = 1500;
 const AGENT_APPS = new Set(["claude", "claude-code"]);
 
 const NOT_HERE = "Do that in Claude Code's terminal: Ctrl+Shift+J flips to it.";
 const BUSY = "Claude Code is working: run the command when it's done, or in a new tab.";
 const BUSY_MODEL = "Claude Code is working: pick the model when it's done.";
-const PICKING = "Claude Code is changing its model: a moment.";
+const BUSY_EFFORT = "Claude Code is working: pick the effort when it's done.";
+const PICKING = "Claude Code is changing its model or effort: a moment.";
 const IN_TERMINAL = "Pick it in its terminal (Ctrl+Shift+J).";
 const ASKING = "Claude Code is asking something in its terminal: answer it there first (Ctrl+Shift+J shows it), then send.";
 const ASKING_CARD = "Claude Code is asking something: answer its card above the composer first, then send.";
@@ -241,12 +246,59 @@ export function effortShown(screen: string): string | null {
   return /(\w+) · \/effort\s*$/m.exec(screen)?.[1]?.toLowerCase() ?? null;
 }
 
+/** Claude Code's effort levels, until its /effort slider was read (setThinking): a model can have fewer. */
+const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"];
+
+/**
+ * Claude Code's /effort slider: the levels under its bar as it names them, the one its marker stands over, and
+ * the key that sets that one for this session only (null: this Claude Code has none, its Enter saves).
+ */
+export type EffortSlider = { levels: string[]; at: number; sessionKey: "s" | "enter" | null };
+
+/**
+ * Claude Code's /effort slider on the screen (2.1.352), else null. Its hint offers `s`, which sets the effort
+ * for this session only (Enter saves it as the model's default too); over max, which is never saved, Enter does:
+ *   Effort
+ *       Faster                             Smarter
+ *       ──────────────────────────────▲───────────      Ultracode  off
+ *       low     medium     high     xhigh      max      tab to toggle
+ *   ←/→ to adjust · s to use this session only · enter to save · esc to cancel
+ *   ←/→ to adjust · enter to use this session only · esc to cancel                  (over max)
+ */
+export function readEffortSlider(screen: string): EffortSlider | null {
+  const lines = screen.split("\n");
+  const top = lines.findLastIndex((l) => /^\s*Effort\s*$/.test(l));
+  if (top < 0) return null;
+  const b = lines.findIndex((l, i) => i > top && i <= top + 4 && l.includes("▲"));
+  const bar = b < 0 ? null : /[─▲]+/.exec(lines[b]!);
+  if (!bar) return null;
+  const marker = lines[b]!.indexOf("▲");
+  const from = bar.index;
+  const to = bar.index + bar[0].length - 1;
+  // The words under the bar: what stands beside it ("tab to toggle") is not a level.
+  const words = [...(lines[b + 1] ?? "").matchAll(/\S+/g)]
+    .map((m) => ({ level: m[0].toLowerCase(), from: m.index, to: m.index + m[0].length - 1 }))
+    .filter((w) => w.from <= to && w.to >= from);
+  if (words.length < 2) return null;
+  const off = words.map((w) => Math.abs((w.from + w.to) / 2 - marker));
+  const hint = /\b(s|enter) to use this session only\b/.exec(lines.slice(b).join("\n"))?.[1];
+  return { levels: words.map((w) => w.level), at: off.indexOf(Math.min(...off)), sessionKey: hint === "s" || hint === "enter" ? hint : null };
+}
+
+/**
+ * /effort's answer in the transcript (a local command's output): "Set effort level to medium (this session
+ * only): Balanced approach with standard implementation and testing" (2.1.352), the level whichever way it was set.
+ */
+export function effortSet(text: string): string | null {
+  return /Set effort level to (\w+)/.exec(text)?.[1]?.toLowerCase() ?? null;
+}
+
 export class ClaudeTerminalAdapter implements ProviderAdapter {
   readonly id = "claude";
   readonly name = "Claude Code";
   readonly tools = CLAUDE_TOOLS;
   readonly capabilities: Capabilities = {
-    steer: true, followUp: true, thinkingLevels: [], permissions: true, permissionModes: [], extensionUi: false,
+    steer: true, followUp: true, thinkingLevels: EFFORT_LEVELS, permissions: true, permissionModes: [], extensionUi: false,
     compact: false, compactInstructions: false, rename: false, fork: true, images: true, cost: false, tui: false,
   };
   /** `/fork <task>` is Claude Code's own command (a copy of the conversation works on the task in the background): typed into the TUI. */
@@ -282,12 +334,14 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
   /** The last local command's output in the transcript (noteCommand), counted: setModel waits for /model's. */
   private commandOut: { seq: number; text: string } | null = null;
   private commandSeq = 0;
-  /** setModel works Claude Code's /model picker: nothing else is typed meanwhile. */
+  /** setModel works Claude Code's /model picker, setThinking its /effort slider: nothing else is typed meanwhile. */
   private picking = false;
+  /** The levels of the /effort slider as last read (setThinking): the chat's picker lists them. */
+  private effortLevels: string[] = EFFORT_LEVELS;
   /** The /model picker's rows as last read (setModel): the chat's picker lists them from then on. */
   private pickerRows: PickerRow[] | null = null;
   private lastUsage: Rec | null = null;
-  /** The effort and permission mode the TUI runs with, as its records last said (shown, not set: the TUI owns them). */
+  /** The effort and permission mode the TUI runs with, as its records last said (the mode shown, not set: the TUI owns it). */
   private effort: string | null = null;
   private mode: string | null = null;
   private quitSaid = false;
@@ -865,10 +919,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
    * switch (`permissionMode`, also a "permission-mode" record): the view shows them beside the model. */
   private noteSettings(r: Rec): void {
     if (r.isSidechain) return;
-    if (r.type === "assistant" && typeof r.effort === "string" && r.effort && r.effort !== this.effort) {
-      this.effort = r.effort;
-      this.emit({ type: "thinking", level: r.effort });
-    }
+    if (r.type === "assistant" && typeof r.effort === "string" && r.effort) this.showEffort(r.effort);
     if ((r.type === "user" || r.type === "permission-mode") && typeof r.permissionMode === "string" && r.permissionMode && r.permissionMode !== this.mode) {
       this.mode = r.permissionMode;
       this.emit({ type: "permission_mode", mode: r.permissionMode });
@@ -881,6 +932,12 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     this.showModel(m.model);
   }
 
+  private showEffort(level: string): void {
+    if (level === this.effort) return;
+    this.effort = level;
+    this.emit({ type: "thinking", level });
+  }
+
   private showModel(id: string): void {
     if (id === this.model) return;
     this.model = id;
@@ -888,7 +945,8 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
   }
 
   /**
-   * A local command's output: /model's answer moves the model at once, before a reply shows it. Claude Code 2.1.348
+   * A local command's output: /model's answer moves the model at once, before a reply shows it, and /effort's
+   * the effort (picked in the chat, on the TUI's slider, or typed as `/effort high`). Claude Code 2.1.348
    * writes a session's first local command as user records (a caveat, the command, its output in the message),
    * the ones after it as `system` records of `subtype: "local_command"`.
    */
@@ -899,6 +957,8 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     this.commandOut = { seq: ++this.commandSeq, text: content.replace(/<\/?local-command-(?:stdout|stderr)>/g, "").trim() };
     const id = modelSet(content);
     if (id) this.showModel(id);
+    const level = effortSet(content);
+    if (level) this.showEffort(level);
   }
 
   /**
@@ -912,10 +972,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
       if (b && !this.model) {
         this.log(`model ${b.id} from the banner`);
         this.showModel(b.id);
-        if (b.effort && !this.effort) {
-          this.effort = b.effort;
-          this.emit({ type: "thinking", level: b.effort });
-        }
+        if (b.effort && !this.effort) this.showEffort(b.effort);
         return;
       }
       await new Promise((r) => setTimeout(r, BANNER_MS()));
@@ -1433,10 +1490,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
       }
       // A model has its own default effort (Sonnet's medium, Opus's xhigh): the prompt's line shows it until a reply records it.
       const effort = await this.screenUntil((s) => (readModelPicker(s) ? null : effortShown(s)), 1500);
-      if (effort && effort !== this.effort) {
-        this.effort = effort;
-        this.emit({ type: "thinking", level: effort });
-      }
+      if (effort) this.showEffort(effort);
     } catch (e) {
       if (open) await this.pressKeys(["esc"]).catch(() => {});
       throw e;
@@ -1445,8 +1499,94 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     }
   }
 
-  async setThinking(): Promise<void> {
-    throw new Error(NOT_HERE);
+  /**
+   * The effort for this session only, as the person would pick it: /effort's slider opened in the TUI, its marker
+   * stepped to the level and `s` pressed there (Enter, or `/effort <level>` typed, would also save it as the
+   * model's default). Claude Code's answer, a local command's output in the transcript, moves the effort
+   * (noteCommand); any other answer is this one's error. Whatever goes wrong with the slider open, Esc closes it.
+   */
+  async setThinking(level: string): Promise<void> {
+    if (level === this.effort) return;
+    if (!this.live) throw new AgentError("Claude Code's terminal has ended.", true);
+    if (this.forking) throw new Error(forkingNow("Claude Code"));
+    if (this.picking) throw new Error(PICKING);
+    if (!this.registry()) throw new Error("Claude Code isn't running in its terminal. Start it there (Ctrl+Shift+J flips to it).");
+    if (this.status === "blocked") throw new Error(this.ask ? ASKING_CARD : ASKING);
+    if (this.status === "working") throw new Error(BUSY_EFFORT);
+    this.picking = true;
+    let open = false;
+    try {
+      // A slider or picker still on the screen (one just closed, not redrawn yet; or the person's own, open in the
+      // terminal): typing there would land in it, and one read now would pass for this pick's.
+      const busy = (s: string) => readEffortSlider(s) !== null || readModelPicker(s) !== null;
+      if (!(await this.screenUntil((s) => (busy(s) ? null : true), SCREEN_CLEAR_MS))) throw new Error(`Claude Code has a picker open in its terminal: finish there first (Ctrl+Shift+J shows it).`);
+      this.tail();
+      let seq = this.commandSeq;
+      /** What Claude Code said next (a local command's output in the transcript), once. */
+      const answer = () => {
+        this.tail();
+        const out = this.commandOut;
+        if (!out || out.seq <= seq) return null;
+        seq = out.seq;
+        return out.text;
+      };
+      // Not waited for: `hc send` of a command that opens a screen waits seconds for a turn that never starts.
+      let sent: { code: number; out: string } | null = null;
+      void this.hc(["send", "--json", this.opts.terminal, "/effort"], 30_000).then((r) => (sent = { code: r.code, out: r.stdout || r.stderr }));
+      const first = await this.screenUntil<EffortSlider>((s) => {
+        const done = sent as { code: number; out: string } | null;
+        if (done && done.code !== 0) throw new Error(`Couldn't type into the terminal: ${sendError(done.out) || `hc exit ${done.code}`}`);
+        const now = readEffortSlider(s);
+        // No slider but words: a model without effort levels says so. An earlier pick's answer can land this
+        // late too ("Set effort level to…", "Set model to…"): that one isn't this slider's.
+        const said = now ? null : answer();
+        if (said && !effortSet(said) && !modelSet(said)) throw new Error(`Claude Code: ${said}`);
+        return now;
+      }, PICKER_MS);
+      if (!first) throw new Error(`Claude Code's /effort slider didn't open. ${IN_TERMINAL}`);
+      open = true;
+      let slider: EffortSlider = first;
+      if (slider.levels.join() !== this.effortLevels.join()) {
+        this.effortLevels = slider.levels;
+        this.emit({ type: "capabilities", capabilities: { thinkingLevels: slider.levels } });
+      }
+      const to = slider.levels.indexOf(level);
+      if (to < 0) throw new Error(`Claude Code's effort levels for this model are ${slider.levels.join(", ")}.`);
+      for (let tries = 0; slider.at !== to; tries++) {
+        if (tries === 3) throw new Error(`Claude Code's /effort slider didn't move to ${level}. ${IN_TERMINAL}`);
+        await this.pressKeys(Array<string>(Math.abs(to - slider.at)).fill(to > slider.at ? "right" : "left"));
+        const moved: EffortSlider | null = await this.screenUntil<EffortSlider>((s): EffortSlider | null => {
+          const p = readEffortSlider(s);
+          return p && p.at === to ? p : null;
+        }, 1500);
+        const now: EffortSlider | null = moved ?? (await this.screenUntil<EffortSlider>(readEffortSlider, 500));
+        if (!now) throw new Error(`Claude Code's /effort slider closed. ${IN_TERMINAL}`);
+        slider = now;
+      }
+      // The hint is the level's own: `s` beside an Enter that saves, Enter alone over max.
+      if (!slider.sessionKey) throw new Error(`This Claude Code's /effort can't set an effort for this session only. ${IN_TERMINAL}`);
+      answer(); // an earlier pick's answer that landed while the slider was up: not this one's
+      await this.pressKeys([slider.sessionKey]);
+      open = false;
+      // Its answer names the level. The prompt's line does too once the slider is gone ("◐ medium · /effort"), often
+      // first: the answer is still waited for a moment then, so the next pick doesn't take it for its own.
+      let said: string | null = null;
+      let shown: number | null = null;
+      for (const t0 = Date.now(); !said && Date.now() - (shown ?? t0) < (shown ? ANSWER_LATE_MS : MODEL_SET_MS) && !this.disposed; await new Promise((res) => setTimeout(res, 60))) {
+        said = answer();
+        if (said || shown) continue;
+        const screen = await this.screenText();
+        if (screen !== null && !readEffortSlider(screen) && effortShown(screen) === level) shown = Date.now();
+      }
+      if (said ? effortSet(said) !== level : !shown) throw new Error(said ? `Claude Code: ${said}` : "Claude Code didn't say it set the effort. Look in its terminal (Ctrl+Shift+J).");
+      this.showEffort(level);
+    } catch (e) {
+      // Esc closes the slider; the screen is waited for, so what comes next doesn't type into it.
+      if (open) await this.pressKeys(["esc"]).then(() => this.screenUntil((s) => (readEffortSlider(s) ? null : true), SCREEN_CLEAR_MS)).catch(() => {});
+      throw e;
+    } finally {
+      this.picking = false;
+    }
   }
 
   async setPermissionMode(): Promise<void> {

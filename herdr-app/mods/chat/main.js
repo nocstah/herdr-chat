@@ -3670,6 +3670,8 @@ export default class HerdrChat extends View {
   cycleMode(cx) {
     const s = this.store.state;
     const modes = this.caps()?.permissionModes ?? [];
+    // Claude Code's view shows its mode but only its terminal switches it: the key never steps its effort instead.
+    if (!modes.length && this.view && this.providerId() === "claude") return this.flash("Claude Code switches its permission mode in its terminal", cx);
     if (!modes.length) return this.cycleEffort(cx);
     const i = modes.findIndex((m) => m.id === s.permissionMode);
     const next = modes[(i + 1) % modes.length];
@@ -3878,9 +3880,11 @@ export default class HerdrChat extends View {
   openThinkingPicker(cx) {
     const cur = this.store.state.thinking ?? "off";
     const codex = this.providerId() === "codex";
+    // Codex's and Claude Code's levels by the names their chip has ("Extra high"); another agent's as it writes them.
+    const named = codex || this.providerId() === "claude";
     const items = this.thinkingLevels().map((l) => ({
       value: l, current: l === cur,
-      label: codex && l === "persistent" ? "∞ Persistent" : codex ? effortLabel(l) ?? l : l,
+      label: codex && l === "persistent" ? "∞ Persistent" : named ? effortLabel(l) ?? l : l,
       detail: codex && l === "persistent" ? "Keep working on long tasks · higher usage" : "",
     }));
     this.openPicker(new Picker("thinking", "Thinking level", items, (it, cx) => {

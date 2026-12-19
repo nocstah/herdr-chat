@@ -23,7 +23,7 @@ fields; Esc stops the run anywhere.
 | `effort` | ⇧⌘T (`cmd-shift-t`) | Opens the thinking-level (effort) picker. |
 | `cycleEffort` | none | Switches to the next thinking level the model allows, wrapping around, and says it in the hint line ("Thinking: high"). It works only in the composer, and not while a menu is open. |
 | `mode` | ⇧⌘A (`cmd-shift-a`) | Opens the permission-mode picker (Claude Code, Codex). |
-| `cycleMode` | ⇧⇥ (`shift-tab`) | Switches to the next permission mode. For an agent with no permission modes (Pi), it switches to the next thinking level. It works only in the composer, and not while a menu is open. |
+| `cycleMode` | ⇧⇥ (`shift-tab`) | Switches to the next permission mode. For an agent with no permission modes (Pi), it switches to the next thinking level; in Claude Code's terminal view it does neither (its terminal switches the mode). It works only in the composer, and not while a menu is open. |
 | `stop` | ⌃C (`ctrl-c`) | Stops the agent's run. Esc stops it too. |
 | `tui` | ⌥⌘T (`cmd-alt-t`) | Continues the chat in the agent's own terminal UI (`/tui`). |
 | `resume` | ⇧⌘R (`cmd-shift-r`) | Opens the sessions picker (`/resume`). |
@@ -108,8 +108,11 @@ pick); a command that only prints something (`/status`) leaves you in the
 terminal to read it. Codex's and Antigravity's model and effort chips (and `/model`) open the
 chat's own pickers: Codex types `/model <model> --reasoning=<level>`, Antigravity types
 `/model <id>` or `/effort <level>` (and cycles execution modes via `Shift+Tab`), and the
-TUI's answer shows in the chat. Claude Code's `/model` still opens its picker in the terminal,
-and comes back the same way. Its permission prompts and questions show as cards above
+TUI's answer shows in the chat. Claude Code's model and effort chips (and `/model`, `/effort`)
+open the chat's pickers too: the chat steps Claude Code's `/model` picker or `/effort` slider
+to your pick and presses `s` there, so the pick is for this session only (`/effort high` typed
+in the message box goes to Claude Code as it is, which also saves it as that model's default).
+Its permission prompts and questions show as cards above
 the composer; an answer is the keys you would press in the terminal.
 
 Codex runs its conversations in a shared background server, so its terminal
