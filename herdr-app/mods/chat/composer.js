@@ -556,19 +556,28 @@ export class Composer {
     const typed = Boolean(this.value.trim() || this.chips.length);
     const stop = working && !typed;
     const side = compact ? 30 : 32;
+    const sendTip = stop
+      ? `Stop (Esc${keyHint("stop") ? ` · ${keyHint("stop")}` : ""})`
+      : working
+        ? (c.editingQueuedLane === "followUp" ? "Queue follow-up (Enter)" : "Steer (Enter)")
+        : "Send (Enter)";
     const btn = h_flex().id(stop ? "stop" : "send").flex_none().w(side).h(side).rounded(compact ? 9 : 10).items_center().justify_center().cursor_pointer()
       .bg(stop ? t.foreground : typed ? t.solid : t.raised)
       .text_color(stop ? t.background : typed ? t.solid_foreground : t.dim)
       .hover((s) => s.opacity(0.85))
-      .tooltip(stop ? `Stop (Esc${keyHint("stop") ? ` · ${keyHint("stop")}` : ""})` : working ? "Steer (Enter)" : "Send (Enter)")
+      .tooltip(sendTip)
       .on_mouse_down("left", stopDown)
       .on_click((_e, cx) => c.action(stop ? "herdrchat_stop" : "herdrchat_enter", cx))
       .child(icon(stop ? "square" : "arrow-up", stop ? 11 : 15));
-    const card = v_flex().id("composer-card").w_full().rounded(compact ? 14 : 18).border_1().border_color(this.focused ? alpha(t.foreground, 0.2) : t.input).bg(t.surface).shadow_sm()
+    const cardBorder = c.editingQueuedColor
+      ? alpha(c.editingQueuedColor, this.focused ? 0.55 : 0.35)
+      : (this.focused ? alpha(t.foreground, 0.2) : t.input);
+    const card = v_flex().id("composer-card").w_full().rounded(compact ? 14 : 18).border_1().border_color(cardBorder).bg(t.surface).shadow_sm()
       .cursor_text().on_mouse_down("left", focusCard);
     if (compact) {
       // The chips above the text; the mic and send / stop button stay beside the text's last line.
       return card
+        .when(Boolean(c.editingQueuedBar), (e) => e.child(c.editingQueuedBar))
         .when(chips.length > 0, (e) => e.child(h_flex().id("composer-chips").px(14).pt(8).gap(6).flex_wrap().cursor_text().on_mouse_down("left", focusBar).children(chips)))
         .child(h_flex().id("composer-row").w_full().min_w(0).items_end().cursor_text()
           .child(wrap)
@@ -576,6 +585,7 @@ export class Composer {
           .child(div().id("composer-send-wrap").flex_none().pr(6).pb(6).on_mouse_down("left", stopDown).child(btn)));
     }
     return card
+      .when(Boolean(c.editingQueuedBar), (e) => e.child(c.editingQueuedBar))
       .child(wrap)
       .when(chips.length > 0, (e) => e.child(h_flex().id("composer-chips").px(14).pb(6).gap(6).flex_wrap().cursor_text().on_mouse_down("left", focusBar).children(chips)))
       .child(h_flex().id("composer-bar").h(44).pl(8).pr(8).gap(6).items_center().cursor_text().on_mouse_down("left", focusBar)

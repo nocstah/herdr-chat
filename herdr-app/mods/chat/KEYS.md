@@ -67,7 +67,7 @@ Claude Code), the "Steer: next turn" header shows a **Send immediately** button
 (`sendNow`, default ⌥M / Alt+M). On each removable row you can:
 - click it (or press ↑ on an empty composer to edit the most recent queued message): the text (and its images) goes back into the composer and leaves
   the queue before it executes. Sending puts it back: a follow-up back with the follow-ups, a
-  steer as a steer;
+  steer as a steer. While editing, click **Delete** in the composer's editing bar (or clear the message and press Enter) to delete it completely;
 - ⇄: a follow-up steers now; a steer waits for the run's end instead;
 - ×: remove it.
 

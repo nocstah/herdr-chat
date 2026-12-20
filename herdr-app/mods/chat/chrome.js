@@ -18,6 +18,7 @@ import { activityRowIds, visibleActivityEntries } from "./selcopy.js";
 import { appZoom } from "./timeline.js";
 import { galleryChromeChip } from "./gallery.js";
 import { modelLabel } from "./model-label.js";
+import { editingQueuedCopy } from "./queue-logic.js";
 
 export const ACTIVITY_HEIGHT_DEFAULT = 240;
 export const ACTIVITY_HEIGHT_MIN = 48;
@@ -469,6 +470,38 @@ export function queueChips(v, s, t) {
   const follow = lane("followUp", q.followUp, q.followUpIds, q.followUpRemovable, q.followUpFrom, t.ansi3, "clock", "Follow-up: after this run", { kinds: q.followUpKinds });
   if (!steer && !follow) return null;
   return v_flex().w_full().gap(6).children([steer, follow].filter(Boolean));
+}
+
+// Header strip inside the top of the composer card while editing a queued steer or follow-up:
+// keeps the lane visible and offers a 1-click Delete action to discard it cleanly.
+export function editingQueuedBar(v, t, { compact = true, working = false } = {}) {
+  const edit = v.editingQueued;
+  if (!edit) return null;
+  const lane = edit.lane === "followUp" ? "followUp" : "steer";
+  const color = lane === "followUp" ? t.ansi3 : t.ansi4;
+  const iconName = lane === "followUp" ? "clock" : "corner-up-right";
+  const enterKey = keyHint("steer");
+  const enterLabel = !enterKey || enterKey === "↩" ? "Enter" : enterKey;
+  const empty = !String(v.composer?.value ?? "").trim() && !(v.composer?.chips?.length > 0);
+  const { title, hint, count } = editingQueuedCopy(edit, { working, empty, enterLabel });
+  const stopDown = (_e, cx) => cx.stop_propagation();
+  const delTip = count > 1 ? "Delete these queued messages" : "Delete this queued message";
+  const delBtn = h_flex().id("composer-edit-delete").flex_none().h(20).px(7).gap(4).items_center().rounded(5).cursor_pointer()
+    .bg(alpha(t.ansi1, 0.12)).text_size(11).font_medium().text_color(t.ansi1)
+    .hover((st) => st.bg(alpha(t.ansi1, 0.24)).text_color(t.foreground))
+    .tooltip(delTip)
+    .on_mouse_down("left", stopDown)
+    .on_click((_e, cx) => { cx.stop_propagation(); v.control("queue:edit-delete", cx); })
+    .child(icon("x", 10.5))
+    .child("Delete");
+  return h_flex().id("composer-edit-bar").w_full().min_h(28).pl(12).pr(6).py(4).gap(6).items_center()
+    .rounded_t(compact ? 13 : 17)
+    .border_b_1().border_color(alpha(color, 0.22))
+    .bg(alpha(color, 0.08))
+    .child(icon(iconName, 11).text_color(color))
+    .child(div().flex_none().text_size(11.5).font_medium().text_color(color).child(title))
+    .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(`· ${hint}`))
+    .child(delBtn);
 }
 
 // The plan strip, right above the composer: "2/5", a progress bar and the

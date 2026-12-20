@@ -102,6 +102,105 @@ export function resolveComposerUp({ value = "", chips = [], history = null, queu
 }
 
 /**
+ * Computes the editing state and merged composer text when pulling a queued message
+ * into the composer for editing (`queue_edit`). Preserves any pre-existing draft text
+ * and chips so deleting the edited queued message restores the composer cleanly.
+ *
+ * @param {any} prevEdit
+ * @param {{ lane?: "steer" | "followUp", currentValue?: string, currentChips?: any[], editText?: string }} opts
+ * @returns {{
+ *   editingQueued: { lane: "steer" | "followUp", count: number, priorText: string, priorChips: any[] },
+ *   mergedText: string,
+ * }}
+ */
+export function beginEditingQueued(prevEdit, { lane = "steer", currentValue = "", currentChips = [], editText = "" } = {}) {
+  const normalizedLane = lane === "followUp" ? "followUp" : "steer";
+  const now = String(currentValue ?? "").replace(/\s+$/, "");
+  const chips = Array.isArray(currentChips) ? currentChips : [];
+  const hasCurrentContent = Boolean(now.trim()) || chips.length > 0;
+  const incoming = String(editText ?? "");
+  const mergedText = now.trim() ? `${now}\n\n${incoming}` : incoming;
+
+  if (prevEdit && hasCurrentContent) {
+    return {
+      editingQueued: {
+        lane: normalizedLane,
+        count: (Number(prevEdit.count) || 1) + 1,
+        priorText: typeof prevEdit.priorText === "string" ? prevEdit.priorText : "",
+        priorChips: Array.isArray(prevEdit.priorChips) ? prevEdit.priorChips : [],
+      },
+      mergedText,
+    };
+  }
+  return {
+    editingQueued: {
+      lane: normalizedLane,
+      count: 1,
+      priorText: prevEdit ? "" : (now.trim() ? now : ""),
+      priorChips: prevEdit ? [] : [...chips],
+    },
+    mergedText,
+  };
+}
+
+/**
+ * Computes the next composer text, kept chips, removed chips, and confirmation text
+ * when deleting the queued message currently being edited.
+ *
+ * @param {any} edit
+ * @param {string} currentValue
+ * @param {any[]} currentChips
+ * @returns {{ nextText: string, keptChips: any[], removedChips: any[], label: string }}
+ */
+export function discardEditingQueued(edit, currentValue = "", currentChips = []) {
+  const priorText = typeof edit?.priorText === "string" ? edit.priorText : "";
+  const priorSet = new Set(Array.isArray(edit?.priorChips) ? edit.priorChips : []);
+  const chips = Array.isArray(currentChips) ? currentChips : [];
+  const keptChips = chips.filter((ch) => priorSet.has(ch));
+  const removedChips = chips.filter((ch) => !priorSet.has(ch));
+  const value = String(currentValue ?? "");
+  const keepPrior = Boolean(
+    priorText && (value === priorText || value.startsWith(`${priorText}\n\n`) || value.startsWith(`${priorText}\n`)),
+  );
+  const count = Number(edit?.count) || 1;
+  const label = count > 1
+    ? "Deleted queued messages"
+    : edit?.lane === "followUp"
+      ? "Deleted queued follow-up"
+      : "Deleted queued steer";
+  return {
+    nextText: keepPrior ? priorText : "",
+    keptChips,
+    removedChips,
+    label,
+  };
+}
+
+/**
+ * Copy for the composer's queued-message editing bar.
+ *
+ * @param {any} edit
+ * @param {{ working?: boolean, empty?: boolean, enterLabel?: string }} [opts]
+ * @returns {{ title: string, hint: string, lane: "steer" | "followUp", count: number }}
+ */
+export function editingQueuedCopy(edit, { working = false, empty = false, enterLabel = "Enter" } = {}) {
+  const lane = edit?.lane === "followUp" ? "followUp" : "steer";
+  const count = Number(edit?.count) || 1;
+  const key = enterLabel || "Enter";
+  const title = count > 1
+    ? "Editing queued messages"
+    : lane === "followUp"
+      ? "Editing queued follow-up"
+      : "Editing queued steer";
+  const hint = empty
+    ? `Empty · ${key} deletes`
+    : lane === "followUp"
+      ? (working ? `${key} queues again` : `${key} sends`)
+      : (working ? `${key} steers` : `${key} sends`);
+  return { title, hint, lane, count };
+}
+
+/**
  * Decides what pressing Enter (`mode === "auto"`) on an empty composer does:
  * - `{ kind: "send_now" }`: composer is empty (no text or attachments), no dialog/picker/menu is open,
  *   not walking sent history or discarding a queued edit, no send-now is already in flight, and at least

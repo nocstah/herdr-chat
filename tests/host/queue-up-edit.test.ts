@@ -5,7 +5,10 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { startHost, idle, sleep } from "./harness.ts";
 import {
+  beginEditingQueued,
+  discardEditingQueued,
   editableQueuedItems,
+  editingQueuedCopy,
   pickEditableQueuedForUp,
   resolveComposerUp,
   resolveEmptyComposerEnter,
@@ -226,6 +229,41 @@ test("resolveEmptyComposerEnter triggers send_now on empty Enter when steering c
   );
 });
 
+const CHAINABLE_MOCK_KIT = `
+  function mk(kind) {
+    const node = { _kind: kind, _id: null, _children: [], _texts: [], _handlers: {}, _props: {} };
+    const proxy = new Proxy(node, {
+      get(target, prop) {
+        if (prop in target) return target[prop];
+        if (prop === "id") return (v) => { target._id = v; return proxy; };
+        if (prop === "child") return (c) => {
+          if (typeof c === "string" || typeof c === "number") target._texts.push(String(c));
+          else if (c != null) target._children.push(c);
+          return proxy;
+        };
+        if (prop === "children") return (arr) => {
+          for (const c of arr ?? []) {
+            if (typeof c === "string" || typeof c === "number") target._texts.push(String(c));
+            else if (c != null) target._children.push(c);
+          }
+          return proxy;
+        };
+        if (prop === "when") return (cond, fn) => (cond ? fn(proxy) : proxy);
+        if (prop === "hover") return (fn) => { fn(mk("hover")); return proxy; };
+        if (prop === "on_click") return (fn) => { target._handlers.click = fn; return proxy; };
+        if (prop === "on_mouse_down") return (btn, fn) => { target._handlers["down:" + btn] = fn; return proxy; };
+        if (prop === "tooltip") return (v) => { target._props.tooltip = v; return proxy; };
+        return () => proxy;
+      },
+    });
+    return proxy;
+  }
+  export class View {}
+  export const div = () => mk("div");
+  export const svg = () => mk("svg");
+  export const image = () => mk("image");
+`;
+
 test("Store tracks queueOrder across snapshot and patches and exposes editableQueuedForUp", async () => {
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
@@ -235,9 +273,9 @@ test("Store tracks queueOrder across snapshot and patches and exposes editableQu
       return nextResolve(specifier, context);
     },
     load(url, context, nextLoad) {
-      if (url === "queue-up-mock:gpui-kit") return { format: "module", source: "export const div = () => ({}); export const image = () => ({}); export const svg = () => ({});", shortCircuit: true };
-      if (url === "queue-up-mock:gpui-base") return { format: "module", source: "export const h_flex = () => ({});", shortCircuit: true };
-      if (url === "queue-up-mock:herdr") return { format: "module", source: "export const appHome = () => '/tmp'; export const settings = () => ({});", shortCircuit: true };
+      if (url === "queue-up-mock:gpui-kit") return { format: "module", source: CHAINABLE_MOCK_KIT, shortCircuit: true };
+      if (url === "queue-up-mock:gpui-base") return { format: "module", source: "import { div } from 'gpui-kit'; export const v_flex = () => div(); export const h_flex = () => div(); export const Popover = { new: () => div() }; export const Scrollbar = { new: () => div(), horizontal: () => div(), vertical: () => div() }; export const TextView = { new: () => div(), markdown: () => div() };", shortCircuit: true };
+      if (url === "queue-up-mock:herdr") return { format: "module", source: "export const appHome = () => '/tmp'; export const settings = () => ({}); export const readTextFile = async () => ''; export const window = () => ({ platform: 'linux' }); export const shared = () => null;", shortCircuit: true };
       return nextLoad(url, context);
     },
   });
@@ -368,6 +406,236 @@ test("host flow (pi): Arrow Up picks queued message, queue_edit removes it befor
     await sleep(250);
     const userTexts = c.items.filter((i: any) => i.kind === "user").map((i: any) => i.text);
     assert.deepEqual(userTexts, ["work slowly", "follow up fixed"]);
+  } finally {
+    await h.stop();
+  }
+});
+
+test("beginEditingQueued + discardEditingQueued delete edited queued messages while preserving prior drafts and detaching edit chips", () => {
+  // 1. Empty composer -> edit queued steer with image -> delete clears text and returns edit chips to detach.
+  const imgChip = { kind: "image", path: "/tmp/att/a.png" };
+  const extraChip = { kind: "file", path: "/tmp/att/voice.wav", audio: true };
+  const started = beginEditingQueued(null, { lane: "steer", currentValue: "", currentChips: [], editText: "check logs" });
+  assert.equal(started.mergedText, "check logs");
+  assert.deepEqual(started.editingQueued, { lane: "steer", count: 1, priorText: "", priorChips: [] });
+
+  const discarded = discardEditingQueued(started.editingQueued, "check logs edited", [imgChip, extraChip]);
+  assert.equal(discarded.nextText, "");
+  assert.deepEqual(discarded.keptChips, []);
+  assert.deepEqual(discarded.removedChips, [imgChip, extraChip]);
+  assert.equal(discarded.label, "Deleted queued steer");
+
+  // 2. Pre-existing draft + chip in composer -> edit follow-up -> delete restores prior draft & prior chip only.
+  const priorChip = { kind: "image", path: "/tmp/att/prior.png" };
+  const queuedChip = { kind: "image", path: "/tmp/att/queued.png" };
+  const withPrior = beginEditingQueued(null, {
+    lane: "followUp",
+    currentValue: "unrelated draft  ",
+    currentChips: [priorChip],
+    editText: "follow up item",
+  });
+  assert.equal(withPrior.mergedText, "unrelated draft\n\nfollow up item");
+
+  const discardedPrior = discardEditingQueued(
+    withPrior.editingQueued,
+    "unrelated draft\n\nfollow up item modified",
+    [priorChip, queuedChip],
+  );
+  assert.equal(discardedPrior.nextText, "unrelated draft");
+  assert.deepEqual(discardedPrior.keptChips, [priorChip]);
+  assert.deepEqual(discardedPrior.removedChips, [queuedChip]);
+  assert.equal(discardedPrior.label, "Deleted queued follow-up");
+
+  // 3. If user overwrote the whole composer including prior draft, delete clears the box cleanly.
+  const replacedAll = discardEditingQueued(withPrior.editingQueued, "completely replaced", [priorChip, queuedChip]);
+  assert.equal(replacedAll.nextText, "");
+  assert.deepEqual(replacedAll.keptChips, [priorChip]);
+  assert.deepEqual(replacedAll.removedChips, [queuedChip]);
+
+  // 4. Pulling a second queued message into an active edit increments count and keeps original prior draft/chips.
+  const second = beginEditingQueued(withPrior.editingQueued, {
+    lane: "steer",
+    currentValue: withPrior.mergedText,
+    currentChips: [priorChip, queuedChip],
+    editText: "second queued",
+  });
+  assert.equal(second.editingQueued.count, 2);
+  assert.equal(second.editingQueued.priorText, "unrelated draft");
+  assert.deepEqual(second.editingQueued.priorChips, [priorChip]);
+  const secondChip = { kind: "image", path: "/tmp/att/second.png" };
+  const discardedBoth = discardEditingQueued(second.editingQueued, second.mergedText, [priorChip, queuedChip, secondChip]);
+  assert.equal(discardedBoth.nextText, "unrelated draft");
+  assert.deepEqual(discardedBoth.keptChips, [priorChip]);
+  assert.deepEqual(discardedBoth.removedChips, [queuedChip, secondChip]);
+  assert.equal(discardedBoth.label, "Deleted queued messages");
+
+  // 5. Pulling a new queued message after manually emptying the prior edit starts a fresh edit session.
+  const afterEmpty = beginEditingQueued(withPrior.editingQueued, {
+    lane: "followUp",
+    currentValue: "   ",
+    currentChips: [],
+    editText: "fresh follow-up",
+  });
+  assert.equal(afterEmpty.mergedText, "fresh follow-up");
+  assert.deepEqual(afterEmpty.editingQueued, { lane: "followUp", count: 1, priorText: "", priorChips: [] });
+});
+
+test("editingQueuedCopy reflects lane, working state, multi-edit count, and emptied edits", () => {
+  assert.deepEqual(editingQueuedCopy({ lane: "steer", count: 1 }, { working: true, empty: false, enterLabel: "Enter" }), {
+    title: "Editing queued steer",
+    hint: "Enter steers",
+    lane: "steer",
+    count: 1,
+  });
+  assert.deepEqual(editingQueuedCopy({ lane: "followUp", count: 1 }, { working: true, empty: false, enterLabel: "Enter" }), {
+    title: "Editing queued follow-up",
+    hint: "Enter queues again",
+    lane: "followUp",
+    count: 1,
+  });
+  assert.deepEqual(editingQueuedCopy({ lane: "followUp", count: 1 }, { working: false, empty: false, enterLabel: "Enter" }), {
+    title: "Editing queued follow-up",
+    hint: "Enter sends",
+    lane: "followUp",
+    count: 1,
+  });
+  assert.deepEqual(editingQueuedCopy({ lane: "steer", count: 1 }, { working: true, empty: true, enterLabel: "Enter" }), {
+    title: "Editing queued steer",
+    hint: "Empty · Enter deletes",
+    lane: "steer",
+    count: 1,
+  });
+  assert.deepEqual(editingQueuedCopy({ lane: "steer", count: 2 }, { working: true, empty: false, enterLabel: "Enter" }), {
+    title: "Editing queued messages",
+    hint: "Enter steers",
+    lane: "steer",
+    count: 2,
+  });
+});
+
+test("editingQueuedBar renders Delete button and triggers queue:edit-delete control on click", async () => {
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "gpui-kit" || specifier === "gpui-base" || specifier === "herdr") {
+        return { url: `queue-up-mock:${specifier}`, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url === "queue-up-mock:gpui-kit") return { format: "module", source: CHAINABLE_MOCK_KIT, shortCircuit: true };
+      if (url === "queue-up-mock:gpui-base") return { format: "module", source: "import { div } from 'gpui-kit'; export const v_flex = () => div(); export const h_flex = () => div(); export const Popover = { new: () => div() }; export const Scrollbar = { new: () => div(), horizontal: () => div(), vertical: () => div() }; export const TextView = { new: () => div(), markdown: () => div() };", shortCircuit: true };
+      if (url === "queue-up-mock:herdr") return { format: "module", source: "export const appHome = () => '/tmp'; export const settings = () => ({}); export const readTextFile = async () => ''; export const window = () => ({ platform: 'linux' }); export const shared = () => null;", shortCircuit: true };
+      return nextLoad(url, context);
+    },
+  });
+
+  try {
+    const modUrl = new URL("../../herdr-app/mods/chat/chrome.js", import.meta.url).href + `?t=${Date.now()}`;
+    const { editingQueuedBar }: any = await import(modUrl);
+    const theme = { ansi1: "#e06c75", ansi3: "#e5c07b", ansi4: "#61afef", dim: "#777777", foreground: "#ffffff", hover: "#333333" };
+
+    // Not editing -> no bar rendered.
+    assert.equal(editingQueuedBar({ editingQueued: null, composer: { value: "", chips: [] } }, theme), null);
+
+    // Active edit -> bar renders with Delete control wired to queue:edit-delete.
+    const controls: string[] = [];
+    const view = {
+      editingQueued: { lane: "followUp", count: 1, priorText: "", priorChips: [] },
+      composer: { value: "run tests next", chips: [] },
+      control: (what: string) => controls.push(what),
+    };
+    const bar = editingQueuedBar(view, theme, { compact: true, working: true });
+    assert.equal(bar._id, "composer-edit-bar");
+
+    const findById = (node: any, targetId: string): any => {
+      if (!node || typeof node !== "object") return null;
+      if (node._id === targetId) return node;
+      for (const ch of node._children ?? []) {
+        const hit = findById(ch, targetId);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    const collectTexts = (node: any): string[] => {
+      if (!node || typeof node !== "object") return [];
+      return [...(node._texts ?? []), ...(node._children ?? []).flatMap(collectTexts)];
+    };
+    const del = findById(bar, "composer-edit-delete");
+    assert.ok(del, "Delete button should render inside composer-edit-bar");
+    assert.ok(collectTexts(bar).some((t) => t.includes("Editing queued follow-up")));
+    assert.ok(collectTexts(del).includes("Delete"));
+    let stopped = false;
+    del._handlers.click({}, { stop_propagation: () => { stopped = true; } });
+    assert.equal(stopped, true);
+    assert.deepEqual(controls, ["queue:edit-delete"]);
+
+    // When emptied, hint tells the user Enter deletes it too.
+    const emptyBar = editingQueuedBar(
+      { editingQueued: { lane: "steer", count: 1, priorText: "", priorChips: [] }, composer: { value: "  ", chips: [] }, control: () => {} },
+      theme,
+      { compact: true, working: true },
+    );
+    assert.ok(collectTexts(emptyBar).some((t) => t.includes("Empty · Enter deletes")));
+  } finally {
+    hooks.deregister();
+  }
+});
+
+test("host flow (pi): deleting a queued message after pulling it for edit detaches its image and never executes it", async () => {
+  const { existsSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const SCENARIO = {
+    prompts: [
+      {
+        match: "^work",
+        once: false,
+        steps: [
+          { assistant: { text: "Working.", tools: [{ name: "bash", args: { command: "sleep 1" } }] } },
+          { tool: { name: "bash", duration: 1000, output: "done\n" } },
+          { assistant: { text: "Worked." } },
+        ],
+      },
+    ],
+  };
+  const h = await startHost({ name: "q-edit-delete", scenario: SCENARIO, speed: 1 });
+  try {
+    const c = h.client;
+    await c.waitFor(idle, 10_000);
+    await c.req("send", { text: "work slowly" });
+    await c.waitFor((x) => x.items.some((i: any) => i.kind === "tool" && i.status === "running"), 5000, "tool running");
+
+    // Attach a 1x1 PNG and queue a follow-up with it.
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+    const own = join(h.dir, "queued-edit-delete.png");
+    writeFileSync(own, png);
+    const attached = await c.req("attach_image", { path: own });
+    assert.ok(attached.path && existsSync(attached.path), "attached image file should exist");
+
+    await c.req("send", { text: "delete me while editing", images: [attached.path], mode: "followUp" });
+    await c.waitFor((x) => x.state.queue.followUp.length === 1, 2000, "follow-up queued");
+
+    // Pull it into composer for editing, then delete it (detach its image and do not re-send).
+    const editId = c.state.queue.followUpIds[0];
+    const pulled = await c.req("queue_edit", { message: editId });
+    assert.equal(pulled.text, "delete me while editing");
+    assert.deepEqual(pulled.images, [attached.path]);
+    await c.waitFor((x) => x.state.queue.followUp.length === 0, 2000, "queue emptied on edit");
+
+    const { editingQueued } = beginEditingQueued(null, { lane: "followUp", currentValue: "", currentChips: [], editText: pulled.text });
+    const chips = pulled.images.map((path: string) => ({ kind: "image", path }));
+    const deleted = discardEditingQueued(editingQueued, pulled.text, chips);
+    assert.equal(deleted.nextText, "");
+    assert.equal(deleted.removedChips.length, 1);
+    for (const ch of deleted.removedChips) {
+      await c.req("detach_image", { path: ch.path });
+    }
+    assert.equal(existsSync(attached.path), false, "detached image copy should be cleaned up");
+
+    // Wait for the running turn to finish and confirm the deleted queued message never ran.
+    await c.waitFor(idle, 10_000, "idle after initial turn");
+    await sleep(250);
+    const userTexts = c.items.filter((i: any) => i.kind === "user").map((i: any) => i.text);
+    assert.deepEqual(userTexts, ["work slowly"]);
   } finally {
     await h.stop();
   }

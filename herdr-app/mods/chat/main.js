@@ -104,7 +104,7 @@ import { findAutoRan, localFolderCandidates, oneLine as bangLine, pickLocalSpace
 import { Find, searchLoaded } from "./find.js";
 import { buildRows, cardLive, defaultOpen, groupCards, plainProgress } from "./rows.js";
 import { space } from "./space.js";
-import { ACTIVITY_HEIGHT_MIN, activityDrawer, backgroundStrip, clampActivityHeight, effortLabel, emptyState, micButton, planStrip, plusButton, preparingState, queueChips, queueLabels, sharedUnavailableState, underRow, widgetTray } from "./chrome.js";
+import { ACTIVITY_HEIGHT_MIN, activityDrawer, backgroundStrip, clampActivityHeight, editingQueuedBar, effortLabel, emptyState, micButton, planStrip, plusButton, preparingState, queueChips, queueLabels, sharedUnavailableState, underRow, widgetTray } from "./chrome.js";
 import { SwarmPanel, swarmDrawer, swarmModal, swarmStrip } from "./swarm.js";
 import { ArtifactReviewPanel, artifactDialogCard, artifactModal, artifactStrip } from "./artifacts.js";
 import { BtwPane, btwStrip } from "./btw.js";
@@ -172,7 +172,7 @@ import {
 } from "./doc-logic.js";
 import { assembleMessageWithPastes, canUnpackInline, createPastedChip, findMatchingPasteChip, formatCount, pasteChipTitle, rebalancePasteModes } from "./paste.js";
 import { failedSendSummary, mergeDraftIntoComposer, removeFailedSend, retainFailedSend } from "./unsent.js";
-import { resolveComposerUp, resolveEmptyComposerEnter } from "./queue-logic.js";
+import { beginEditingQueued, discardEditingQueued, resolveComposerUp, resolveEmptyComposerEnter } from "./queue-logic.js";
 import { GLASS_SHARED, glassColumnPalette, glassTint, resolveChatGlass } from "./glass.js";
 import { ChatPet } from "./pet.js";
 import { DEFAULT_REPLY_STYLE, REPLY_STYLE_SHARED, normalizeReplyStyle, plainDisplayOf } from "./plain-prune.js";
@@ -2238,9 +2238,7 @@ export default class HerdrChat extends View {
       }
       return this.flash(`Couldn't attach pasted text: ${failedPaste.error} (click the chip to retry or remove)`, cx);
     }
-    const wasEditingQueued = Boolean(this.editingQueued);
-    if (mode === "auto" && this.editingQueued?.lane === "followUp") mode = "followUp";
-    this.editingQueued = null;
+    const editState = this.editingQueued;
     const message = this.composer.message();
     if (message === null) return this.flash("One skill per message: remove the other pill", cx);
     const rawText = message.replace(/\s+$/, "");
@@ -2251,6 +2249,7 @@ export default class HerdrChat extends View {
     const pastes = this.composer.pasteChips();
     const hasAttachments = images.length > 0 || audio.length > 0 || files.length > 0 || pastes.length > 0;
     if (!rawText.trim() && !hasAttachments) {
+      if (editState) return this.deleteEditingQueued(cx);
       const emptyEnter = resolveEmptyComposerEnter({
         mode,
         value: rawText,
@@ -2259,7 +2258,7 @@ export default class HerdrChat extends View {
         picker: this.picker,
         menu: this.composer.menu?.items?.length ? this.composer.menu : null,
         history: this.composer.history,
-        editingQueued: wasEditingQueued,
+        editingQueued: false,
         sendingNow: Boolean(this.sendingNow),
         queue: this.store.state.queue,
       });
@@ -2269,6 +2268,8 @@ export default class HerdrChat extends View {
       }
       return;
     }
+    if (mode === "auto" && editState?.lane === "followUp") mode = "followUp";
+    this.editingQueued = null;
     const text = assembleMessageWithPastes(rawText, pastes, files, this.store.state.cwd || this.cwd);
     const m = /^\/(\S+)\s*([\s\S]*)$/.exec(rawText.trim());
     // /reload on a host older than the install restarts the host, not just the agent.
@@ -2647,6 +2648,7 @@ export default class HerdrChat extends View {
   abort(cx) {
     if (this.sharedChat) return this.flash("Stopping an active run is host-only in shared chats", cx);
     this.fire("abort", {}, cx, (d, cx) => {
+      this.editingQueued = null;
       const restored = (d?.restored ?? []).filter(Boolean);
       if (restored.length) {
         const now = this.composer.value.trim();
@@ -3785,10 +3787,31 @@ export default class HerdrChat extends View {
     return this.store.editableQueuedForUp()?.id ?? null;
   }
 
+  /** Deletes the queued steer/follow-up currently being edited in the composer, detaching its chips and restoring any prior draft. */
+  deleteEditingQueued(cx) {
+    if (!this.editingQueued) return;
+    const { nextText, keptChips, removedChips, label } = discardEditingQueued(
+      this.editingQueued,
+      this.composer.value,
+      this.composer.chips,
+    );
+    this.composer.chips = keptChips;
+    for (const ch of removedChips) this.handleRemoveChip(ch, cx);
+    this.composer.set(nextText);
+    this.composer.menu = null;
+    this.composer.history = null;
+    this.editingQueued = null;
+    this.composer.focus();
+    this.flash(label, cx);
+    this.debug.mark();
+    cx.notify();
+  }
+
   // A queued row (chrome.js queueChips): × removes it, ⇄ moves it to the other
-  // lane, a click (or ↑ on an empty composer) takes it back into the composer (sending re-queues it), and
-  // Send immediately flushes queued steers when the agent supports it.
+  // lane, a click (or ↑ on an empty composer) takes it back into the composer (sending re-queues it,
+  // and Delete in the editing bar discards it), and Send immediately flushes queued steers when the agent supports it.
   queueRow(op, id, cx) {
+    if (op === "edit-delete") return this.deleteEditingQueued(cx);
     if (op === "send-now") {
       if (this.sendingNow) return;
       const q = /** @type {{steering?: string[], steeringSendNow?: boolean}} */ (this.store.state.queue);
@@ -3858,19 +3881,22 @@ export default class HerdrChat extends View {
       cx.spawn(async (cx) => {
         try {
           const d = await this.req("queue_edit", { message: id }, cx);
-          const now = this.composer.value.replace(/\s+$/, "");
+          const { editingQueued, mergedText } = beginEditingQueued(this.editingQueued, {
+            lane,
+            currentValue: this.composer.value,
+            currentChips: this.composer.chips,
+            editText: d?.text ?? "",
+          });
           this.composer.history = null;
-          this.composer.set(now.trim() ? `${now}\n\n${d?.text ?? ""}` : d?.text ?? "");
+          this.composer.set(mergedText);
           for (const p of d?.images ?? []) this.composer.addChip(p);
           for (const p of d?.audio ?? []) {
             const label = "Audio · " + p.split("/").pop().replace(/^\d+-[a-f0-9]{6}-/, "");
             Object.assign(this.composer.addChip(p, { kind: "file", label }), { audio: true });
           }
-          this.editingQueued = { lane };
+          this.editingQueued = editingQueued;
+          this.flashText = null;
           this.composer.focus();
-          const hint = keyHint("steer");
-          const k = !hint || hint === "↩" ? "Enter" : hint;
-          this.flash(lane === "followUp" ? `Editing a follow-up: ${k} queues it again` : `Editing a steer: ${k} steers with it`, cx);
         } catch (e) {
           this.flash(`queue_edit: ${message(e)}`, cx);
         } finally {
@@ -4162,6 +4188,7 @@ export default class HerdrChat extends View {
       if (m) this.composer.menu = null;
       else if (this.store.state.dialog) this.answer("cancel", null, cx);
       else if (this.runAsk) this.runAsk = null;
+      else if (this.editingQueued && !this.composer.value.trim() && !this.composer.chips.length) return this.deleteEditingQueued(cx);
       else if (this.store.working()) this.abort(cx);
       else if (this.clearSelections(cx)) this.composer.focus();
       else if (this.recapReplies?.activeCard(this.recapFlags())) this.recapReplies.dismiss(cx);
@@ -6537,7 +6564,7 @@ export default class HerdrChat extends View {
       hasOlder: this.store.hasOlder,
       expanded: [...this.expanded], full: [...this.full.keys()],
       sticky: this.timeline.sticky, top: Math.round(this.timeline.top), viewH: this.timeline.viewH, scale: this.timeline.scale, shown: this.timeline.shown,
-      composer: { text: this.composer.value, pills: this.composer.tokens().map((x) => ({ ...x.range, id: x.token.id, label: x.token.label ?? null })), cursor: this.composer.cursor, message: this.composer.message(), chips: this.composer.chips.map((c) => c.path ?? null), chipKinds: this.composer.chips.map((c) => c.kind ?? "image"), pastes: this.composer.pasteChips().map((c) => ({ id: c.id, lineCount: c.lineCount, charCount: c.charCount, mode: c.mode, path: c.path ?? null, pending: Boolean(c.pending), error: c.error ?? null })), pastePreview: this.pastePreviewId ?? null, pending: this.composer.chips.filter((c) => c.pending).length, chipImages: this.composer.chips.map((c) => (c.path ? homeRel(c.path, appHome()) : null)), chipSizes: this.composer.chips.map((c) => c.size ?? null), focused: this.composer.focused, context: this.composer.context(), history: this.composer.history ? this.composer.history.i : null },
+      composer: { text: this.composer.value, pills: this.composer.tokens().map((x) => ({ ...x.range, id: x.token.id, label: x.token.label ?? null })), cursor: this.composer.cursor, message: this.composer.message(), chips: this.composer.chips.map((c) => c.path ?? null), chipKinds: this.composer.chips.map((c) => c.kind ?? "image"), pastes: this.composer.pasteChips().map((c) => ({ id: c.id, lineCount: c.lineCount, charCount: c.charCount, mode: c.mode, path: c.path ?? null, pending: Boolean(c.pending), error: c.error ?? null })), pastePreview: this.pastePreviewId ?? null, pending: this.composer.chips.filter((c) => c.pending).length, chipImages: this.composer.chips.map((c) => (c.path ? homeRel(c.path, appHome()) : null)), chipSizes: this.composer.chips.map((c) => c.size ?? null), focused: this.composer.focused, context: this.composer.context(), history: this.composer.history ? this.composer.history.i : null, editingQueued: this.editingQueued ? { lane: this.editingQueued.lane, count: this.editingQueued.count ?? 1 } : null },
       menu: m ? { kind: m.kind, query: m.query, start: m.start ?? null, sel: m.sel, top: m.top ?? 0, wheeled: m.wheeled ?? 0, count: m.items.length,
         items: m.items.slice(0, 12).map((x) => (typeof x === "string" ? x : x.name)) } : null,
       picker: this.picker ? pickerDump(this.picker) : null,
@@ -7175,6 +7202,8 @@ export default class HerdrChat extends View {
     }
     const plus = this.sharedChat ? null : plusButton(this, t, { side: compact ? 26 : 30 });
     const mic = sharedReadOnly ? null : micButton(this, t);
+    const editBar = sharedReadOnly ? null : editingQueuedBar(this, t, { compact, working });
+    const editColor = this.editingQueued ? (this.editingQueued.lane === "followUp" ? t.ansi3 : t.ansi4) : null;
     const composer = sharedReadOnly
       ? h_flex().id("shared-readonly-bar").w_full().min_h(40).px(12).py(8).gap(8).items_center().rounded(10)
           .border_1().border_color(t.border).bg(t.surface).text_size(12.5).text_color(t.muted)
@@ -7182,6 +7211,7 @@ export default class HerdrChat extends View {
           .child(div().flex_1().min_w(0).whitespace_normal()
             .child(`View-only shared chat · Ask ${sharedMeta?.hostName || "the host"} to switch to Collaborate to send messages.`))
       : Popup.new("composer-anchor", this.composer.view(t, { ...c, working, compact, plus: compact ? null : plus, mic,
+          editingQueuedBar: editBar, editingQueuedLane: this.editingQueued?.lane ?? null, editingQueuedColor: editColor,
           hint: compact ? null : hintText, hintColor, action: (a, cx) => this.action(a, cx) }))
           .anchor("bottom_left").w_full()
           .when(Boolean(menu), (e) => e.content(div().w(this.colW()).pb(8).child(menu)));
