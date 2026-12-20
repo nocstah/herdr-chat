@@ -18,7 +18,7 @@ import { SPACE } from "./space.js";
 import { keepBreaks } from "./lines.js";
 import { verbatimUserMarkdown } from "./paste.js";
 import { flavorPalette, findMatchRanges, toolVerb } from "./flavor.js";
-import { plainDisplayOf } from "./plain-prune.js";
+import { plainDisplayOf, displayedText, styleLabel } from "./plain-prune.js";
 import { formatForChat } from "./chat-copy.js";
 import { formatCodexRepliesText, parseCodexQuestionReply, parseSystemEnvelope, provenanceLabel } from "./envelopes.js";
 
@@ -132,14 +132,26 @@ function actions(it, footer, c, { align = "start", text, display = null, chatCop
   let foot = null;
   if (c.plainMode && it?.kind === "assistant" && display?.canToggle) {
     const showingRaw = display.mode === "full";
-    foot = h_flex().id(`plain-toggle-${it.id}`).h(20).px(7).gap(4).items_center().rounded(6).cursor_pointer()
+    const style = c.replyStyle ?? "plain";
+    const back = c.expanded.has(`detail:${it.id}`) && (style === "simple" || style === "plain")
+      ? (style === "simple" ? "plain" : "simple") : style;
+    const toggle = h_flex().id(`plain-toggle-${it.id}`).h(20).px(7).gap(4).items_center().rounded(6).cursor_pointer()
       .text_size(11).text_color(showingRaw ? t.accent : t.dim)
       .when(showingRaw, (e) => e.bg(alpha(t.accent, 0.12)))
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .tooltip(showingRaw ? "Return to plain summary for this reply" : "Inspect the full technical output for this reply")
+      .tooltip(showingRaw ? "Return to " + styleLabel(back) + " for this reply" : "Inspect the full technical output for this reply")
       .on_click((_e, cx) => c.toggle(`raw:${it.id}`, cx))
       .child(icon(showingRaw ? "sparkles" : "code", 11))
-      .child(showingRaw ? "Show plain" : "Show full");
+      .child(showingRaw ? "Show " + styleLabel(back).toLowerCase() : "Show full");
+    const brief = display.keyPrefix === "simple:";
+    const switchDetail = !showingRaw && display.status === "ready" && it.plain?.simpleText && it.plain.simpleText !== it.plain.text;
+    foot = h_flex().gap(2).items_center().child(toggle)
+      .when(Boolean(switchDetail), (e) => e.child(h_flex().id(`plain-detail-${it.id}`).h(20).px(6).items_center().rounded(6)
+        .cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover))
+        .tooltip(brief ? "Show more detail for this reply" : "Explain this reply more simply")
+        .on_click((_e, cx) => c.toggle(`detail:${it.id}`, cx))
+        .child(brief ? "More detail" : "Simpler")));
+
   } else if (footer && !c.plainMode) {
     const parts = [];
     if (footer.model) parts.push(c.modelName(footer.model));
@@ -446,10 +458,10 @@ function systemCard(it, ev, c) {
 // the row sits inside the turn gap); else, on hover, over its last line's end.
 function assistant(it, c, footer, slot) {
   const t = c.t;
-  const display = plainDisplayOf(it, { plainMode: Boolean(c.plainMode), showRaw: c.expanded.has(`raw:${it.id}`) });
+  const display = c.displayFor?.(it) ?? plainDisplayOf(it, { style: c.replyStyle, plainMode: Boolean(c.plainMode), showRaw: c.expanded.has(`raw:${it.id}`) });
   const showSlot = (slot || (c.plainMode && display.canToggle)) && !it.streaming;
   const over = !showSlot && !it.streaming && c.hover === it.id;
-  const statusPill = display.mode === "plain" && !it.streaming && (display.status === "pending" || display.verified)
+  const statusPill = display.mode === "plain" && !it.streaming && (display.status === "pending" || display.status === "fallback" || display.verified)
     ? h_flex().w_full().min_w(0).gap(6).items_center().flex_wrap()
       .when(Boolean(display.verified), (e) => {
         const col = display.hasIssues ? t.blocked : t.ansi2;
@@ -458,13 +470,19 @@ function assistant(it, c, footer, slot) {
           .child(div().flex_none().pt(3).child(icon(display.hasIssues ? "alert" : "check", 12).text_color(col)))
           .child(div().flex_shrink_1().min_w(0).whitespace_normal().child(display.verified)));
       })
+      .when(display.status === "fallback", (e) => e.child(h_flex().max_w_full().min_w(0).items_center().gap(5).text_size(12).text_color(t.muted)
+        .child("Showing Clean")
+        .when(Boolean(c.retryPlain), (x) => x.child(h_flex().id(`plain-retry-${it.id}`).px(6).py(3).rounded(5)
+          .cursor_pointer().text_color(t.accent).hover((s) => s.bg(t.hover))
+          .tooltip("Retry with the current Recap settings").on_click((_e, cx) => c.retryPlain(it, cx)).child("Retry")))))
       .when(display.status === "pending", (e) => e.child(h_flex().id(`plain-pending-${it.id}`).flex_none().max_w_full().min_w(0).px(7).py(2).gap(5).items_center().rounded(6)
         .bg(alpha(t.accent, 0.1)).text_size(11.5).text_color(t.muted)
         .child(spinner(10, t.accent))
         .child(div().flex_shrink_1().min_w(0).whitespace_normal().child("Simplifying…"))))
     : null;
-  const original = display.mode === "plain" && display.text !== (it.text ?? "") ? it.text : null;
-  return hoverable(v_flex().relative().w_full().min_w(0).gap(SPACE.slotGap), it, c, display.text, original)
+  const copyText = displayedText(display);
+  const original = display.mode === "plain" && copyText !== (it.text ?? "") ? it.text : null;
+  return hoverable(v_flex().relative().w_full().min_w(0).gap(SPACE.slotGap), it, c, copyText, original)
     .when(Boolean(it.autonomous), (e) => e.child(h_flex().gap(5).items_center().text_size(11).text_color(t.dim).child(icon("rotate", 11)).child("on its own")))
     .when(Boolean(it.text), (e) => e.child(div().w_full().min_w(0).text_size(14).line_height(`${SPACE.lineH}px`).child(blocks(it, c, { list: display.blocks, keyPrefix: display.keyPrefix }))))
     .when(Boolean(statusPill), (e) => e.child(statusPill))
@@ -473,8 +491,8 @@ function assistant(it, c, footer, slot) {
     .when(it.stopReason !== "aborted" && (Boolean(it.error) || it.stopReason === "error"), (e) => e.child(h_flex().w_full().min_w(0).gap(6).items_start().text_size(12).line_height("18px").text_color(t.ansi1)
       .child(div().flex_none().pt(3).child(icon("alert", 12)))
       .child(div().flex_1().min_w(0).whitespace_normal().child(it.error ?? "The model returned an error"))))
-    .when(showSlot, (e) => e.child(actions(it, footer, c, { text: display.text, display, chatCopy: true })))
-    .when(over, (e) => e.child(h_flex().absolute().right(0).bottom(0).pl(4).rounded(8).bg(t.background).child(actions(it, null, c, { text: display.text, display, chatCopy: true }))));
+    .when(showSlot, (e) => e.child(actions(it, footer, c, { text: copyText, display, chatCopy: true })))
+    .when(over, (e) => e.child(h_flex().absolute().right(0).bottom(0).pl(4).rounded(8).bg(t.background).child(actions(it, null, c, { text: copyText, display, chatCopy: true }))));
 }
 
 // "Thinking… 4s" (pulsing) while it streams; "Thought for 6s" after,

@@ -225,7 +225,7 @@ export function diffLines(diff: string, path: string): { lines: DiffLine[]; adde
   return { lines, added, removed };
 }
 
-type Seen = { text?: string; plainText?: string; streaming?: boolean; theme?: string; output?: string; status?: string; detail?: object; diff?: string | null };
+type Seen = { text?: string; plainText?: string; simpleText?: string; streaming?: boolean; theme?: string; output?: string; status?: string; detail?: object; diff?: string | null };
 
 export class Renderer {
   theme: Theme = DEFAULT_THEME;
@@ -270,7 +270,8 @@ export class Renderer {
   hasMermaid(item: Item): boolean {
     if (item.kind !== "assistant") return false;
     return !!item.blocks?.some((b) => b.type === "mermaid" && !b.open)
-      || !!item.plain?.blocks?.some((b) => b.type === "mermaid" && !b.open);
+      || !!item.plain?.blocks?.some((b) => b.type === "mermaid" && !b.open)
+      || !!item.plain?.simpleBlocks?.some((b) => b.type === "mermaid" && !b.open);
   }
 
   /** Brings an item's rich fields up to date (in place). Cheap when nothing changed. */
@@ -318,19 +319,21 @@ export class Renderer {
 
   private prepareAssistant(item: AssistantItem): void {
     const plainText = item.plain?.state === "ready" && typeof item.plain.text === "string" ? item.plain.text : undefined;
+    const simpleText = item.plain?.state === "ready" ? item.plain.simpleText : undefined;
     const s = this.seen.get(item);
-    if (s && s.text === item.text && s.plainText === plainText && s.streaming === item.streaming && s.theme === this.themeKey) return;
+    if (s && s.simpleText === simpleText && s.text === item.text && s.plainText === plainText && s.streaming === item.streaming && s.theme === this.themeKey) return;
     const rawChanged = !s || s.text !== item.text || s.streaming !== item.streaming || s.theme !== this.themeKey;
-    const plainChanged = !s || s.plainText !== plainText || s.theme !== this.themeKey;
-    this.seen.set(item, { text: item.text, plainText, streaming: item.streaming, theme: this.themeKey });
+    const plainChanged = !s || s.simpleText !== simpleText || s.plainText !== plainText || s.theme !== this.themeKey;
+    this.seen.set(item, { text: item.text, plainText, simpleText, streaming: item.streaming, theme: this.themeKey });
     if (rawChanged) {
       item.blocks = this.renderBlocks(item.text, item.streaming);
     }
     if (plainChanged) {
       if (item.plain && plainText !== undefined) {
-        item.plain = { ...item.plain, blocks: this.renderBlocks(plainText, false) };
+        item.plain = { ...item.plain, blocks: this.renderBlocks(plainText, false),
+          simpleBlocks: simpleText && simpleText !== plainText ? this.renderBlocks(simpleText, false) : undefined };
       } else if (item.plain?.blocks) {
-        const { blocks: _drop, ...rest } = item.plain;
+        const { blocks: _drop, simpleBlocks: _dropSimple, ...rest } = item.plain;
         item.plain = rest;
       }
     }

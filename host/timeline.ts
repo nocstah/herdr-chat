@@ -50,6 +50,9 @@ export type PlainSummary = {
   state: "pending" | "ready" | "fallback";
   text?: string;
   blocks?: Block[];
+  simpleText?: string;
+  simpleBlocks?: Block[];
+  literal?: boolean;
   verified?: string | null;
   hasIssues?: boolean;
   model?: string | null;

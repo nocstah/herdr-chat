@@ -35,7 +35,7 @@ import * as fs from "fs/promises";
 import { randomBytes } from "crypto";
 import { UpdateDialog, checkHosts, checkRelease, checkRunning } from "./update.js";
 import { appHas, bare, flip, viewProps, viewTerminal } from "./faces.js";
-import { ATTACHMENTS_POLICY_SHARED, IMAGE_GALLERY_MODES, IMAGE_GALLERY_SHARED, RECAP_FOOTER_MODES, RECAP_FOOTER_SHARED, RECAP_REPLIES_SHARED, REMOTE_CHECK, REPLY_STYLE_SHARED, VIEW_AGENTS, attachmentsPolicyOf, faceOf, flipsThere, freshLaunch, imageGalleryOf, recapFooterOf, recapRepliesOf, remoteAnswer, replyStyleOf, started, withAttachmentsPolicy, withFace, withImageGallery, withRecapFooter, withRecapReplies, withReplyStyle } from "./first-face.js";
+import { ATTACHMENTS_POLICY_SHARED, IMAGE_GALLERY_MODES, IMAGE_GALLERY_SHARED, RECAP_FOOTER_MODES, RECAP_FOOTER_SHARED, RECAP_REPLIES_SHARED, REMOTE_CHECK, REPLY_STYLE_SHARED, REPLY_STYLES, VIEW_AGENTS, attachmentsPolicyOf, faceOf, flipsThere, freshLaunch, imageGalleryOf, recapFooterOf, recapRepliesOf, remoteAnswer, replyStyleOf, started, withAttachmentsPolicy, withFace, withImageGallery, withRecapFooter, withRecapReplies, withReplyStyle } from "./first-face.js";
 import { cwdFor } from "./cwd.js";
 
 const CHOICES = [
@@ -306,9 +306,9 @@ async function setFirstFace(arg) {
   await fs.writeFile(SETTINGS(), JSON.stringify(withFace(settings, face, agent), null, 2) + "\n");
 }
 
-/** `new-chat.reply-style:<full|plain>`: persists settings.json's display.replyStyle and broadcasts live to open chats. */
+/** `new-chat.reply-style:<full|clean|plain|simple>`: persists settings.json's display.replyStyle and broadcasts live to open chats. */
 async function setReplyStyle(arg) {
-  if (arg !== "full" && arg !== "plain") throw new Error(`reply-style takes full or plain, not "${arg}".`);
+  if (!REPLY_STYLES.includes(arg)) throw new Error("Choose Full, Clean, Plain or Simple.");
   const settings = await readSettings();
   if (settings?.display?.replyStyle !== arg) {
     await fs.mkdir(`${appHome()}/data/herdr-chat`, { recursive: true });

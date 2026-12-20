@@ -70,7 +70,7 @@ test("pruneMarkdown folds Verification/Files changed, preserves ! commands, merm
   const res = pruneMarkdown(raw, [hostMermaid, hostImage]);
   assert.equal(res.changed, true);
   assert.equal(res.hasIssues, false);
-  assert.equal(res.verified, "Checked and working.");
+  assert.equal(res.verified, "42 passed.");
   assert.ok(!res.text.includes("file:///code/chrome.js"));
   assert.ok(!res.text.includes("Files changed"));
   assert.ok(!res.text.includes("const x = 1;"));
@@ -97,7 +97,7 @@ test("plainDisplayOf chooses full, ready plain, or instant Tier 1 pruned display
       state: "ready",
       text: "Updated the login screen so sign-in works reliably.",
       blocks: [{ type: "markdown", text: "Updated the login screen so sign-in works reliably." }],
-      verified: "Checked and working.",
+      verified: "Checks passed.",
       hasIssues: false,
       model: "qwen3.5:4b",
     },
@@ -110,7 +110,7 @@ test("plainDisplayOf chooses full, ready plain, or instant Tier 1 pruned display
   assert.equal(ready.mode, "plain");
   assert.equal(ready.status, "ready");
   assert.equal(ready.keyPrefix, "plain:");
-  assert.equal(ready.verified, "Checked and working.");
+  assert.equal(ready.verified, "10 passed.");
   assert.equal(ready.canToggle, true);
 
   // Per-message Show full override
@@ -124,7 +124,7 @@ test("plainDisplayOf chooses full, ready plain, or instant Tier 1 pruned display
   assert.equal(pending.mode, "plain");
   assert.equal(pending.status, "pending");
   assert.equal(pending.keyPrefix, "pruned:");
-  assert.equal(pending.verified, "Checked and working.");
+  assert.equal(pending.verified, "10 passed.");
   assert.ok(!pending.text.includes("src/login.ts"));
 });
 
@@ -211,7 +211,7 @@ test("PlainSimplifier serializes 1-at-a-time LIFO, deduplicates, and falls back 
       started.push(job.itemId);
       await new Promise<void>((resolve) => gates.set(job.itemId, resolve));
       if (job.itemId === "a2") return { ok: false, reason: "Recap model unreachable." };
-      return { ok: true, markdown: `Plain for ${job.itemId}`, verified: "Checked and working.", hasIssues: false, model: "test-model" };
+      return { ok: true, markdown: `Plain for ${job.itemId}`, verified: "Checks passed.", hasIssues: false, model: "test-model" };
     },
   });
 
@@ -265,7 +265,7 @@ test("Renderer prepares item.plain.blocks alongside item.blocks and /plain /full
       plain: {
         state: "ready",
         text: "Updated the app.\n\n```bash\n! pnpm dev\n```",
-        verified: "Checked and working.",
+        verified: "Checks passed.",
         hasIssues: false,
       },
     };
@@ -374,7 +374,7 @@ test("Plain view colored verification boxes, pending pill, and error rows constr
       toggle: () => {}, copy: () => {}, copied: () => false, modelName: (m: string) => m, setHover: () => {},
     };
 
-    const longVerif = "Unit checks passed, but the browser integration test could not run because the local preview server was stopped — click Show full for details.";
+    const longVerif = "Some checks failed.";
     const readyTree = row({
       id: "a-verif",
       kind: "item",
@@ -693,7 +693,7 @@ test("pruneMarkdown: a technical heading folds its section only, never the rest 
   }
   // The last section folds to its end, but words for the person after its list come back.
   const closing = pruneMarkdown("Fixed the header.\n\n## Verification\n- `npm test`: 42 passed\n\nLet me know if you want the docs updated too.");
-  assert.equal(closing.verified, "Checked and working.");
+  assert.equal(closing.verified, "42 passed.");
   assert.match(closing.text, /Let me know if you want the docs updated too\./);
   assert.doesNotMatch(closing.text, /npm test/);
   // A bold "Next steps" line, a deeper "Next steps" heading, or a rule ends the section too.
@@ -704,20 +704,21 @@ test("pruneMarkdown: a technical heading folds its section only, never the rest 
   assert.match(pruneMarkdown("Fixed it.\n\n## Verification\nAll green.\n\n---\n\nRestart the app.").text, /Restart the app\./);
   // Lines inside a folded code block are code, not a heading or prose that ends the section.
   const fenced = pruneMarkdown("Fixed it.\n\n## Verification\n- ran the suite\n\n```sh\n# all good\nEverything passed fine\n```\nmore check output");
-  assert.equal(fenced.text, "Fixed it.");
+  assert.equal(fenced.verified, null, "quoted logs cannot establish a pass");
+  assert.match(fenced.text, /Everything passed fine/);
   // A subsection of a technical section stays in it.
-  assert.equal(pruneMarkdown("Fixed it.\n\n## Verification\n### Unit\n- 10 passed\n### Manual\n- clicked through").text, "Fixed it.");
+  assert.match(pruneMarkdown("Fixed it.\n\n## Verification\n### Unit\n- 10 passed\n### Manual\n- clicked through").text, /clicked through/);
 });
 
 test("pruneMarkdown: a reply that is all technical sections keeps its words (paths and code still pruned)", () => {
   const only = pruneMarkdown("## Technical details\nThe retry now waits a second between tries, see src/net/retry.ts:40.\n\n```ts\nawait sleep(1000)\n```\n\n## Verification\n- 12 passed");
   assert.match(only.text, /waits a second between tries/);
   assert.doesNotMatch(only.text, /retry\.ts|sleep\(1000\)/);
-  assert.equal(only.verified, "Checked and working.");
+  assert.equal(only.verified, "12 passed.");
   // Checks alone still read as a calm status line.
   const checks = pruneMarkdown("## Verification\n- 12 passed");
-  assert.equal(checks.text, "Updates applied.");
-  assert.equal(checks.verified, "Checked and working.");
+  assert.equal(checks.text, "## Verification\n- 12 passed");
+  assert.equal(checks.verified, "12 passed.");
 });
 
 test("plainDisplayOf while a Claude reply streams, waits for the Recap model, and is ready", () => {

@@ -12,9 +12,8 @@ import type { Item, PlainSummary } from "./timeline.ts";
 const DEFAULT_TIMEOUT_MS = 135_000;
 const SPACE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
-const FILE_LINK_RE = /\[[^\]]*\]\(file:\/\/[^)]+\)/i;
-const TECH_HEADING_RE = /^#{1,6}\s+(?:what(?:\s+has)?\s+changed|changes?|summary\s+of\s+changes|verification|tests?|testing|test\s+results?|files?\s+(?:changed|modified|touched)|technical\s+details?|implementation(?:\s+details|\s+notes)?|commands?\s+run)\b/im;
-const PATH_TOKEN_RE = /(?:^|[\s(`])(?:~\/|\.{1,2}\/|\/)?(?:[\w.@+-]+\/)+[\w.@+-]+\.[A-Za-z][A-Za-z0-9]{0,9}(?::\d+(?:[:-]\d+)?)?/;
+// @ts-expect-error The same standalone JS policy runs inside the chat mod.
+import { isDecision, preserveLiteral, technicalReply } from "../herdr-app/mods/chat/plain-policy.js";
 
 export type PlainJob = {
   itemId: string;
@@ -23,11 +22,13 @@ export type PlainJob = {
   agent?: string;
   space?: string | null;
   force?: boolean;
+  history?: boolean;
 };
 
 export type SimplifyResponse = {
   ok: boolean;
   markdown?: string;
+  simpleMarkdown?: string;
   headline?: string;
   verified?: string | null;
   hasIssues?: boolean;
@@ -55,7 +56,7 @@ const agentTool = (it: Item | undefined): boolean => it?.kind === "tool" && !Str
 /** Words written for the person even mid-turn: a heading, a `! …` command, a picture, a list of three or more, or a long text. */
 export function substantive(text: string | undefined): boolean {
   const s = String(text ?? "").trim();
-  if (s.length >= 600) return true;
+  if (s.length >= 600 || isDecision(s)) return true;
   if (/^ {0,3}#{1,6}\s+\S/m.test(s)) return true;
   if (/^[ \t]*!\s*[^\s=!]/m.test(s)) return true;
   if (/!\[[^\]]*\]\([^)\s]+\)/.test(s)) return true;
@@ -95,13 +96,7 @@ export function isIntermediateAssistant(items: readonly Item[], index: number, o
 
 /** Fast host-side gate matching packages/cli/src/plain.ts: short conversational replies skip spawning agentctl. */
 export function needsPlainRewrite(text: string): boolean {
-  const s = text.trim();
-  if (!s) return false;
-  if (FILE_LINK_RE.test(s) || TECH_HEADING_RE.test(s)) return true;
-  if (/```|~~~/.test(s)) return true;
-  if (PATH_TOKEN_RE.test(s)) return true;
-  if ((s.match(/`[^`\n]+`/g)?.length ?? 0) >= 2) return true;
-  return s.length > 220;
+  return technicalReply(text);
 }
 
 /** Resolves OmaRelay's `agentctl` binary from env override, inapse-spaces config.json, ~/.local/bin, or PATH. */
@@ -131,6 +126,7 @@ export function runAgentctlSimplify(
   signal: AbortSignal,
   timeoutMs = Number(process.env.HERDR_CHAT_PLAIN_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS,
 ): Promise<SimplifyResponse> {
+  if (signal.aborted) return Promise.resolve({ ok: false, reason: "Cancelled." });
   return new Promise((resolve) => {
     const args = ["recap", "simplify", "--json"];
     if (job.space && SPACE_ID.test(job.space)) args.push("--space", job.space);
@@ -147,7 +143,7 @@ export function runAgentctlSimplify(
 
     const child = spawn(agentctl, args, { stdio: ["pipe", "pipe", "pipe"] });
     let stdout = "";
-    let stderr = "";
+    child.stderr.resume(); // never put subprocess diagnostics or message bodies into chat logs
     const MAX_OUT = 512 * 1024;
 
     const killChild = () => {
@@ -157,7 +153,6 @@ export function runAgentctlSimplify(
       killChild();
       finish({ ok: false, reason: "Cancelled." });
     };
-    if (signal.aborted) return onAbort();
     signal.addEventListener("abort", onAbort, { once: true });
 
     const timer = setTimeout(() => {
@@ -167,12 +162,8 @@ export function runAgentctlSimplify(
     timer.unref();
 
     child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
       if (stdout.length < MAX_OUT) stdout += chunk.slice(0, MAX_OUT - stdout.length);
-    });
-    child.stderr.on("data", (chunk: string) => {
-      if (stderr.length < 4096) stderr += chunk.slice(0, 4096 - stderr.length);
     });
     child.on("error", (err) => {
       const code = (err as NodeJS.ErrnoException).code;
@@ -188,8 +179,7 @@ export function runAgentctlSimplify(
           }
         } catch {}
       }
-      const errLine = stderr.trim().split("\n").filter(Boolean).pop() ?? "";
-      finish({ ok: false, reason: errLine || (code === 0 ? "Invalid response from agentctl." : `agentctl exited ${code ?? "?"}.`) });
+      finish({ ok: false, reason: code === 0 ? "Invalid response from agentctl." : "Could not run agentctl." });
     });
 
     try {
@@ -235,18 +225,24 @@ export class PlainSimplifier {
   enqueue(job: PlainJob): boolean {
     const text = job.text.trim();
     if (!text) return false;
-    const hash = textHash(text);
+    const hash = textHash(JSON.stringify([text, job.userPrompt, job.space, job.agent]));
     if (!job.force && this.seen.get(job.itemId) === hash) return false;
     this.seen.set(job.itemId, hash);
 
-    if (!needsPlainRewrite(text)) {
+    this.queue = this.queue.filter((q) => q.itemId !== job.itemId);
+    if (this.active?.itemId === job.itemId) this.active.controller.abort();
+    if (preserveLiteral(job.userPrompt ?? "")) {
+      this.onUpdate(job.itemId, { state: "ready", literal: true });
+      return true;
+    }
+    if (!job.force && !needsPlainRewrite(text)) {
       this.onUpdate(job.itemId, { state: "ready", text, verified: null, hasIssues: false, model: null });
       return true;
     }
 
-    // Drop any superseded queued job for this item, and push newest to the front (LIFO)
-    this.queue = this.queue.filter((q) => q.itemId !== job.itemId);
-    this.queue.unshift({ ...job, text, hash });
+    // History arrives newest first. Live answers and explicit retries go before it.
+    if (job.history) this.queue.push({ ...job, text, hash });
+    else this.queue.unshift({ ...job, text, hash });
     this.onUpdate(job.itemId, { state: "pending" });
     this.pump();
     return true;
@@ -272,27 +268,28 @@ export class PlainSimplifier {
 
     void this.runner(next, controller.signal)
       .then((res) => {
-        if (gen !== this.gen) return;
+        if (gen !== this.gen || controller.signal.aborted) return;
         if (this.seen.get(next.itemId) !== next.hash) return;
         if (res.ok && typeof res.markdown === "string" && res.markdown.trim()) {
           this.onUpdate(next.itemId, {
             state: "ready",
             text: res.markdown.trim(),
+            simpleText: typeof res.simpleMarkdown === "string" ? res.simpleMarkdown.trim() : undefined,
             verified: typeof res.verified === "string" ? res.verified : null,
             hasIssues: res.hasIssues === true,
             model: typeof res.model === "string" ? res.model : null,
           });
         } else {
-          if (res.reason) this.log(`plain ${next.itemId}: fallback (${res.reason})`);
+          if (res.reason) this.log(`plain ${next.itemId}: fallback`);
           this.onUpdate(next.itemId, {
             state: "fallback",
             ...(res.reason ? { reason: res.reason } : {}),
           });
         }
       })
-      .catch((e) => {
-        if (gen !== this.gen) return;
-        const reason = e instanceof Error ? e.message : String(e);
+      .catch(() => {
+        if (gen !== this.gen || controller.signal.aborted) return;
+        const reason = "Could not simplify this reply.";
         this.log(`plain ${next.itemId}: error (${reason})`);
         this.onUpdate(next.itemId, { state: "fallback", reason });
       })

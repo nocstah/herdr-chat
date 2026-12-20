@@ -272,7 +272,7 @@ function verificationSection(entry, prefix, it, c, gap) {
     .hover((s) => s.bg(t.hover))
     .on_click((_e, cx) => c.toggle(toggleKey, cx))
     .child(icon(open ? "chevron-down" : "chevron-right", 12).text_color(entry.hasIssues ? t.blocked : t.dim))
-    .child(icon(entry.hasIssues ? "alert" : "check", 12).text_color(entry.hasIssues ? t.blocked : t.ansi2))
+    .child(icon(entry.hasIssues ? "alert" : entry.confirmed ? "check" : "info", 12).text_color(entry.hasIssues ? t.blocked : entry.confirmed ? t.ansi2 : t.dim))
     .child(div().text_size(13).font_medium().text_color(entry.hasIssues ? t.blocked : t.muted).child(entry.title))
     .when(Boolean(meta), (e) => e.child(div().text_size(11.5).text_color(entry.hasIssues ? t.blocked : t.dim).child(meta)));
   if (!open) return div().pt(gap).child(h_flex().child(head));
@@ -292,7 +292,7 @@ function verificationSection(entry, prefix, it, c, gap) {
 export function blocks(it, c, opts = {}) {
   const list = opts.list?.length ? opts.list : (it.blocks?.length ? it.blocks : [{ type: "markdown", text: it.text ?? "" }]);
   const prefix = opts.keyPrefix ?? "";
-  const entries = groupVerificationBlocks(list);
+  const entries = groupVerificationBlocks(list, Boolean(prefix));
   let prev = null;
   return v_flex().min_w(0).children(entries.map((entry) => {
     if (entry.kind === "verification") {

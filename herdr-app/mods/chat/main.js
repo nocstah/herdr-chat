@@ -175,7 +175,7 @@ import { failedSendSummary, mergeDraftIntoComposer, removeFailedSend, retainFail
 import { beginEditingQueued, discardEditingQueued, resolveComposerUp, resolveEmptyComposerEnter } from "./queue-logic.js";
 import { GLASS_SHARED, glassColumnPalette, glassTint, resolveChatGlass } from "./glass.js";
 import { ChatPet } from "./pet.js";
-import { DEFAULT_REPLY_STYLE, REPLY_STYLE_SHARED, normalizeReplyStyle, plainDisplayOf } from "./plain-prune.js";
+import { DEFAULT_REPLY_STYLE, REPLY_STYLE_SHARED, REPLY_STYLES, normalizeReplyStyle, plainDisplayOf, usesRewrite, styleLabel, styleOptions, displayedText } from "./plain-prune.js";
 import { COVER_SHARED, READY_SHARED, instantLaunch, startupStatus, matchesStartupDraft, isChatPreparing, isCoveredByLauncher, preparingProgress } from "./preparing.js";
 import { SHARED_PANES, buildSharedPaneEntry, formatSharedDiagnostics, mergeSharedPaneMap, nextSharedStatus, removeSharedPaneEntry, resolveSharedConnState } from "./teammate.js";
 
@@ -361,7 +361,7 @@ export default class HerdrChat extends View {
     this.homeDir = home();
     this.prefs = loadPrefs();
     this.replyStyleFile = DEFAULT_REPLY_STYLE;
-    this.replyStyleOverride = null; // null: follow global default; "full" | "plain": per-chat override
+    this.replyStyleOverride = null; // null follows the live default
     this.recapRepliesFile = DEFAULT_RECAP_REPLIES;
     this.recapFooterFile = DEFAULT_RECAP_FOOTER;
     this.galleryModeFile = DEFAULT_IMAGE_GALLERY;
@@ -381,7 +381,7 @@ export default class HerdrChat extends View {
     this.attachmentsPolicyFile = DEFAULT_ATTACHMENTS_POLICY;
     this._timelineRowsCache = null;
     this.plainSent = null;
-    this.seenPlainMode = this.isPlainMode();
+    this.seenReplyStyle = this.replyStyle();
     if (shared(REPLY_STYLE_SHARED) === undefined || shared(RECAP_REPLIES_SHARED) === undefined || shared(RECAP_FOOTER_SHARED) === undefined || shared(IMAGE_GALLERY_SHARED) === undefined || shared(ATTACHMENTS_POLICY_SHARED) === undefined) {
       cx.spawn(async (cx) => {
         try {
@@ -391,7 +391,7 @@ export default class HerdrChat extends View {
           const style = normalizeReplyStyle(parsed?.display?.replyStyle);
           if (style !== this.replyStyleFile) {
             this.replyStyleFile = style;
-            this.seenPlainMode = this.isPlainMode();
+            this.seenReplyStyle = this.replyStyle();
             this.syncPlainHost(cx);
             this.syncCode(cx);
             dirty = true;
@@ -1259,10 +1259,10 @@ export default class HerdrChat extends View {
     return live && typeof live === "object" ? live : this.glassFile;
   }
 
-  /** Global default reply style ("full" | "plain") from shared state or settings.json. */
+  /** Global default reply style from shared state or settings.json. */
   defaultReplyStyle() {
     const live = shared(REPLY_STYLE_SHARED);
-    return live === "plain" || live === "full" ? live : this.replyStyleFile;
+    return REPLY_STYLES.some(r => r.value === live) ? live : this.replyStyleFile;
   }
 
   /** Whether Recap predefined-answer buttons show above the Chat composer. */
@@ -1564,11 +1564,33 @@ export default class HerdrChat extends View {
   }
 
   /** Effective reply style for this chat tab (per-chat override wins over global default). */
-  isPlainMode() {
-    if (this._inFrame && this._framePlainMode !== undefined) return this._framePlainMode;
-    const res = (this.replyStyleOverride ?? this.defaultReplyStyle()) === "plain";
-    if (this._inFrame) this._framePlainMode = res;
-    return res;
+  replyStyle() {
+    if (this._inFrame && this._frameReplyStyle !== undefined) return this._frameReplyStyle;
+    const style = this.replyStyleOverride ?? this.defaultReplyStyle();
+    if (this._inFrame) this._frameReplyStyle = style;
+    return style;
+  }
+
+  isPlainMode() { return this.replyStyle() !== "full"; }
+
+  displayFor(it) {
+    const selected = this.replyStyle();
+    const style = usesRewrite(selected) && this.expanded.has(`detail:${it.id}`)
+      ? (selected === "simple" ? "plain" : "simple") : selected;
+    return plainDisplayOf(it, { style, showRaw: this.expanded.has(`raw:${it.id}`) });
+  }
+
+  openReplyStylePicker(cx) {
+    const rows = styleOptions(this.replyStyleOverride, this.defaultReplyStyle());
+    this.openPicker(new Picker("reply-style", "Reply style for this chat", rows, (it, cx) => {
+      this.closePicker(cx);
+      this.setReplyStyle(it.value, cx);
+    }), cx);
+  }
+
+  clearReplyOverrides() {
+    for (const k of this.expanded) if (/^(?:raw|detail):/.test(k)) this.expanded.delete(k);
+    this._expandedVer++;
   }
 
   /** Active plain-English plan step title (from Antigravity's update_steps / plan), or null. */
@@ -1577,32 +1599,36 @@ export default class HerdrChat extends View {
     return p?.steps?.length ? planProgress(p).current : null;
   }
 
-  /** Sets a per-chat reply style override ("full" | "plain") and syncs host + retained blocks. */
   setReplyStyle(style, cx) {
-    const next = normalizeReplyStyle(style);
-    this.replyStyleOverride = next;
-    this._framePlainMode = undefined;
-    this.seenPlainMode = this.isPlainMode();
+    this.replyStyleOverride = style === "default" ? null : normalizeReplyStyle(style);
+    this._frameReplyStyle = undefined;
+    this.seenReplyStyle = this.replyStyle();
+    this.clearReplyOverrides();
     this.clearSelections(cx);
     this.syncPlainHost(cx);
     this.syncCode(cx);
-    this.flash(
-      next === "plain"
-        ? "Plain mode for this chat · Settings → Agents changes the default"
-        : "Full mode for this chat",
-      cx,
-    );
+    this.flash(styleLabel(this.replyStyle()) + (this.replyStyleOverride ? " for this chat" : " · following default"), cx);
+  }
+
+  retryPlain(it, cx) {
+    if (!usesRewrite(this.replyStyle()) || this.sharedChat) return;
+    const space = this.place?.space ? bare(this.place.space) : null;
+    this.req("simplify_item", { item: it.id, force: true, space }, cx).then((r) => {
+      if (!r?.queued) this.flash("This reply can’t be simplified right now", cx);
+    }).catch(() => this.flash("Couldn’t retry · showing Clean", cx));
   }
 
   /** Notifies the host whether Plain mode is active for this chat so it runs Recap-engine rewrites. */
   syncPlainHost(cx) {
     if (this.conn?.status !== "connected") return;
-    const enabled = this.isPlainMode();
+    const enabled = usesRewrite(this.replyStyle()) && !this.sharedChat;
     const space = this.place?.space ? bare(this.place.space) : null;
     const key = `${this.conn.connects}:${enabled ? 1 : 0}:${space ?? ""}`;
     if (key === this.plainSent) return;
     this.plainSent = key;
-    this.req("set_plain_mode", { enabled, space }, cx).catch(() => {});
+    this.req("set_plain_mode", { enabled, space }, cx).catch(() => {
+      if (this.plainSent === key) this.plainSent = null;
+    });
   }
 
   /**
@@ -1757,7 +1783,7 @@ export default class HerdrChat extends View {
       }
       this._prioIds = ids;
     }
-    const clean = String(key).replace(/^(?:plain:|pruned:|out:|script:|diff:)/, "");
+    const clean = String(key).replace(/^(?:simple:|plain:|pruned:|out:|script:|diff:)/, "");
     const colon = clean.indexOf(":");
     const itemId = colon >= 0 ? clean.slice(0, colon) : clean;
     return this._prioIds.has(itemId);
@@ -1768,7 +1794,7 @@ export default class HerdrChat extends View {
   syncCode(cx) {
     const seen = new Set();
     const items = this.store.items;
-    const plainMode = this.isPlainMode();
+    const style = this.replyStyle();
     const themeKey = themeSig(theme());
     const findQuery = this.find?.query?.trim() || "";
     const expandedVer = this._expandedVer;
@@ -1788,7 +1814,7 @@ export default class HerdrChat extends View {
         const hit = this._syncItemCache.get(it);
         if (
           hit &&
-          hit.plainMode === plainMode &&
+          hit.style === style &&
           hit.findQuery === findQuery &&
           hit.themeKey === themeKey &&
           hit.expandedVer === expandedVer &&
@@ -1812,19 +1838,19 @@ export default class HerdrChat extends View {
           }
         }
       }
-      const display = plainDisplayOf(it, { plainMode, showRaw: this.expanded.has(`raw:${it.id}`) });
+      const display = this.displayFor(it);
       const list = display.blocks;
       if (!list?.length) {
         if (!it.streaming) {
           this._syncItemCache.set(it, {
-            plainMode, findQuery, themeKey, expandedVer, copiedVer,
+            style, findQuery, themeKey, expandedVer, copiedVer,
             text: it.text, blocks: it.blocks, plain: it.plain,
             hasSession: false, sessionGen: -1, keys: [],
           });
         }
         continue;
       }
-      const entries = groupVerificationBlocks(list);
+      const entries = groupVerificationBlocks(list, Boolean(display.keyPrefix));
       /** @type {Array<{ block: any, keySuffix: string }>} */
       const visible = [];
       for (const entry of entries) {
@@ -1854,7 +1880,7 @@ export default class HerdrChat extends View {
       }
       if (!it.streaming) {
         this._syncItemCache.set(it, {
-          plainMode, findQuery, themeKey, expandedVer, copiedVer,
+          style, findQuery, themeKey, expandedVer, copiedVer,
           text: it.text, blocks: it.blocks, plain: it.plain,
           hasSession, sessionGen: hasSession ? getSessionGen() : -1, keys: itemKeys,
         });
@@ -1922,7 +1948,7 @@ export default class HerdrChat extends View {
     const block = b ?? this.code.block(key);
     if (!block) return;
     const cur = this.codeViews.get(key);
-    const resolvedItemId = itemId ?? cur?.props?.itemId ?? this.code.wanted.get(key)?.props?.itemId ?? String(key).replace(/^(?:plain|pruned):/, "").split(":")[0];
+    const resolvedItemId = itemId ?? cur?.props?.itemId ?? this.code.wanted.get(key)?.props?.itemId ?? String(key).replace(/^(?:simple|plain|pruned):/, "").split(":")[0];
     let props;
     if (block.type === "markdown") {
       const md = block.text ?? "";
@@ -2690,12 +2716,11 @@ export default class HerdrChat extends View {
       return this.flash("Usage: /gallery [on|off|auto|manual]", cx);
     }
     if (name === "btw") return this.openBtw(rest, cx);
-    if (name === "plain") return this.setReplyStyle("plain", cx);
-    if (name === "full") return this.setReplyStyle("full", cx);
+    if (REPLY_STYLES.some(r => r.value === name)) return this.setReplyStyle(name, cx);
     if (name === "copy") {
       const last = [...this.store.items].reverse().find((it) => it.kind === "assistant" && it.text?.trim());
       const text = last
-        ? plainDisplayOf(last, { plainMode: this.isPlainMode(), showRaw: this.expanded.has(`raw:${last.id}`) }).text
+        ? displayedText(this.displayFor(last))
         : this.store.lastAssistantText();
       if (text) {
         cx.write_to_clipboard(text);
@@ -4262,6 +4287,7 @@ export default class HerdrChat extends View {
 
   toggle(id, cx) {
     this.timeline.clearOsc();
+    if (/^(?:raw|detail):/.test(id)) this.clearSelections(cx);
     const hadOut = this.expanded.has(`out:${id}`) || this.expanded.has(`script:${id}`);
     if (id.startsWith("g-")) {
       const r = buildRows(this.store.items, this.store.state).find((x) => x.id === id);
@@ -5623,7 +5649,7 @@ export default class HerdrChat extends View {
     const what = name;
     const d = this.store.state.dialog;
     switch (what) {
-      case "chip:reply-style": return this.setReplyStyle(this.isPlainMode() ? "full" : "plain", cx);
+      case "chip:reply-style": return this.openReplyStylePicker(cx);
       case "chip:model": return this.openModelPicker(cx);
       case "view:terminal": return this.showFace("terminal", cx);
       case "chip:thinking": return this.openThinkingPicker(cx);
@@ -5827,7 +5853,7 @@ export default class HerdrChat extends View {
               : it.kind === "user"
                 ? typedText(it)
                 : it.kind === "assistant"
-                  ? plainDisplayOf(it, { plainMode: this.isPlainMode(), showRaw: this.expanded.has(`raw:${it.id}`) }).text
+                  ? displayedText(this.displayFor(it))
                   : it.text ?? "";
             this.copy(`msg-chat:${it.id}`, formatForChat(text), cx);
           }
@@ -5842,7 +5868,7 @@ export default class HerdrChat extends View {
               : it.kind === "user"
                 ? typedText(it)
                 : it.kind === "assistant"
-                  ? plainDisplayOf(it, { plainMode: this.isPlainMode(), showRaw: this.expanded.has(`raw:${it.id}`) }).text
+                  ? displayedText(this.displayFor(it))
                   : it.text ?? "";
             this.copy(`msg:${it.id}`, text, cx);
           }
@@ -6535,7 +6561,7 @@ export default class HerdrChat extends View {
       return { items: r.items.map((x) => x.id), open, cards: groupCards(r, open, rows.children, plainMode).map((x) => x.id) };
     };
     return {
-      chat: this.chat, cwd: this.cwd, props: props(), renders: this.renders ?? 0, replyStyle: plainMode ? "plain" : "full",
+      chat: this.chat, cwd: this.cwd, props: props(), renders: this.renders ?? 0, replyStyle: this.replyStyle(),
       sub: this.sub, peekMode: this.peekMode, subStatus: this.sub ? this.subStatus() : null, subState: this.subTerm()?.state ?? null, openedTab: this.openedTab ?? null,
       connection: { status: this.conn.status, error: this.conn.error, connects: this.conn.connects, autoStart: this.conn.autoStart, link: this.conn.link?.kind ?? null },
       seq: this.store.seq, snapshots: this.store.snapshots,
@@ -6995,7 +7021,8 @@ export default class HerdrChat extends View {
       imageRel: (p) => this.imageRel(p), imagePending: (p) => this.imagePending(p),
       quote: (/** @type {any} */ it, /** @type {import("gpui-kit").Context} */ cx, /** @type {string | null} */ shownText = null) => this.quote(it, cx, shownText),
       messageMenu: (/** @type {any} */ it, /** @type {string} */ text, /** @type {string | null} */ original = null) => this.openMessageMenu({ it, text, original }),
-      plainMode,
+      plainMode, replyStyle: this.replyStyle(), displayFor: (it) => this.displayFor(it),
+      retryPlain: this.sharedChat ? null : (it, cx) => this.retryPlain(it, cx),
       plainStep: plainMode ? this.plainStep() : null,
       onSelect: (/** @type {string} */ vid, /** @type {any} */ sel, /** @type {any} */ meta, /** @type {import("gpui-kit").Context} */ cx) => this.onTextSelection(vid, sel, meta, cx),
       findQuery,
@@ -7049,7 +7076,7 @@ export default class HerdrChat extends View {
       return div().p(16).text_color(theme().ansi1).child(`render failed: ${this.renderError}`);
     } finally {
       this._inFrame = false;
-      this._framePlainMode = undefined;
+      this._frameReplyStyle = undefined;
       this._frameFocusedPane = undefined;
       endChatFrame(prevFrame);
     }
@@ -7071,8 +7098,10 @@ export default class HerdrChat extends View {
     const t = theme();
     const s = this.store.state;
     const plainMode = this.isPlainMode();
-    if (plainMode !== this.seenPlainMode) {
-      this.seenPlainMode = plainMode;
+    if (this.replyStyle() !== this.seenReplyStyle) {
+      if (this.seenReplyStyle !== undefined) this.clearSelections(cx);
+      this.seenReplyStyle = this.replyStyle();
+      this.clearReplyOverrides();
       cx.timer.after(0, (cx) => {
         this.syncPlainHost(cx);
         this.syncCode(cx);
@@ -7576,7 +7605,7 @@ export default class HerdrChat extends View {
         this.timeline.prepended();
         this.store.prepend(older, d?.hasOlder);
         this.syncCode(cx);
-        if (this.isPlainMode()) {
+        if (usesRewrite(this.replyStyle()) && !this.sharedChat) {
           const space = this.place?.space ? bare(this.place.space) : null;
           let asked = 0;
           for (let i = older.length - 1; i >= 0 && asked < 6; i--) {

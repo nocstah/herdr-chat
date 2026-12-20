@@ -4,6 +4,7 @@
 // lanes, the plan strip, and the empty state's title.
 // Extension-agnostic: statuses and widgets are shown by key, as sent.
 
+import { styleLabel } from "./plain-prune.js";
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Popover, Scrollbar, TextView } from "gpui-base";
 import { MOD, alpha, count, icon, money, monoFont, plural, providerIcon, spans, spansText, spinner, unwrapHc } from "./util.js";
@@ -163,16 +164,16 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
   const isShared = Boolean(v.sharedChat);
   if (!tiny && !isShared && typeof v.isPlainMode === "function") {
     const plain = v.isPlainMode();
+    const label = styleLabel(v.replyStyle?.() ?? (plain ? "plain" : "full"));
     const chip = underChip("chip-reply-style", t, {
       color: plain ? t.accent : t.dim,
-      tip: plain
-        ? "Plain mode (this chat): hides technical details and summarizes changes · click for Full · /full"
-        : "Full mode (this chat): shows full technical output · click for Plain · /plain",
+      tip: `Reply style · ${label} for this chat · choose Full, Clean, Plain or Simple`,
       onClick: (_e, cx) => v.control("chip:reply-style", cx),
     })
       .when(plain, (e) => e.bg(alpha(t.accent, 0.14)))
       .child(icon("sparkles", 11.5).text_color(plain ? t.accent : t.dim))
-      .child(plain ? "Plain" : "Full");
+      .accessibility_label("Reply style for this chat, " + label)
+      .when(!small, (e) => e.child(label).child(icon("chevron-down", 10)));
     right.push(chip);
     drawn.push("replyStyle");
   }

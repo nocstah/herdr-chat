@@ -686,7 +686,7 @@ export class Chat {
       tuiInput: (n) => a.tuiInput?.(n) ?? null,
       forkTask: Boolean(a.agentForkTask),
     });
-    const kept = new Set(["copy", "plain", "full", "gallery", "fork", "btw"]);
+    const kept = new Set(["copy", "plain", "full", "clean", "simple", "gallery", "fork", "btw"]);
     if (a.id === "codex") {
       kept.add("persistent");
       kept.add("goal");
@@ -843,23 +843,22 @@ export class Chat {
       const it = this.timeline.items[i]!;
       if (it.parent) continue;
       if (it.kind === "user") return;
-      if (it.kind === "assistant" && !it.streaming && it.text.trim()) return this.enqueuePlainAt(i, false);
+      if (it.kind === "assistant" && !it.streaming && it.text.trim()) { this.enqueuePlainAt(i, false); return; }
     }
   }
 
-  private enqueuePlainAt(index: number, force = false): void {
+  private enqueuePlainAt(index: number, force = false, history = false): boolean {
     const it = this.timeline.items[index];
-    if (!it || it.kind !== "assistant" || it.parent || it.streaming) return;
-    if (!it.text.trim()) return;
-    if (!force && this.isIntermediateAssistant(index)) return;
-    if (!force && it.plain?.state === "ready") return;
-    this.plain.enqueue({
+    if (!it || it.kind !== "assistant" || it.parent || it.streaming) return false;
+    if (!it.text.trim()) return false;
+    if (!force && this.isIntermediateAssistant(index)) return false;
+    return this.plain.enqueue({
       itemId: it.id,
       text: it.text,
       userPrompt: this.precedingUserPrompt(index),
       agent: this.adapter.id,
       space: this.plainSpace,
-      force,
+      force, history,
     });
   }
 
@@ -871,26 +870,32 @@ export class Chat {
       if (it.kind !== "assistant" || it.parent || it.streaming || !it.text.trim()) continue;
       if (this.isIntermediateAssistant(i)) continue;
       queued++;
-      this.enqueuePlainAt(i, false);
+      this.enqueuePlainAt(i, false, true);
     }
   }
 
   setPlainMode(enabled: boolean, space?: string | null): { enabled: boolean } {
-    const next = Boolean(enabled);
-    if (space !== undefined) this.plainSpace = typeof space === "string" && space.trim() ? space.trim() : null;
-    const changed = this.plainEnabled !== next;
-    this.plainEnabled = next;
-    if (next) this.backfillPlain();
-    else if (changed) this.plain.reset();
-    return { enabled: this.plainEnabled };
+    const target = space === undefined ? this.plainSpace : space?.trim() || null;
+    const moved = this.plainSpace !== target;
+    if (moved || (this.plainEnabled && !enabled)) {
+      this.plain.reset();
+      for (const it of this.timeline.items) {
+        if (it.kind !== "assistant" || !it.plain) continue;
+        delete it.plain;
+        this.timeline.touch(it.id);
+      }
+      this.schedule();
+    }
+    this.plainSpace = target;
+    this.plainEnabled = enabled;
+    if (enabled) this.backfillPlain();
+    return { enabled };
   }
 
   simplifyItem(itemId: string, space?: string | null, force = false): { queued: boolean } {
-    if (space !== undefined && typeof space === "string" && space.trim()) this.plainSpace = space.trim();
+    if (!this.plainEnabled || (space && space !== this.plainSpace)) return { queued: false };
     const idx = this.timeline.items.findIndex((x) => x.id === itemId);
-    if (idx < 0) return { queued: false };
-    this.enqueuePlainAt(idx, force);
-    return { queued: true };
+    return { queued: idx >= 0 && this.enqueuePlainAt(idx, force, !force) };
   }
 
   private toast(level: "info" | "warning" | "error", text: string): void {

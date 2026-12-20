@@ -6,6 +6,8 @@
 // clickable arrow: collapsed by default when checks pass, auto-expanded when any check
 // failed, errored, was skipped, or could not run.
 
+import { checkEvidence, isDecision } from "./plain-policy.js";
+
 const FENCE_OPEN_RE = /^([ \t]*)(`{3,}|~{3,})([^\n]*)$/;
 const HEADING_RE = /^ {0,3}(#{1,6})\s+(.*?)\s*$/;
 const BOLD_LINE_RE = /^[ \t]*(?:\*\*|__)(.+?)(?:\*\*|__)[ \t]*:?[ \t]*$/;
@@ -96,8 +98,11 @@ function blockText(b) {
  *   | { kind: "verification", index: number, title: string, level: number, blocks: Array<{ block: any, keySuffix: string, origIndex: number }>, hasIssues: boolean, itemCount: number, searchText: string }
  * >}
  */
-export function groupVerificationBlocks(list) {
+export function groupVerificationBlocks(list, simplified = false) {
+  // Clean and the two summaries already classify checks. Never hide a retained
+  // question, command or unknown result behind a second verification fold.
   if (!Array.isArray(list) || !list.length) return [];
+  if (simplified) return list.map((block, i) => ({ kind: "block", block, keySuffix: String(i), origIndex: i }));
   const lastIdx = list.length - 1;
   const firstB = list[0];
   const lastB = list[lastIdx];
@@ -127,6 +132,7 @@ export function groupVerificationBlocks(list) {
       return;
     }
     const combined = active.blocks.map((x) => blockText(x.block)).join("\n");
+    const status = checkEvidence("## Verification\n" + combined);
     const itemCount = active.blocks.reduce((sum, x) => sum + (x.block.type === "markdown" ? countItems(x.block.text) : 0), 0);
     out.push({
       kind: "verification",
@@ -134,7 +140,9 @@ export function groupVerificationBlocks(list) {
       title: active.title,
       level: active.level,
       blocks: active.blocks,
-      hasIssues: verificationHasIssues(combined),
+      hasIssues: verificationHasIssues(combined) || status.hasIssues,
+      confirmed: status.status === "passed",
+      keepOpen: !status.label || active.blocks.some(x => x.block.type === "image" || /^\s*!\s/m.test(blockText(x.block))),
       itemCount,
       searchText: `${active.title}\n${combined}`,
     });
@@ -215,7 +223,7 @@ export function groupVerificationBlocks(list) {
         }
       }
 
-      if (active && RULE_RE.test(line)) {
+      if (active && (RULE_RE.test(line) || isDecision(line))) {
         blockSplit = true;
         flushBuf(true);
         pushVerif();
@@ -275,5 +283,5 @@ export function groupVerificationBlocks(list) {
 export function verificationOpen(section, expanded, toggleKey, findQuery = null) {
   const q = typeof findQuery === "string" ? findQuery.trim() : "";
   if (q && String(section?.searchText ?? "").toLowerCase().includes(q.toLowerCase())) return true;
-  return Boolean(section?.hasIssues) !== Boolean(expanded?.has(toggleKey));
+  return Boolean(section?.hasIssues || section?.keepOpen) !== Boolean(expanded?.has(toggleKey));
 }

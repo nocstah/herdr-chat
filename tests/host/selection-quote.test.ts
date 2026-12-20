@@ -174,7 +174,7 @@ test("HerdrChat renders the floating Ctrl+L pill for agent output, quotes on Ctr
     chat.prefs = { hiddenStatuses: [], widgetsOpen: {} };
     chat.replyStyleFile = "full";
     chat.replyStyleOverride = null;
-    chat.seenPlainMode = false;
+    chat.seenReplyStyle = "full";
     chat.failedSends = [];
     chat.logLines = [];
     chat.ops = [];
@@ -289,8 +289,11 @@ test("HerdrChat renders the floating Ctrl+L pill for agent output, quotes on Ctr
     assert.deepEqual(chat.visibleStatuses().map((entry: any) => entry.key), ["codex-tier", "codex-limits"]);
     assert.equal(chat.footerStatuses.shown.length + chat.footerStatuses.extra, 2);
     chat.replyStyleOverride = "plain";
-    assert.equal(findById(chat.renderChat(cx), "activity-drawer"), null);
+    const plainView = chat.renderChat(cx);
+    assert.equal(findById(plainView, "activity-drawer"), null);
+    assert.ok(collectText(findById(plainView, "chip-reply-style")?.node).includes("Plain"));
     chat.replyStyleOverride = null;
+    chat.renderChat(cx);
     chat.onTextSelection("act-md-1000-0", { text: "pytest failed" }, { itemId: "activity" }, cx);
     const actPill = findById(chat.renderChat(cx), "selection-add-chat");
     assert.ok(actPill, "expected docked #selection-add-chat for Activity drawer selection");
@@ -335,6 +338,34 @@ test("HerdrChat renders the floating Ctrl+L pill for agent output, quotes on Ctr
     const review = chat.renderChat(cx);
     assert.ok(findById(review, "artifact-strip-review"));
     assert.equal(findById(review, "artifact-strip-approve"), null);
+
+    const modes: boolean[] = [];
+    const styles = Object.assign(Object.create(HerdrChat.prototype), {
+      replyStyleFile: "full", replyStyleOverride: null, picker: null, expanded: new Set(), _expandedVer: 0,
+      conn: { status: "connected", connects: 1 }, syncCode() {}, clearSelections() {}, flash() {},
+      req: async (name: string, params: any) => { assert.equal(name, "set_plain_mode"); modes.push(params.enabled); },
+      openPicker(picker: any) { this.picker = picker; }, closePicker() { this.picker = null; },
+    });
+    const reply = { id: "a", text: "Updated in src/user.ts.", plain: { state: "ready", text: "Updated the name.", simpleText: "Name saved." } };
+    for (const [i, style] of ["full", "clean", "plain", "simple", "full"].entries()) {
+      styles.openReplyStylePicker(cx);
+      assert.equal(styles.picker.items().length, 5);
+      styles.picker.choose(i, cx);
+      assert.equal(styles.replyStyle(), style);
+      assert.equal(styles.picker, null);
+      assert.equal(styles.expanded.size, 0);
+      if (style === "simple") {
+        assert.equal(styles.displayFor(reply).text, reply.plain.simpleText);
+        styles.expanded.add("detail:a");
+        assert.equal(styles.displayFor(reply).text, reply.plain.text);
+        styles.expanded.add("raw:a");
+        assert.equal(styles.displayFor(reply).text, reply.text);
+      }
+    }
+    assert.deepEqual(modes, [false, true, false]);
+    assert.equal(styles.replyStyleOverride, null);
+    styles.replyStyleFile = "clean";
+    assert.equal(styles.replyStyle(), "clean");
   } finally {
     hooks.deregister();
   }

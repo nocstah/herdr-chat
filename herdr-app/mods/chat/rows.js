@@ -12,6 +12,8 @@
 // - an extension's notify repeated word for word (after a resume) shows once.
 // Pure: the view calls it on every render (O(items)).
 
+import { isDecision } from "./plain-policy.js";
+
 export function visible(it) {
   if (it.kind === "assistant") {
     if (it.text?.trim() || it.error) return true; // streaming with no text yet: the activity row says so
@@ -109,7 +111,7 @@ const agentTool = (it) => it?.kind === "tool" && !String(it.toolCallId ?? "").st
  */
 export function substantive(text) {
   const s = String(text ?? "").trim();
-  if (s.length >= 600) return true;
+  if (s.length >= 600 || isDecision(s)) return true;
   if (/^ {0,3}#{1,6}\s+\S/m.test(s)) return true;
   if (/^[ \t]*!\s*[^\s=!]/m.test(s)) return true;
   if (/!\[[^\]]*\]\([^)\s]+\)/.test(s)) return true;
