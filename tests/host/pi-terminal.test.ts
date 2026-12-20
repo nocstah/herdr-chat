@@ -49,9 +49,22 @@ if (cmd === "events") {
   process.stdout.write(JSON.stringify({ complete: true, how: "screen", text }) + "\\n");
 } else {
   fs.appendFileSync(dir + "/calls.jsonl", JSON.stringify([cmd, ...rest]) + "\\n");
+  if (cmd === "keys" && rest.includes("esc")) {
+    // Closing the model picker restores the idle prompt screen.
+    fs.writeFileSync(dir + "/screen.txt", ${JSON.stringify(IDLE_SCREEN)});
+  }
   if (cmd === "send") {
     const msg = rest.at(-1) || "";
-    if (msg.startsWith("/model inapse-local/qwen4-35b-a3b")) {
+    if (msg === "/reload") {
+      fs.writeFileSync(dir + "/reloaded.flag", "1");
+      fs.appendFileSync(dir + "/screen.txt", "\\nReloaded keybindings, extensions, skills, prompts, themes, and context files\\n" + ${JSON.stringify(IDLE_SCREEN)} + "\\n");
+    } else if (msg.startsWith("/model inapse-local/muse-glimmer-1.5-30b-uncensored")) {
+      if (fs.existsSync(dir + "/reloaded.flag")) {
+        fs.appendFileSync(dir + "/screen.txt", "\\nModel: muse-glimmer-1.5-30b-uncensored\\n");
+      } else {
+        fs.appendFileSync(dir + "/screen.txt", "\\nRefreshing model catalogs…\\nOnly showing models from configured providers.\\nNo matching models\\nEnter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel\\n");
+      }
+    } else if (msg.startsWith("/model inapse-local/qwen4-35b-a3b")) {
       fs.appendFileSync(dir + "/screen.txt", "\\nModel: qwen4-35b-a3b\\n");
     } else if (msg.startsWith("/model anthropic/claude-sonnet-4-5")) {
       fs.appendFileSync(dir + "/screen.txt", "\\nModel: claude-sonnet-4-5\\n");
@@ -106,6 +119,7 @@ function rig() {
     cwd, command: "pi", args: [], log: (m) => logs.push(m), terminal: "t9", hc, io, sentDir: join(d, "sent"),
     loadModels: async () => [
       { provider: "inapse-local", id: "qwen4-35b-a3b", name: "qwen4-35b-a3b", contextWindow: 1_000_000, maxTokens: 1_000_000, reasoning: true, images: true },
+      { provider: "inapse-local", id: "muse-glimmer-1.5-30b-uncensored", name: "muse-glimmer-1.5-30b-uncensored", contextWindow: 1_048_576, maxTokens: 262_144, reasoning: true, images: false },
       { provider: "anthropic", id: "claude-sonnet-4-5", name: "claude-sonnet-4-5", contextWindow: 200_000, maxTokens: 64_000, reasoning: true, images: true },
     ],
   });
@@ -186,14 +200,31 @@ test("PiTerminalAdapter: binds by label, loads history, echoes sends, handles im
     assert.equal((await r.adapter.prompt({ id: "u-b2", text: "!! pwd", images: [], mode: "steer", busy: false })).disposition, "handled");
     assert.deepEqual(r.calls().at(-1), ["send", "--json", "t9", "!!pwd"]);
 
-    // Models & thinking inline commands (including refusal + Esc cleanup when picker opens)
+    // Models & thinking inline commands (including refusal + Esc cleanup when picker opens,
+    // and auto-/reload + retry when the model exists in disk catalog but the live Pi hasn't reloaded yet)
     const models = await r.adapter.listModels();
-    assert.equal(models.length, 2);
+    assert.equal(models.length, 3);
     assert.equal(models[0]!.enabled, true);
     await r.adapter.setModel("anthropic", "claude-sonnet-4-5");
     assert.deepEqual(r.calls().at(-1), ["send", "--json", "t9", "/model anthropic/claude-sonnet-4-5"]);
+    // Stale extension model: first /model fails with No matching models -> Esc -> /reload -> retry succeeds!
+    r.events.length = 0;
+    await r.adapter.setModel("inapse-local", "muse-glimmer-1.5-30b-uncensored");
+    const lastFour = r.calls().slice(-4);
+    assert.deepEqual(lastFour, [
+      ["send", "--json", "t9", "/model inapse-local/muse-glimmer-1.5-30b-uncensored"],
+      ["keys", "--json", "t9", "esc"],
+      ["send", "--json", "t9", "/reload"],
+      ["send", "--json", "t9", "/model inapse-local/muse-glimmer-1.5-30b-uncensored"],
+    ]);
+    assert.ok(r.events.some((e) => e.type === "model" && (e as any).model.id === "muse-glimmer-1.5-30b-uncensored"));
+    // Truly unknown model (not in catalog): Esc cleanup without running /reload
+    const callsBeforeBogus = r.calls().length;
     await assert.rejects(r.adapter.setModel("bogus", "nope"), /No matching models/);
-    assert.deepEqual(r.calls().at(-1), ["keys", "--json", "t9", "esc"], "closes unexpectedly opened picker");
+    assert.deepEqual(r.calls().slice(callsBeforeBogus), [
+      ["send", "--json", "t9", "/model bogus/nope"],
+      ["keys", "--json", "t9", "esc"],
+    ], "closes unexpectedly opened picker without triggering /reload");
     writeFileSync(join(r.d, "screen.txt"), IDLE_SCREEN);
     await r.adapter.setThinking("low");
     assert.deepEqual(r.calls().at(-1), ["send", "--json", "t9", "/thinking low"]);
@@ -301,6 +332,12 @@ test("Chat in terminal-view mode does not create a .herdr-chat.lock file for Pi'
     await chat.whenReady(1500);
     assert.equal(recordedSession, s1, "registry callback still receives the session file");
     assert.equal(existsSync(lockPath(s1)), false, "terminal view must never take a writer lock on Pi's session");
+    assert.ok(chat.state.commands.some((c) => c.name === "reload"), "Pi terminal view exposes /reload in slash menu");
+    await assert.rejects(chat.setModel("bogus", "nope"), /No matching models/);
+    assert.ok(
+      chat.snapshotData().items.some((it) => it.kind === "notice" && it.level === "warning" && /Couldn't switch model to bogus\/nope/.test(it.text)),
+      "failed model switch leaves a visible warning notice in the timeline",
+    );
     await chat.stopAgent();
   } finally {
     r.done();

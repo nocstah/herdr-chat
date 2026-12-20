@@ -30,6 +30,8 @@ export type PiPrompt =
   | { kind: "input"; title: string; prefill: string };
 
 const RULE_RE = /^[─━═]{12,}$/;
+// Editor borders may carry a right-aligned folder/branch label (e.g. Omarchy's `──── ~/proj ─`).
+const EDITOR_RULE_RE = /^[─━═]{3,}(?:\s.*\s[─━═]+)?$/;
 const SELECT_FOOTER_RE = /↑↓\s*navigate\s+enter\s+(?:select|confirm)\s+escape\/ctrl\+c\s+cancel/i;
 const INPUT_FOOTER_RE = /enter\s+submit\s+escape\/ctrl\+c\s+cancel/i;
 const OPEN_OVERLAY_RE = /(?:↑↓\s*navigate|enter\s+to\s+select|enter\s+select|enter\s+submit|escape\/ctrl\+c\s+cancel|esc(?:ape)?\s+to\s+(?:cancel|close|exit|dismiss|go back)|ctrl\+s\s+to\s+set\s+as\s+default)/i;
@@ -196,7 +198,7 @@ export function piAtPrompt(screen: string): boolean {
   if (readPiPrompt(screen)) return false;
   const tail = screenLines(screen).slice(-14);
   if (tail.some((l) => OPEN_OVERLAY_RE.test(l))) return false;
-  const rules = tail.filter((l) => RULE_RE.test(l.trim())).length;
+  const rules = tail.filter((l) => EDITOR_RULE_RE.test(l.trim())).length;
   return rules >= 2 && Boolean(readPiFooter(screen));
 }
 
@@ -208,10 +210,9 @@ export function piEditorText(screen: string): string | null {
   if (readPiPrompt(screen)) return null;
   const lines = screenLines(screen);
   if (lines.slice(-14).some((l) => OPEN_OVERLAY_RE.test(l))) return null;
-  const rule = (l: string) => /^[─━═]{3,}(?:\s.*\s[─━═]+)?$/.test(l.trim());
-  const bottom = lines.findLastIndex((l, i) => i >= lines.length - 6 && rule(l));
+  const bottom = lines.findLastIndex((l, i) => i >= lines.length - 6 && EDITOR_RULE_RE.test(l.trim()));
   if (bottom < 1) return null;
-  const top = lines.findLastIndex((l, i) => i < bottom && rule(l));
+  const top = lines.findLastIndex((l, i) => i < bottom && EDITOR_RULE_RE.test(l.trim()));
   if (top < 0) return null;
   return lines.slice(top + 1, bottom).map((l) => l.trim()).join("\n").trim();
 }

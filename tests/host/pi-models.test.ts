@@ -69,6 +69,16 @@ test("piCommandAnswer distinguishes confirmations, errors, and unexpected model 
       "No matching models",
       "Enter to select · Ctrl+S to set as default · Escape/Ctrl+C to cancel",
     ]),
-    { refused: "No matching models", pickerOpened: true },
+    { refused: "No matching models", pickerOpened: true, notFound: true },
+  );
+  assert.deepEqual(piCommandAnswer(["Refreshing model catalogs…"]), { pending: true });
+  assert.deepEqual(piCommandAnswer(["Reloading keybindings, extensions, skills, prompts, themes, and context files..."]), { pending: true });
+  assert.deepEqual(
+    piCommandAnswer(["Reloading keybindings, extensions, skills, prompts, themes, and context files...", "Reloaded keybindings, extensions, skills, prompts, themes, and context files"]),
+    { changed: true },
+  );
+  assert.deepEqual(
+    piCommandAnswer(["Reload failed: syntax error in extension"]),
+    { refused: "syntax error in extension" },
   );
 });

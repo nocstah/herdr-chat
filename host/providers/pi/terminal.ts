@@ -968,13 +968,14 @@ export class PiTerminalAdapter implements ProviderAdapter {
     }));
   }
 
-  private async typeInlineCommand(line: string): Promise<void> {
+  private async typeInlineCommand(line: string, opts: { maxPendingMs?: number } = {}): Promise<void> {
     if (!this.live) throw new AgentError("Pi's terminal has ended.", true);
     if (!this.piRuns()) throw new Error("Pi isn't running in its terminal. Start it there (Ctrl+Shift+J flips to it).");
     if (this.status === "blocked") throw new Error(this.ask ? ASKING_CARD : ASKING);
     const before = await this.screenText();
     let sent: { code: number | null; out: string } | null = null;
     let sentAt = 0;
+    const maxPendingMs = opts.maxPendingMs ?? 20_000;
     void this.hc(["send", "--json", this.opts.terminal, line], 70_000).then((r) => {
       sent = { code: r.code, out: r.stdout || r.stderr };
       sentAt = Date.now();
@@ -987,16 +988,66 @@ export class PiTerminalAdapter implements ProviderAdapter {
       const answer = after === null ? null : piCommandAnswer(newLines(before, after));
       if (answer && "refused" in answer) {
         if (answer.pickerOpened) await this.pressKeys(["esc"]).catch(() => {});
-        throw new Error(`Pi: ${answer.refused}`);
+        const err = new Error(`Pi: ${answer.refused}`) as Error & { notFound?: boolean };
+        if (answer.notFound) err.notFound = true;
+        throw err;
       }
-      if (answer || (done && Date.now() - sentAt > 900)) return;
+      if (answer && "changed" in answer) return;
+      if (answer && "pending" in answer) {
+        if (done && Date.now() - sentAt > maxPendingMs) {
+          throw new Error(`Pi took too long to finish ${line.split(/\s/)[0]}.`);
+        }
+        continue;
+      }
+      if (done && Date.now() - sentAt > 900) return;
     }
   }
 
   async setModel(provider: string, id: string): Promise<void> {
     if (this.modelNow?.provider === provider && this.modelNow?.id === id) return;
-    const cat = this.lookupModel(provider, id);
-    await this.typeInlineCommand(`/model ${provider}/${id}`);
+    let cat = this.lookupModel(provider, id);
+    const cmd = `/model ${provider}/${id}`;
+    try {
+      await this.typeInlineCommand(cmd);
+    } catch (e) {
+      const err = e as Error & { notFound?: boolean };
+      if (!err?.notFound) throw e;
+      if (!cat) {
+        await this.refreshCatalog(true).catch(() => []);
+        cat = this.lookupModel(provider, id);
+      }
+      // If the model exists in Pi's on-disk catalog (`pi --list-models`) but the already-running
+      // Pi TUI rejected it, its in-memory extensions are stale (e.g. a newly added local AI profile).
+      // Wait briefly for the dismissed picker to clear, then reload Pi in place when idle with an
+      // empty editor and retry once.
+      if (!cat) throw e;
+      const busy = this.status === "working" || this.status === "blocked";
+      let draft: string | null = null;
+      if (!busy) {
+        for (const t0 = Date.now(); Date.now() - t0 < 2_000;) {
+          const screen = await this.screenText().catch(() => null);
+          draft = screen === null ? null : piEditorText(screen);
+          if (draft !== null) break;
+          await new Promise((res) => setTimeout(res, 100));
+        }
+      }
+      if (busy || draft !== "") {
+        throw new Error(`Pi doesn't have ${provider}/${id} loaded in this running session yet — run /reload in Pi and try again.`);
+      }
+      this.log(`model ${provider}/${id} missing in live Pi; running /reload and retrying`);
+      try {
+        await this.typeInlineCommand("/reload", { maxPendingMs: 25_000 });
+        for (const t0 = Date.now(); Date.now() - t0 < 2_000;) {
+          const screen = await this.screenText().catch(() => null);
+          if (screen && piAtPrompt(screen)) break;
+          await new Promise((res) => setTimeout(res, 100));
+        }
+        await this.typeInlineCommand(cmd);
+      } catch (retryErr) {
+        const detail = retryErr instanceof Error ? retryErr.message : String(retryErr);
+        throw new Error(`Pi doesn't have ${provider}/${id} loaded even after /reload (${detail}).`);
+      }
+    }
     this.emit({
       type: "model",
       model: {

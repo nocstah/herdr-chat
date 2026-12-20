@@ -108,9 +108,17 @@ test("readPiPrompt parses confirm, select, and input dialogs", () => {
   assert.equal(piPromptKey(c!), piPromptKey(readPiPrompt(CONFIRM_SCREEN.replace(" → Yes\n   No", "   Yes\n → No"))!));
 });
 
+const OMARCHY_IDLE_SCREEN = [
+  "──────────────────────────────────────────────────────────────────────── ~ ─",
+  "",
+  "────────────────────────────────────────────────────────────────────────────",
+  "85K (32.6%) • 438 tok/s                         qwen4-35b-a3b-unbound • xhigh",
+].join("\n");
+
 test("piAtPrompt is true at the idle editor and false when a dialog or picker is open", () => {
   assert.equal(piAtPrompt(IDLE_SCREEN), true);
   assert.equal(piAtPrompt(SINGLE_PROVIDER_SCREEN), true);
+  assert.equal(piAtPrompt(OMARCHY_IDLE_SCREEN), true);
   assert.equal(piAtPrompt(CONFIRM_SCREEN), false);
   assert.equal(piAtPrompt(SELECT_SCREEN), false);
   assert.equal(piAtPrompt(INPUT_SCREEN), false);

@@ -696,7 +696,11 @@ export class Chat {
       kept.add("persistent");
       kept.add("goal");
     }
-    return mergeCommands(this.opts.view ? builtin.filter((c) => kept.has(c.name)) : builtin, this.agentCommands);
+    return mergeCommands(
+      this.opts.view ? builtin.filter((c) => kept.has(c.name)) : builtin,
+      this.agentCommands,
+      { allowOverriddenBuiltins: Boolean(this.opts.view) },
+    );
   }
 
   /** The agent's display name, for messages ("Pi", "Claude Code"). */
@@ -2339,7 +2343,12 @@ export class Chat {
   }
 
   async setModel(provider: string, id: string): Promise<void> {
-    await this.requireAgent().setModel(provider, id);
+    try {
+      await this.requireAgent().setModel(provider, id);
+    } catch (e) {
+      this.notice("warning", `Couldn't switch model to ${provider}/${id}: ${errText(e)}`);
+      throw e;
+    }
     this.refreshStats();
   }
 

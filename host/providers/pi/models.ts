@@ -150,19 +150,39 @@ export function newLines(before: string | null, after: string): string[] {
   });
 }
 
-const CONFIRMED_RE = /^(?:Model:\s+\S|Thinking level:\s+\S|Model set to\b|Switched to\b)/i;
-const REFUSED_RE = /^(?:Error:\s*(.+)|No matching models\b.*|Unknown thinking level\b.*|Model .* not found\b.*)/i;
+const CONFIRMED_RE = /^(?:Model:\s+\S|Thinking level:\s+\S|Model set to\b|Switched to\b|Reloaded keybindings,\s*extensions\b)/i;
+const REFUSED_RE = /^(?:Error:\s*(.+)|Reload failed:\s*(.+)|Wait for (?:the current response|compaction) to finish before reloading\.?|No matching models\b.*|Unknown thinking level\b.*|Model .* not found\b.*)/i;
+const NOT_FOUND_RE = /^(?:No matching models\b|Model .* not found\b)/i;
+const PENDING_RE = /^(?:Refreshing model catalogs|Reloading keybindings,\s*extensions)/i;
 const PICKER_RE = /(?:Enter to select\s*·\s*Ctrl\+S to set as default|Only showing models from configured providers)/i;
 
-/** What Pi answered an inline `/model` or `/thinking` command with, from new screen lines. */
-export function piCommandAnswer(news: string[]): { refused: string; pickerOpened?: boolean } | { changed: true } | null {
+export type PiCommandAnswer =
+  | { refused: string; pickerOpened?: boolean; notFound?: boolean }
+  | { changed: true }
+  | { pending: true };
+
+/** What Pi answered an inline `/model`, `/thinking`, or `/reload` command with, from new screen lines. */
+export function piCommandAnswer(news: string[]): PiCommandAnswer | null {
   let pickerOpened = false;
-  for (const l of news) if (PICKER_RE.test(l)) pickerOpened = true;
+  let pending = false;
+  for (const l of news) {
+    if (PICKER_RE.test(l)) pickerOpened = true;
+    if (PENDING_RE.test(l)) pending = true;
+  }
   for (const l of [...news].reverse()) {
     const rm = REFUSED_RE.exec(l);
-    if (rm) return { refused: (rm[1] ?? rm[0]).trim(), ...(pickerOpened ? { pickerOpened: true } : {}) };
+    if (rm) {
+      const refused = (rm[1] ?? rm[2] ?? rm[0]).trim();
+      const notFound = pickerOpened || NOT_FOUND_RE.test(refused);
+      return {
+        refused,
+        ...(pickerOpened ? { pickerOpened: true } : {}),
+        ...(notFound ? { notFound: true } : {}),
+      };
+    }
     if (CONFIRMED_RE.test(l)) return { changed: true };
   }
-  if (pickerOpened) return { refused: "Model was not found in Pi's configured providers.", pickerOpened: true };
+  if (pickerOpened) return { refused: "Model was not found in Pi's configured providers.", pickerOpened: true, notFound: true };
+  if (pending) return { pending: true };
   return null;
 }

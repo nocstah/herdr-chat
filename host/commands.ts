@@ -87,12 +87,16 @@ export function builtins(ctx: BuiltinContext): Command[] {
 /** Every core built-in name, offered or not: an agent command with one of these names is never listed. */
 const ALL_BUILTIN_NAMES = new Set(["model", "thinking", "compact", "new", "clear", "name", "resume", "reload", "copy", "btw", "clean", "plain", "simple", "full", "transcript", "gallery", "tui", "login", "settings", "scoped-models", "fork"]);
 
-export function mergeCommands(builtin: Command[], agentCommands: unknown): Command[] {
+export function mergeCommands(
+  builtin: Command[],
+  agentCommands: unknown,
+  { allowOverriddenBuiltins = false }: { allowOverriddenBuiltins?: boolean } = {},
+): Command[] {
   const out = [...builtin];
   if (!Array.isArray(agentCommands)) return out;
   for (const c of agentCommands) {
     if (!c || typeof c !== "object" || typeof c.name !== "string") continue;
-    if (ALL_BUILTIN_NAMES.has(c.name) || builtin.some((b) => b.name === c.name)) continue;
+    if ((!allowOverriddenBuiltins && ALL_BUILTIN_NAMES.has(c.name)) || builtin.some((b) => b.name === c.name)) continue;
     const source = c.source === "prompt" || c.source === "skill" ? c.source : "extension";
     out.push({ name: c.name, description: typeof c.description === "string" ? c.description : "", source, handler: "host" });
   }
