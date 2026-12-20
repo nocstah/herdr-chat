@@ -36,7 +36,7 @@ export class DialogCard {
     this.form = null;
     this.id = dialog?.id ?? null;
     this.sel = 0;
-    if (dialog?.method === "permission" && dialog.choices?.some((x) => x.kind === "deny")) {
+    if (dialog?.method === "permission" && dialog.choices?.some((x) => x.kind === "deny" && x.takesReason !== false)) {
       this.field = InputState.new({ placeholder: reasonPlaceholder(dialog.choices) });
     }
     if (dialog?.method === "questions") {

@@ -4222,9 +4222,15 @@ export default class HerdrChat extends View {
     else if (kind === "answers") { if (!value) return; args = { dialog: d.id, answers: value }; }
     else if (kind === "artifact") { if (!value) return; args = { dialog: d.id, ...value }; }
     else args = { dialog: d.id, value };
+    const visitTerm = Boolean(this.view && kind === "choice" && d.method === "permission"
+      && (d.choices ?? []).find((x) => x.id === value?.choice)?.openTerminal);
     this.lastAnswer = { ...args, at: Date.now() };
-    this.fire("dialog_answer", args, cx);
-    this.composer.focus();
+    if (visitTerm) {
+      this.fire("dialog_answer", args, cx, (_d, cx) => this.visitTerminal(cx));
+    } else {
+      this.fire("dialog_answer", args, cx);
+      this.composer.focus();
+    }
   }
 
   toggle(id, cx) {

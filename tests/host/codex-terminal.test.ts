@@ -774,3 +774,122 @@ test("Codex 0.177.4 startup: falls back to terminal root pid when foreground is 
     r.done();
   }
 });
+
+test("Codex 0.179 startup/hooks: surfaces Hooks need review card, handles all 3 choices, round-trips Review hooks, and guards /hooks overlay", async () => {
+  const r = rig();
+  try {
+    const hooksPrompt = [
+      "",
+      "  Hooks need review",
+      "  2 hooks are new or changed.",
+      "  Hooks can run outside the sandbox after you trust them.",
+      "",
+      "",
+      "› 1. Review hooks",
+      "  2. Trust all and continue",
+      "  3. Continue without trusting (hooks won't run)",
+      "",
+      "  enter confirm · esc skip",
+    ].join("\n");
+    const hooksOverlay = [
+      "  Hooks",
+      "  Lifecycle hooks from config and enabled plugins.",
+      "",
+      "  ⚠ 2 hooks need review before they can run.",
+      "",
+      "› PostToolUse           1           0           1           After a tool execute",
+      "",
+      "  t trust all · enter review · esc close",
+    ].join("\n");
+    const loadingPrompt = "  >_ OpenAI Codex (v0.179.0)\n     /proj\n\n› Ask Codex to do anything\n  ? for shortcuts";
+    const livePrompt = "› Ask Codex to do anything\n  GPT-6-Sol default fast · /proj\n  ← for agents · ? for shortcuts";
+
+    r.screen(hooksPrompt);
+    r.event({
+      terminals: [{
+        address: "t5",
+        state: "live",
+        pid: 4242,
+        argv: ["codex"],
+        foreground: { pid: 4242, name: "fish", argv: ["fish", "codex", "--no-daemon"] },
+        status: null,
+        records: { "startup/hooks": { app: "codex", kind: "permission", state: "blocked" } },
+      }],
+    });
+    const info = await r.adapter.start(null, r.host);
+    assert.equal(info.streaming, true);
+    await until("Hooks need review ask opened", () => r.events.some((e) => e.type === "ask" && e.ask.title === "Hooks need review"));
+    const ask = (r.events.find((e) => e.type === "ask") as any).ask;
+    assert.equal(ask.kind, "permission");
+    assert.match(ask.message, /2 hooks are new or changed/);
+    assert.deepEqual(ask.choices.map((c: any) => [c.label, c.kind, Boolean(c.openTerminal), c.takesReason]), [
+      ["Review hooks", "allow", true, undefined],
+      ["Trust all and continue", "allow_always", false, undefined],
+      ["Continue without trusting (hooks won't run)", "deny", false, false],
+    ]);
+
+    // Sending while the Hooks need review card is open refuses with the card message (never typing into the prompt).
+    await assert.rejects(r.adapter.prompt({ id: "u-blocked", text: "hi", images: [], mode: "auto", busy: false }), /answer its card/);
+
+    // Choosing "Trust all and continue" sends down + enter (never bare enter).
+    r.adapter.answer(ask.id, { choice: ask.choices[1].id });
+    await until("down enter sent for trust all", () => r.calls().some((c) => c[0] === "keys" && c.slice(-2).join(" ") === "down enter"));
+    r.screen(livePrompt);
+    r.event({ method: "event", params: { type: "status", terminal: "t5", data: { status: { app: "codex", state: "idle" }, records: {} } } });
+    await until("settled after trust all", () => r.events.some((e) => e.type === "run_settled"));
+
+    // Second startup/hooks prompt: choosing "Continue without trusting" sends down, down, enter.
+    await pause(800);
+    r.events.length = 0;
+    r.screen(hooksPrompt);
+    r.event({ method: "event", params: { type: "status", terminal: "t5", data: { status: null, records: { "startup/hooks": { app: "codex", kind: "permission", state: "blocked" } } } } });
+    await until("second hooks ask", () => r.events.some((e) => e.type === "ask"));
+    const ask2 = (r.events.find((e) => e.type === "ask") as any).ask;
+    const callsBeforeSkip = r.calls().length;
+    r.adapter.answer(ask2.id, { choice: ask2.choices[2].id });
+    await until("down down enter sent for skip", () => r.calls().slice(callsBeforeSkip).some((c) => c[0] === "keys" && c.slice(-3).join(" ") === "down down enter"));
+    r.screen(livePrompt);
+    r.event({ method: "event", params: { type: "status", terminal: "t5", data: { status: { app: "codex", state: "idle" }, records: {} } } });
+    await until("settled after skip", () => r.events.some((e) => e.type === "run_settled"));
+
+    // Third startup/hooks prompt: choosing "Review hooks" sends enter and waits through the transient loading screen
+    // until the Hooks overlay opens, then returns { back: true } once it closes back to the live prompt.
+    await pause(800);
+    r.events.length = 0;
+    r.screen(hooksPrompt);
+    r.event({ method: "event", params: { type: "status", terminal: "t5", data: { status: null, records: { "startup/hooks": { app: "codex", kind: "permission", state: "blocked" } } } } });
+    await until("third hooks ask", () => r.events.some((e) => e.type === "ask"));
+    const ask3 = (r.events.find((e) => e.type === "ask") as any).ask;
+    const callsBeforeReview = r.calls().length;
+    r.adapter.answer(ask3.id, { choice: ask3.choices[0].id });
+    const trip = r.adapter.awaitPrompt();
+    let returned: { back: boolean } | null = null;
+    void trip.then((res) => (returned = res));
+    await until("enter sent for Review hooks", () => r.calls().slice(callsBeforeReview).some((c) => c[0] === "keys" && c.at(-1) === "enter"));
+
+    // Transient loading composer before /hooks opens must NOT prematurely return to chat.
+    r.screen(loadingPrompt);
+    r.event({ method: "event", params: { type: "status", terminal: "t5", data: { status: { app: "codex", state: "idle" }, records: {} } } });
+    await pause(1000);
+    assert.equal(returned, null, "waits for Hooks overlay instead of returning on transient loading composer");
+
+    // /hooks overlay opens while status is idle: sending a chat message is refused (never types 't' into the overlay!).
+    r.screen(hooksOverlay);
+    await pause(500);
+    assert.equal(returned, null, "stays in terminal while Hooks overlay is open");
+    const callsBeforeGuard = r.calls().length;
+    await assert.rejects(r.adapter.prompt({ id: "u-during-hooks", text: "tell me what hooks ran", images: [], mode: "auto", busy: false }), /Hooks review screen open/);
+    assert.equal(r.calls().length, callsBeforeGuard, "nothing sent while Hooks overlay is open");
+
+    // Closing /hooks with Esc returns to the live prompt and finishes the round-trip back to chat.
+    r.screen(livePrompt);
+    await until("returned to chat after closing Hooks", () => returned !== null, 3000);
+    assert.deepEqual(returned, { back: true });
+
+    // Once back at the live prompt, sending works normally.
+    await r.adapter.prompt({ id: "u-after-hooks", text: "continue", images: [], mode: "auto", busy: false });
+    assert.deepEqual(r.calls().at(-1), ["send", "--json", "t5", "continue"]);
+  } finally {
+    r.done();
+  }
+});

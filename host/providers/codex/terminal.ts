@@ -30,7 +30,7 @@ import { CodexPanels } from "./panels.ts";
 import { AsyncQuestions, questionReplies } from "./async-questions.ts";
 import { codexModels, modelAnswer, newLines, startingModel } from "./models.ts";
 import { imageLines, pruneImages, saveImages, withImageLines } from "../sent-images.ts";
-import { codexAtPrompt, codexMovesTo, codexPromptKey, codexQueuedCollapsed, readCodexPrompt, readCodexStatusBar, readCodexActivity } from "./screen.ts";
+import { codexAtPrompt, codexHooksOverlayOpen, codexMovesTo, codexPromptKey, codexQueuedCollapsed, readCodexPrompt, readCodexStatusBar, readCodexActivity } from "./screen.ts";
 import { waitForPrompt } from "../prompt-wait.ts";
 import type { PromptWait } from "../prompt-wait.ts";
 import type { CodexPrompt, CodexRow } from "./screen.ts";
@@ -61,6 +61,7 @@ const NOT_HERE = "Do that in Codex's terminal: Ctrl+Shift+J flips to it.";
 const BUSY = "Codex is working: run the command when it's done, or in a new tab.";
 const ASKING = "Codex is asking something in its terminal: answer it there first (Ctrl+Shift+J shows it), then send.";
 const ASKING_CARD = "Codex is asking something: answer its card above the composer first, then send.";
+const HOOKS_OVERLAY = "Codex has its Hooks review screen open in the terminal: close it there first (Ctrl+Shift+J shows it), then send.";
 const CHANGED = "Codex's dialog changed in the terminal: answer the new one.";
 const NO_IMAGES = "Images can't be sent from here: paste them in Codex's terminal (Ctrl+Shift+J shows it).";
 
@@ -90,6 +91,7 @@ const VIEW_COMMANDS: [string, string][] = [
   ["init", "Write an AGENTS.md for this project"],
   ["status", "Session settings and token usage (in the terminal)"],
   ["ps", "Inspect background terminals (in the terminal)"],
+  ["hooks", "Inspect and trust lifecycle hooks (in the terminal)"],
   ["mcp", "MCP servers (in the terminal)"],
   ["rename", "Rename this conversation"],
   ["usage", "Account usage (in the terminal)"],
@@ -245,6 +247,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
   private lastScreenModelKey: string | null = null;
   private answering = false;
   private askHold = 0;
+  private pendingHooksOverlayUntil = 0;
   private modelNow: string | null = null;
   private effortNow: string | null = null;
   private snapshot: Promise<void>;
@@ -439,6 +442,23 @@ export class CodexTerminalAdapter implements ProviderAdapter {
   /** A command the chat typed opened a screen in the TUI (prompt-wait.ts): until Codex shows its prompt again. */
   awaitPrompt(): Promise<PromptWait> {
     const mine = ++this.promptWaits;
+    if (Date.now() < this.pendingHooksOverlayUntil) {
+      this.pendingHooksOverlayUntil = 0;
+      // Choosing "Review hooks" clears the startup prompt, briefly shows the loading composer, then opens Codex's
+      // interactive Hooks overlay. Wait until that overlay opens before watching for the return to the live prompt.
+      let sawHooks = false;
+      return waitForPrompt(
+        () => this.screenText(),
+        (screen) => {
+          if (codexHooksOverlayOpen(screen)) {
+            sawHooks = true;
+            return false;
+          }
+          return sawHooks ? codexAtPrompt(screen) : true;
+        },
+        { openMs: 12_000, cancelled: () => this.disposed || !this.live || mine !== this.promptWaits },
+      );
+    }
     return waitForPrompt(() => this.screenText(), codexAtPrompt, { cancelled: () => this.disposed || !this.live || mine !== this.promptWaits });
   }
 
@@ -750,14 +770,28 @@ export class CodexTerminalAdapter implements ProviderAdapter {
       const title = /^Question 1\/1\b/.test(p.progress ?? "") || !p.progress ? "Codex has a question" : `Codex has a question (${p.progress.replace(/^Question /, "").replace(/\s*\(.*$/, "")})`;
       return { id, kind: "questions", title, questions: [{ id: "q", question: p.question || "Codex asks", options, multiSelect: false, allowOther: Boolean(p.other || p.freeform) }] };
     }
+    const hooksReview = p.kind === "approval" && /^Hooks need review$/i.test(p.title);
     let firstYes = true;
     const choice = (r: CodexRow) => {
+      if (hooksReview) {
+        if (/^Review hooks\b/i.test(r.label)) {
+          return { id: `r${r.stop}`, label: r.label, kind: "allow" as const, openTerminal: true, description: r.description ?? "Inspect and trust individual hooks in Codex's terminal" };
+        }
+        if (/^Trust\b/i.test(r.label)) {
+          return { id: `r${r.stop}`, label: r.label, kind: "allow_always" as const, description: r.description ?? "Trust all new or changed hooks and continue in Chat view" };
+        }
+        if (/^(?:Continue without trusting|No|Cancel|Skip)\b/i.test(r.label)) {
+          return { id: `r${r.stop}`, label: r.label, kind: "deny" as const, takesReason: false, description: r.description ?? "Continue without running untrusted hooks" };
+        }
+        return { id: `r${r.stop}`, label: r.label, kind: "other" as const, ...(r.description ? { description: r.description } : {}) };
+      }
       const yes = /^(Yes|Allow|Trust)\b/i.test(r.label);
       const kind = /^(No|Cancel|Back to)\b/i.test(r.label) ? "deny" as const
         : yes && firstYes ? "allow" as const
           : /^Yes, and (?:don't ask again|allow)|for this (?:session|conversation)|in the future/i.test(r.label) ? "allow_always" as const : "other" as const;
       if (yes) firstYes = false;
-      return { id: `r${r.stop}`, label: r.label, kind, ...(r.description ? { description: r.description } : {}) };
+      const noReason = kind === "deny" && !/^No\b/i.test(r.label);
+      return { id: `r${r.stop}`, label: r.label, kind, ...(noReason ? { takesReason: false } : {}), ...(r.description ? { description: r.description } : {}) };
     };
     if (p.kind === "approval") {
       // The command or what it asks about, as the terminal shows it; a `$ command` line as code.
@@ -923,15 +957,22 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     return screen !== null && codexQueuedCollapsed(screen);
   }
 
+  /** Checks whether the terminal screen currently blocks typing a chat message; returns true when `--force` is needed. */
+  private async guardSendScreen(): Promise<{ forceSend: boolean; screen?: string | null }> {
+    if (this.status === "blocked") {
+      if (await this.blockedAtOpenPrompt()) return { forceSend: true };
+      throw new Error(this.ask ? ASKING_CARD : ASKING);
+    }
+    const screen = await this.screenText();
+    if (screen !== null && codexHooksOverlayOpen(screen)) throw new Error(HOOKS_OVERLAY);
+    return { forceSend: false, screen };
+  }
+
   /** Typed into the terminal, as the person would; mid-run Codex takes it into the turn. */
   async prompt(p: { id: string; text: string; images: ImageBlock[]; mode: PromptMode; busy: boolean; noBang?: boolean }): Promise<{ disposition: Disposition }> {
     if (!this.live) throw new AgentError("Codex's terminal has ended.", true);
     if (!this.codexRuns()) throw new Error("Codex isn't running in its terminal. Start it there (Ctrl+Shift+J flips to it).");
-    let forceSend = false;
-    if (this.status === "blocked") {
-      if (await this.blockedAtOpenPrompt()) forceSend = true;
-      else throw new Error(this.ask ? ASKING_CARD : ASKING);
-    }
+    const { forceSend } = await this.guardSendScreen();
     // `!command`: Codex runs it in a shell of its own and shows it; only at rest, single-line, as Ctrl+! does.
     const trimmed = p.text.trim();
     const bang = !p.noBang && !/[\r\n]/.test(trimmed) && trimmed.length <= 4000 ? /^!\s*([^\s=!].*)$/.exec(trimmed) : null;
@@ -1017,10 +1058,17 @@ export class CodexTerminalAdapter implements ProviderAdapter {
       return;
     }
     this.log(`dialog: ${ask.prompt.kind} ${askId}: ${what}`);
+    const chosenRow = "choice" in a ? ask.prompt.stops.find((r) => `r${r.stop}` === a.choice) : undefined;
+    const opensHooksOverlay = ask.prompt.kind === "approval" && /^Hooks need review$/i.test(ask.prompt.title)
+      && Boolean(chosenRow && /^Review hooks\b/i.test(chosenRow.label));
+    if (opensHooksOverlay) this.pendingHooksOverlayUntil = Date.now() + 15_000;
     this.ask = null;
     this.answering = true;
     void this.answerAsk(ask.key, a)
-      .catch((e: Error) => this.emit({ type: "notice", level: "warning", source: "host", text: `Couldn't answer in Codex's terminal: ${e.message}` }))
+      .catch((e: Error) => {
+        if (opensHooksOverlay) this.pendingHooksOverlayUntil = 0;
+        this.emit({ type: "notice", level: "warning", source: "host", text: `Couldn't answer in Codex's terminal: ${e.message}` });
+      })
       .finally(() => {
         this.answering = false;
         this.askHold = Date.now() + ASK_SETTLE_MS;
@@ -1033,6 +1081,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
 
   kill(): void {
     this.disposed = true;
+    this.pendingHooksOverlayUntil = 0;
     for (const t of [this.tailTimer, this.sessionTimer, this.eventsRetry, this.askTimer, this.workTimer]) if (t) clearTimeout(t);
     this.events?.kill();
     this.events = null;
@@ -1060,12 +1109,8 @@ export class CodexTerminalAdapter implements ProviderAdapter {
   private async typeModelCommand(line: string): Promise<void> {
     if (!this.live) throw new AgentError("Codex's terminal has ended.", true);
     if (!this.codexRuns()) throw new Error("Codex isn't running in its terminal. Start it there (Ctrl+Shift+J flips to it).");
-    let forceSend = false;
-    if (this.status === "blocked") {
-      if (await this.blockedAtOpenPrompt()) forceSend = true;
-      else throw new Error(this.ask ? ASKING_CARD : ASKING);
-    }
-    const before = await this.screenText();
+    const { forceSend, screen: checkedScreen } = await this.guardSendScreen();
+    const before = checkedScreen !== undefined ? checkedScreen : await this.screenText();
     let sent: { code: number | null; out: string } | null = null;
     let sentAt = 0;
     void this.hc(["send", "--json", ...(forceSend ? ["--force"] : []), this.opts.terminal, line], 70_000).then((r) => {

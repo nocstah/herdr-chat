@@ -138,7 +138,16 @@ export type BackgroundDetail = {
 
 // ---------------------------------------------------------------- asks
 
-export type PermissionChoice = { id: string; label: string; kind: "allow" | "allow_always" | "deny" | "other"; description?: string };
+export type PermissionChoice = {
+  id: string;
+  label: string;
+  kind: "allow" | "allow_always" | "deny" | "other";
+  description?: string;
+  /** Selecting this choice opens an interactive TUI screen in the attached terminal (flip to it, return when done). */
+  openTerminal?: boolean;
+  /** Whether a deny choice accepts an optional follow-up reason message (defaults to true). */
+  takesReason?: boolean;
+};
 export type Question = {
   id: string;
   header?: string;

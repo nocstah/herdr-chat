@@ -3,7 +3,7 @@
 // under a bit of conversation and the composer's last lines as a terminal shows them.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { codexAtPrompt, codexMovesTo, codexPromptKey, codexQueuedCollapsed, readCodexActivity, readCodexPrompt, readCodexStatusBar, readCodexWorkingStatus, stripCodexSidebar } from "../../host/providers/codex/screen.ts";
+import { codexAtPrompt, codexHooksOverlayOpen, codexMovesTo, codexPromptKey, codexQueuedCollapsed, readCodexActivity, readCodexPrompt, readCodexStatusBar, readCodexWorkingStatus, stripCodexSidebar } from "../../host/providers/codex/screen.ts";
 
 const above = "› run the tests\n\n• I'll run them now.\n\n";
 
@@ -354,4 +354,95 @@ test("Persistent sleep is taken only from Codex's live footer", () => {
   assert.equal(readCodexWorkingStatus(screen.replace("∞ Sleeping", "∞ Persistent (2m 15s)")), "Working · 2m 15s");
   assert.equal(readCodexWorkingStatus(screen.replace("persistent fast", "high")), "Working · 2m 15s");
   assert.equal(readCodexWorkingStatus(screen + "\n› next\n  GPT-6.3-Astra high · /fixture"), "Working · 2m 15s");
+});
+
+test("Codex 0.179 Hooks need review dialog and /hooks overlays parse and block prompt detection", () => {
+  const hooksReview = [
+    "",
+    "  Hooks need review",
+    "  2 hooks are new or changed.",
+    "  Hooks can run outside the sandbox after you trust them.",
+    "",
+    "",
+    "› 1. Review hooks",
+    "  2. Trust all and continue",
+    "  3. Continue without trusting (hooks won't run)",
+    "",
+    "  enter confirm · esc skip",
+  ].join("\n");
+  const p = readCodexPrompt(hooksReview);
+  assert.ok(p && p.kind === "approval", `parsed: ${JSON.stringify(p)}`);
+  assert.equal(p.title, "Hooks need review");
+  assert.equal(p.body, "2 hooks are new or changed.\nHooks can run outside the sandbox after you trust them.");
+  assert.deepEqual(p.rows.map((r) => [r.n, r.label, r.key, r.selected]), [
+    [1, "Review hooks", undefined, true],
+    [2, "Trust all and continue", undefined, false],
+    [3, "Continue without trusting (hooks won't run)", undefined, false],
+  ]);
+  assert.deepEqual(codexMovesTo(p, p.rows[1]!), ["down"]);
+  assert.deepEqual(codexMovesTo(p, p.rows[2]!), ["down", "down"]);
+  assert.equal(codexAtPrompt(hooksReview), false);
+
+  // Single hook and narrow-pane wrapped third row.
+  const wrapped = [
+    "  Hooks need review",
+    "  1 hook is new or changed.",
+    "  Hooks can run outside the sandbox after you trust them.",
+    "",
+    "  1. Review hooks",
+    "› 2. Trust all and continue",
+    "  3. Continue without trusting (hooks",
+    "     won't run)",
+    "",
+    "  enter confirm · esc skip",
+  ].join("\n");
+  const pw = readCodexPrompt(wrapped);
+  assert.ok(pw && pw.kind === "approval");
+  assert.equal(pw.rows[2]!.label, "Continue without trusting (hooks won't run)");
+  assert.equal(pw.rows[1]!.selected, true);
+  assert.deepEqual(codexMovesTo(pw, pw.rows[0]!), ["up"]);
+  assert.deepEqual(codexMovesTo(pw, pw.rows[2]!), ["down"]);
+
+  // Interactive /hooks manager (needs review & all trusted) and per-event detail screen.
+  const hooksTable = [
+    "  Hooks",
+    "  Lifecycle hooks from config and enabled plugins.",
+    "",
+    "  ⚠ 2 hooks need review before they can run.",
+    "",
+    "  Event                 Installed   Active      Review      Description",
+    "",
+    "› PostToolUse           1           0           1           After a tool execute",
+    "  SessionStart          1           0           1           When a new session s",
+    "↓",
+    "",
+    "  t trust all · enter review · esc close",
+  ].join("\n");
+  assert.equal(codexHooksOverlayOpen(hooksTable), true);
+  assert.equal(codexAtPrompt(hooksTable), false);
+
+  const hooksTrusted = hooksTable
+    .replace("  ⚠ 2 hooks need review before they can run.\n", "")
+    .replace("t trust all · enter review · esc close", "enter details · esc close");
+  assert.equal(codexHooksOverlayOpen(hooksTrusted), true);
+  assert.equal(codexAtPrompt(hooksTrusted), false);
+
+  const hookDetail = [
+    "  PostToolUse hooks",
+    "  1 hook needs review before it can run.",
+    "",
+    "› [!]  1  Unnamed hook · new",
+    "",
+    "  Event     PostToolUse",
+    "  Command   echo post",
+    "",
+    "  t trust · esc back",
+  ].join("\n");
+  assert.equal(codexHooksOverlayOpen(hookDetail), true);
+  assert.equal(codexAtPrompt(hookDetail), false);
+
+  // Composer with `? / esc close` shortcuts hint stays at prompt and is not a hooks overlay.
+  const shortcutsComposer = "› Ask Codex to do anything\n  GPT-6-Sol default fast · /proj\n  ? / esc close";
+  assert.equal(codexHooksOverlayOpen(shortcutsComposer), false);
+  assert.equal(codexAtPrompt(shortcutsComposer), true);
 });

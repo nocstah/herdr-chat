@@ -36,13 +36,13 @@ export type CodexPrompt =
 
 const ROW_RE = /^(\s*)(›\s*)?(\d+)\.\s+(.*)$/;
 const FREEFORM_RE = /^(\s*)(›\s*)?(Type your answer.*)$/;
-const FOOTER_RE = /(?:Press enter to confirm or esc to cancel|enter to submit answer|esc to interrupt|enter (?:select|continue)\s*·\s*esc back|enter to submit\s*\|\s*esc to cancel|enter to confirm)/i;
-const TITLE_RE = /^\s*(Would you like to .+\?|Do you want to .+\?|Approve .+\?|Allow Codex to .+\?|Do you trust .+\?|Folder access|Trust this folder\?|Enable full access\??|.+ needs your approval\.|Question \d+\/\d+.*|Implement this plan\?|Field \d+\/\d+|Submit with unanswered questions\?)\s*$/;
+const FOOTER_RE = /(?:Press enter to confirm or esc to cancel|enter to submit answer|esc to interrupt|enter (?:select|continue|confirm)\s*·\s*esc (?:back|quit|skip)|enter to submit\s*\|\s*esc to cancel|enter to confirm)/i;
+const TITLE_RE = /^\s*(Would you like to .+\?|Do you want to .+\?|Approve .+\?|Allow Codex to .+\?|Do you trust .+\?|Folder access|Trust this folder\?|Hooks need review|Enable full access\??|.+ needs your approval\.|Question \d+\/\d+.*|Implement this plan\?|Field \d+\/\d+|Submit with unanswered questions\?)\s*$/;
 const WRAPPED_TITLE_LEAD_RE = /^\s*(?:Would you like to|Do you want to|Approve |Allow Codex to|Do you trust)\b/i;
 const SHORTCUT_RE = /\s+\(([a-z0-9]|esc|enter|tab|ctrl\+[a-z]|alt\+[a-z]|shift\+[a-z])\)$/i;
 const QUESTION_RE = /^\s*(Question \d+\/\d+.*)$/;
 const OTHER_RE = /^None of the above$/i;
-const APPROVAL_TITLE_RE = /^(?:Would you like|Do you want|Approve |Allow Codex|Do you trust|Folder access|Trust this folder\?|Enable full access|.+ needs your approval\.)/i;
+const APPROVAL_TITLE_RE = /^(?:Would you like|Do you want|Approve |Allow Codex|Do you trust|Folder access|Trust this folder\?|Hooks need review|Enable full access|.+ needs your approval\.)/i;
 
 const blank = (l: string) => !l.trim();
 const indent = (l: string) => /^\s*/.exec(l)![0].length;
@@ -196,16 +196,24 @@ export function codexMovesTo(p: CodexPrompt, to: CodexRow): string[] {
 
 // A screen open over the prompt ends in one of these key hints (the model and reasoning pickers'
 // "enter select · esc back", the questions' "enter to submit answer", an approval's "Press enter to
-// confirm", an open async question's "enter submit ... ctrl+] skip"); a running turn's "esc to interrupt"
+// confirm", the /hooks overlay's "t trust all · enter review · esc close" / "enter details · esc close",
+// an open async question's "enter submit ... ctrl+] skip"); a running turn's "esc to interrupt"
 // isn't one: the prompt is still there.
-const OPEN_HINT_RE = /\b(?:esc back|esc to (?:cancel|go back|close|dismiss|exit)|esc cancels\.|enter (?:select|default)|enter to (?:confirm|select|submit|resume|continue)|press enter|(?:enter|return)\s+submit\b.*\b(?:ctrl\+\]|skip|main prompt)\b|alt\+↓\s+main prompt)\b/i;
+const OPEN_HINT_RE = /\b(?:esc back|(?:^|·\s+)esc close|esc to (?:cancel|go back|close|dismiss|exit)|esc cancels\.|enter (?:select|default)|enter (?:confirm|continue|review|details)\s*·\s*esc (?:back|close|quit|skip)|enter\/esc continue\s*·|enter to (?:confirm|select|submit|resume|continue)|press enter|(?:enter|return)\s+submit\b.*\b(?:ctrl\+\]|skip|main prompt)\b|alt\+↓\s+main prompt)\b/i;
+const HOOKS_OVERLAY_FOOTER_RE = /\b(?:t trust all\s*·\s*enter review|enter details)\s*·\s*esc close\b|\bt trust\s*·\s*esc back\b/i;
 const OVERLAY_LINE_RE = /^(?:(?:reverse|forward)-i-search:|Browsing(?:\s+transcript)?\s*·)/i;
 // The composer's line: `› ` or `» ` (Ultra reasoning effort) and what's typed/placeholder, never a list's `› 3. High`.
 const COMPOSER_RE = /^[›»](?:\s|$)(?!\s*\d+\.\s)/;
 
+/** Whether Codex's interactive `/hooks` manager or per-event hook detail screen is currently open. */
+export function codexHooksOverlayOpen(screen: string): boolean {
+  const tail = screenLines(screen).slice(-6);
+  return tail.some((l) => HOOKS_OVERLAY_FOOTER_RE.test(l));
+}
+
 /** Whether Codex shows its prompt with nothing over it (no picker, list, pager or dialog): its composer near the bottom. */
 export function codexAtPrompt(screen: string): boolean {
-  if (readCodexPrompt(screen)) return false;
+  if (readCodexPrompt(screen) || codexHooksOverlayOpen(screen)) return false;
   const tail = screenLines(screen).slice(-14);
   if (tail.some((l) => OPEN_HINT_RE.test(l) || OVERLAY_LINE_RE.test(l.trim()))) return false;
   return tail.some((l) => COMPOSER_RE.test(l.trimStart()));
