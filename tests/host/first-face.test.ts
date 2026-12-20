@@ -7,10 +7,22 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 // @ts-expect-error: a mod's plain JavaScript, with no declarations (it loads as is in the app)
-import { DEFAULT_FACE, RECENT_MS, REMOTE_CHECK, faceOf, flipsThere, remoteAnswer, started, withFace } from "../../herdr-app/mods/new-chat/first-face.js";
+import { DEFAULT_FACE, RECENT_MS, REMOTE_CHECK, faceOf, flipsThere, freshLaunch, remoteAnswer, started, withFace } from "../../herdr-app/mods/new-chat/first-face.js";
 
 const runs = (t: any) => t.claude === true;
 const NOW = 1_800_000_000_000;
+
+test("only fresh local launch IDs suppress automatic face detection", () => {
+  const r = { terminal: "t1", tab: "tb-new", space: "sp1", provider: "pi", at: NOW };
+  assert.equal(freshLaunch(r, "t1", NOW + 10), true);
+  assert.equal(freshLaunch(r, "t2", NOW), false);
+  assert.equal(freshLaunch(r, "t1", NOW - 1), false);
+  assert.equal(freshLaunch(r, "t1", NOW + 15000), false);
+  for (const change of [{ tab: "remote/tb1" }, { space: {} }, { provider: "other" }, { at: String(NOW) }]) {
+    assert.equal(freshLaunch({ ...r, ...change }, "t1", NOW), false);
+  }
+  assert.equal(freshLaunch({ ...r, terminal: "remote/t1" }, "remote/t1", NOW), false);
+});
 
 test("started: nothing at the first look; then a new terminal running Claude Code, or a shell that started it", () => {
   const list = [

@@ -35,7 +35,7 @@ import * as fs from "fs/promises";
 import { randomBytes } from "crypto";
 import { UpdateDialog, checkHosts, checkRelease, checkRunning } from "./update.js";
 import { appHas, bare, flip, viewProps, viewTerminal } from "./faces.js";
-import { ATTACHMENTS_POLICY_SHARED, IMAGE_GALLERY_MODES, IMAGE_GALLERY_SHARED, RECAP_FOOTER_MODES, RECAP_FOOTER_SHARED, RECAP_REPLIES_SHARED, REMOTE_CHECK, REPLY_STYLE_SHARED, VIEW_AGENTS, attachmentsPolicyOf, faceOf, flipsThere, imageGalleryOf, recapFooterOf, recapRepliesOf, remoteAnswer, replyStyleOf, started, withAttachmentsPolicy, withFace, withImageGallery, withRecapFooter, withRecapReplies, withReplyStyle } from "./first-face.js";
+import { ATTACHMENTS_POLICY_SHARED, IMAGE_GALLERY_MODES, IMAGE_GALLERY_SHARED, RECAP_FOOTER_MODES, RECAP_FOOTER_SHARED, RECAP_REPLIES_SHARED, REMOTE_CHECK, REPLY_STYLE_SHARED, VIEW_AGENTS, attachmentsPolicyOf, faceOf, flipsThere, freshLaunch, imageGalleryOf, recapFooterOf, recapRepliesOf, remoteAnswer, replyStyleOf, started, withAttachmentsPolicy, withFace, withImageGallery, withRecapFooter, withRecapReplies, withReplyStyle } from "./first-face.js";
 import { cwdFor } from "./cwd.js";
 
 const CHOICES = [
@@ -394,6 +394,7 @@ class FirstFace {
     this.was = null;
     /** @type {Map<string, number>} address → until when to try its flip */
     this.pending = new Map();
+    this.opening = new Set();
     /** @type {Set<string>} another machine's terminals pending here that its check let this app flip */
     this.allowed = new Set();
     this.busy = false;
@@ -405,6 +406,55 @@ class FirstFace {
       void this.look(cx);
       cx.timer.every(1000, () => void this.look(cx));
     });
+  }
+
+  // A local + launch has a terminal ID before the agent even starts. Place its
+  // real chat immediately. Keep the normal detector for shells and older menus.
+  async launch(address, cx) {
+    const key = "inapse-spaces.chat-launches";
+    const r = shared(key)?.[address];
+    if (!freshLaunch(r, address) || r.chat || this.opening.has(address)) return;
+    this.opening.add(address);
+    this.pending.delete(address);
+    // Claim once. Correlate the composer by its random chat ID, since another
+    // machine can have the same bare terminal address. Drop the folder now.
+    const props = viewProps(address, r.folder, r.provider);
+    const claim = { terminal: address, tab: r.tab, space: r.space, provider: r.provider, at: r.at, chat: props.chat };
+    setShared(key, { ...shared(key), [address]: claim });
+    const release = () => {
+      const recent = { ...shared(key) };
+      if (recent[address]?.chat !== props.chat) return;
+      delete recent[address];
+      setShared(key, recent);
+    };
+    const ownsTab = () => spaces().some((s) => !s.machine && s.id === r.space && s.tabs.some((t) => t.id === r.tab))
+      && panes().some((p) => p.tab === r.tab && p.terminal === address);
+    const stillHere = () => !r.from || focused()?.tab === r.from || focused()?.tab === r.tab;
+    let retry = false;
+    try {
+      for (let i = 0; i < 30 && !ownsTab(); i++) await cx.sleep(20);
+      if (!ownsTab()) throw new Error("New tab has not reached the layout");
+      if (shared(key)?.[address]?.chat !== props.chat) return;
+      const result = await flip(cx, address, "chat", props);
+      if (result.tab !== r.tab) return;
+      const mounted = await appHas(cx, result.pane, 2000);
+      if (!ownsTab() || !stillHere()) return;
+      run("tab.select", { id: r.tab });
+      if (mounted) run("pane.focus", { pane: result.pane });
+    } catch {
+      // The original shell remains usable, including for trust and login prompts.
+      if (ownsTab() && stillHere()) run("tab.select", { id: r.tab });
+      // The passive detector may have observed the agent during the failed
+      // flip. Let it retry this address once through the normal path.
+      retry = true;
+    } finally {
+      this.opening.delete(address);
+      if (retry) {
+        release();
+        this.was?.delete(address);
+        this.wake(cx);
+      } else cx.timer.after(15000, release);
+    }
   }
 
   /**
@@ -442,7 +492,10 @@ class FirstFace {
       const runs = (t) => t.state === "live" && VIEW_AGENTS.includes(agentOf(t)) && !Object.keys(t.labels ?? {}).some((k) => k.startsWith("herdr-chat.") && k !== "herdr-chat.session");
       const now = Date.now();
       // Another machine's document reaches this app later (its core's event, then a read over its link): longer.
-      for (const a of started(this.was, list, runs, now)) this.pending.set(a, now + (machineOf(a) ? 15000 : 8000));
+      for (const a of started(this.was, list, runs, now)) {
+        const launch = shared("inapse-spaces.chat-launches")?.[a];
+        if (!this.opening.has(a) && !freshLaunch(launch, a, now)) this.pending.set(a, now + (machineOf(a) ? 15000 : 8000));
+      }
       this.was = new Map(list.map((t) => [t.address, runs(t)]));
       if (!this.pending.size) return;
       // A settings.json that isn't JSON: as one without the keys (setFirstFace says what's wrong with it).
@@ -453,6 +506,7 @@ class FirstFace {
         } catch {}
       }
       for (const [address, until] of [...this.pending]) {
+        if (!this.pending.has(address) || this.opening.has(address)) continue;
         const t = list.find((x) => x.address === address);
         const machine = machineOf(address);
         // Another machine's: asked once per start (its app may flip it itself, or its setting may be the terminal).
@@ -490,6 +544,7 @@ class FirstFace {
 class Commands {
   constructor(cx) {
     this.firstFace = new FirstFace(cx);
+    setShared("herdr-chat.instant-launch", 1);
     // Publish saved chat display settings into shared state so open chats inherit them live without disk polling.
     cx.spawn(async () => {
       try {
@@ -524,6 +579,9 @@ class Commands {
           else if (CHOICES.some((x) => x.id === c)) await openChat(c);
           else if (c === "continue" || c.startsWith("continue:")) await continueAsChat(c.slice(9), cx);
           else if (c === "flip" || c.startsWith("flip:")) await flipFace(c.slice(5), cx);
+          else if (c.startsWith("wake:") && shared("inapse-spaces.chat-launches")?.[c.slice(5)]) {
+            cx.spawn(async (task) => this.firstFace.launch(c.slice(5), task));
+          }
           else if (c === "wake" || c.startsWith("wake:")) this.firstFace.wake(cx);
           else if (c === "update-check") await updates(true);
           else if (c.startsWith("first-face:")) await setFirstFace(c.slice(11));

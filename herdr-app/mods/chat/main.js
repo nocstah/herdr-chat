@@ -176,7 +176,7 @@ import { resolveComposerUp, resolveEmptyComposerEnter } from "./queue-logic.js";
 import { GLASS_SHARED, glassColumnPalette, glassTint, resolveChatGlass } from "./glass.js";
 import { ChatPet } from "./pet.js";
 import { DEFAULT_REPLY_STYLE, REPLY_STYLE_SHARED, normalizeReplyStyle, plainDisplayOf } from "./plain-prune.js";
-import { COVER_SHARED, READY_SHARED, isChatPreparing, isCoveredByLauncher, preparingProgress } from "./preparing.js";
+import { COVER_SHARED, READY_SHARED, instantLaunch, startupStatus, matchesStartupDraft, isChatPreparing, isCoveredByLauncher, preparingProgress } from "./preparing.js";
 import { SHARED_PANES, buildSharedPaneEntry, formatSharedDiagnostics, mergeSharedPaneMap, nextSharedStatus, removeSharedPaneEntry, resolveSharedConnState } from "./teammate.js";
 
 const COL_MAX = 800;
@@ -273,6 +273,9 @@ export default class HerdrChat extends View {
     // The props name the terminal as its machine's document does ("t5"): `view` is the app's name for it.
     this.viewAttach = !this.sub && !this.sharedChat && typeof p.attach === "string" ? bare(p.attach) : null;
     this.provider = p.provider ?? null; // an id of PROVIDERS; null: the registry's, else DEFAULT_PROVIDER
+    this.launch = this.viewAttach && !this.popoutMode && !p.initialPrompt
+      ? instantLaunch(shared("inapse-spaces.chat-launches")?.[p.attach], this.viewAttach, this.provider, this.chat)
+      : null;
     this.cwd = p.cwd || null;
     this.store = new Store();
     // What the agent's mods draw (Claude Code: panes, the band above the composer): modui.js.
@@ -485,7 +488,10 @@ export default class HerdrChat extends View {
     this.persistedRanBangs = {};
     this.composer = new Composer(cx, {
       placeholder: `Message ${PROVIDER_NAMES[this.provider ?? DEFAULT_PROVIDER] ?? "the agent"}…`,
-      onChange: (cx) => { this.updateMenu(cx); this.rebalancePastes(cx); this.debug.mark(); cx.notify(); },
+      onChange: (cx) => {
+        if (this.launch?.queued) this.cancelStartupSend(cx);
+        this.updateMenu(cx); this.rebalancePastes(cx); this.debug.mark(); cx.notify();
+      },
       onPasteOther: (cx) => this.pasteImage(cx),
       onPasteCollapse: (text, cx) => this.collapsePaste(text, cx),
       // req logs a failure. An older host has no detach_image / detach_file: its chips aren't the chat's copies.
@@ -540,7 +546,7 @@ export default class HerdrChat extends View {
       machine: () => (this.sharedChat ? null : this.place ? machineOf(this.place.pane) : null),
       onRecord: (rec, cx) => this.onRecord(rec, cx),
       onFlush: (cx) => { this.debug.mark(); cx.notify(); },
-      onChange: (cx) => { if (this.sharedChat) this.publishShared(); this.debug.mark(); cx.notify(); },
+      onChange: (cx) => { if (this.sharedChat) this.publishShared(); this.checkStartup(cx); this.debug.mark(); cx.notify(); },
       log: (m) => this.log(m),
     });
     if (!this.cwd) this.cwd = p.cwd ?? null;
@@ -570,6 +576,13 @@ export default class HerdrChat extends View {
     }
     if (!this.isSharedReadOnly()) {
       this.focusInput();
+      if (this.launch) {
+        // The native textarea takes focus once mounted. Don't wait for the
+        // first host snapshot, or reclaim focus after the user switches tabs.
+        for (const delay of [0, 35, 90]) cx.timer.after(delay, () => {
+          if (this.launch && focused()?.tab === this.launch.tab && !this.composer.focused) this.focusInput();
+        });
+      }
       cx.timer.after(400, () => this.focusInput());
     }
     // The right-click menu's Open as a chat tab (chat-menu): straight on to the tab.
@@ -752,6 +765,7 @@ export default class HerdrChat extends View {
   }
 
   focusInput() {
+    if (this.launch && focused()?.tab !== this.launch.tab) return;
     const me = this.myPane();
     if (me && focused()?.tab !== me.tab) return; // never take the keyboard from another tab
     if (this.isPreparing()) { this.rootFocus?.focus?.(); return; }
@@ -766,6 +780,7 @@ export default class HerdrChat extends View {
   }
 
   tick(cx) {
+    this.checkStartup(cx);
     const me = this.myPane();
     // Layout moves only while this tab is the shown one: a chat in a
     // background tab must never pull the person over to it.
@@ -2073,7 +2088,7 @@ export default class HerdrChat extends View {
     this.artifacts?.sync(s, cx);
     this.composer.dialogKeys = s.dialog?.method === "select" || s.dialog?.method === "confirm";
     this.composer.askCard = s.dialog?.method === "permission" || s.dialog?.method === "questions" || s.dialog?.method === "artifact" ? s.dialog.method : null;
-    if (s.editorText != null && s.editorText !== this.editorAcked) {
+    if (s.editorText != null && s.editorText !== this.editorAcked && !(this.launch && this.composer.value)) {
       this.editorAcked = s.editorText;
       this.composer.set(s.editorText);
       this.composer.focus();
@@ -2089,6 +2104,7 @@ export default class HerdrChat extends View {
       this._planPinnedForRecap = false;
     }
     this.planShown = s.plan;
+    this.checkStartup(cx);
     if (this.pendingInitialPrompt && s.phase === "idle") {
       const init = this.pendingInitialPrompt;
       this.pendingInitialPrompt = null;
@@ -2133,9 +2149,66 @@ export default class HerdrChat extends View {
     });
   }
 
+  // The native composer owns the only draft. Queue an intent, never a second
+  // copy in shared state or the layout. Editing or a problem cancels the intent.
+  cancelStartupSend(cx) {
+    if (!this.launch?.queued) return;
+    this.launch.queued = null;
+    this.flash("Send canceled · draft kept", cx);
+  }
+
+  checkStartup(cx) {
+    if (!this.launch || this.closed) return;
+    const launch = this.launch;
+    const address = this.view;
+    const terminal = terminals().find((t) => t.address === address);
+    const layout = this.placeFrom === "doc" ? panes() : [];
+    const paired = layout.some((p) => p.pane === this.place.pane && p.tab === launch.tab)
+      && layout.some((p) => p.tab === launch.tab && p.terminal === address);
+    // The pane header and keyboard shortcut can switch faces outside showFace().
+    const flip = launch.queued && sharedFace(address);
+    const face = flip && flip.at >= launch.at && flip.at >= (this.faceDocAt ?? 0) ? flip.face : this.face;
+    const status = startupStatus(launch, {
+      place: paired ? this.place : null, terminal, face,
+      connection: this.conn.status, loaded: this.store.loaded, state: this.store.state,
+    });
+    if (terminal && paired) launch.paired = true;
+    if (terminal?.created_ms != null) launch.created ??= terminal.created_ms;
+    if (launch.queued && !matchesStartupDraft(launch, this.composer)) this.cancelStartupSend(cx);
+    if (status === "ready") {
+      this.launch = null; // consume before send() or a concurrent patch can re-enter
+      if (launch.queued) this.send(cx, launch.queued.mode);
+      cx.notify();
+      return;
+    }
+    if (status !== "waiting") this.cancelStartupSend(cx);
+    if (status === "manual") {
+      this.launch = null;
+      this.flash("No ready signal · check the terminal before sending manually", cx);
+      return;
+    }
+    const slow = Date.now() - launch.at >= 2500;
+    if (launch.status !== status || launch.slow !== slow) {
+      launch.status = status;
+      launch.slow = slow;
+      cx.notify();
+    }
+  }
+
   // `mode`: "auto" (Enter: steers while the agent works) or "followUp" (Alt+Enter: after this run).
   // A follow-up taken out of its lane for editing goes back to it on Enter (its lane never changes implicitly).
   send(cx, mode = "auto") {
+    if (this.launch) {
+      if (!this.composer.value.trim() && !this.composer.chips.length) return;
+      if (this.launch.status && this.launch.status !== "waiting") {
+        return this.flash("Check the terminal before sending · draft kept", cx);
+      }
+      this.launch.queued = { mode, text: this.composer.value, chips: [...this.composer.chips] };
+      this.flashText = null;
+      this.checkStartup(cx);
+      cx.notify();
+      return;
+    }
     if (this.isSharedReadOnly()) {
       return this.flash("View-only shared chat: ask the host to enable Collaborate", cx);
     }
@@ -2439,6 +2512,7 @@ export default class HerdrChat extends View {
   // Shows the terminal (or this chat) in this pane's place: the other face hides.
   showFace(face, cx) {
     if (!this.view) return;
+    if (face === "terminal") this.cancelStartupSend(cx);
     if (this.popoutMode) {
       let extChatHost = false;
       try { extChatHost = shared("inapse-spaces.ext-host")?.target === "chat"; } catch {}
@@ -4080,6 +4154,7 @@ export default class HerdrChat extends View {
     else if (a === "herdrchat_enter") this.send(cx);
     else if (a === "herdrchat_stop") this.abort(cx);
     else if (a === "herdrchat_escape") {
+      if (this.launch?.queued) return this.cancelStartupSend(cx);
       if (this.pastePreviewId) return this.closePastePreview(cx);
       if (this.docPreviewId) return this.closeDocPreview(cx);
       if (this.artifacts?.modalOpen) return this.artifacts.closeModal(cx);
@@ -6552,6 +6627,15 @@ export default class HerdrChat extends View {
     if (c.status === "stopped" && this.byeAt) return row(t.muted, icon("info", 13), "This chat was closed: its session moved to another chat (Take over there).", restart("Reopen here"));
     if (c.status === "stopped") return row(t.blocked, icon("alert", 13), "The chat's host stopped. The session is kept.", restart("Restart"));
     if (c.status === "failed") return row(t.ansi1, icon("alert", 13), c.error ?? "Couldn't start the host", restart("Retry"));
+    if (this.launch && !s.dialog && !["error", "exited", "conflict", "handoff"].includes(s.phase)) {
+      const { slow, status } = this.launch;
+      const trouble = status && status !== "waiting";
+      if (!trouble && !slow) return null;
+      const text = trouble ? "Check the terminal to continue. Your draft is here."
+        : "Still starting. The terminal may need your attention.";
+      return row(trouble ? t.blocked : t.muted, trouble ? icon("alert", 13) : spinner(12), text,
+        [["startup-terminal", "Show terminal", "view:terminal"]]);
+    }
     if (c.status === "starting") return row(t.muted, spinner(12), `Starting ${this.providerName()}…`);
     if (c.status === "connecting" && !this.store.loaded) return row(t.muted, spinner(12), c.error ? `Connecting… (${c.error})` : "Connecting…");
     if (c.status === "reconnecting" || c.status === "connecting") return row(t.blocked, spinner(12), "Reconnecting…");
@@ -6578,6 +6662,7 @@ export default class HerdrChat extends View {
   // Initial load before the host's first snapshot arrives: holds a centered preparing view so the
   // composer never flashes at the bottom of the pane and then jumps to the center.
   isPreparing() {
+    if (this.launch) return false;
     const sharedEnded = Boolean(this.sharedChat && this.sharedHealth().ended);
     return isChatPreparing({
       loaded: this.store.loaded,
@@ -6626,7 +6711,7 @@ export default class HerdrChat extends View {
 
   // A new chat: nothing said yet (startup notices don't count).
   isEmpty() {
-    return this.store.loaded && !this.store.hasOlder && !this.store.items.some((it) => it.kind !== "notice") && !this.store.working();
+    return Boolean(this.launch || this.store.loaded) && !this.store.hasOlder && !this.store.items.some((it) => it.kind !== "notice") && !this.store.working();
   }
 
   // What the activity line says while Pi works or waits.
@@ -6996,7 +7081,10 @@ export default class HerdrChat extends View {
       sendingNow: Boolean(this.sendingNow),
       queue: s.queue,
     }).kind === "send_now";
-    const hintText = this.flashText?.text ?? (s.dialog
+    const launchHint = this.launch && !s.dialog && (!this.launch.status || this.launch.status === "waiting")
+      ? (this.launch.queued ? "Queued · sends when ready. Edit to cancel." : "Starting… Enter sends when ready.")
+      : null;
+    const hintText = this.flashText?.text ?? launchHint ?? (s.dialog
       ? (s.dialog.method === "permission" ? "Answer above · Esc denies" : s.dialog.method === "artifact" ? "Review above · Enter approves · Esc dismisses" : "Answer above · Esc cancels")
       : working
       ? [

@@ -4,6 +4,51 @@
 /** Shared map of chat pane id -> `{ loaded: true, chat, terminal, at }` once initial snapshot has arrived. */
 export const READY_SHARED = "herdr-chat.ready";
 
+// Only a fresh local + tab opts in. Never resume a pending send from props,
+// settings, a reload, a popout, or a chat that happens to have the same folder.
+export function instantLaunch(request, attach, provider, chat, now = Date.now()) {
+  if (!attach || !request?.tab || !request.space || request.terminal !== attach
+      || !chat || request.chat !== chat || request.provider !== provider
+      || !Number.isSafeInteger(request.at) || now < request.at || now - request.at >= 15000) return null;
+  const { tab, space, at } = request;
+  return { tab, space, at, terminal: attach, provider, queued: null };
+}
+
+const providerKey = (key) => key === "claude-code" ? "claude" : key === "agy" ? "antigravity" : key;
+
+// An initial snapshot may precede the actual CLI. In particular, do not type
+// into a shell, a startup question, or a different agent in a reused terminal.
+export function startupStatus(launch, { place, terminal, connection, loaded, state, face, now = Date.now() }) {
+  const status = terminal?.status?.state ?? terminal?.status;
+  // A stale report can disagree with the live program. Don't pick whichever
+  // field happened to match the requested agent first.
+  const programs = [terminal?.program?.key, terminal?.app, terminal?.status?.app, terminal?.report?.app, terminal?.agent]
+    .map(providerKey).filter((k) => ["claude", "codex", "antigravity", "pi"].includes(k));
+  if (now < launch.at || ["failed", "stopped", "reconnecting"].includes(connection)
+      || ["error", "exited", "handoff", "conflict"].includes(state.phase)
+      || (loaded && state.provider && providerKey(state.provider) !== launch.provider)
+      || (launch.paired && (!place || !terminal))
+      || (place && (place.tab !== launch.tab || place.space !== launch.space))
+      || (terminal && (terminal.address !== launch.terminal || terminal.state !== "live"))
+      || (launch.created != null && terminal?.created_ms !== launch.created)
+      || programs.some((k) => k !== launch.provider) || status === "error") return "failed";
+  if (face === "terminal" || state.dialog || state.dialogsPending || status === "blocked") return "blocked";
+  if (place && programs.length && loaded && connection === "connected" && state.phase === "idle") {
+    if (status === "idle" || status === "done") return "ready";
+    // Some terminals never report status. Let the person check the TUI and
+    // submit manually through the usual provider guards. Never replay a queue.
+    if (!status && now - launch.at >= 10000) return "manual";
+  }
+  return now - launch.at >= 30000 ? "timeout" : "waiting";
+}
+
+/** Re-check on delivery too. Changes to chips don't always emit a text change. */
+export function matchesStartupDraft(launch, composer, now = Date.now()) {
+  const q = launch.queued;
+  return Boolean(q && now >= launch.at && now - launch.at < 30000 && q.text === composer.value
+    && q.chips.length === composer.chips.length && q.chips.every((c, i) => c === composer.chips[i]));
+}
+
 /** Shared marker published by inapse-spaces' ChatPrepare modal while it covers a newly launched tab/pane. */
 export const COVER_SHARED = "inapse-spaces.chat-preparing";
 

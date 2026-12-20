@@ -23,6 +23,14 @@ export const RECENT_MS = 60_000;
 /** The agents with a chat view of their terminal (their ids in settings.json and herdr-chat's providers). */
 export const VIEW_AGENTS = ["claude", "codex", "antigravity", "pi"];
 
+/** The launcher's shared map survives restarts. Ignore stale and nonlocal requests. */
+export function freshLaunch(r, address, now = Date.now()) {
+  return r?.terminal === address && [address, r?.space, r?.tab].every((id) =>
+    typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(id))
+    && VIEW_AGENTS.includes(r.provider) && Number.isSafeInteger(r.at)
+    && r.at <= now && now - r.at < 15000;
+}
+
 /** The face without a `claude.face` (or `codex.face`, or with one that's neither): its chat view. Other mods read this line as it is
  *  (OmaRelay's Settings window, to show the face a file without one gives): keep it one line. */
 export const DEFAULT_FACE = "chat";

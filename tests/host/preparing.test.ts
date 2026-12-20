@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 // @ts-expect-error: a mod's plain JavaScript, with no declarations (it loads as is in the app)
-import { COVER_MAX_AGE_MS, COVER_SHARED, COVER_UNPLACED_AGE_MS, ESCAPE_HATCH_MS, READY_SHARED, isChatPreparing, isCoveredByLauncher, preparingProgress } from "../../herdr-app/mods/chat/preparing.js";
+import { instantLaunch, matchesStartupDraft, startupStatus, COVER_MAX_AGE_MS, COVER_SHARED, COVER_UNPLACED_AGE_MS, ESCAPE_HATCH_MS, READY_SHARED, isChatPreparing, isCoveredByLauncher, preparingProgress } from "../../herdr-app/mods/chat/preparing.js";
 
 test("isChatPreparing: true only during initial load before first snapshot and non-error states", () => {
   assert.equal(isChatPreparing({ loaded: false, connStatus: "connecting", phase: "starting" }), true);
@@ -99,4 +99,48 @@ test("chat/main.js and new-chat/main.js wire preparing view, readiness broadcast
   assert.match(chatSrc, /this\.publishReady\(/);
   assert.match(newChatSrc, /this\.firstFace\.wake\(cx\)/);
   assert.match(newChatSrc, /c === "wake" \|\| c\.startsWith\("wake:"\)/);
+});
+
+test("local + launch accepts only a fresh matching terminal and waits for both host and agent", () => {
+  const request = { space: "sp1", tab: "tb1", terminal: "t2", provider: "codex", chat: "tv-new", at: 100 };
+  const launch = instantLaunch(request, "t2", "codex", "tv-new", 200);
+  assert.equal(instantLaunch(request, "t1", "codex", "tv-new", 200), null);
+  assert.equal(instantLaunch(request, "t2", "pi", "tv-new", 200), null);
+  assert.equal(instantLaunch(request, "t2", "codex", "tv-remote", 200), null);
+  assert.equal(instantLaunch(request, "t2", "codex", "tv-new", 99), null);
+  assert.equal(instantLaunch(request, "t2", "codex", "tv-new", 99999), null);
+  const terminal = { address: "t2", program: { key: "codex" }, state: "live", status: "idle" };
+  const snapshot = { now: 200, place: { space: "sp1", tab: "tb1" }, terminal, loaded: true, connection: "connected", state: { phase: "idle" } };
+  const status = (changes: object) => startupStatus(launch, { ...snapshot, ...changes });
+  assert.equal(status({}), "ready");
+  for (const changes of [{ loaded: false }, { connection: "starting" }, { place: null }, { terminal: null },
+    { state: { phase: "starting" } }, { terminal: { ...terminal, status: "working" } }]) assert.equal(status(changes), "waiting");
+  for (const changes of [{ connection: "reconnecting" }, { connection: "failed" }, { place: { space: "sp1", tab: "tb2" } },
+    { state: { provider: "pi", phase: "idle" } }, { terminal: { ...terminal, report: { app: "pi" } } },
+    { terminal: { ...terminal, program: { key: "claude" }, report: { app: "codex" } } },
+    { terminal: { ...terminal, state: "ended" } }, { terminal: { ...terminal, address: "t1" } },
+    { terminal: { ...terminal, program: { key: "pi" } } }, { state: { phase: "exited" } }]) assert.equal(status(changes), "failed");
+  assert.equal(status({ terminal: { ...terminal, status: "blocked" } }), "blocked");
+  assert.equal(status({ face: "terminal" }), "blocked");
+  assert.equal(startupStatus({ ...launch, paired: true }, { ...snapshot, place: null }), "failed");
+  assert.equal(startupStatus({ ...launch, paired: true }, { ...snapshot, terminal: null }), "failed");
+  assert.equal(startupStatus({ ...launch, created: 90 }, { ...snapshot, terminal: { ...terminal, created_ms: 110 } }), "failed");
+  assert.equal(status({ state: { phase: "idle", dialog: {} } }), "blocked");
+  assert.equal(status({ terminal: { ...terminal, status: null }, now: 11000 }), "manual");
+  assert.equal(status({ loaded: false, now: 31000 }), "timeout");
+  for (const [provider, key] of [["pi", "pi"], ["antigravity", "agy"], ["claude", "claude-code"]]) {
+    assert.equal(startupStatus({ ...launch, provider }, { ...snapshot, terminal: { ...terminal, program: { key } } }), "ready");
+  }
+});
+
+test("early Enter never submits edited, canceled, or expired text or changed attachments", () => {
+  const chip = {};
+  const launch = { at: 100, queued: { text: "sample", chips: [chip] } };
+  const composer = { value: "sample", chips: [chip] };
+  assert.equal(matchesStartupDraft(launch, composer, 200), true);
+  assert.equal(matchesStartupDraft(launch, { ...composer, value: "changed" }, 200), false);
+  assert.equal(matchesStartupDraft(launch, { ...composer, chips: [{}] }, 200), false);
+  assert.equal(matchesStartupDraft(launch, composer, 30100), false);
+  assert.equal(matchesStartupDraft(launch, composer, 99), false);
+  assert.equal(matchesStartupDraft({ ...launch, queued: null }, composer, 200), false);
 });
