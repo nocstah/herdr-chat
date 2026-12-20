@@ -35,7 +35,7 @@ import { BtwManager } from "./btw.ts";
 import type { BtwRunner } from "./btw-types.ts";
 import { parseSwarmAction, writeSwarmGraphSvg } from "./providers/antigravity/swarm.ts";
 import { parseArtifactReviewRequest } from "./providers/antigravity/artifacts.ts";
-import { PlainSimplifier, isIntermediateAssistant, type SimplifyRunner } from "./plain.ts";
+import { PlainSimplifier, isIntermediateAssistant, validReplySpace, type SimplifyRunner } from "./plain.ts";
 import { DocPrepError, DocPrepManager, type DocMode, type DocPausedPolicy, type DocPrepRunner, type DocProgress } from "./doc-prep.ts";
 import type { PlainSummary } from "./timeline.ts";
 import { isSystemEnvelope, parseTaskNotificationMeta } from "./envelopes.ts";
@@ -636,6 +636,11 @@ export class Chat {
       appHome: opts.appHome ?? null,
       ...(opts.plainRunner ? { runner: opts.plainRunner } : {}),
       onUpdate: (itemId, summary) => this.applyPlainSummary(itemId, summary),
+      isCurrent: (job) => {
+        const it = this.timeline.get(job.itemId);
+        return this.plainEnabled && job.space === this.plainSpace && it?.kind === "assistant" &&
+          !it.streaming && !it.error && !["aborted", "error", "length"].includes(it.stopReason ?? "") && it.text.trim() === job.text;
+      },
       log: opts.log,
     });
     this.docPrep = new DocPrepManager({
@@ -817,7 +822,7 @@ export class Chat {
   private applyPlainSummary(itemId: string, summary: PlainSummary): void {
     const it = this.timeline.get(itemId);
     if (!it || it.kind !== "assistant") return;
-    it.plain = summary;
+    it.plain = this.plainSpace ? { ...summary, space: this.plainSpace } : summary;
     this.timeline.touch(it.id);
     this.schedule();
   }
@@ -827,7 +832,12 @@ export class Chat {
     for (let i = index - 1; i >= 0; i--) {
       const it = this.timeline.items[i]!;
       if (it.parent) continue;
-      if (it.kind === "user" && it.text.trim()) return it.text.trim().slice(0, 500);
+      if (it.kind === "user") {
+        // Never borrow an earlier turn for a picture-only message or send
+        // injected system notes, extension output or expanded skill content.
+        if (it.skill || it.source === "extension" || it.source === "system" || it.source === "teammate") return;
+        return it.text.trim() || undefined;
+      }
     }
     return undefined;
   }
@@ -850,8 +860,8 @@ export class Chat {
   private enqueuePlainAt(index: number, force = false, history = false): boolean {
     const it = this.timeline.items[index];
     if (!it || it.kind !== "assistant" || it.parent || it.streaming) return false;
-    if (!it.text.trim()) return false;
-    if (!force && this.isIntermediateAssistant(index)) return false;
+    if (!it.text.trim() || it.error || ["aborted", "error", "length"].includes(it.stopReason ?? "")) return false;
+    if (this.isIntermediateAssistant(index)) return false;
     return this.plain.enqueue({
       itemId: it.id,
       text: it.text,
@@ -875,7 +885,8 @@ export class Chat {
   }
 
   setPlainMode(enabled: boolean, space?: string | null): { enabled: boolean } {
-    const target = space === undefined ? this.plainSpace : space?.trim() || null;
+    const target = typeof space === "string" && validReplySpace(space) ? space : null;
+    enabled = enabled && target !== null;
     const moved = this.plainSpace !== target;
     if (moved || (this.plainEnabled && !enabled)) {
       this.plain.reset();
@@ -893,7 +904,7 @@ export class Chat {
   }
 
   simplifyItem(itemId: string, space?: string | null, force = false): { queued: boolean } {
-    if (!this.plainEnabled || (space && space !== this.plainSpace)) return { queued: false };
+    if (!this.plainEnabled || !space || space !== this.plainSpace) return { queued: false };
     const idx = this.timeline.items.findIndex((x) => x.id === itemId);
     return { queued: idx >= 0 && this.enqueuePlainAt(idx, force, !force) };
   }

@@ -1,10 +1,16 @@
 // Generated from inapse-spaces/packages/cli/src/plain-policy.ts with esbuild (TypeScript, ES2022).
+export function validReplySpace(space) {
+  return typeof space === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(space);
+}
 const CHECK_HEADING = /^\s*(?:#{1,6}\s+|\*\*|__)[^\p{L}\n]*(?:verification|tests?|testing|tests? run|test results?|checks?(?: run)?)[:*_\s]*$/iu;
 const FAILED = /(?:\b[1-9]\d*\s+(?:tests?\s+)?(?:fail(?:ed|ing|ures?)?|errors?)\b|\b(?:tests?|checks?|build|verification|typecheck|lint|suite|command|deployment)\s+(?:has\s+)?(?:failed|failing|errored)\b|\b(?:fail(?:ed|ures?)?|errors?)\s*:\s*[1-9]\d*\b|\bexit(?:ed with)?\s+(?:code\s+)?[1-9]\d*\b|\b(?:tests?|checks?) (?:did not|didn['’]t) pass\b|\beconnrefused\b|^\s*[-*]?\s*(?:fail|error)\b|❌|✗|✘)/;
-const INCOMPLETE = /\b(?:skip(?:ped)?|blocked|could not be run|did not run|timed? out|timeout|pending|unverified|untested|not (?:yet )?(?:run|verified|tested|checked|passed|passing|complete[ds]?)|incomplete|never ran|no (?:checks?|tests?) (?:were )?(?:run|ran|executed)|(?:could not|unable to|couldn['’]t|didn['’]t|haven['’]t|wasn['’]t|did not|have not|cannot|can't) (?:run|verify|complete|check|execute|test|tested|checked))\b/i;
+const INCOMPLETE = /\b(?:skip(?:ped)?|ignored|blocked|cancell?ed|aborted|interrupted|in progress|(?:still|is|are) running|not (?:yet )?(?:finished|started|executed|performed)|awaiting|deferred|could not be run|did not run|timed? out|timeout|pending|unverified|untested|not (?:yet )?(?:run|verified|tested|checked|passed|passing|complete[ds]?)|incomplete|never ran|no (?:checks?|tests?) (?:were )?(?:run|ran|executed)|(?:could not|unable to|couldn['’]t|didn['’]t|haven['’]t|wasn['’]t|did not|have not|cannot|can't) (?:run|verify|complete|check|execute|test|tested|checked))\b/i;
+const FRACTION = /\b(\d+)\s*(?:\/|of)\s*(\d+)\s+(?:(?:tests?|checks?|specs?)\s+)?pass(?:ed|ing)?\b/gi;
+const PASSED_OUT_OF = /\b(\d+)\s+(?:(?:tests?|checks?|specs?)\s+)?pass(?:ed|ing)?\s+\(?out of\s+(\d+)\b/gi;
+const UNCERTAIN = /\b(?:not|never|if|unless|when|until|once|before|after|must|should|need|will|would|zero|no|except|excluding|expected|assuming|previously|yesterday|may|might|could|perhaps|possibly|probably|unknown|unclear|unsure|cannot|whether|partially|flaky|only|still|but|however)\b|n['’]t\b|\b0\s+(?:(?:checks?|tests?)\s+)?pass|[?？؟]/i;
 const PASS = /\b(?:(?:[1-9]\d*|all)\s+(?:(?:unit|automated|browser|integration)\s+)?(?:(?:tests?|checks?|specs?)\s+)?pass(?:ed|ing)?|(?:tests?|checks?|build|typecheck|lint|verification)\s+(?:all\s+)?passed|all green)\b/i;
 function withoutZeroCounts(line) {
-  return line.replace(/\b(?:0|zero|no)\s+(?:(?:tests?|checks?)\s+)?(?:fail(?:ed|ures?)?|errors?|skipped)\b|\b(?:fail(?:ed|ures?)?|errors?|skipped)\s*:?\s*0\b/gi, "");
+  return line.replace(/\b(?:0|zero|no)\s+(?:(?:tests?|checks?)\s+)?(?:fail(?:ed|ures?)?|errors?|skipped|ignored|cancell?ed)\b|\b(?:fail(?:ed|ures?)?|errors?|skipped|ignored|cancell?ed)\s*:?\s*0\b/gi, "");
 }
 export function checkEvidence(raw) {
   let failed = false, missing = false, passed = false, ambiguous = false;
@@ -29,15 +35,24 @@ export function checkEvidence(raw) {
       checkLevel = heading || 6;
       continue;
     }
-    if (heading && !/\b(?:failed|blocked|skipped)\b/i.test(line)) {
+    const clean = withoutZeroCounts(line.replace(/[*_`]/g, "").replace(/\s+/g, " "));
+    if (heading) {
       if (heading <= checkLevel) checkLevel = 0;
+      if (!INCOMPLETE.test(clean) && !FAILED.test(clean.toLowerCase()) && !/\b(?:failed|failing|failures?)\b/i.test(clean)) continue;
+    }
+    const test = checks || /\b(?:tests?|checks?|typecheck|verification|build|lint|suite|e2e|ci|verified|verify|tested|testing|browser|ran|run)\b/i.test(clean);
+    const bad = FAILED.test(clean.toLowerCase()) || test && /\b(?:failed|failing) (?:tests?|checks?|build|ci|suite)\b/i.test(clean) || checks && /\b(?:failed|failing|failures?|errors?)\b/i.test(clean.replace(/\b(?:error|failure|failing)[-_.][\w.-]+/gi, ""));
+    let partialCount = false;
+    const count = (_match, n, total) => {
+      if (Number(n) !== Number(total) || Number(total) === 0) partialCount = true;
+      return n + " passed";
+    };
+    const result = clean.replace(FRACTION, count).replace(PASSED_OUT_OF, count);
+    const incomplete = partialCount || (test || /\b(?:unverified|untested|skipped|ignored|cancell?ed|pending|aborted)\b/i.test(clean)) && INCOMPLETE.test(clean);
+    if (isDecision(line) && !bad && !incomplete) {
+      if (PASS.test(clean) && UNCERTAIN.test(clean)) ambiguous = true;
       continue;
     }
-    const clean = withoutZeroCounts(line.replace(/[*_`]/g, "").replace(/\s+/g, " "));
-    if (isDecision(line) && !INCOMPLETE.test(clean) && !FAILED.test(clean.toLowerCase())) continue;
-    const test = checks || /\b(?:tests?|checks?|typecheck|verification|build|lint|suite|e2e|verified|verify|tested|testing|browser|ran|run)\b/i.test(clean);
-    const bad = FAILED.test(clean.toLowerCase()) || checks && /\b(?:failed|failing|failures?|errors?)\b/i.test(clean.replace(/\b(?:error|failure|failing)[-_.][\w.-]+/gi, ""));
-    const incomplete = (test || /\b(?:unverified|untested|skipped)\b/i.test(clean)) && INCOMPLETE.test(clean);
     if (/\b(?:0|zero|no)\s+(?:tests?|checks?)\s+(?:passed|ran|executed)\b/i.test(clean)) {
       missing = true;
       warnings.push(line);
@@ -45,15 +60,18 @@ export function checkEvidence(raw) {
     }
     if (!bad && !incomplete && /\b(?:pass(?:ed)?|clean)\b/i.test(clean) && /\b(?:fail|failed|pending|blocked|skip|skipped|unverified)\b/i.test(clean)) ambiguous = true;
     if (bad || incomplete) {
-      if (/\b[1-9]\d*\s+(?:(?:checks?|tests?)\s+)?pass(?:ed)?\b/i.test(clean)) passed = true;
+      if (PASS.test(result) && !/\b(?:not|never|no|cannot)\b|n['’]t\b/i.test(result)) passed = true;
       failed ||= bad;
       missing ||= incomplete;
       warnings.push(line);
-    } else if ((PASS.test(clean) || checks && /\b(?:passed|(?:typecheck|lint)\s+.{0,5}clean)\s*[.!]?$/i.test(clean)) && !/\b(?:not|never|if|unless|when|until|once|before|after|must|should|need|will|would|zero|no|except|excluding|expected|assuming|previously|yesterday)\b|\b0\s+(?:(?:checks?|tests?)\s+)?pass|[?？]/i.test(clean)) {
+    } else if ((PASS.test(result) || checks && /\b(?:passed|(?:typecheck|lint)\s+.{0,5}clean)\s*[.!]?$/i.test(result)) && !UNCERTAIN.test(result) && !/^\s*>/.test(line)) {
       passed = true;
-      for (const m of clean.matchAll(/\b([1-9]\d*)\s+(?:(?:checks?|tests?)\s+)?pass(?:ed)?\b/gi)) counts.push(m[1]);
-    } else if (checks && clean.trim() && !/^(?:note|info)\s*:/i.test(clean) && !/^(?:[-+*\s]*|[0-9]+)$/.test(clean)) {
+      for (const m of result.matchAll(/\b([1-9]\d*)\s+(?:(?:checks?|tests?)\s+)?pass(?:ed)?\b/gi)) counts.push(m[1]);
+    } else if (/^(?:note|info)\s*:/i.test(clean) && !UNCERTAIN.test(clean)) {
+      continue;
+    } else if ((checks || PASS.test(clean)) && clean.trim() && !/^(?:[-+*\s]*|[0-9]+)$/.test(clean)) {
       ambiguous = true;
+      warnings.push(line);
     }
   }
   const status = failed ? "failed" : missing ? passed ? "partial" : "unverified" : passed && !ambiguous ? "passed" : "unknown";
@@ -68,7 +86,7 @@ export function checkEvidence(raw) {
   return { status, label, warnings, hasIssues: failed || missing };
 }
 export function isDecision(line) {
-  return /[?？؟]|\b(?:approve|confirm|choose|decide|let me know|which one|your call|pick one|please|option [a-z0-9]|do not|don't|must|only if|unless|before you|warning|caution|cannot be undone|irreversible|destructive|deletes?|overwrite|not (?:yet )?(?:live|deployed|released|published|pushed|committed|implemented)|(?:not|never|hasn['’]t|haven['’]t|isn['’]t|didn['’]t|wasn['’]t) (?:been )?(?:deployed|tested|published|merged|sent|released|committed|changed|implemented)|no changes|proposed|proposal|waiting for|requires? (?:your|approval))\b/i.test(line);
+  return /[?？؟]|\b(?:approve|confirm|choose|decide|let me know|which one|your call|pick one|please|option [a-z0-9]|do not|don't|must|only if|unless|before you|warning|caution|risk(?:s|y)?|at your own risk|may (?:lose|remove|break|erase)|data loss|back up|cannot be undone|irreversible|destructive|deletes?|overwrite|not (?:yet )?(?:live|deployed|released|published|pushed|committed|implemented)|(?:not|never|hasn['’]t|haven['’]t|isn['’]t|didn['’]t|wasn['’]t) (?:been )?(?:deployed|tested|published|merged|sent|released|committed|changed|implemented)|no changes|proposed|proposal|waiting for|requires? (?:your|approval))\b/i.test(line);
 }
 export function preserveLiteral(prompt) {
   return /\b(?:translat\w*|verbatim|word for word|exact (?:text|wording|code|command)|(?:draft|write|rewrite|compose|generate|return|output|give me|show me|provide)\b.{0,60}\b(?:email|letter|message|draft|copy|post|announcement|poem|story|script|code|snippet|query|sql|json|yaml|csv|command|function|regex|template|translation|instructions))\b/i.test(prompt);

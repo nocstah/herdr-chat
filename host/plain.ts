@@ -10,10 +10,10 @@ import type { Item, PlainSummary } from "./timeline.ts";
 
 /** Exceeds agentctl recap's 120 s model timeout so remote cold-loads (e.g. Tailscale Ollama) report agentctl's own error cleanly. */
 const DEFAULT_TIMEOUT_MS = 135_000;
-const SPACE_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 
 // @ts-expect-error The same standalone JS policy runs inside the chat mod.
-import { isDecision, preserveLiteral, technicalReply } from "../herdr-app/mods/chat/plain-policy.js";
+import { isDecision, preserveLiteral, technicalReply, validReplySpace } from "../herdr-app/mods/chat/plain-policy.js";
+export { validReplySpace };
 
 export type PlainJob = {
   itemId: string;
@@ -126,10 +126,11 @@ export function runAgentctlSimplify(
   signal: AbortSignal,
   timeoutMs = Number(process.env.HERDR_CHAT_PLAIN_TIMEOUT_MS) || DEFAULT_TIMEOUT_MS,
 ): Promise<SimplifyResponse> {
+  const space = job.space;
+  if (!space || !validReplySpace(space)) return Promise.resolve({ ok: false, reason: "No confirmed space." });
   if (signal.aborted) return Promise.resolve({ ok: false, reason: "Cancelled." });
   return new Promise((resolve) => {
-    const args = ["recap", "simplify", "--json"];
-    if (job.space && SPACE_ID.test(job.space)) args.push("--space", job.space);
+    const args = ["recap", "simplify", "--json", "--space", space];
     if (job.force) args.push("--force");
 
     let settled = false;
@@ -163,19 +164,26 @@ export function runAgentctlSimplify(
 
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
-      if (stdout.length < MAX_OUT) stdout += chunk.slice(0, MAX_OUT - stdout.length);
+      if (settled) return;
+      if (stdout.length + chunk.length > MAX_OUT) {
+        killChild();
+        finish({ ok: false, reason: "Rewrite too large." });
+        return;
+      }
+      stdout += chunk;
     });
     child.on("error", (err) => {
       const code = (err as NodeJS.ErrnoException).code;
       finish({ ok: false, reason: code === "ENOENT" ? "OmaRelay agentctl is not installed." : "Could not run agentctl." });
     });
     child.on("close", (code) => {
-      const line = stdout.trim().split("\n").filter(Boolean).pop() ?? "";
+      if (settled) return;
+      const line = code === 0 ? stdout.trim() : "";
       if (line) {
         try {
           const parsed = JSON.parse(line) as SimplifyResponse;
           if (parsed && typeof parsed === "object" && typeof parsed.ok === "boolean") {
-            return finish(parsed);
+            return finish(parsed.ok ? parsed : { ok: false, reason: "Recap unavailable." });
           }
         } catch {}
       }
@@ -188,7 +196,7 @@ export function runAgentctlSimplify(
         text: job.text,
         ...(job.userPrompt ? { userPrompt: job.userPrompt } : {}),
         ...(job.agent ? { agent: job.agent } : {}),
-        ...(job.space && SPACE_ID.test(job.space) ? { space: job.space } : {}),
+        space,
         ...(job.force ? { force: true } : {}),
       }));
     } catch {
@@ -201,6 +209,7 @@ export type PlainSimplifierOptions = {
   appHome?: string | null;
   runner?: SimplifyRunner;
   onUpdate: (itemId: string, summary: PlainSummary) => void;
+  isCurrent?: (job: PlainJob) => boolean;
   log?: (msg: string) => void;
 };
 
@@ -213,11 +222,13 @@ export class PlainSimplifier {
   private seen = new Map<string, string>(); // itemId -> last text hash processed/queued
   private active: { itemId: string; hash: string; controller: AbortController } | null = null;
   private gen = 0;
+  private isCurrent: (job: PlainJob) => boolean;
 
   constructor(opts: PlainSimplifierOptions) {
     const appHome = opts.appHome ?? null;
     this.runner = opts.runner ?? ((job, signal) => runAgentctlSimplify(resolveAgentctl(appHome), job, signal));
     this.onUpdate = opts.onUpdate;
+    this.isCurrent = opts.isCurrent ?? (() => true);
     this.log = opts.log ?? (() => {});
   }
 
@@ -261,14 +272,19 @@ export class PlainSimplifier {
 
   private pump(): void {
     if (this.active || !this.queue.length) return;
-    const next = this.queue.shift()!;
+    while (this.queue.length && !this.isCurrent(this.queue[0]!)) {
+      const stale = this.queue.shift()!;
+      this.seen.delete(stale.itemId);
+    }
+    const next = this.queue.shift();
+    if (!next) return;
     const gen = this.gen;
     const controller = new AbortController();
     this.active = { itemId: next.itemId, hash: next.hash, controller };
 
     void this.runner(next, controller.signal)
       .then((res) => {
-        if (gen !== this.gen || controller.signal.aborted) return;
+        if (gen !== this.gen || controller.signal.aborted || !this.isCurrent(next)) return;
         if (this.seen.get(next.itemId) !== next.hash) return;
         if (res.ok && typeof res.markdown === "string" && res.markdown.trim()) {
           this.onUpdate(next.itemId, {
@@ -288,13 +304,16 @@ export class PlainSimplifier {
         }
       })
       .catch(() => {
-        if (gen !== this.gen || controller.signal.aborted) return;
+        if (gen !== this.gen || controller.signal.aborted || !this.isCurrent(next)) return;
         const reason = "Could not simplify this reply.";
         this.log(`plain ${next.itemId}: error (${reason})`);
         this.onUpdate(next.itemId, { state: "fallback", reason });
       })
       .finally(() => {
-        if (this.active?.controller === controller) this.active = null;
+        if (this.active?.controller === controller) {
+          this.active = null;
+          if (!controller.signal.aborted && !this.isCurrent(next)) this.seen.delete(next.itemId);
+        }
         if (gen === this.gen) this.pump();
       });
   }

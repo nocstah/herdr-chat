@@ -119,6 +119,14 @@ export function pruneMarkdown(rawText, hostBlocks = null, opts = {}) {
   const raw = String(rawText ?? "").replace(/\r\n?/g, "\n");
   if (!raw.trim()) return { text: "", blocks: [{ type: "markdown", text: "" }], verified: null, hasIssues: false, changed: false };
 
+  // Rebuilding extended or nested fences as triple backticks can make code
+  // appear outside its original block when copied. Preserve them verbatim.
+  if (/^[ \t]*(?:`{4,}|~{3,})/m.test(raw)) {
+    const evidence = checkEvidence(raw);
+    return { text: raw, blocks: hostBlocks?.length ? hostBlocks : [{ type: "markdown", text: raw }],
+      verified: evidence.label, hasIssues: evidence.hasIssues, changed: false };
+  }
+
   const mermaidBySource = new Map();
   const imageBySrc = new Map();
   if (Array.isArray(hostBlocks)) {
@@ -373,7 +381,7 @@ export function plainDisplayOf(it, opts = {}) {
       hit.showRaw === showRaw &&
       hit.text === it.text &&
       hit.blocks === it.blocks &&
-      hit.streaming === it.streaming &&
+      hit.streaming === it.streaming && hit.stopReason === it.stopReason && hit.error === it.error &&
       hit.plain === p &&
       hit.plainState === p?.state &&
       hit.plainText === p?.text && hit.simpleText === p?.simpleText && hit.simpleBlocks === p?.simpleBlocks &&
@@ -392,7 +400,7 @@ export function plainDisplayOf(it, opts = {}) {
         showRaw,
         text: it.text,
         blocks: it.blocks,
-        streaming: it.streaming,
+        streaming: it.streaming, stopReason: it.stopReason, error: it.error,
         plain: p,
         plainState: p?.state,
         plainText: p?.text, simpleText: p?.simpleText, simpleBlocks: p?.simpleBlocks,
@@ -409,8 +417,9 @@ export function plainDisplayOf(it, opts = {}) {
   const rawText = String(it?.text ?? "");
   const rawBlocks = it?.blocks?.length ? it.blocks : [{ type: "markdown", text: rawText }];
 
-  // Nothing written to prune (a picture only): shown as it is.
-  if (!plainMode || showRaw || !rawText.trim() || p?.literal) {
+  // An interrupted reply can have partial text. Never summarize it or show a success badge.
+  const interrupted = Boolean(it?.error) || ["aborted", "length", "error"].includes(it?.stopReason);
+  if (!plainMode || showRaw || !rawText.trim() || p?.literal || interrupted) {
     return store({
       mode: "full",
       blocks: rawBlocks,

@@ -175,6 +175,7 @@ import { failedSendSummary, mergeDraftIntoComposer, removeFailedSend, retainFail
 import { beginEditingQueued, discardEditingQueued, resolveComposerUp, resolveEmptyComposerEnter } from "./queue-logic.js";
 import { GLASS_SHARED, glassColumnPalette, glassTint, resolveChatGlass } from "./glass.js";
 import { ChatPet } from "./pet.js";
+import { validReplySpace } from "./plain-policy.js";
 import { DEFAULT_REPLY_STYLE, REPLY_STYLE_SHARED, REPLY_STYLES, normalizeReplyStyle, plainDisplayOf, usesRewrite, styleLabel, styleOptions, displayedText } from "./plain-prune.js";
 import { COVER_SHARED, READY_SHARED, instantLaunch, startupStatus, matchesStartupDraft, isChatPreparing, isCoveredByLauncher, preparingProgress } from "./preparing.js";
 import { SHARED_PANES, buildSharedPaneEntry, formatSharedDiagnostics, mergeSharedPaneMap, nextSharedStatus, removeSharedPaneEntry, resolveSharedConnState } from "./teammate.js";
@@ -620,10 +621,16 @@ export default class HerdrChat extends View {
       this.placeFrom = null;
       return null;
     }
-    if (p.tab !== this.place.tab) { // the pane moved to another tab: it keeps its id
-      this.place.tab = p.tab;
-      this.place.space = spaces().find((sp) => sp.tabs.some((x) => x.id === p.tab))?.id ?? this.place.space;
+    // A whole tab can move between spaces without changing its id. Never
+    // reuse the last space when the new layout has not arrived yet.
+    const liveSpace = spaces().find((sp) => sp.tabs.some((x) => x.id === p.tab))?.id;
+    if (!liveSpace) {
+      this.place = null;
+      this.placeFrom = null;
+      return null;
     }
+    this.place.tab = p.tab;
+    this.place.space = liveSpace;
     return this.place;
   }
 
@@ -631,7 +638,9 @@ export default class HerdrChat extends View {
   // document may lag a new tab by a moment: tick() asks again until it knows.
   lookupPlace(cx) {
     if (this.placeLooking || Date.now() - (this.placeTried ?? 0) < 600) return;
-    if (this.place && this.findPlace()) return;
+    // A temporary layout lookup failure must not strand a guessed pane
+    // in Clean forever. Retry slowly while a rewrite style is selected.
+    if (this.place && this.findPlace() && (this.placeFrom !== "guess" || Date.now() - this.placeTried < 15000)) return;
     this.placeLooking = true;
     this.placeTried = Date.now();
     cx.spawn(async (cx) => {
@@ -647,7 +656,7 @@ export default class HerdrChat extends View {
           this.log(`place: pane ${live.pane} in tab ${live.tab} (layout document${live.machine ? ` of ${live.machine}` : ""})`);
           if (this.store.loaded) this.publishReady();
           if (this.sharedChat) this.publishShared();
-          if (this.isPlainMode()) this.syncPlainHost(cx);
+          if (this.isPlainMode() && this.findPlace()) this.syncPlainHost(cx);
           // Its host's install is that machine's: the update check compares with it, and its files
           // (images, diagrams) are under that machine's app home (imageRel).
           if (live.machine) cx.spawn(async (cx) => {
@@ -799,8 +808,15 @@ export default class HerdrChat extends View {
       && !this.store.state.dialog
       && !this.bgOpenId
       && !bgTicking(this.store.state.background);
+    const rewriting = !this.peekMode && !this.sharedChat && this.store.loaded && usesRewrite(this.replyStyle());
+    if (rewriting) {
+      if (this.place) this.findPlace();
+      this.syncPlainHost(cx);
+    }
     if (idleBg && (++this.bgTickSkip % 5) !== 0) return;
-    if (!this.peekMode && !this.findPlace()) this.lookupPlace(cx);
+    if (!this.peekMode && !rewriting && this.place) this.findPlace();
+    if (!rewriting && this.store.loaded && this.plainFailed) this.syncPlainHost(cx);
+    if (!this.peekMode && (!this.place || (rewriting && this.placeFrom === "guess"))) this.lookupPlace(cx);
     this.applyZoom();
     if (this.store.loaded && !this.sub && !this.view && !this.sharedChat) this.renameTab();
     let changed = false;
@@ -1574,7 +1590,9 @@ export default class HerdrChat extends View {
   isPlainMode() { return this.replyStyle() !== "full"; }
 
   displayFor(it) {
-    const selected = this.replyStyle();
+    const chosen = this.replyStyle();
+    const space = usesRewrite(chosen) ? this.replySpace() : null;
+    const selected = usesRewrite(chosen) && (!space || (it.plain?.space && it.plain.space !== space)) ? "clean" : chosen;
     const style = usesRewrite(selected) && this.expanded.has(`detail:${it.id}`)
       ? (selected === "simple" ? "plain" : "simple") : selected;
     return plainDisplayOf(it, { style, showRaw: this.expanded.has(`raw:${it.id}`) });
@@ -1610,9 +1628,18 @@ export default class HerdrChat extends View {
     this.flash(styleLabel(this.replyStyle()) + (this.replyStyleOverride ? " for this chat" : " · following default"), cx);
   }
 
+  // A guessed pane can be used to position the UI, never to authorize Recap.
+  replySpace() {
+    const p = this.place;
+    if (this.sharedChat || this.peekMode || this.placeFrom !== "doc" || !p?.space) return null;
+    if (machineOf(p.space) !== machineOf(p.pane)) return null;
+    const space = bare(p.space);
+    return validReplySpace(space) ? space : null;
+  }
+
   retryPlain(it, cx) {
-    if (!usesRewrite(this.replyStyle()) || this.sharedChat) return;
-    const space = this.place?.space ? bare(this.place.space) : null;
+    const space = this.replySpace();
+    if (!space || !usesRewrite(this.replyStyle())) return;
     this.req("simplify_item", { item: it.id, force: true, space }, cx).then((r) => {
       if (!r?.queued) this.flash("This reply can’t be simplified right now", cx);
     }).catch(() => this.flash("Couldn’t retry · showing Clean", cx));
@@ -1620,14 +1647,19 @@ export default class HerdrChat extends View {
 
   /** Notifies the host whether Plain mode is active for this chat so it runs Recap-engine rewrites. */
   syncPlainHost(cx) {
-    if (this.conn?.status !== "connected") return;
-    const enabled = usesRewrite(this.replyStyle()) && !this.sharedChat;
-    const space = this.place?.space ? bare(this.place.space) : null;
+    if (this.conn?.status !== "connected" || this.sharedChat || this.peekMode) return;
+    const space = this.replySpace();
+    const enabled = usesRewrite(this.replyStyle()) && space !== null;
     const key = `${this.conn.connects}:${enabled ? 1 : 0}:${space ?? ""}`;
-    if (key === this.plainSent) return;
+    if (key === this.plainSent || (key === this.plainFailed && Date.now() < this.plainRetryAt)) return;
     this.plainSent = key;
+    this.plainFailed = null;
     this.req("set_plain_mode", { enabled, space }, cx).catch(() => {
-      if (this.plainSent === key) this.plainSent = null;
+      if (this.plainSent === key) {
+        this.plainSent = null;
+        this.plainFailed = key;
+        this.plainRetryAt = Date.now() + 5000;
+      }
     });
   }
 
@@ -7605,8 +7637,8 @@ export default class HerdrChat extends View {
         this.timeline.prepended();
         this.store.prepend(older, d?.hasOlder);
         this.syncCode(cx);
-        if (usesRewrite(this.replyStyle()) && !this.sharedChat) {
-          const space = this.place?.space ? bare(this.place.space) : null;
+        const space = this.replySpace();
+        if (usesRewrite(this.replyStyle()) && space) {
           let asked = 0;
           for (let i = older.length - 1; i >= 0 && asked < 6; i--) {
             const it = older[i];

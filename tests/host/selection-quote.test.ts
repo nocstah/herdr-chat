@@ -86,7 +86,7 @@ test("HerdrChat renders the floating Ctrl+L pill for agent output, quotes on Ctr
     export const nextCommand = () => new Promise(() => {});
     export const notify = () => {};
     export const openOverlay = () => "ov1";
-    export const panes = () => [];
+    export const panes = () => [{ pane: "p1", tab: "tb1" }];
     export const platform = () => "linux";
     export const props = () => ({ chat: "c-test", cwd: "/tmp/proj" });
     export const readTextFile = async (p) => p.endsWith("keys.default.linux.json") ? JSON.stringify({ focusComposer: "ctrl-l", steer: "enter" }) : "";
@@ -94,7 +94,7 @@ test("HerdrChat renders the floating Ctrl+L pill for agent output, quotes on Ctr
     export const setShared = () => {};
     export const settings = () => ({ zoom: 1, dark: true });
     export const shared = () => undefined;
-    export const spaces = () => [];
+    export const spaces = () => [{ id: "s1", tabs: [{ id: "tb1" }] }];
     export const terminals = () => [];
     export const theme = () => ({
       background: "#111111", surface: "#181818", raised: "#222222", popover: "#1e1e1e", hover: "#2a2a2a",
@@ -341,6 +341,7 @@ test("HerdrChat renders the floating Ctrl+L pill for agent output, quotes on Ctr
 
     const modes: boolean[] = [];
     const styles = Object.assign(Object.create(HerdrChat.prototype), {
+      placeFrom: "doc", place: { pane: "p1", tab: "tb1", space: "s1" },
       replyStyleFile: "full", replyStyleOverride: null, picker: null, expanded: new Set(), _expandedVer: 0,
       conn: { status: "connected", connects: 1 }, syncCode() {}, clearSelections() {}, flash() {},
       req: async (name: string, params: any) => { assert.equal(name, "set_plain_mode"); modes.push(params.enabled); },
@@ -366,6 +367,25 @@ test("HerdrChat renders the floating Ctrl+L pill for agent output, quotes on Ctr
     assert.equal(styles.replyStyleOverride, null);
     styles.replyStyleFile = "clean";
     assert.equal(styles.replyStyle(), "clean");
+    styles.place = null;
+    styles.setReplyStyle("plain", cx);
+    assert.equal(modes.at(-1), false);
+    styles.place = { pane: "p1", tab: "tb1", space: "old" };
+    styles.placeFrom = "guess";
+    assert.equal(styles.replySpace(), null);
+    styles.placeFrom = "doc";
+    assert.equal(styles.findPlace().space, "s1", "same tab moved into another space");
+    const oldReply = { ...reply, plain: { ...reply.plain, space: "old" } };
+    assert.equal(styles.displayFor(oldReply).keyPrefix, "pruned:", "hide stale summary until the new space answers");
+    styles.syncPlainHost(cx);
+    assert.equal(modes.at(-1), true);
+    styles.place.space = "other-machine/s1";
+    styles.syncPlainHost(cx);
+    assert.equal(modes.at(-1), false);
+    styles.place = { pane: "other-machine/p1", tab: "other-machine/tb1", space: "other-machine/s1" };
+    assert.equal(styles.replySpace(), "s1");
+    styles.sharedChat = {};
+    assert.equal(styles.replySpace(), null);
   } finally {
     hooks.deregister();
   }

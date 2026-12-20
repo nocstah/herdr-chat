@@ -415,7 +415,7 @@ test("Plain view colored verification boxes, pending pill, and error rows constr
     assert.ok(hasCall(statusRow, "min_w", 0), "status row has min_w(0)");
     assert.ok(hasCall(statusRow, "flex_wrap"), "status row wraps pills cleanly");
 
-    const pendingTree = row({
+    const pendingRow = {
       id: "a-pend",
       kind: "item",
       gap: 0,
@@ -426,18 +426,26 @@ test("Plain view colored verification boxes, pending pill, and error rows constr
         ts: 1_700_000_000_000,
         text: "Updated src/app.ts.\n\n## Verification\n- 10 passed",
         streaming: false,
-        stopReason: "error",
-        error: "A very long error message returned by the upstream provider that must wrap cleanly inside the view area.",
         plain: { state: "pending" },
       },
-    }, ctx);
+    };
+    const pendingTree = row(pendingRow, ctx);
 
     const pendingPill = findNode(pendingTree, (n) => hasCall(n, "id", "plain-pending-a-pend"));
     assert.ok(pendingPill, "renders plain-pending pill");
     assert.ok(hasCall(pendingPill, "max_w_full"), "plain-pending constrains width");
     assert.ok(hasCall(pendingPill, "min_w", 0), "plain-pending has min_w(0)");
 
-    const errText = findNode(pendingTree, (n) => (n.kids ?? []).some((k: unknown) => typeof k === "string" && k.includes("upstream provider")));
+    const errorTree = row({
+      ...pendingRow,
+      item: {
+        ...pendingRow.item,
+        stopReason: "error",
+        error: "A very long error message returned by the upstream provider that must wrap cleanly inside the view area.",
+      },
+    }, ctx);
+    assert.ok(!findNode(errorTree, (n) => hasCall(n, "id", "plain-pending-a-pend")), "a failed answer stops showing pending");
+    const errText = findNode(errorTree, (n) => (n.kids ?? []).some((k: unknown) => typeof k === "string" && k.includes("upstream provider")));
     assert.ok(errText, "renders assistant error text");
     assert.ok(hasCall(errText, "whitespace_normal"), "error text wraps");
     assert.ok(hasCall(errText, "flex_1") && hasCall(errText, "min_w", 0), "error text shrinks inside flex row");

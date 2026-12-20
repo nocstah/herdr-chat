@@ -51,6 +51,7 @@ export type PlainSummary = {
   text?: string;
   blocks?: Block[];
   simpleText?: string;
+  space?: string;
   simpleBlocks?: Block[];
   literal?: boolean;
   verified?: string | null;
@@ -459,6 +460,7 @@ export class Timeline {
       case "assistant_delta": {
         const it = this.blockItem(ev.index, ev.kind, now);
         if (typeof ev.delta === "string" && it.text.length < LIMITS.text) {
+          if (it.kind === "assistant") delete it.plain;
           it.text = bounded(it.text + ev.delta);
           this.dirty.add(it.id);
         }
@@ -466,7 +468,11 @@ export class Timeline {
       }
       case "assistant_block_end": {
         const it = this.blockItem(ev.index, ev.kind, now);
-        if (typeof ev.text === "string") it.text = bounded(ev.text);
+        if (typeof ev.text === "string") {
+          const text = bounded(ev.text);
+          if (it.kind === "assistant" && it.text !== text) delete it.plain;
+          it.text = text;
+        }
         if (it.kind === "thinking") {
           it.streaming = false;
           const t0 = this.msgs.get(this.msgKey)?.thinkingStart.get(ev.index);
@@ -563,7 +569,9 @@ export class Timeline {
         const known = c.blocks.get(index);
         if (!known && !b.text) return;
         const it = this.blockItem(index, "text", now) as AssistantItem;
-        it.text = bounded(b.text);
+        const text = bounded(b.text);
+        if (it.text !== text) delete it.plain;
+        it.text = text;
         it.streaming = false;
         this.dirty.add(it.id);
         lastText = it;

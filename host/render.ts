@@ -321,9 +321,13 @@ export class Renderer {
     const plainText = item.plain?.state === "ready" && typeof item.plain.text === "string" ? item.plain.text : undefined;
     const simpleText = item.plain?.state === "ready" ? item.plain.simpleText : undefined;
     const s = this.seen.get(item);
-    if (s && s.simpleText === simpleText && s.text === item.text && s.plainText === plainText && s.streaming === item.streaming && s.theme === this.themeKey) return;
+    // A retry may return identical prose in a newly allocated summary,
+    // without the rich blocks attached to the previous result.
+    const needBlocks = plainText !== undefined && (!item.plain?.blocks ||
+      (simpleText !== undefined && simpleText !== plainText && !item.plain?.simpleBlocks));
+    if (!needBlocks && s && s.simpleText === simpleText && s.text === item.text && s.plainText === plainText && s.streaming === item.streaming && s.theme === this.themeKey) return;
     const rawChanged = !s || s.text !== item.text || s.streaming !== item.streaming || s.theme !== this.themeKey;
-    const plainChanged = !s || s.simpleText !== simpleText || s.plainText !== plainText || s.theme !== this.themeKey;
+    const plainChanged = needBlocks || !s || s.simpleText !== simpleText || s.plainText !== plainText || s.theme !== this.themeKey;
     this.seen.set(item, { text: item.text, plainText, simpleText, streaming: item.streaming, theme: this.themeKey });
     if (rawChanged) {
       item.blocks = this.renderBlocks(item.text, item.streaming);

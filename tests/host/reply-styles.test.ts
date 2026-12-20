@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { idle, startHost } from "./harness.ts";
 import { Chat } from "../../host/chat.ts";
 import { Timeline, type PlainSummary } from "../../host/timeline.ts";
 import { PlainSimplifier, substantive, type SimplifyRunner } from "../../host/plain.ts";
@@ -151,4 +152,103 @@ test("explicit retry replaces a failed request and literal answers never leave t
   queue.enqueue({ ...job, userPrompt: "Draft an email" });
   assert.equal(states.at(-1)?.literal, true);
   assert.equal(count, 2);
+});
+
+test("partial results, qualifications and quoted successes are never green", () => {
+  for (const result of [
+    "8 passed out of 10.", "8 passed (out of 10).", "8 passed, 2 ignored.",
+    "Tests passed. CI is running.", "9 passed.\n## Failed tests",
+    "8 of 10 tests passed.", "0/12 passed.", "3 passed, 2 cancelled.", "10 passed, 1 canceled.",
+    "Tests passed locally, but CI is still running.", "I can't say the tests passed.", "Tests might have passed.",
+    "9 passed.\n## Browser tests not run", "5 passed.\n## Integration checks cancelled",
+    "Tests passed, except the manual checks.", "> All tests passed.", "Tests passed. CI pending.",
+  ]) {
+    const text = "Updated.\n## Verification\n" + result;
+    const clean = plainDisplayOf({ text }, { style: "clean" });
+    assert.notEqual(checkEvidence(text).status, "passed", result);
+    assert.ok(clean.text.includes(result), result);
+  }
+  assert.equal(checkEvidence("8/8 tests passed.").label, "8 passed.");
+  assert.equal(checkEvidence("8 passed out of 8.").label, "8 passed.");
+  assert.equal(checkEvidence("8 passed, 0 ignored.").label, "8 passed.");
+  assert.equal(checkEvidence("3 passed, 0 cancelled.").status, "passed");
+});
+
+test("unknown space, interrupted answers, out-of-scope retries and old prompts stay local", async () => {
+  const sent: string[] = [];
+  const chat = host(async job => { sent.push(job.itemId); return { ok: false }; });
+  for (const value of [null, undefined, "", " ", "x/y", "x".repeat(129)]) {
+    assert.equal(chat.setPlainMode(true, value).enabled, false);
+  }
+  assert.equal(sent.length, 0);
+  chat.timeline.get("10").stopReason = "length";
+  chat.timeline.get("9").stopReason = "aborted";
+  chat.timeline.get("8").error = "Stopped";
+  chat.setPlainMode(true, "a");
+  await tick();
+  assert.ok(sent.every(id => Number(id) < 8));
+  for (const space of [null, undefined, "", "b"]) assert.equal(chat.simplifyItem("7", space, true).queued, false);
+  chat.timeline.add({ id: "u1", kind: "user", text: "Earlier question", source: "composer" });
+  chat.timeline.add({ id: "u2", kind: "user", text: "", source: "composer" });
+  assert.equal(chat.precedingUserPrompt(chat.timeline.items.length), undefined);
+  chat.timeline.add({ id: "u3", kind: "user", text: "App metadata", source: "system" });
+  assert.equal(chat.precedingUserPrompt(chat.timeline.items.length), undefined);
+});
+
+test("changed and removed messages do not receive queued or late results", async () => {
+  let finish!: () => void;
+  const live = new Set(["one", "two", "three"]);
+  const ran: string[] = [], ready: string[] = [];
+  const q = new PlainSimplifier({
+    isCurrent: job => live.has(job.itemId),
+    runner: async job => {
+      ran.push(job.itemId);
+      if (job.itemId === "one") await new Promise<void>(resolve => { finish = resolve; });
+      return { ok: true, markdown: "Done." };
+    },
+    onUpdate: (id, value) => { if (value.state === "ready") ready.push(id); },
+  });
+  for (const id of live) q.enqueue({ itemId: id, text: raw, history: true });
+  live.delete("one"); live.delete("two");
+  finish(); await tick();
+  assert.deepEqual(ran, ["one", "three"]);
+  assert.deepEqual(ready, ["three"]);
+});
+
+test("last requesting window disconnects and cancels the host rewrite subscription", async () => {
+  const h = await startHost({ name: "style-scope", scenario: { default: [{ assistant: { text: raw } }] },
+    env: { HERDR_CHAT_AGENTCTL: "/nonexistent/disposable-agentctl" } });
+  try {
+    const c = h.client;
+    await c.waitFor(idle, 10000);
+    const first = await h.connect("mod");
+    const second = await h.connect("mod");
+    for (const view of [first, second]) await view.req("set_plain_mode", { enabled: true, space: "test" });
+    await c.req("set_plain_mode", { enabled: false, space: "test" });
+    first.close();
+    await c.req("send", { text: "What's new?" });
+    const answer = () => h.items("assistant").at(-1);
+    await c.waitFor(() => answer()?.plain?.state === "fallback", 5000, "fallback");
+    assert.equal((await c.req("simplify_item", { space: "test", item: answer().id, force: true })).queued, false);
+    second.close();
+    await c.waitFor(() => !answer()?.plain, 5000, "subscription cleared");
+  } finally { await h.stop(); }
+});
+
+test("interrupted replies and literal nested code keep their original text in every style", () => {
+  const code = "Here is the example.\n````md\n```sh\n! echo sample\n```\n````";
+  const blocks = [{ type: "code", code: "```sh\n! echo sample\n```", lang: "md", open: false }];
+  for (const style of ["clean", "plain", "simple"]) {
+    const d = plainDisplayOf({ text: code, blocks }, { style });
+    assert.equal(d.text, code);
+    assert.equal(d.blocks, blocks);
+    for (const stopReason of ["aborted", "length", "error"]) {
+      const item = { text: raw, plain: summary, stopReason: "stop" };
+      plainDisplayOf(item, { style });
+      item.stopReason = stopReason;
+      const original = plainDisplayOf(item, { style });
+      assert.equal(original.text, raw);
+      assert.equal(original.verified, null);
+    }
+  }
 });
