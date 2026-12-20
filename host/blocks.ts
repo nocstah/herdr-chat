@@ -16,7 +16,73 @@ export type PictureOf = (src: string) => { path: string; size: ImageSize | null 
 // `![words](destination "title")`: a destination in <…>, or without spaces (one level of
 // parentheses), the title optional, backslash escapes in both.
 const PICTURE = /!\[((?:[^\]\\\n]|\\.)*)\]\([ \t]*(<[^<>\n]*>|(?:[^\s()\\<]|\\.|\((?:[^\s()\\]|\\.)*\))+)(?:[ \t]+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\)))?[ \t]*\)/y;
+const PICTURE_GLOBAL = /!\[((?:[^\]\\\n]|\\.)*)\]\([ \t]*(<[^<>\n]*>|(?:[^\s()\\<]|\\.|\((?:[^\s()\\]|\\.)*\))+)(?:[ \t]+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\)))?[ \t]*\)/g;
+const LINK_IMAGE_RE = /(?<!!)\[((?:[^\]\\\n]|\\.)*)\]\([ \t]*(<[^<>\n]*>|(?:[^\s()\\<]|\\.|\((?:[^\s()\\]|\\.)*\))+)(?:[ \t]+(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\((?:[^()\\]|\\.)*\)))?[ \t]*\)/g;
+const FILE_URI_IMAGE_RE = /file:\/\/[^\s"'`<>()[\],;]{1,500}\.(?:png|jpe?g|gif|webp|svg)(?=[\s"'`<>()[\],;]|$)/gi;
+const QUOTED_IMAGE_RE = /(["'`])([^"'`\r\n]{1,400}\.(?:png|jpe?g|gif|webp|svg))\1/gi;
+const BARE_IMAGE_RE = /(?:^|[\s([{:=>,])((?:~\/|\/|\.\.?\/|[^\s"'`<>()[\]{}:;,!?/]+\/)?[^\s"'`<>()[\]{}:;,!?/][^\s"'`<>()[\]{}:;,!?]{0,300}\.(?:png|jpe?g|gif|webp|svg))(?=[\s)\]}:,;!?]|$)/gi;
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg)$/i;
+const IMAGE_EXT_ANY_RE = /\.(?:png|jpe?g|gif|webp|svg)(?=[^A-Za-z0-9]|$)/i;
+const SKIP_SCHEME_RE = /^(?:https?|data|blob|mailto|team-asset|javascript):/i;
+const MAX_INLINE_REF_IMAGES = 16;
 const unescape = (s: string) => s.replace(/\\([!-/:-@[-`{-~])/g, "$1");
+
+function linePrefixLabel(line: string, matchIndex: number): string {
+  const before = line
+    .slice(0, matchIndex)
+    .replace(/^\s*(?:[-*+]|\d{1,9}[.)])\s+/, "")
+    .replace(/[*_~`]/g, "")
+    .replace(/[:\s—–-]+$/, "")
+    .trim();
+  if (!before || before.length > 72) return "";
+  return before;
+}
+
+/**
+ * Extract local image references embedded in a prose or list line (e.g.
+ * `- Before: \`/tmp/.../before.png\``, `Before: /tmp/.../before.png`, `[shot](out/a.png)`,
+ * or `Here: ![shot](out/a.png)`), skipping web/data URLs.
+ */
+export function extractLineImageRefs(line: string): { alt: string; src: string }[] {
+  if (!IMAGE_EXT_ANY_RE.test(line) && !line.includes("![")) return [];
+  const hits: { index: number; alt: string; src: string }[] = [];
+  const seenSrc = new Set<string>();
+  const push = (index: number, rawSrc: string, explicitAlt?: string) => {
+    let src = rawSrc.trim().replace(/^<|>$/g, "").replace(/\\+$/, "");
+    if (!src || src.startsWith("//") || SKIP_SCHEME_RE.test(src)) return;
+    if (src.includes("://") && !/^file:\/\//i.test(src)) return;
+    if (!IMAGE_EXT_RE.test(src)) return;
+    if (seenSrc.has(src)) return;
+    seenSrc.add(src);
+    const alt = (explicitAlt && explicitAlt.trim()) || linePrefixLabel(line, index) || src.split("/").pop() || "";
+    hits.push({ index, alt, src });
+  };
+
+  for (const m of line.matchAll(PICTURE_GLOBAL)) {
+    const dest = m[2]!;
+    push(m.index ?? 0, dest.startsWith("<") ? dest.slice(1, -1) : unescape(dest), unescape(m[1]!));
+  }
+  for (const m of line.matchAll(LINK_IMAGE_RE)) {
+    const dest = m[2]!;
+    push(m.index ?? 0, dest.startsWith("<") ? dest.slice(1, -1) : unescape(dest), unescape(m[1]!));
+  }
+  for (const m of line.matchAll(FILE_URI_IMAGE_RE)) {
+    push(m.index ?? 0, m[0]!);
+  }
+  for (const m of line.matchAll(QUOTED_IMAGE_RE)) {
+    push(m.index ?? 0, m[2]!);
+  }
+  for (const m of line.matchAll(BARE_IMAGE_RE)) {
+    const tok = m[1]!;
+    const idx = m.index ?? 0;
+    const prefix = line.slice(Math.max(0, idx - 12), idx + (m[0]!.length - tok.length));
+    if (/:\/\/\S*$/.test(prefix)) continue;
+    push(idx, tok);
+  }
+
+  hits.sort((a, b) => a.index - b.index);
+  return hits.map(({ alt, src }) => ({ alt, src }));
+}
 
 /**
  * The pictures of a line that holds nothing else (`agentctl show --inline` prints one a line),
@@ -72,12 +138,19 @@ function langOf(info: string): string | null {
  * pictures whose files it all finds is an image block per picture; the last
  * line of a streaming answer waits (it can still grow).
  */
-export function splitBlocks(text: string, streaming: boolean, picture?: PictureOf): RawBlock[] {
+export function splitBlocks(
+  text: string,
+  streaming: boolean,
+  picture?: PictureOf,
+  opts?: { inlineRefs?: boolean },
+): RawBlock[] {
   const out: RawBlock[] = [];
   let md: string[] = [];
   let fence: { char: string; len: number; indent: number; lang: string | null; lines: string[] } | null = null;
   // List context: the content column of the current list item, so an indented fence inside it counts.
   let listCol = -1;
+  let inlineRefCount = 0;
+  const allowInlineRefs = Boolean(opts?.inlineRefs);
 
   const flushMd = () => {
     while (md.length && !md[0]!.trim()) md.shift();
@@ -119,11 +192,12 @@ export function splitBlocks(text: string, streaming: boolean, picture?: PictureO
         continue;
       }
     }
-    if (picture && line.includes("![") && !(streaming && n === lines.length - 1)) {
-      const indent = width(/^[ \t]*/.exec(line)![0]);
-      const placed = indent <= 3 || (listCol >= 0 && indent >= listCol && indent <= listCol + 3);
-      const refs = placed ? pictureLine(line) : null;
-      const files = refs?.map((r) => picture(r.src));
+    const lineIndent = width(/^[ \t]*/.exec(line)![0]);
+    const placed = lineIndent <= 3 || (listCol >= 0 && lineIndent >= listCol && lineIndent <= listCol + 3);
+    const canResolveLine = Boolean(picture && placed && !(streaming && n === lines.length - 1));
+    if (canResolveLine && line.includes("![")) {
+      const refs = pictureLine(line);
+      const files = refs?.map((r) => picture!(r.src));
       if (refs && files?.every(Boolean)) {
         flushMd();
         refs.forEach((r, k) => out.push({ type: "image", alt: r.alt, src: r.src, ...files[k]! }));
@@ -133,7 +207,31 @@ export function splitBlocks(text: string, streaming: boolean, picture?: PictureO
     md.push(line);
     const li = LIST_RE.exec(line);
     if (li) listCol = width(li[1]!) + li[2]!.length + Math.max(1, width(li[3]!));
-    else if (line.trim() && width(/^[ \t]*/.exec(line)![0]) === 0) listCol = -1;
+    else if (line.trim() && lineIndent === 0) listCol = -1;
+
+    // Prose/bullet lines mentioning existing local image paths (e.g. `- Before: `/tmp/.../a.png``):
+    // keep the labeled prose line intact and render the verified image(s) immediately underneath.
+    if (allowInlineRefs && canResolveLine && inlineRefCount < MAX_INLINE_REF_IMAGES) {
+      const refs = extractLineImageRefs(line);
+      if (refs.length) {
+        const resolved: { alt: string; src: string; path: string; size: ImageSize | null }[] = [];
+        const seenPaths = new Set<string>();
+        for (const r of refs) {
+          if (inlineRefCount + resolved.length >= MAX_INLINE_REF_IMAGES) break;
+          const file = picture!(r.src);
+          if (!file || seenPaths.has(file.path)) continue;
+          seenPaths.add(file.path);
+          resolved.push({ alt: r.alt, src: r.src, ...file });
+        }
+        if (resolved.length) {
+          flushMd();
+          for (const img of resolved) {
+            out.push({ type: "image", ...img });
+            inlineRefCount++;
+          }
+        }
+      }
+    }
   }
   if (fence) emitFence(streaming);
   flushMd();

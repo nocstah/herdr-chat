@@ -4,13 +4,14 @@
 // streaming text is re-split at most once per 50 ms flush. Closed code blocks
 // and mermaid renders are cached by content hash.
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { splitBlocks } from "./blocks.ts";
 import { imageSize } from "./imagesize.ts";
 import type { ImageSize } from "./imagesize.ts";
+import { isSafeSvg } from "./media.ts";
 import { highlight, langForPath, plainLines, MAX_LINES } from "./highlight.ts";
 import { renderMermaid, DEFAULT_THEME, DIAGRAM_STYLE } from "./mermaid.ts";
 import type { Theme } from "./mermaid.ts";
@@ -283,7 +284,7 @@ export class Renderer {
   }
 
   renderBlocks(text: string, streaming: boolean): Block[] {
-    const blocks = splitBlocks(text, streaming, (src) => this.picture(src, streaming)).map((b): Block => {
+    const blocks = splitBlocks(text, streaming, (src) => this.picture(src, streaming), { inlineRefs: true }).map((b): Block => {
       if (b.type === "markdown" || b.type === "image") return b;
       if (b.type === "code") {
         if (b.open) {
@@ -398,12 +399,25 @@ export class Renderer {
   }
 
   private copyPicture(file: string, key: string): { path: string; size: ImageSize | null } | null {
+    let fd: number | null = null;
     try {
-      const bytes = readFileSync(file);
+      fd = openSync(file, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+      const st = fstatSync(fd);
+      if (!st.isFile() || st.size <= 0 || st.size > MAX_PICTURE) return null;
+      const cap = Math.min(MAX_PICTURE, st.size) + 1;
+      const buf = Buffer.allocUnsafe(cap);
+      let total = 0;
+      while (total < cap) {
+        const n = readSync(fd, buf, total, cap - total, null);
+        if (n <= 0) break;
+        total += n;
+      }
+      if (total <= 0 || total > MAX_PICTURE) return null;
+      const bytes = buf.subarray(0, total);
       const svg = /\.svg$/i.test(file);
-      // An SVG is sized by the mod (its viewBox); a raster's size comes from its header, which also says it is one.
+      // An SVG is sized by the mod (its viewBox) and must pass strict safe-SVG checks; a raster's size comes from its header.
       const size = svg ? null : imageSize(bytes);
-      if (svg ? !bytes.includes("<svg") : !size) return null;
+      if (svg ? !isSafeSvg(bytes) : !size) return null;
       // Its own name (the viewer's title says it) in a folder of its own per file content.
       const folder = join(this.dir!, `picture-${key}`);
       const path = join(folder, basename(file));
@@ -413,6 +427,10 @@ export class Renderer {
     } catch (e) {
       this.log(`picture: ${e instanceof Error ? e.message : String(e)}`);
       return null;
+    } finally {
+      if (fd !== null) {
+        try { closeSync(fd); } catch {}
+      }
     }
   }
 

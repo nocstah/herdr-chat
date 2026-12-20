@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
-import { pictureLine, splitBlocks } from "../../host/blocks.ts";
+import { extractLineImageRefs, pictureLine, splitBlocks } from "../../host/blocks.ts";
 import { pictureFiles } from "../../host/render.ts";
 import { startHost, idle } from "./harness.ts";
 
@@ -135,6 +135,63 @@ test("a host copies the pictures an answer shows and sends image blocks with the
     // The same answer again (history after a restart, or a re-send) uses the same copy.
     assert.equal(new Set(images.map((b: any) => b.path)).size, 3);
     assert.ok(images.every((b: any) => existsSync(b.path)));
+  } finally {
+    await h.stop();
+  }
+});
+
+test("splitBlocks({ inlineRefs: true }) renders backticked, bare, and linked local image paths inline beneath prose lines", async () => {
+  const refs = extractLineImageRefs("- Before: `/tmp/claude-1000/proj/scratchpad/before-desktop.png`");
+  assert.deepEqual(refs, [{ alt: "Before", src: "/tmp/claude-1000/proj/scratchpad/before-desktop.png" }]);
+
+  const bareRefs = extractLineImageRefs("After, phone and 800px wide (dark): /tmp/claude-1000/proj/scratchpad/after-phone-dark.png");
+  assert.deepEqual(bareRefs, [{ alt: "After, phone and 800px wide (dark)", src: "/tmp/claude-1000/proj/scratchpad/after-phone-dark.png" }]);
+
+  assert.deepEqual(extractLineImageRefs("Visit https://example.com/logo.png for info"), []);
+
+  const dir = join(process.env.TMPDIR || "/tmp", `herdr-chat-inline-refs-${process.pid}`);
+  const cwd = join(dir, "cwd");
+  const scratch = join(dir, "scratchpad");
+  mkdirSync(cwd, { recursive: true });
+  mkdirSync(scratch, { recursive: true });
+  const before = join(scratch, "before-desktop.png");
+  const after = join(scratch, "after-desktop.png");
+  const phone = join(scratch, "after-phone-dark.png");
+  writeFileSync(before, png(80, 50));
+  writeFileSync(after, png(84, 52));
+  writeFileSync(phone, png(40, 80));
+
+  const reply = [
+    "Screenshots:",
+    `- Before: \`${before}\``,
+    `- After, desktop: \`${after}\``,
+    `After, phone and 800px wide (dark): ${phone}`,
+    `- Missing: \`${join(scratch, "nope.png")}\``,
+    "```txt",
+    before,
+    "```",
+  ].join("\n");
+
+  const h = await startHost({
+    name: "inline-refs",
+    cwd,
+    scenario: { prompts: [{ match: ".", steps: [{ assistant: { text: reply, chunk: 60, every: 5 } }] }] },
+  });
+  try {
+    const c = h.client;
+    await c.waitFor(idle, 10_000);
+    await c.req("send", { text: "Show screenshots" });
+    await c.waitFor(
+      (x: any) => idle(x) && x.items.some((i: any) => i.kind === "assistant" && !i.streaming && i.text.startsWith("Screenshots:")),
+      15_000,
+      "reply with inline image refs",
+    );
+    const answer = c.items.find((i: any) => i.kind === "assistant" && i.text.startsWith("Screenshots:"))!;
+    const imgs = answer.blocks.filter((b: any) => b.type === "image");
+    assert.equal(imgs.length, 3, "only the 3 existing non-fenced image paths become inline image blocks");
+    assert.deepEqual(imgs.map((b: any) => b.alt), ["Before", "After, desktop", "After, phone and 800px wide (dark)"]);
+    assert.equal(c.state.media.length, 3, "all 3 prose-referenced images also populate state.media for the gallery");
+    assert.deepEqual(c.state.media.map((m: any) => m.name), ["before-desktop.png", "after-desktop.png", "after-phone-dark.png"]);
   } finally {
     await h.stop();
   }

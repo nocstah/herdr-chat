@@ -59,6 +59,7 @@ export const MAX_MEDIA_ITEMS = 120;
 export const MAX_IMAGES_PER_TOOL = 12;
 
 const PICTURE_EXT = /\.(?:png|jpe?g|gif|webp|svg)$/i;
+const PICTURE_EXT_ANY = /\.(?:png|jpe?g|gif|webp|svg)(?=[^A-Za-z0-9]|$)/i;
 const MAX_SCAN_TEXT = 256 * 1024;
 const MAX_CANDIDATES_PER_TOOL = 64;
 const TIER_B_MAX_DEPTH = 3;
@@ -748,7 +749,7 @@ export class MediaTracker {
           this.onToolEnded(it, fullOutputOf(it.id) ?? it.output, { live: false });
         }
       } else if (it.kind === "assistant" && !it.streaming) {
-        if (prepareAssistant && !it.blocks && it.text.includes("![")) {
+        if (prepareAssistant && !it.blocks && (it.text.includes("![") || PICTURE_EXT_ANY.test(it.text))) {
           prepareAssistant(it);
         }
         this.onAssistantItem(it);
