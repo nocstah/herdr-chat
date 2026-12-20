@@ -10,6 +10,7 @@ import { v_flex, h_flex, TextView } from "gpui-base";
 import { alpha, codeLine, homeRel, icon, monoFont, plural, spinner } from "./util.js";
 import { SPACE } from "./space.js";
 import { linkPaths } from "./paths.js";
+import { verbatimPlainMarkdown } from "./paste.js";
 import { oneLine, runsInCode } from "./bang.js";
 import { decorateInlineCode, findMatchRanges, flavorPalette, inlineCodeRanges, mdChunks, parseInlineSpans, picturesAsLinks, stripHeading } from "./flavor.js";
 import { groupVerificationBlocks, verificationOpen } from "./verification.js";
@@ -59,6 +60,32 @@ export const prose = (id, text, onLink, opts) => {
   }
   return onLink ? view.on_link_click(onLink) : view;
 };
+
+/**
+ * Renders literal plain text inside a selectable GPUI `TextView.markdown` (CommonMark-escaped,
+ * raw HTML disabled) so error messages, notices, banners, tool outputs, and dialog details can
+ * be drag-selected and copied with Cmd/Ctrl+C or right-click Copy.
+ * Passes `source: null` to `onSelect` so copied selections stay unescaped.
+ *
+ * @param {string} id
+ * @param {string} text
+ * @param {{ onSelect?: ((viewId: string, sel: any, meta: any, cx: any) => void) | null, itemId?: string | null, findQuery?: string | null, findColor?: string | null }} [opts]
+ */
+export function selectablePlain(id, text, opts = {}) {
+  const raw = String(text ?? "");
+  const md = verbatimPlainMarkdown(raw) || " ";
+  let view = TextView.markdown(id, md).selectable(true);
+  if (typeof view.raw_html === "function") view = view.raw_html(false);
+  if (opts?.findQuery && opts?.findColor && typeof view.highlight_range === "function") {
+    for (const r of findMatchRanges(md, opts.findQuery)) view = view.highlight_range(r.start, r.end, opts.findColor);
+  }
+  if (opts?.onSelect && typeof view.on_selection_change === "function") {
+    const onSelect = opts.onSelect;
+    const itemId = opts.itemId ?? null;
+    view = view.on_selection_change((sel, cx) => onSelect(id, sel, { itemId, source: null }, cx));
+  }
+  return view;
+}
 
 // The space above a piece of an answer, after `prev` (null: the first).
 const above = (heading, prev) => (prev == null ? 0 : heading ? SPACE.headingAbove : prev.heading ? SPACE.headingBelow : SPACE.block);

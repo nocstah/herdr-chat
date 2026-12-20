@@ -8,7 +8,7 @@ import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView } 
 import { alpha, icon } from "./util.js";
 import { SPACE } from "./space.js";
 import { toolIcon, toolTitle } from "./cards.js";
-import { copyButton, diffView } from "./rich.js";
+import { copyButton, diffView, selectablePlain } from "./rich.js";
 import { QuestionsForm } from "./questions.js";
 import { reasonPlaceholder } from "./reason.js";
 import { commandSteps } from "./perm-format.js";
@@ -117,7 +117,10 @@ export class DialogCard {
         .when(left != null, (e) => e.child(div().text_size(11).text_color(t.dim).child(`answers itself in ${left}s`)))
         .child(div().id("dlg-cancel").cursor_pointer().text_size(11).text_color(t.dim).hover((s) => s.text_color(t.foreground))
           .on_click((_e, cx) => answer("cancel", null, cx)).child("Esc")))
-      .when(Boolean(d.message), (e) => e.child(div().text_size(12.5).text_color(t.muted).child(d.message)))
+      .when(Boolean(d.message), (e) => e.child(h_flex().w_full().min_w(0).gap(6).items_start()
+        .child(div().flex_1().min_w(0).cursor_text().text_size(12.5).line_height("18px")
+          .child(selectablePlain(`dlg-msg-${d.id}`, d.message, { onSelect: c?.onSelect })))
+        .when(Boolean(c?.copy && c?.copied), (x) => x.child(div().flex_none().child(copyButton(`dlg-msg:${d.id}`, d.message, c, { size: 11.5, tip: "Copy" }))))))
       .child(body);
   }
 
@@ -165,8 +168,10 @@ export class DialogCard {
       .child(toolTitle({ ...tl, id: `perm-${d.id}` }, tl.detail ?? { type: "generic", tool: tl.name }, c)) : null;
     // An edit to approve: its change, as an edit card shows it.
     const diff = tl?.detail?.diffLines?.length ? div().id(`dlg-diff-${d.id}`).max_h(240).overflow_y_scroll().child(diffView(`perm-${d.id}`, tl.detail.diffLines, c)) : null;
-    const args = tl && !tl.detail && tl.args && tl.args !== "{}" ? div().px(10).py(6).rounded(8).bg(t.background).font_family(c.mono).text_size(11.5)
-      .text_color(t.dim).max_h(120).overflow_hidden().child(tl.args) : null;
+    const args = tl && !tl.detail && tl.args && tl.args !== "{}" ? h_flex().w_full().min_w(0).gap(6).items_start().px(10).py(6).rounded(8).bg(t.background).font_family(c.mono).text_size(11.5)
+      .max_h(120).overflow_y_scroll()
+      .child(div().flex_1().min_w(0).cursor_text().child(selectablePlain(`dlg-args-${d.id}`, tl.args, { onSelect: c?.onSelect })))
+      .when(Boolean(c?.copy && c?.copied), (e) => e.child(div().flex_none().child(copyButton(`dlg-args:${d.id}`, tl.args, c, { size: 11.5, tip: "Copy arguments" })))) : null;
     const labelMaxW = Math.max(180, (c?.colW ?? 600) - 84);
     const button = (ch, i) => {
       const allow = ch.kind === "allow", deny = ch.kind === "deny";
@@ -190,14 +195,27 @@ export class DialogCard {
     }
     const reasonView = (msg) => {
       if (/\n|^#|\*\*/.test(msg)) {
-        return div().id("dlg-message").max_h(260).overflow_y_scroll().px(10).py(8).rounded(8).bg(t.background).text_size(13).child(TextView.markdown(`dlg-md-${d.id}`, msg));
+        const mdId = `dlg-md-${d.id}`;
+        let mdView = TextView.markdown(mdId, msg).selectable(true);
+        if (typeof mdView.raw_html === "function") mdView = mdView.raw_html(false);
+        if (c?.onSelect && typeof mdView.on_selection_change === "function") {
+          mdView = mdView.on_selection_change((sel, cx) => c.onSelect(mdId, sel, { itemId: null, source: msg }, cx));
+        }
+        return v_flex().w_full().min_w(0).gap(4)
+          .child(div().id("dlg-message").max_h(260).overflow_y_scroll().px(10).py(8).rounded(8).bg(t.background).text_size(13).cursor_text().child(mdView))
+          .when(Boolean(c?.copy && c?.copied), (e) => e.child(h_flex().justify_end().child(copyButton(`dlg-md:${d.id}`, msg, c, { size: 11.5, tip: "Copy" }))));
       }
+      const plain = div().flex_1().min_w(0).cursor_text().text_size(12.5).line_height("18px")
+        .child(selectablePlain(`dlg-reason-${d.id}`, msg, { onSelect: c?.onSelect }));
+      const row = h_flex().w_full().min_w(0).gap(6).items_start()
+        .child(plain)
+        .when(Boolean(c?.copy && c?.copied), (e) => e.child(div().flex_none().child(copyButton(`dlg-reason:${d.id}`, msg, c, { size: 11.5, tip: "Copy" }))));
       if (cmdBlock) {
         return v_flex().w_full().min_w(0).gap(3).px(2)
           .child(div().text_size(11).font_medium().text_color(t.dim).child("Reason"))
-          .child(div().text_size(12.5).line_height("18px").text_color(t.muted).child(msg));
+          .child(row);
       }
-      return div().text_size(12.5).line_height("18px").text_color(t.muted).child(msg);
+      return row;
     };
     return this.frame(d, pending, t, answer, "shield", hasDeny ? "deny" : "cancel")
       .children(cmdBlock ? [cmdBlock] : [])

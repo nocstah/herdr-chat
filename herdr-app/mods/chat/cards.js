@@ -12,7 +12,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, TextView } from "gpui-base";
 import { absTime, alpha, count, duration, fileChip, icon, money, plural, relTime, shortPath, spinner, thumbnail, typedText, unwrapHc, unwrapTeammate } from "./util.js";
-import { blocks, copyButton, diffView, outputBox, prose, textDiff } from "./rich.js";
+import { blocks, copyButton, diffView, outputBox, prose, selectablePlain, textDiff } from "./rich.js";
 import { cardLive, defaultOpen, groupCards, groupSummary, thinkingOpen, thinkingPreview } from "./rows.js";
 import { SPACE } from "./space.js";
 import { keepBreaks } from "./lines.js";
@@ -20,6 +20,7 @@ import { verbatimUserMarkdown } from "./paste.js";
 import { flavorPalette, findMatchRanges, toolVerb } from "./flavor.js";
 import { plainDisplayOf, displayedText, styleLabel } from "./plain-prune.js";
 import { formatForChat } from "./chat-copy.js";
+import { assistantCopyText, assistantErrorText, noticeText, planCopyText, toolCopyText } from "./selcopy.js";
 import { formatCodexRepliesText, parseCodexQuestionReply, parseSystemEnvelope, provenanceLabel } from "./envelopes.js";
 
 export const TOOL_PREVIEW = 20;
@@ -468,7 +469,7 @@ function assistant(it, c, footer, slot) {
         return e.child(h_flex().id(`plain-verif-${it.id}`).flex_none().max_w_full().min_w(0).overflow_hidden().px(8).py(3).gap(6).items_start().rounded(7)
           .bg(alpha(col, 0.11)).border_1().border_color(alpha(col, 0.28)).text_size(12).line_height("18px").text_color(col)
           .child(div().flex_none().pt(3).child(icon(display.hasIssues ? "alert" : "check", 12).text_color(col)))
-          .child(div().flex_shrink_1().min_w(0).whitespace_normal().child(display.verified)));
+          .child(div().flex_shrink_1().min_w(0).whitespace_normal().cursor_text().child(selectablePlain(`pv-${it.id}`, display.verified, { onSelect: c.onSelect, itemId: it.id, findQuery: c.findQuery, findColor: c.findColor }))));
       })
       .when(display.status === "fallback", (e) => e.child(h_flex().max_w_full().min_w(0).items_center().gap(5).text_size(12).text_color(t.muted)
         .child("Showing Clean")
@@ -480,17 +481,25 @@ function assistant(it, c, footer, slot) {
         .child(spinner(10, t.accent))
         .child(div().flex_shrink_1().min_w(0).whitespace_normal().child("Simplifying…"))))
     : null;
-  const copyText = displayedText(display);
-  const original = display.mode === "plain" && copyText !== (it.text ?? "") ? it.text : null;
+  const errText = assistantErrorText(it);
+  const copyText = assistantCopyText(it, displayedText(display));
+  const original = display.mode === "plain" && displayedText(display) !== (it.text ?? "") ? assistantCopyText(it, it.text) : null;
   return hoverable(v_flex().relative().w_full().min_w(0).gap(SPACE.slotGap), it, c, copyText, original)
     .when(Boolean(it.autonomous), (e) => e.child(h_flex().gap(5).items_center().text_size(11).text_color(t.dim).child(icon("rotate", 11)).child("on its own")))
     .when(Boolean(it.text), (e) => e.child(div().w_full().min_w(0).text_size(14).line_height(`${SPACE.lineH}px`).child(blocks(it, c, { list: display.blocks, keyPrefix: display.keyPrefix }))))
     .when(Boolean(statusPill), (e) => e.child(statusPill))
     .when(it.stopReason === "aborted", (e) => e.child(div().text_size(11.5).text_color(t.dim).child("Stopped")))
     .when(it.stopReason === "length", (e) => e.child(div().text_size(11.5).text_color(t.blocked).child("Stopped at the length limit")))
-    .when(it.stopReason !== "aborted" && (Boolean(it.error) || it.stopReason === "error"), (e) => e.child(h_flex().w_full().min_w(0).gap(6).items_start().text_size(12).line_height("18px").text_color(t.ansi1)
-      .child(div().flex_none().pt(3).child(icon("alert", 12)))
-      .child(div().flex_1().min_w(0).whitespace_normal().child(it.error ?? "The model returned an error"))))
+    .when(Boolean(errText), (e) => e.child(h_flex().id(`err-box-${it.id}`).w_full().min_w(0).px(10).py(8).gap(8).items_start().rounded(8)
+      .bg(alpha(t.ansi1, 0.1)).border_1().border_color(alpha(t.ansi1, 0.35)).text_size(12.5).line_height("18px")
+      .child(div().flex_none().pt(3).child(icon("alert", 13).text_color(t.ansi1)))
+      .child(div().flex_1().min_w(0).whitespace_normal().cursor_text().child(selectablePlain(`err-${it.id}`, errText, {
+        onSelect: c.onSelect,
+        itemId: it.id,
+        findQuery: c.findQuery,
+        findColor: c.findColor,
+      })))
+      .when(Boolean(c.copy && c.copied), (x) => x.child(div().flex_none().child(copyButton(`err:${it.id}`, errText, c, { size: 12, tip: "Copy error" }))))))
     .when(showSlot, (e) => e.child(actions(it, footer, c, { text: copyText, display, chatCopy: true })))
     .when(over, (e) => e.child(h_flex().absolute().right(0).bottom(0).pl(4).rounded(8).bg(t.background).child(actions(it, null, c, { text: copyText, display, chatCopy: true }))));
 }
@@ -504,7 +513,8 @@ export function thinking(it, c) {
   const secs = it.streaming ? secsSince(it.ts, c) : null;
   const label = it.streaming ? "Thinking…" : it.durationMs != null ? `Thought for ${duration(Math.max(1000, it.durationMs)).replace(/\.\d+s$/, "s")}` : "Thought";
   const preview = !open && !it.streaming ? thinkingPreview(it.text) : null;
-  return v_flex()
+  const on = c.hover === it.id;
+  return hoverable(v_flex(), it, c, it.text ?? "")
     .child(h_flex().id(`think-${it.id}`).w_full().min_w(0).h(28).gap(6).items_center().rounded(6).px(4).cursor_pointer().text_size(12.5).text_color(f.thinkingDone)
       .hover((s) => s.bg(t.hover).text_color(f.thinking)).on_click((_e, cx) => c.toggle(it.id, cx))
       .child(icon(open ? "chevron-down" : "chevron-right", 12).text_color(f.thinkingDone))
@@ -512,7 +522,11 @@ export function thinking(it, c) {
         ? div().flex_none().text_color(f.thinking).child(label)
         : div().flex_none().child(label))
       .when(secs != null, (e) => e.child(div().flex_none().text_color(t.dim).child(`${secs}s`)))
-      .when(Boolean(preview), (e) => e.child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(preview))))
+      .when(Boolean(preview), (e) => e.child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(preview)))
+      .when(!preview, (e) => e.child(div().flex_1()))
+      .when(on && Boolean(it.text) && Boolean(c.copy && c.copied), (e) => e.child(div().flex_none()
+        .on_click((ev) => ev?.stop_propagation?.())
+        .child(copyButton(`think:${it.id}`, it.text ?? "", c, { size: 11.5, tip: "Copy thinking" })))))
     .when(open, (e) => e.child(div().ml(9).mt(2).mb(6).pl(14).border_l_2().border_color(f.thinkingRail).text_size(13).line_height("20px")
       .text_color(t.dim).italic().child(prose(`th-${it.id}`, it.text || " ", undefined, {
         onSelect: c.onSelect ? (vid, sel, src, cx) => c.onSelect(vid, sel, { itemId: it.id, source: src }, cx) : null,
@@ -628,20 +642,29 @@ export function tool(it, c, { flat = false } = {}) {
     }
   }
   const showInline = !c.galleryOpen || c.inlineImages !== "when-closed";
+  const rightCopy = (_e, cx) => {
+    cx.stop_propagation();
+    c.messageMenu?.(it, toolCopyText(it, c.full.get(it.id) ?? null), null, cx);
+  };
   if (flat) {
     const under = [
       ...(body ? [body] : []),
       ...(open && it.status === "declined" ? [div().py(4).text_size(11.5).text_color(t.blocked).child("Declined: not run")] : []),
       ...((open || showInline) && it.images?.length ? [div().py(4).child(images(it.images, it.imageSizes, it.id, c))] : []),
     ];
-    return v_flex().child(head)
+    return v_flex().on_mouse_down("right", rightCopy).child(head)
       .when(under.length > 0, (e) => e.child(v_flex().ml(9).mt(2).mb(6).pl(14).border_l_1().border_color(t.border).gap(6).children(under)));
   }
   return v_flex().rounded(10).overflow_hidden().border_1()
     .border_color(it.status === "error" ? alpha(t.ansi1, 0.45) : it.status === "declined" ? alpha(t.blocked, 0.45) : t.border).bg(t.surface)
+    .on_mouse_down("right", rightCopy)
     .child(head).children(body ? [body] : [])
     .when(it.status === "declined", (e) => e.child(div().border_t_1().border_color(c.line).px(10).py(5).text_size(11.5).text_color(t.blocked).child("Declined: not run")))
     .children((open || showInline) && it.images?.length ? [div().px(10).pb(10).child(images(it.images, it.imageSizes, it.id, c))] : []);
+}
+
+function hasStyledSpans(lines) {
+  return Array.isArray(lines) && lines.some((l) => Array.isArray(l) && l.some((s) => s?.fg || s?.bg || s?.bold || s?.italic));
 }
 
 function toolOutputParts(parts, { key, boxKey, lines, first, headFirst, color, raw, truncated = false, itemId = null }, c) {
@@ -655,10 +678,19 @@ function toolOutputParts(parts, { key, boxKey, lines, first, headFirst, color, r
   if (long) {
     const live = c.mountView?.(key, (view) => view) ?? null;
     parts.push(live ?? outputBox(boxKey, lines, c, { first, cap: TOOL_PREVIEW, fromHead: headFirst, color }));
+  } else if (first == null && typeof raw === "string" && raw.length > 0 && !hasStyledSpans(lines)) {
+    parts.push(div().id(`out-${boxKey}`).w_full().min_w(0).cursor_text().font_family(c.mono).text_size(12).line_height("18px")
+      .child(selectablePlain(`out-tv-${boxKey}`, raw.replace(/\n$/, ""), {
+        onSelect: c.onSelect,
+        itemId: itemId ?? null,
+        findQuery: c.findQuery,
+        findColor: c.findColor,
+      })));
   } else {
     parts.push(outputBox(boxKey, lines, c, { first, cap: lines.length, fromHead: headFirst, color }));
   }
-  if (long || (truncated && headFirst && itemId)) {
+  const hasCopy = typeof raw === "string" && raw.length > 0 && Boolean(c.copy && c.copied);
+  if (long || (truncated && headFirst && itemId) || hasCopy) {
     const foot = h_flex().gap(10).items_center().text_size(11.5);
     if (long) {
       foot.child(h_flex().id(`out-more-${boxKey}`).gap(4).items_center().text_color(t.accent).cursor_pointer()
@@ -673,7 +705,7 @@ function toolOutputParts(parts, { key, boxKey, lines, first, headFirst, color, r
         .on_click((_e, cx) => c.more(itemId, cx))
         .child("Load full output"));
     }
-    if (raw != null && c.copy) foot.child(copyButton(`tool:${boxKey}`, raw, c, { size: 11.5 }));
+    if (hasCopy) foot.child(copyButton(`tool:${boxKey}`, raw, c, { size: 11.5 }));
     parts.push(foot);
   }
 }
@@ -687,8 +719,16 @@ function toolBody(it, d, c, flat = false) {
   const box = (flat ? v_flex().py(4) : v_flex().border_t_1().border_color(c.line).px(10).py(8)).gap(8).max_w_full();
   const parts = [];
   if (d.type === "bash") {
-    parts.push(h_flex().gap(8).font_family(c.mono).text_size(12.5).line_height("19px")
-      .child(div().flex_none().font_medium().text_color(f.tool("bash")).child("$")).child(div().flex_1().min_w(0).text_color(t.foreground).child(d.command ?? "")));
+    const cmdText = d.command ?? "";
+    parts.push(h_flex().w_full().min_w(0).gap(8).items_start().font_family(c.mono).text_size(12.5).line_height("19px")
+      .child(div().flex_none().font_medium().text_color(f.tool("bash")).child("$"))
+      .child(div().flex_1().min_w(0).cursor_text().child(selectablePlain(`cmd-${it.id}`, cmdText, {
+        onSelect: c.onSelect,
+        itemId: it.id,
+        findQuery: c.findQuery,
+        findColor: c.findColor,
+      })))
+      .when(Boolean(cmdText && c.copy && c.copied), (e) => e.child(div().flex_none().child(copyButton(`cmd:${it.id}`, cmdText, c, { size: 11.5, tip: "Copy command" })))));
   }
   // Code Mode's REPL call: the script it handed over (its title is its description).
   if (d.type === "script" && d.code) {
@@ -711,10 +751,23 @@ function toolBody(it, d, c, flat = false) {
     }
     else if (d.diff) parts.push(textDiff(it.id, d.diff, c));
     else parts.push(mono(d.path ?? "", c));
+    const diffCopy = toolCopyText(it, null);
+    if ((d.diffLines?.length || d.diff) && diffCopy && c.copy && c.copied) {
+      parts.push(h_flex().items_center().child(copyButton(`diff:${it.id}`, diffCopy, c, { size: 11.5, tip: "Copy diff" })));
+    }
   }
   if (d.type === "write" && d.bytes != null) parts.push(div().text_size(11.5).text_color(t.dim).child(`${count(d.bytes)} bytes`));
   if (d.type === "generic" || (d.type !== "bash" && d.type !== "edit" && d.type !== "script" && !out)) {
-    if (it.args && it.args !== "{}") parts.push(mono(it.args, c, t.dim));
+    if (it.args && it.args !== "{}") {
+      parts.push(h_flex().w_full().min_w(0).gap(8).items_start().font_family(c.mono).text_size(12).line_height("18px")
+        .child(div().flex_1().min_w(0).cursor_text().child(selectablePlain(`args-${it.id}`, it.args, {
+          onSelect: c.onSelect,
+          itemId: it.id,
+          findQuery: c.findQuery,
+          findColor: c.findColor,
+        })))
+        .when(Boolean(c.copy && c.copied), (e) => e.child(div().flex_none().child(copyButton(`args:${it.id}`, it.args, c, { size: 11.5, tip: "Copy arguments" })))));
+    }
   }
   const spec = toolOutputSpec(it, fullText ?? null);
   if (spec) {
@@ -832,7 +885,7 @@ function group(r, c) {
       .children(shownMembers.map((m) => {
         const el = m.kind === "thinking" ? thinking(m, c)
           : m.kind === "assistant" ? div().px(4).py(4).text_size(12.5).line_height("18px").text_color(t.muted).child(blocks(m, c))
-          : m.kind === "notice" ? div().h(28).px(4).flex().items_center().child(notice(m, c)) : tool(m, c, { flat: true });
+          : m.kind === "notice" ? div().min_h(28).px(4).py(2).flex().items_center().child(notice(m, c)) : tool(m, c, { flat: true });
         return m.id === c.findItem ? findMark(el, t) : el;
       }))
     : null;
@@ -883,14 +936,27 @@ function activity(c) {
 
 function notice(it, c) {
   const t = c.t;
-  const color = it.level === "error" ? t.ansi1 : it.level === "warning" ? t.blocked : t.dim;
-  return h_flex().gap(8).items_start().text_size(12)
-    .child(div().pt(2).child(icon(it.source === "plan" ? "list-checks" : it.level === "info" ? "info" : "alert", 12).text_color(color)))
-    .child(div().flex_1().min_w(0).text_color(t.muted).child(it.spans?.length ? spansOrText(it, c, t.muted) : it.text ?? ""));
-}
-
-function spansOrText(it, c, base) {
-  return h_flex().flex_wrap().children(it.spans.map((s) => div().text_color(s.fg ? c.color(s.fg) ?? base : base).child(s.text ?? "")));
+  const isErr = it.level === "error";
+  const isWarn = it.level === "warning";
+  const color = isErr ? t.ansi1 : isWarn ? t.blocked : t.dim;
+  const text = noticeText(it);
+  const on = c.hover === it.id;
+  const showCopy = Boolean(text && c.copy && c.copied) && (isErr || isWarn || on);
+  return hoverable(
+    h_flex().w_full().min_w(0).gap(8).items_start().text_size(12).line_height("18px")
+      .when(isErr || isWarn, (e) => e.px(10).py(7).rounded(8).bg(alpha(color, 0.09)).border_1().border_color(alpha(color, 0.32))),
+    it,
+    c,
+    text,
+  )
+    .child(div().flex_none().pt(3).child(icon(it.source === "plan" ? "list-checks" : it.level === "info" ? "info" : "alert", 12).text_color(color)))
+    .child(div().flex_1().min_w(0).cursor_text().child(selectablePlain(`nt-${it.id}`, text, {
+      onSelect: c.onSelect,
+      itemId: it.id,
+      findQuery: c.findQuery,
+      findColor: c.findColor,
+    })))
+    .when(showCopy, (e) => e.child(div().flex_none().child(copyButton(`notice:${it.id}`, text, c, { size: 11.5, tip: isErr ? "Copy error" : "Copy" }))));
 }
 
 function custom(it, c) {
@@ -905,9 +971,11 @@ function custom(it, c) {
   if (c.onSelect && typeof view.on_selection_change === "function") {
     view = view.on_selection_change((sel, cx) => c.onSelect(vid, sel, { itemId: it.id, source: md }, cx));
   }
-  return v_flex()
+  return hoverable(v_flex(), it, c, it.text ?? "")
     .child(v_flex().gap(4).px(12).py(8).rounded(10).border_1().border_color(t.border)
-      .child(div().text_size(11).text_color(t.dim).child(it.customType ?? "message"))
+      .child(h_flex().gap(6).items_center()
+        .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).child(it.customType ?? "message"))
+        .when(Boolean(it.text && c.copy && c.copied), (e) => e.child(copyButton(`cu:${it.id}`, it.text ?? "", c, { size: 11.5, tip: "Copy" }))))
       .child(div().text_size(13.5).child(c.onLink ? view.on_link_click(c.onLink) : view)));
 }
 
@@ -954,12 +1022,14 @@ function liveRow(k, c) {
 function plan(it, c) {
   const t = c.t;
   const { done, total } = planProgress(it);
-  return v_flex().rounded(10).border_1().border_color(t.border).bg(t.surface).px(12).py(10).gap(6)
+  const copyText = planCopyText(it);
+  return hoverable(v_flex().rounded(10).border_1().border_color(t.border).bg(t.surface).px(12).py(10).gap(6), it, c, copyText)
     .child(h_flex().gap(8).items_center()
       .child(icon("list-checks", 13).text_color(t.dim))
       .child(div().flex_1().text_size(12.5).font_medium().text_color(t.foreground).child("Plan"))
-      .child(div().text_size(11.5).text_color(t.dim).child(`${done} of ${total} done`)))
-    .child(planSteps(it, t));
+      .child(div().text_size(11.5).text_color(t.dim).child(`${done} of ${total} done`))
+      .when(Boolean(copyText && c.copy && c.copied), (e) => e.child(copyButton(`plan:${it.id}`, copyText, c, { size: 11.5, tip: "Copy plan" }))))
+    .child(planSteps(it, t, { c, idPrefix: it.id }));
 }
 
 // A plan's progress (a subagent's card, or the strip's state.plan): how many
@@ -980,10 +1050,11 @@ export function planProgress(plan) {
 
 export { samePlan } from "./plan-logic.js";
 
-export function planSteps(p, t, { idle = false } = {}) {
+export function planSteps(p, t, { idle = false, c = null, idPrefix = "plan" } = {}) {
   return v_flex().gap(6)
-    .when(Boolean(p.explanation), (e) => e.child(div().text_size(12.5).text_color(t.muted).child(p.explanation)))
-    .child(v_flex().gap(3).children((p.steps ?? []).map((x) => {
+    .when(Boolean(p.explanation), (e) => e.child(div().text_size(12.5).text_color(t.muted).cursor_text()
+      .child(selectablePlain(`${idPrefix}-expl`, p.explanation, { onSelect: c?.onSelect, itemId: idPrefix, findQuery: c?.findQuery, findColor: c?.findColor }))))
+    .child(v_flex().gap(3).children((p.steps ?? []).map((x, idx) => {
       const st = x.status;
       const activeInProgress = st === "in_progress" && !idle;
       const mark = st === "completed" ? icon("circle-check", 13).text_color(t.ansi2)
@@ -993,10 +1064,10 @@ export function planSteps(p, t, { idle = false } = {}) {
               : icon("circle", 13).text_color(t.dim);
       return h_flex().gap(8).items_start().text_size(13)
         .child(div().pt(3).child(mark))
-        .child(div().flex_1().min_w(0).line_height("20px")
+        .child(div().flex_1().min_w(0).line_height("20px").cursor_text()
           .text_color(st === "completed" || st === "skipped" ? t.dim : st === "failed" ? t.ansi1 : activeInProgress ? t.foreground : t.muted)
           .when(st === "completed" || st === "skipped", (e) => e.line_through())
           .when(activeInProgress || st === "failed", (e) => e.font_medium())
-          .child(x.text));
+          .child(selectablePlain(`${idPrefix}-st-${idx}`, x.text, { onSelect: c?.onSelect, itemId: idPrefix, findQuery: c?.findQuery, findColor: c?.findColor })));
     })));
 }

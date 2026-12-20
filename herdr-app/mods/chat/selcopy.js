@@ -238,6 +238,102 @@ export function selectionForQuote(sel, itemId, whole, clipboard, plainText) {
   return null;
 }
 
+/** Extracts the displayed error message for an assistant item, or null when the turn didn't error.
+ *  @param {{ stopReason?: string | null, error?: string | null } | null | undefined} it
+ *  @returns {string | null} */
+export function assistantErrorText(it) {
+  if (!it || it.stopReason === "aborted") return null;
+  if (it.error || it.stopReason === "error") return it.error || "The model returned an error";
+  return null;
+}
+
+/** Full copyable text for an assistant item: shown answer prose plus any turn error message.
+ *  @param {{ text?: string | null, stopReason?: string | null, error?: string | null } | null | undefined} it
+ *  @param {string | null | undefined} [displayText]
+ *  @returns {string} */
+export function assistantCopyText(it, displayText = undefined) {
+  const body = typeof displayText === "string" ? displayText : String(it?.text ?? "");
+  const err = assistantErrorText(it);
+  return [body, err].filter((s) => typeof s === "string" && s.trim().length > 0).join("\n\n");
+}
+
+/** Plain text of a timeline notice item (supports both `it.spans` and `it.text`).
+ *  @param {{ text?: string | null, spans?: Array<{ text?: string }> | null } | null | undefined} it
+ *  @returns {string} */
+export function noticeText(it) {
+  if (!it) return "";
+  if (Array.isArray(it.spans) && it.spans.length) return it.spans.map((s) => s?.text ?? "").join("");
+  return String(it.text ?? "");
+}
+
+/** Formats a plan card (explanation + step list) into copyable plain text.
+ *  @param {{ explanation?: string | null, steps?: Array<{ status?: string, text?: string }> | null } | null | undefined} it
+ *  @returns {string} */
+export function planCopyText(it) {
+  if (!it) return "";
+  const parts = [];
+  if (typeof it.explanation === "string" && it.explanation.trim()) parts.push(it.explanation.trim());
+  const mark = (st) => (st === "completed" ? "[x]" : st === "in_progress" ? "[~]" : st === "failed" ? "[!]" : st === "skipped" ? "[-]" : "[ ]");
+  const lines = (it.steps ?? [])
+    .filter((s) => s && typeof s.text === "string" && s.text.trim())
+    .map((s) => `${mark(s.status)} ${s.text.trim()}`);
+  if (lines.length) parts.push(lines.join("\n"));
+  return parts.join("\n\n");
+}
+
+/** Formats a quota / fatal CLI warning card into copyable plain text.
+ *  @param {{ title?: string | null, message?: string | null, errorId?: string | null } | null | undefined} w
+ *  @returns {string} */
+export function quotaErrorCopyText(w) {
+  if (!w) return "";
+  const title = typeof w.title === "string" ? w.title.trim() : "";
+  const msg = typeof w.message === "string" ? w.message.trim() : "";
+  const errId = typeof w.errorId === "string" ? w.errorId.trim() : "";
+  const parts = [];
+  if (title) parts.push(title);
+  if (msg && msg.toLowerCase() !== title.toLowerCase()) parts.push(msg);
+  if (errId) parts.push(`Error ID: ${errId}`);
+  return parts.join("\n");
+}
+
+/** Formats a tool card (command/title, args/script, and output) into copyable plain text.
+ *  @param {any} it
+ *  @param {string | null} [fullText]
+ *  @returns {string} */
+export function toolCopyText(it, fullText = null) {
+  if (!it) return "";
+  const d = it.detail ?? null;
+  const parts = [];
+  if (d?.type === "bash" && typeof d.command === "string" && d.command.trim()) {
+    parts.push(`$ ${d.command.trim()}`);
+  } else if (typeof it.title === "string" && it.title.trim()) {
+    parts.push(it.title.trim());
+  } else if (typeof it.name === "string" && it.name.trim()) {
+    parts.push(it.name.trim());
+  }
+  if (d?.type === "script" && typeof d.code === "string" && d.code.trim()) {
+    parts.push(d.code.trimEnd());
+  } else if (d?.type === "edit" && typeof d.diff === "string" && d.diff.trim()) {
+    parts.push(d.diff.trimEnd());
+  } else if (d?.type === "edit" && Array.isArray(d.diffLines) && d.diffLines.length) {
+    const diffText = d.diffLines
+      .filter((l) => l && l.kind !== "meta")
+      .map((l) => {
+        const prefix = l.kind === "add" ? "+" : l.kind === "del" ? "-" : l.kind === "hunk" ? "" : " ";
+        const text = Array.isArray(l.spans) ? l.spans.map((s) => s?.text ?? "").join("") : "";
+        return `${prefix}${text}`;
+      })
+      .join("\n")
+      .trimEnd();
+    if (diffText) parts.push(diffText);
+  } else if (typeof it.args === "string" && it.args.trim() && it.args.trim() !== "{}" && d?.type !== "bash") {
+    parts.push(it.args.trim());
+  }
+  const out = fullText ?? it.output ?? "";
+  if (typeof out === "string" && out.trim()) parts.push(out.trimEnd());
+  return parts.join("\n\n");
+}
+
 /** A message's right-click menu: Copy for the active selection (its start in the label), Copy message, Copy for chat, and Copy original when simplified.
  *  @param {string | null} selection @param {string | null | undefined} message @param {string | null | undefined} [original] */
 export function messageMenuItems(selection, message, original = null) {

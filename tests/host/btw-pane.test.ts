@@ -112,7 +112,9 @@ async function withPanes(run: (h: Harness) => Promise<void>): Promise<void> {
       }),
     };
     export const Scrollbar = { vertical: (id) => div().id("sb-" + id) };
-    export const TextView = { markdown: (id, md) => div().id(id).child(md) };
+    export const TextView = {
+      markdown: (id, md) => div().id(id).child(String(md ?? "").replace(/\\\\([\\\\\`*_{}[\\]()#+\\-.!~|<>])/g, "$1")),
+    };
     export const TextareaState = {
       new(opts) {
         let v = "";

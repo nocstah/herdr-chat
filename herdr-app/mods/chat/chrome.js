@@ -10,6 +10,7 @@ import { v_flex, h_flex, Popover, Scrollbar, TextView } from "gpui-base";
 import { MOD, alpha, count, icon, money, monoFont, plural, providerIcon, spans, spansText, spinner, unwrapHc } from "./util.js";
 import { keyHint, withKey } from "./shortcuts.js";
 import { planProgress, planSteps } from "./cards.js";
+import { selectablePlain } from "./rich.js";
 import { planStripState } from "./plan-logic.js";
 import { MAC } from "./platform.js";
 import { bgDetailEmpty, bgDetailLines, bgRows, bgSummary } from "./background.js";
@@ -264,7 +265,21 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
       .when(open, (e) => e.content(statusesPopover(v, t))));
   }
   if (hint) {
-    left.push(div().id("under-hint").flex_1().min_w(0).px(6).truncate().text_size(11.5).text_color(hintColor ?? t.dim).tooltip(hint).child(hint));
+    const isFlash = Boolean(v.flashText?.text);
+    const flashRaw = v.flashText?.text ?? null;
+    left.push(div().id("under-hint").flex_1().min_w(0).px(6).truncate().text_size(11.5).text_color(hintColor ?? t.dim)
+      .tooltip(isFlash ? `${hint} · click to copy` : hint)
+      .when(isFlash, (e) => e.cursor_pointer()
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          v.copy?.("flash", flashRaw, cx);
+          v.flash?.("Copied message", cx);
+        })
+        .on_mouse_down("right", (_e, cx) => {
+          cx.stop_propagation();
+          v.openMessageMenu?.({ it: null, text: flashRaw });
+        }))
+      .child(hint));
     drawn.push("hint");
   }
   return h_flex().id("under-row").w_full().h(26).gap(8).items_center().overflow_hidden()
@@ -541,7 +556,11 @@ export function planStrip(v, s, t) {
     .child(icon(open ? "chevron-down" : "chevron-up", 11).text_color(t.dim));
   return v_flex().w_full().rounded(10).border_1().border_color(t.border).bg(t.surface).overflow_hidden()
     .when(open, (e) => e.child(div().id("plan-steps").max_h(240).overflow_y_scroll().px(12).py(10).border_b_1().border_color(alpha(t.border, 0.6))
-      .child(planSteps(plan, t, { idle }))))
+      .child(planSteps(plan, t, {
+        idle,
+        idPrefix: "plan-strip",
+        c: { onSelect: (vid, sel, meta, cx) => v.onTextSelection?.(vid, sel, meta, cx) },
+      }))))
     .child(head);
 }
 
@@ -1014,7 +1033,10 @@ export function preparingState(v, t, info) {
         .child(div().flex_none().text_size(11.5).text_color(t.dim).child(`${pct}%`)))
       .child(div().id("chat-preparing-track").w(trackW).h(5).rounded(3).bg(alpha(t.border, 0.7)).overflow_hidden()
         .child(div().id("chat-preparing-bar").h_full().w(fillW).rounded(3).bg(t.accent)))
-      .when(Boolean(info?.detail), (e) => e.child(div().id("chat-preparing-detail").text_size(11.5).text_color(t.dim).whitespace_normal().child(info.detail)))
+      .when(Boolean(info?.detail), (e) => e.child(div().id("chat-preparing-detail").text_size(11.5).cursor_text()
+        .child(selectablePlain("chat-preparing-detail-tv", info.detail, {
+          onSelect: (vid, sel, meta, cx) => v.onTextSelection?.(vid, sel, meta, cx),
+        }))))
       .when(isShared, (e) => e.child(h_flex().pt(2).gap(6).items_center()
         .child(sharedCardBtn(t, "preparing-shared-log", logOpen ? "Hide log" : "Connection log", "shared:toggle-log", v))
         .when(logOpen, (r) => r.child(sharedCardBtn(t, "preparing-shared-copy-diag", "Copy log", "shared:copy-diag", v)))
@@ -1044,8 +1066,14 @@ export function sharedUnavailableState(v, t, info) {
         .child(div().id("shared-unavailable-title").flex_1().min_w(0).text_size(13.5).font_semibold().text_color(t.foreground)
           .child(info?.title ?? "Shared session unavailable")))
       .when(Boolean(info?.subtitle), (e) => e.child(div().text_size(11.5).text_color(t.dim).whitespace_normal().child(info.subtitle)))
-      .child(div().id("shared-unavailable-message").text_size(12.5).line_height("18px").text_color(t.muted).whitespace_normal()
-        .child(info?.message ?? "This shared session is no longer connected."))
+      .child(div().id("shared-unavailable-message").text_size(12.5).line_height("18px").cursor_text()
+        .on_mouse_down("right", (_e, cx) => {
+          cx.stop_propagation();
+          v.openMessageMenu?.({ it: null, text: info?.message ?? "This shared session is no longer connected." });
+        })
+        .child(selectablePlain("shared-unavailable-msg-tv", info?.message ?? "This shared session is no longer connected.", {
+          onSelect: (vid, sel, meta, cx) => v.onTextSelection?.(vid, sel, meta, cx),
+        })))
       .child(h_flex().pt(2).gap(6).items_center().flex_wrap()
         .child(sharedCardBtn(t, "shared-unavail-log", logOpen ? "Hide log" : "Connection log", "shared:toggle-log", v))
         .child(sharedCardBtn(t, "shared-unavail-copy", "Copy diagnostics", "shared:copy-diag", v))

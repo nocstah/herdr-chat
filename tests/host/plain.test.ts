@@ -318,7 +318,9 @@ test("Plain view colored verification boxes, pending pill, and error rows constr
     import { div } from "gpui-kit";
     export const v_flex = () => div();
     export const h_flex = () => div();
-    export const TextView = new Proxy({}, { get: () => () => div() });
+    export const TextView = new Proxy({}, {
+      get: () => (id, text) => div().id(id).child(String(text ?? "").replace(/\\\\([\\\\\`*_{}[\\]()#+\\-.!~|<>])/g, "$1")),
+    });
   `;
   const herdrSrc = `
     export const appHome = () => "/tmp/herdr-test-home";
@@ -403,8 +405,10 @@ test("Plain view colored verification boxes, pending pill, and error rows constr
     assert.ok(hasCall(verifBox, "overflow_hidden"), "plain-verif clips any unbreakable token");
     assert.ok(hasCall(verifBox, "items_start"), "plain-verif aligns icon to first wrapped line");
 
-    const verifText = findNode(verifBox, (n) => (n.kids ?? []).includes(longVerif));
-    assert.ok(verifText, "contains verification text node");
+    const verifTextView = findNode(verifBox, (n) => (n.kids ?? []).includes(longVerif));
+    assert.ok(verifTextView, "contains selectable verification text node");
+    assert.ok(hasCall(verifTextView, "selectable", true), "verification text is selectable");
+    const verifText = findParent(verifBox, verifTextView);
     assert.ok(hasCall(verifText, "whitespace_normal"), "verification text wraps across lines");
     assert.ok(hasCall(verifText, "min_w", 0), "verification text can shrink below intrinsic width");
     assert.ok(hasCall(verifText, "flex_shrink_1"), "verification text shrinks inside flex row");
@@ -445,8 +449,10 @@ test("Plain view colored verification boxes, pending pill, and error rows constr
       },
     }, ctx);
     assert.ok(!findNode(errorTree, (n) => hasCall(n, "id", "plain-pending-a-pend")), "a failed answer stops showing pending");
-    const errText = findNode(errorTree, (n) => (n.kids ?? []).some((k: unknown) => typeof k === "string" && k.includes("upstream provider")));
-    assert.ok(errText, "renders assistant error text");
+    const errTextView = findNode(errorTree, (n) => (n.kids ?? []).some((k: unknown) => typeof k === "string" && k.includes("upstream provider")));
+    assert.ok(errTextView, "renders assistant error text");
+    assert.ok(hasCall(errTextView, "selectable", true), "assistant error text is selectable");
+    const errText = findParent(errorTree, errTextView);
     assert.ok(hasCall(errText, "whitespace_normal"), "error text wraps");
     assert.ok(hasCall(errText, "flex_1") && hasCall(errText, "min_w", 0), "error text shrinks inside flex row");
   } finally {

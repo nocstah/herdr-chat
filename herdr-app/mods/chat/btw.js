@@ -26,7 +26,7 @@ import { Connection } from "./connection.js";
 import { keepKeys } from "./keymap.js";
 import { actionName, bindShortcuts, keyHint, loadShortcuts } from "./shortcuts.js";
 import { allModPanes } from "./place.js";
-import { blocks, copyButton, prose } from "./rich.js";
+import { blocks, copyButton, prose, selectablePlain } from "./rich.js";
 import { statusIcon } from "./cards.js";
 import { SPACE } from "./space.js";
 import { flavorPalette, toolVerb } from "./flavor.js";
@@ -1767,22 +1767,30 @@ export class BtwPane {
           )
       : null;
 
+    const errMsg = ex.error || "Side question failed.";
     const errorBox = isErr && !stopped
       ? h_flex()
           .w_full()
           .px(10)
           .py(8)
           .gap(8)
-          .items_center()
+          .items_start()
           .rounded(8)
           .bg(alpha(t.ansi1, 0.1))
           .border_1()
           .border_color(alpha(t.ansi1, 0.35))
           .text_size(12.5)
           .line_height("18px")
-          .text_color(t.ansi1)
-          .child(icon("alert", 13))
-          .child(div().flex_1().min_w(0).whitespace_normal().child(ex.error || "Side question failed."))
+          .on_mouse_down("right", (_e, cx) => {
+            cx.stop_propagation();
+            this.openMessageMenu(errMsg);
+          })
+          .child(div().flex_none().pt(3).child(icon("alert", 13).text_color(t.ansi1)))
+          .child(div().flex_1().min_w(0).cursor_text().child(selectablePlain(`btw-err-${exKey.replace(/[^a-z0-9_-]/gi, "-")}`, errMsg, {
+            onSelect: c.onSelect,
+            itemId: exKey,
+          })))
+          .child(div().flex_none().child(copyButton(`btw-err:${exKey}`, errMsg, c, { size: 12, tip: "Copy error" })))
           .child(
             h_flex()
               .id(`btw-retry-${idx}`)
@@ -1794,6 +1802,7 @@ export class BtwPane {
               .rounded(6)
               .border_1()
               .border_color(alpha(t.ansi1, 0.4))
+              .text_color(t.ansi1)
               .cursor_pointer()
               .hover((s) => s.bg(alpha(t.ansi1, 0.16)))
               .on_click((_e, cx) => this.retryExchange(ex, thread, cx))

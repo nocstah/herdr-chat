@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 // @ts-expect-error a plain JS module of the mod's
-import { activityMenuItems, activityRowIds, agentSelectionForChat, appendQuoteToDraft, formatActivityLog, formatSelectionQuote, isAgentOutputItem, messageMenuItems, placeSelectionPill, selectionForQuote, updateCodeSelection, updateSelection, visibleActivityEntries } from "../../herdr-app/mods/chat/selcopy.js";
+import { activityMenuItems, activityRowIds, agentSelectionForChat, appendQuoteToDraft, assistantCopyText, assistantErrorText, formatActivityLog, formatSelectionQuote, isAgentOutputItem, messageMenuItems, noticeText, placeSelectionPill, planCopyText, quotaErrorCopyText, selectionForQuote, toolCopyText, updateCodeSelection, updateSelection, visibleActivityEntries } from "../../herdr-app/mods/chat/selcopy.js";
 
 const plainText = (s: string) =>
   s.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*_`~#>|•]/g, " ").replace(/^\s*[-+]\s+/gm, " ")
@@ -397,4 +397,66 @@ test("CodeView reports settled code selections (drag, double-click, clear) to th
   } finally {
     hooks.deregister();
   }
+});
+
+test("copy helpers cover assistant errors, notices, plans, quota warnings, and tools", () => {
+  const err404 = '404: {"message":"The model `qwen4-35b-a3b-unbound` does not exist."}';
+  assert.equal(assistantErrorText({ stopReason: "error", error: err404 }), err404);
+  assert.equal(assistantErrorText({ stopReason: "error" }), "The model returned an error");
+  assert.equal(assistantErrorText({ stopReason: "aborted", error: "cancelled" }), null);
+  assert.equal(assistantErrorText({ stopReason: "stop" }), null);
+
+  assert.equal(assistantCopyText({ text: "", stopReason: "error", error: err404 }, ""), err404);
+  assert.equal(assistantCopyText({ text: "Partial reply", stopReason: "error", error: err404 }, "Partial reply"), `Partial reply\n\n${err404}`);
+  assert.equal(assistantCopyText({ text: "All good", stopReason: "stop" }, "All good"), "All good");
+
+  assert.equal(noticeText({ text: "Model switch failed" }), "Model switch failed");
+  assert.equal(noticeText({ spans: [{ text: "Pi: " }, { text: "No matching models", fg: "ansi1" }] }), "Pi: No matching models");
+
+  assert.equal(
+    planCopyText({
+      explanation: "Migration steps",
+      steps: [
+        { status: "completed", text: "Backup DB" },
+        { status: "in_progress", text: "Run script" },
+        { status: "failed", text: "Verify rows" },
+        { status: "skipped", text: "Old hook" },
+        { status: "pending", text: "Clean up" },
+      ],
+    }),
+    "Migration steps\n\n[x] Backup DB\n[~] Run script\n[!] Verify rows\n[-] Old hook\n[ ] Clean up",
+  );
+
+  assert.equal(
+    quotaErrorCopyText({ title: "Quota reached", message: "Try again at 12:00", errorId: "ERR-42" }),
+    "Quota reached\nTry again at 12:00\nError ID: ERR-42",
+  );
+  assert.equal(
+    quotaErrorCopyText({ title: "Quota reached", message: "Quota reached" }),
+    "Quota reached",
+  );
+
+  assert.equal(
+    toolCopyText({
+      name: "bash",
+      detail: { type: "bash", command: "curl http://127.0.0.1:11438/v1/models" },
+      output: "curl: (7) Failed to connect",
+    }),
+    "$ curl http://127.0.0.1:11438/v1/models\n\ncurl: (7) Failed to connect",
+  );
+  assert.equal(
+    toolCopyText({
+      name: "edit",
+      title: "Edit foo.ts",
+      detail: {
+        type: "edit",
+        diffLines: [
+          { kind: "hunk", spans: [{ text: "@@ -1,1 +1,1 @@" }] },
+          { kind: "del", spans: [{ text: "old" }] },
+          { kind: "add", spans: [{ text: "new" }] },
+        ],
+      },
+    }),
+    "Edit foo.ts\n\n@@ -1,1 +1,1 @@\n-old\n+new",
+  );
 });

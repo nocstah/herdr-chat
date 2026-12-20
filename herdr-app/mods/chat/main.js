@@ -36,11 +36,16 @@ import {
   activityMenuItems,
   agentSelectionForChat,
   appendQuoteToDraft,
+  assistantCopyText,
   formatActivityLog,
   formatSelectionQuote,
   messageMenuItems,
+  noticeText,
   placeSelectionPill,
+  planCopyText,
+  quotaErrorCopyText,
   selectionForQuote,
+  toolCopyText,
   updateCodeSelection,
   updateSelection,
   visibleActivityEntries,
@@ -97,6 +102,7 @@ import { Connection, hostSide, hostTerminal, readConfig, readSharedStatus, runsH
 import { KEEP_ITEMS, MAX_VIEW_ITEMS, Store, TRIM_AT } from "./store.js";
 import { OVERSCAN, Timeline, appZoom } from "./timeline.js";
 import { TOOL_PREVIEW, asLines, findMark, lineOf, planProgress, row, toolOutputSpec } from "./cards.js";
+import { copyButton, selectablePlain } from "./rich.js";
 import { nextPlanOpen, samePlan } from "./plan-logic.js";
 import { fileLink, resolveFilePath } from "./paths.js";
 import { buildChatSessionIndex, extractSessionTokens, linkSessions, resolveSessionTarget, sessionLink } from "./session-links.js";
@@ -2752,7 +2758,7 @@ export default class HerdrChat extends View {
     if (name === "copy") {
       const last = [...this.store.items].reverse().find((it) => it.kind === "assistant" && it.text?.trim());
       const text = last
-        ? displayedText(this.displayFor(last))
+        ? assistantCopyText(last, displayedText(this.displayFor(last)))
         : this.store.lastAssistantText();
       if (text) {
         cx.write_to_clipboard(text);
@@ -3506,8 +3512,14 @@ export default class HerdrChat extends View {
 
     let note = null;
     if (ch.error) {
-      note = h_flex().px(14).py(8).gap(8).items_center().border_b_1().border_color(alpha(t.ansi1, 0.35)).bg(alpha(t.ansi1, 0.1)).text_size(12).text_color(t.ansi1)
-        .child(icon("alert", 13)).child(div().flex_1().min_w(0).child(ch.error));
+      const errText = String(ch.error);
+      note = h_flex().px(14).py(8).gap(8).items_start().border_b_1().border_color(alpha(t.ansi1, 0.35)).bg(alpha(t.ansi1, 0.1)).text_size(12).line_height("18px")
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openMessageMenu({ it: null, text: errText }); })
+        .child(div().flex_none().pt(2).child(icon("alert", 13).text_color(t.ansi1)))
+        .child(div().flex_1().min_w(0).cursor_text().child(selectablePlain(`paste-err-${ch.id}`, errText, {
+          onSelect: (vid, sel, meta, cx) => this.onTextSelection(vid, sel, meta, cx),
+        })))
+        .child(div().flex_none().child(copyButton(`paste-err:${ch.id}`, errText, { t, copy: (id, txt, cx) => this.copy(id, txt, cx), copied: (id) => this.copiedAt.has(id) }, { size: 11.5, tip: "Copy error" })));
     } else if (ch.hasControlChars) {
       note = h_flex().px(14).py(7).gap(8).items_center().border_b_1().border_color(t.border).bg(t.surface).text_size(11.5).text_color(t.muted)
         .child(icon("info", 12).text_color(t.accent)).child("Contains terminal control characters — will be sent as a .txt file attachment.");
@@ -5441,8 +5453,11 @@ export default class HerdrChat extends View {
     const links = Array.isArray(w.links) ? w.links.filter((/** @type {any} */ l) => l && typeof l.label === "string" && typeof l.url === "string") : [];
     const title = w.title || "Quota reached";
     const showMessage = Boolean(w.message && w.message.trim() && w.message.trim().toLowerCase() !== title.trim().toLowerCase());
+    const copyAll = quotaErrorCopyText(w);
+    const selectCb = (vid, sel, meta, cx) => this.onTextSelection(vid, sel, meta, cx);
     return v_flex().id("quota-warning-card").gap(6).p(12).rounded(10).border_1()
       .border_color(alpha(t.ansi1, 0.45)).bg(alpha(t.ansi1, 0.08))
+      .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openMessageMenu({ it: null, text: copyAll }); })
       .child(h_flex().gap(8).items_center()
         .child(icon("alert", 14).text_color(t.ansi1))
         .child(div().flex_1().min_w(0).text_size(13).font_semibold().text_color(t.ansi1).child(title))
@@ -5450,13 +5465,16 @@ export default class HerdrChat extends View {
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => this.control("quota:dismiss", cx))
           .child(icon("x", 12.5))))
-      .when(showMessage, (e) => e.child(div().min_w(0).whitespace_normal().text_size(12.5).line_height("19px").text_color(t.foreground).child(w.message)))
+      .when(showMessage, (e) => e.child(div().min_w(0).cursor_text().text_size(12.5).line_height("19px")
+        .child(selectablePlain(`quota-msg-${w.id ?? "0"}`, w.message, { onSelect: selectCb }))))
       .when(Boolean(w.errorId), (e) => e.child(h_flex().gap(6).items_center().text_size(11.5).text_color(t.muted)
-        .child("Error ID:")
-        .child(div().font_family(monoFont()).child(w.errorId))))
+        .child(div().flex_none().child("Error ID:"))
+        .child(div().flex_1().min_w(0).cursor_text().font_family(monoFont())
+          .child(selectablePlain(`quota-errid-${w.id ?? "0"}`, w.errorId, { onSelect: selectCb })))))
       .child(h_flex().gap(8).pt(2).items_center().flex_wrap()
         .children(links.map((/** @type {{ label: string, url: string }} */ l, /** @type {number} */ idx) => linkBtn(`quota-link-${idx}`, l.label, l.url, idx === 0)))
         .when(Boolean(this.view), (e) => e.child(btn("quota-open-terminal", "Open terminal", true, "view:terminal")))
+        .when(Boolean(copyAll), (e) => e.child(btn("quota-copy", this.copiedAt.has("quota:error") ? "Copied" : "Copy error", false, "quota:copy")))
         .child(div().flex_1())
         .child(btn("quota-dismiss", "Dismiss", false, "quota:dismiss")));
   }
@@ -5468,6 +5486,8 @@ export default class HerdrChat extends View {
     const dialogOpen = Boolean(this.store.state.dialog);
     const tone = dialogOpen ? (t.ansi3 ?? t.blocked) : t.ansi1;
     const countLabel = this.failedSends.length === 1 ? "Message not sent" : `${this.failedSends.length} messages not sent`;
+    const selectCb = (vid, sel, meta, cx) => this.onTextSelection(vid, sel, meta, cx);
+    const copyCtx = { t, copy: (id, txt, cx) => this.copy(id, txt, cx), copied: (id) => this.copiedAt.has(id) };
     const btn = (id, label, { primary = false, disabled = false, ic = null, what }) => {
       let el = h_flex().id(id).flex_none().h(26).px(10).gap(5).items_center().rounded(6)
         .border_1().border_color(primary ? t.solid : t.input)
@@ -5481,12 +5501,19 @@ export default class HerdrChat extends View {
     const rows = this.failedSends.map((item, idx) => {
       const sum = failedSendSummary(item);
       const retrying = this.retryingSendId === item.id;
+      const reasonText = String(item.reason ?? "");
+      const rowCopy = [reasonText, item.text].filter((s) => typeof s === "string" && s.trim()).join("\n\n");
       return v_flex().id(`unsent-item-${idx}`).gap(6)
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openMessageMenu({ it: null, text: rowCopy }); })
         .when(idx > 0, (e) => e.pt(8).border_t_1().border_color(alpha(tone, 0.22)))
-        .child(div().min_w(0).whitespace_normal().text_size(12).line_height("17px").text_color(t.muted).child(item.reason))
+        .child(h_flex().w_full().min_w(0).gap(6).items_start()
+          .child(div().flex_1().min_w(0).cursor_text().text_size(12).line_height("17px")
+            .child(selectablePlain(`unsent-reason-${item.id}`, reasonText, { onSelect: selectCb })))
+          .when(Boolean(reasonText), (e) => e.child(div().flex_none().child(copyButton(`unsent-err:${item.id}`, reasonText, copyCtx, { size: 11.5, tip: "Copy error" })))))
         .when(Boolean(sum.preview || sum.attachments.length), (e) => e.child(
           v_flex().px(10).py(7).gap(5).rounded(7).bg(t.background).border_1().border_color(alpha(t.border, 0.9))
-            .when(Boolean(sum.preview), (b) => b.child(div().text_size(12.5).line_height("18px").text_color(t.foreground).whitespace_normal().child(sum.preview)))
+            .when(Boolean(sum.preview), (b) => b.child(div().min_w(0).cursor_text().text_size(12.5).line_height("18px")
+              .child(selectablePlain(`unsent-prev-${item.id}`, sum.preview, { onSelect: selectCb }))))
             .when(sum.attachments.length > 0, (b) => b.child(
               h_flex().gap(5).flex_wrap().children(sum.attachments.map((label, ai) =>
                 div().id(`unsent-att-${idx}-${ai}`).px(6).py(1).rounded(4).bg(t.raised).border_1().border_color(t.border).text_size(10.5).text_color(t.muted).child(label),
@@ -5794,6 +5821,11 @@ export default class HerdrChat extends View {
       case "dialog:submit": return this.answer("submit", null, cx);
       case "dialog:cancel": return this.answer("cancel", null, cx);
       case "quota:dismiss": this.dismissedQuotaId = this.store.state.quotaWarning?.id ?? null; break;
+      case "quota:copy": {
+        const text = quotaErrorCopyText(this.store.state.quotaWarning);
+        if (text) this.copy("quota:error", text, cx);
+        break;
+      }
       default:
         if (what.startsWith("unsent:retry:")) return this.retryFailedSend(what.slice(13), cx);
         if (what.startsWith("unsent:edit:")) return this.editFailedSend(what.slice(12), cx);
@@ -5885,8 +5917,14 @@ export default class HerdrChat extends View {
               : it.kind === "user"
                 ? typedText(it)
                 : it.kind === "assistant"
-                  ? displayedText(this.displayFor(it))
-                  : it.text ?? "";
+                  ? assistantCopyText(it, displayedText(this.displayFor(it)))
+                  : it.kind === "notice"
+                    ? noticeText(it)
+                    : it.kind === "plan"
+                      ? planCopyText(it)
+                      : it.kind === "tool"
+                        ? toolCopyText(it, this.full.get(it.id) ?? null)
+                        : it.text ?? "";
             this.copy(`msg-chat:${it.id}`, formatForChat(text), cx);
           }
           break;
@@ -5900,8 +5938,14 @@ export default class HerdrChat extends View {
               : it.kind === "user"
                 ? typedText(it)
                 : it.kind === "assistant"
-                  ? displayedText(this.displayFor(it))
-                  : it.text ?? "";
+                  ? assistantCopyText(it, displayedText(this.displayFor(it)))
+                  : it.kind === "notice"
+                    ? noticeText(it)
+                    : it.kind === "plan"
+                      ? planCopyText(it)
+                      : it.kind === "tool"
+                        ? toolCopyText(it, this.full.get(it.id) ?? null)
+                        : it.text ?? "";
             this.copy(`msg:${it.id}`, text, cx);
           }
           break;
@@ -6669,13 +6713,23 @@ export default class HerdrChat extends View {
     const c = this.conn;
     const s = this.store.state;
     // buttons: [[id, label, control]] (the first is the main one)
-    const row = (color, iconEl, text, buttons = []) => h_flex().w_full().min_w(0).px(12).py(8).gap(10).items_center().rounded(10).border_1()
-      .border_color(alpha(color, 0.35)).bg(alpha(color, 0.08)).text_size(12.5).text_color(t.foreground)
-      .child(iconEl.text_color(color)).child(div().flex_1().min_w(0).whitespace_normal().child(text))
-      .children(buttons.map(([id, label, what], i) => h_flex().id(id).flex_none().h(26).px(10).items_center().rounded(6).cursor_pointer()
-        .bg(i === 0 ? t.solid : t.raised).text_color(i === 0 ? t.solid_foreground : t.foreground)
-        .border_1().border_color(i === 0 ? t.solid : t.input).text_size(12).hover((x) => x.opacity(0.85))
-        .on_click((_e, cx) => this.control(what, cx)).child(label)));
+    const copyCtx = { t, copy: (id, txt, cx) => this.copy(id, txt, cx), copied: (id) => this.copiedAt.has(id) };
+    const row = (color, iconEl, text, buttons = []) => {
+      const msg = String(text ?? "");
+      const showCopy = Boolean(msg) && (color === t.ansi1 || color === t.blocked);
+      return h_flex().w_full().min_w(0).px(12).py(8).gap(10).items_center().rounded(10).border_1()
+        .border_color(alpha(color, 0.35)).bg(alpha(color, 0.08)).text_size(12.5).line_height("18px").text_color(t.foreground)
+        .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.openMessageMenu({ it: null, text: msg }); })
+        .child(iconEl.text_color(color))
+        .child(div().flex_1().min_w(0).cursor_text().child(selectablePlain("banner-text", msg, {
+          onSelect: (vid, sel, meta, cx) => this.onTextSelection(vid, sel, meta, cx),
+        })))
+        .when(showCopy, (e) => e.child(div().flex_none().child(copyButton("banner", msg, copyCtx, { size: 12, tip: "Copy message" }))))
+        .children(buttons.map(([id, label, what], i) => h_flex().id(id).flex_none().h(26).px(10).items_center().rounded(6).cursor_pointer()
+          .bg(i === 0 ? t.solid : t.raised).text_color(i === 0 ? t.solid_foreground : t.foreground)
+          .border_1().border_color(i === 0 ? t.solid : t.input).text_size(12).hover((x) => x.opacity(0.85))
+          .on_click((_e, cx) => this.control(what, cx)).child(label)));
+    };
     const restart = (label) => [["banner-btn", label, "restart"]];
     // Silent background host auto-restart on install: hide transient reconnect/stop flicker for up to 10 s.
     const silentUpdate = Boolean(this.healing?.from === "update" && Date.now() - this.healing.at < 10_000);
