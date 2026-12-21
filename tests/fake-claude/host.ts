@@ -1,6 +1,6 @@
 // Starting the real host on fake-claude, for tests/host/claude-*.test.ts.
 import { join } from "node:path";
-import { writeFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdirSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { Host, ROOT, FIXTURES } from "../host/harness.ts";
 
 export const FAKE_CLAUDE = join(ROOT, "tests", "fake-claude", "fake-claude.mjs");
@@ -20,6 +20,8 @@ export type ClaudeHostOptions = {
   /** Arguments after `--` (passed to claude). */
   args?: string[];
   env?: Record<string, string>;
+  /** Quick replies to messages sent mid-run (host/quick-reply.ts). Off here unless a test is about them. */
+  quickReplies?: boolean;
 };
 
 export class ClaudeHost extends Host {
@@ -39,7 +41,12 @@ export class ClaudeHost extends Host {
 
 export async function startClaude(o: ClaudeHostOptions): Promise<ClaudeHost> {
   const h = new ClaudeHost({ name: o.name, provider: "claude", agent: FAKE_CLAUDE, ...(o.dir ? { dir: o.dir } : {}), ...(o.cwd ? { cwd: o.cwd } : {}), ...(o.chat ? { chat: o.chat } : {}), ...(o.session ? { session: o.session } : {}), piArgs: o.args ?? [] });
+  // An app home of its own: the settings read are the test's, not the person's.
+  const appHome = join(h.dir, "app");
+  mkdirSync(join(appHome, "data", "herdr-chat"), { recursive: true });
+  writeFileSync(join(appHome, "data", "herdr-chat", "settings.json"), JSON.stringify({ quickReplies: o.quickReplies === true }));
   const env: Record<string, string> = {
+    HERDR_APP_HOME: appHome,
     CLAUDE_CONFIG_DIR: h.configDir,
     FAKE_CLAUDE_LOG: join(h.dir, "claude-in.jsonl"),
     FAKE_CLAUDE_SPEED: String(o.speed ?? 4),

@@ -18,6 +18,7 @@ import { SPACE } from "./space.js";
 import { keepBreaks } from "./lines.js";
 import { verbatimUserMarkdown } from "./paste.js";
 import { flavorPalette, findMatchRanges, toolVerb } from "./flavor.js";
+import { quickReplyView } from "./quick-reply.js";
 import { plainDisplayOf, displayedText, styleLabel } from "./plain-prune.js";
 import { formatForChat } from "./chat-copy.js";
 import { assistantCopyText, assistantErrorText, noticeText, planCopyText, toolCopyText } from "./selcopy.js";
@@ -276,7 +277,14 @@ function user(it, c) {
       .when(tags.length > 0, (e) => e.child(h_flex().gap(8).text_size(11).text_color(t.dim).children(tags)))
       .children(content)
       .children(more)
-      .children([images(it.imagePaths, it.imageSizes, it.id, c)].filter(Boolean)));
+      .children([images(it.imagePaths, it.imageSizes, it.id, c)].filter(Boolean)))
+    .when(Boolean(it.quickReply), (e) => e.child(div().w_full().pt(10).child(quickReplyView(it.quickReply, it.id, t, {
+      onLink: c.onLink,
+      opts: {
+        onSelect: c.onSelect ? (vid, sel, src, cx) => c.onSelect(vid, sel, { itemId: it.id, source: src }, cx) : null,
+        findQuery: c.findQuery ?? null, findColor: c.findColor ?? null,
+      },
+    }))));
 }
 
 // The skill a message ran: a tinted pill with its name. Its file shows on

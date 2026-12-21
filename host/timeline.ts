@@ -6,6 +6,7 @@ import type { Span } from "./ansi.ts";
 import { presentTool, applyResult, prettyArgs, NO_TOOLS, type ToolMap } from "./tools.ts";
 import type { NormalizedEvent, EventOf, ImageBlock, AssistantBlock, SkillRef, TaskNotificationMeta } from "./providers/types.ts";
 import { imageSize, type ImageFile, type ImageSize } from "./imagesize.ts";
+import type { QuickReply } from "./quick-reply.ts";
 
 export type { ImageBlock, SkillRef, TaskNotificationMeta };
 
@@ -38,6 +39,8 @@ type Nested = { parent?: string };
 export type UserItem = Nested & {
   id: string; kind: "user"; ts: number; text: string; images: number; imageFiles?: ImageFile[];
   source: UserSource; from?: string; via?: string; taskNotification?: TaskNotificationMeta; skill?: SkillRef;
+  /** A short answer given beside the run the message was sent into (quick-reply.ts). */
+  quickReply?: QuickReply;
 };
 export type DiffLine = { kind: "hunk" | "add" | "del" | "ctx" | "meta"; old?: number; new?: number; spans: Span[] };
 export type Block =

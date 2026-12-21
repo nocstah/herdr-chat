@@ -32,6 +32,8 @@ import type {
   ProviderAdapter, AdapterHost, NormalizedEvent, EventOf, Capabilities, Ask, AskAnswer, ModelInfo, PermissionChoice, Question, AgentModel, ForkPoint, ForkToTabPlan, PlanLimits, Background, QuotaWarning, SwarmSnapshot, ArtifactEntry, BtwState, BtwThread,
 } from "./providers/types.ts";
 import { BtwManager } from "./btw.ts";
+import { QuickReplies, QuickReplyStore, digestReply, quickDigest, quickQuestion, wantsQuickReply } from "./quick-reply.ts";
+import type { QuickMessage, QuickReply } from "./quick-reply.ts";
 import type { BtwRunner } from "./btw-types.ts";
 import { parseSwarmAction, writeSwarmGraphSvg } from "./providers/antigravity/swarm.ts";
 import { parseArtifactReviewRequest } from "./providers/antigravity/artifacts.ts";
@@ -461,6 +463,8 @@ export type Queue = {
   followUpKinds?: QueueKind[];
   /** True when the agent can deliver queued steering message(s) immediately. */
   steeringSendNow?: boolean;
+  /** The short answer to each, given or being written while it waits (quick-reply.ts). */
+  steeringReplies?: (QuickReply | null)[];
   /** True when removable queued message rows can be forked into a new sibling tab. */
   forkable?: boolean;
   /** True when `queue_fork` performs a native conversation fork (false: transcript-linked new tab). */
@@ -496,6 +500,10 @@ export type ChatOptions = {
   plainRunner?: SimplifyRunner;
   /** Optional `/btw` subprocess runner override for tests. */
   btwRunner?: BtwRunner;
+  /** Whether a message sent while Claude Code works gets a short answer at once (settings.json `quickReplies`); off without it. */
+  quickReplies?: () => boolean;
+  /** Optional quick reply subprocess runner override for tests. */
+  quickRunner?: BtwRunner;
   /** Optional MarkItDown OCR document prep runner override for tests. */
   docPrepRunner?: DocPrepRunner;
   /** The `hc` binary that watches the hand-off's terminal. */
@@ -609,6 +617,10 @@ export class Chat {
   private plainEnabled = false;
   private plainSpace: string | null = null;
   private btw: BtwManager;
+  private quick: QuickReplies;
+  private quickStore: QuickReplyStore;
+  /** The timeline item of a message with a quick reply, once the agent has the message. */
+  private quickItems = new Map<string, string>();
   private docPrep: DocPrepManager;
   private origins: OriginStore;
   private media: MediaTracker;
@@ -674,6 +686,13 @@ export class Chat {
       },
       log: opts.log,
       ...(opts.btwRunner ? { runner: opts.btwRunner } : {}),
+    });
+    this.quickStore = new QuickReplyStore(opts.stateDir);
+    this.quick = new QuickReplies({
+      enabled: () => opts.quickReplies?.() ?? false,
+      answer: (m, signal, onText) => this.quickAnswer(m, signal, onText),
+      onChange: (id, reply) => this.showQuickReply(id, reply),
+      log: opts.log,
     });
     this.state.commands = this.menu();
     this.git = new GitWatch(opts.cwd, (git) => this.set({ git }), opts.log);
@@ -1152,6 +1171,7 @@ export class Chat {
   private loadHistory(events: NormalizedEvent[]): void {
     const t = this.newTimeline();
     t.load(this.historyWithSkills(events));
+    this.quickStore.restore(this.state.sessionFile, t.items);
     // Keep what arrived during startup (extension notices) after the history.
     const keep = this.timeline.items.filter((i) => i.kind === "notice");
     for (const it of keep) {
@@ -1516,6 +1536,8 @@ export class Chat {
     const followUpFrom = followUpIds.map(fromOf);
     if ([...steeringFrom, ...followUpFrom].some(Boolean)) Object.assign(q, { steeringFrom, followUpFrom });
     if (followUpKinds.some((k) => k !== "message")) q.followUpKinds = followUpKinds;
+    const steeringReplies = steeringIds.map((id) => this.quick.get(id));
+    if (steeringReplies.some(Boolean)) q.steeringReplies = steeringReplies;
     this.set({ queue: q });
   }
 
@@ -1528,6 +1550,7 @@ export class Chat {
 
   /** The agent's queue is gone (it exited, or another writer has the session); held follow-ups go back to the composer. */
   private dropQueue(): void {
+    this.quick.settle();
     this.agentQueue = NO_QUEUE;
     this.returnHeld();
     this.publishQueue();
@@ -1699,7 +1722,16 @@ export class Chat {
     const { text, skill } = this.withSkill(ev.text, ev.skill);
     const via = cleanVia(p?.via ?? ev.via);
     if (shown?.kind === "user") this.timeline.confirmUser(shown, text, ev.imageBlocks ?? [], ev.ts, skill);
-    else this.timeline.addUser(text, ev.images, p ? p.source : "extension", p?.from, ev.ts ?? Date.now(), ev.imageBlocks ?? [], skill, via ? { via } : undefined);
+    else {
+      const item = this.timeline.addUser(text, ev.images, p ? p.source : "extension", p?.from, ev.ts ?? Date.now(), ev.imageBlocks ?? [], skill, via ? { via } : undefined);
+      // Its quick reply moves from the queue's row to under the message.
+      const quick = this.quick.get(ev.clientId);
+      if (quick) {
+        item.quickReply = quick;
+        this.quickItems.set(ev.clientId!, item.id);
+        this.quickStore.save(this.state.sessionFile, text, quick);
+      }
+    }
     if (p?.from) this.setCause(`Started by a message from ${p.from}.`);
     else if (!p && this.adapter.unsentMessageCause) this.setCause(this.adapter.unsentMessageCause);
     this.schedule();
@@ -1730,8 +1762,37 @@ export class Chat {
     }
   }
 
+  // ---------------------------------------------------------------- quick replies (quick-reply.ts)
+
+  /** The agent's own answer beside its turn, where it gives one; else one written from what the chat shows. */
+  private quickAnswer(m: QuickMessage, signal: AbortSignal, onText: (text: string) => void): Promise<string | null> {
+    const question = quickQuestion(m.text, m.images);
+    const own = this.adapter.quickReply?.({ id: m.id, question });
+    if (own) return own;
+    const ctx = this.adapter.btwContext?.();
+    if (!ctx) return Promise.resolve(null);
+    return digestReply(ctx, quickDigest(this.timeline.items, this.timeline.plan), question, {
+      signal, onText, log: this.opts.log, ...(this.opts.quickRunner ? { runner: this.opts.quickRunner } : {}),
+    });
+  }
+
+  /** Under the message once the agent has it, else in its row of the queue. */
+  private showQuickReply(id: string, reply: QuickReply | null): void {
+    const itemId = this.quickItems.get(id);
+    if (!itemId) return this.publishQueue();
+    const it = this.timeline.get(itemId);
+    if (it?.kind !== "user") return;
+    if (reply) it.quickReply = reply;
+    else delete it.quickReply;
+    if (reply) this.quickStore.save(this.state.sessionFile, it.text, reply);
+    this.timeline.touch(itemId);
+    this.schedule();
+  }
+
   private settle(aborted: boolean): void {
     const wasRun = this.runActive || this.state.phase === "working";
+    this.quick.settle();
+    this.quickItems.clear();
     // A dialog opened inside this run can't outlive it (an aborted hook); cancel it.
     for (const [id, run] of [...this.dialogRun]) {
       if (run === this.runSeq) {
@@ -2049,6 +2110,7 @@ export class Chat {
     }
     const undo = () => {
       this.unconfirmed.delete(id);
+      this.quick.drop(id);
       if (sent.item && this.timeline.remove(sent.item)) this.schedule();
       if (counted && this.expectRun > 0 && !this.runActive) {
         this.expectRun--;
@@ -2072,6 +2134,10 @@ export class Chat {
       }
       return { disposition: String(d.disposition) };
     });
+    // Asked once the message is on its way: Claude Code ties the answer to it.
+    if (wantsQuickReply({ provider: agent.id, busy: working, text, ...(args.from ? { from: args.from } : {}), ...(args.source ? { source: args.source } : {}), ...(shows ? {} : { echo: false }) })) {
+      this.quick.ask({ id, text, images: imagePaths.length });
+    }
     const exited = (e: unknown) => e instanceof AgentError && e.agentExited;
     let raced = false;
     reply.catch((e) => {
@@ -2140,6 +2206,7 @@ export class Chat {
     const restored = [...(await this.adapter.clearQueue()), ...held];
     // The queue is gone (its texts go back to the composer): none of it will be echoed.
     for (const [id, p] of this.unconfirmed) if (p.source === "queued") this.unconfirmed.delete(id);
+    this.quick.settle();
     this.agentQueue = NO_QUEUE;
     this.publishQueue();
     this.clearDialogs(true);
@@ -2217,6 +2284,7 @@ export class Chat {
     }
     if (!(await this.adapter.removeQueued(id))) throw new Error(`Too late: ${this.agent} already took that message.`);
     this.unconfirmed.delete(id);
+    this.quick.drop(id);
     this.publishQueue();
     return { lane, text: sent.text, images: sent.images, audio: sent.audio, ...(sent.from ? { from: sent.from } : {}), ...(sent.via ? { via: sent.via } : {}) };
   }
@@ -2395,6 +2463,7 @@ export class Chat {
     } catch {}
     const t = this.newTimeline();
     t.load(this.historyWithSkills(events));
+    this.quickStore.restore(this.state.sessionFile, t.items);
     // Extension statuses and widgets are UI state; they survive a session change like in the TUI.
     this.replaceTimeline(t);
     this.lastSubstantiveActivityLog = [];
@@ -2714,6 +2783,7 @@ export class Chat {
     this.media.dispose();
     this.plain.reset();
     this.docPrep.cancelAll();
+    this.quick.settle();
     void this.btw.dispose();
     this.stopHandoffWatch();
     for (const s of this.sinks) s.bye("shutdown");
@@ -2728,6 +2798,7 @@ export class Chat {
    * Settles when that is done. (Antigravity's are its adapter's, ended with the agent.)
    */
   disposeBtw(): Promise<void> {
+    this.quick.settle();
     return this.btw.dispose();
   }
 

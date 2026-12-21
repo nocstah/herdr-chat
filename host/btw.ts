@@ -74,7 +74,7 @@ type Leftover =
   | { kind: "codex"; id: string; parentId: string | null; home: string | null; command: string; cwd: string; proofPath: string; since: number }
   | { kind: "pi"; dir: string; parentSession: string | null; agentDir: string | null; cwd: string; since: number };
 
-type StreamState = {
+export type StreamState = {
   answer: string;
   finalAnswer: string | null;
   thinking: string;
@@ -182,7 +182,7 @@ function threadIdOf(sessionFile: string | null, sessionId?: string | null): stri
   return ROLLOUT_UUID_RE.exec(basename(sessionFile))?.[1] ?? null;
 }
 
-function inferClaudeConfigDir(sessionFile: string | null, explicit: string | null | undefined, home: string): string {
+export function inferClaudeConfigDir(sessionFile: string | null, explicit: string | null | undefined, home: string): string {
   if (sessionFile) {
     const projects = dirname(dirname(sessionFile));
     if (basename(projects) === "projects") return dirname(projects);

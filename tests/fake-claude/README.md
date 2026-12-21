@@ -35,6 +35,9 @@ it through `tests/fake-claude/host.ts` (`startClaude`).
   "initialize": { "delayMs": 0, "hang": false, "fail": "message" }, "turnStartMs": 600, "ignoreInterrupt": false, "models": [ … ], "commands": [ … ] }
 ```
 
+`"sideQuestion": { "answer": "…", "delayMs": 50, "synthetic": false }`: advertises `side_question_message_v1`
+and answers `side_question` beside the turn, as 2.1.352 does; asked about a message the turn has read, it fails.
+
 `"turnStartMs"` (default 600, divided by the speed; a turn's own `"startMs"` overrides it): how long the model takes to start. As in
 the real CLI, the prompt's replay (`--replay-user-messages`) and `message_start` come
 together only then (600–1000 ms after the prompt in the recordings, sometimes 2–3.5 s).

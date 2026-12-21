@@ -6,6 +6,7 @@
 //
 //   {
 //     "env": {"KEY": "value"},                  every agent's environment
+//     "quickReplies": false,                    no short answer to a message sent while Claude Code works
 //     "<agent>": {                              pi, claude, codex
 //       "command": "/path/to/agent",            instead of what install found
 //       "args": ["--model", "…"],               after the agent's own arguments
@@ -17,7 +18,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 export type AgentSettings = { command: string | null; args: string[]; env: Record<string, string>; tui: string[] | null };
-export type ChatConfig = { host: string | null; node: string | null; hc: string | null; agent(id: string): AgentSettings };
+export type ChatConfig = { host: string | null; node: string | null; hc: string | null; quickReplies: boolean; agent(id: string): AgentSettings };
 
 type Rec = Record<string, any>;
 
@@ -41,7 +42,7 @@ const strings = (v: unknown): Record<string, string> =>
 export function chatConfig(install: Rec, mine: Rec): ChatConfig {
   const str = (v: unknown) => (typeof v === "string" && v ? v : null);
   return {
-    host: str(install.host), node: str(install.node), hc: str(install.hc),
+    host: str(install.host), node: str(install.node), hc: str(install.hc), quickReplies: mine.quickReplies !== false,
     agent(id) {
       const a: Rec = mine[id] && typeof mine[id] === "object" ? mine[id] : {};
       return { command: str(a.command) ?? str(install[id]), args: list(a.args) ?? [], env: { ...strings(mine.env), ...strings(a.env) }, tui: list(a.tui) };

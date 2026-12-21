@@ -806,3 +806,24 @@ A line of an answer that holds nothing but pictures, `![words](destination)` one
 - Anything else stays prose, as the answer wrote it: a picture inside a sentence, an indented code line, one whose file is missing or isn't a picture, the last line of an answer still streaming (it can grow), lines inside fences.
 
 The mod (`rich.js` `picture`) draws the copy at its own size, at most the column's width and 560 px tall, in a rounded border; a click opens the viewer and the words are its tooltip. Another machine's copy on its way here holds its box; one that can't be drawn shows as a link, the destination as written.
+
+## v3.12: quick replies to messages sent while the agent works (Claude Code, additive)
+
+A message the person steers into a Claude Code run gets a short reply within seconds, and the run goes on (`host/quick-reply.ts`). The message goes to the agent first, exactly as before: the reply only tells what is going on, or that the message will be picked up. It is asked for the composer's own messages alone: no follow-up, `/command` or `!command`, no report of another agent, no system note.
+
+```ts
+type QuickReply = { state: "asking" | "answered"; text: string; at: number };  // text grows while asking, when the way there streams
+queue.steeringReplies?: (QuickReply | null)[];  // aligned with `steering`; absent when no waiting message has one
+UserItem.quickReply?: QuickReply;               // once the agent has read the message
+```
+
+Who writes it:
+- **A chat** whose CLI lists the capability `side_question_message_v1` in its `initialize` answer: the control request `{subtype: "side_question", question, message_uuid}`, beside the turn and from the whole conversation. The CLI drops it (an error) when the turn reads the message first. The agent sees that a reply was given.
+- **The terminal view**, and a CLI without the capability: a run of its own, `claude -p` with no tools, settings, MCP servers or session, on a digest of the timeline (the request it began with, the latest steps, what runs now and for how long, the plan; at most 20,000 characters), with the chat's model at low effort. The agent doesn't see this reply, so it may answer the question again itself. It still comes when the agent has read the message.
+
+Rules:
+- At most 3 are written at once, each for at most 30 s; a message past that just waits as before.
+- One that fails, comes too late or has no answer goes away without a word (the host's log has the reason, never the text).
+- A message removed, edited or moved from the queue takes its reply along. The run's end stops replies still being written; those given stay.
+- Claude Code keeps them nowhere, so the host does: `<stateDir>/quick-replies/<session>.json`, the latest 40 of a session, dropped 30 days after its last one, put back under their messages when history is loaded.
+- `quickReplies: false` in `settings.json` turns them off (read for each message).

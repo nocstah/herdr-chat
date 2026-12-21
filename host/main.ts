@@ -157,6 +157,7 @@ async function serve(a: Args, extra: { hint?: string; warning?: string | null } 
     attachments,
     stateDir,
     appHome,
+    quickReplies: () => readChatConfig(appHome).quickReplies,
     hcCommand: process.env.HERDR_CHAT_HC || "hc",
     ...(Number(process.env.HERDR_CHAT_HANDOFF_POLL_MS) > 0 ? { handoffPollMs: Number(process.env.HERDR_CHAT_HANDOFF_POLL_MS) } : {}),
     ...(Number(process.env.HERDR_CHAT_HANDOFF_GRACE_MS) >= 0 && process.env.HERDR_CHAT_HANDOFF_GRACE_MS ? { handoffGraceMs: Number(process.env.HERDR_CHAT_HANDOFF_GRACE_MS) } : {}),

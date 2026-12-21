@@ -21,6 +21,7 @@ import { appZoom } from "./timeline.js";
 import { galleryChromeChip } from "./gallery.js";
 import { modelLabel } from "./model-label.js";
 import { editingQueuedCopy } from "./queue-logic.js";
+import { quickReplyView } from "./quick-reply.js";
 
 export const ACTIVITY_HEIGHT_DEFAULT = 240;
 export const ACTIVITY_HEIGHT_MIN = 48;
@@ -399,7 +400,7 @@ export function queueChips(v, s, t) {
   const canForkQueue = Boolean(q.forkable) && !v.sub;
   const forkNative = q.forkNative !== false;
   const forkingId = v.queueForkingId ?? null;
-  const lane = (kind, texts, ids, removable, from, color, iconName, title, { sendNow = false, kinds = null } = {}) => {
+  const lane = (kind, texts, ids, removable, from, color, iconName, title, { sendNow = false, kinds = null, replies = null } = {}) => {
     if (!texts?.length) return null;
     const rows = texts.map((x, i) => {
       const id = ids?.[i] ?? null;
@@ -444,7 +445,7 @@ export function queueChips(v, s, t) {
         .on_click((_e, cx) => { cx.stop_propagation(); v.control(`queue:run-now:${id}`, cx); })
         .child(icon("terminal", 10))
         .child("Run now") : null;
-      return h_flex().id(`queued-${kind}-${i}`).min_h(26).pl(10).pr(4).gap(6).items_center().text_size(12)
+      const row = h_flex().id(`queued-${kind}-${i}`).min_h(26).pl(10).pr(4).gap(6).items_center().text_size(12)
         .when(i > 0, (e) => e.border_t_1().border_color(alpha(color, 0.18)))
         .when(canEdit, (e) => e.cursor_pointer().hover((st) => st.bg(alpha(color, 0.1))).tooltip(isUpTarget ? "Click or press ↑ to edit it in the composer" : "Click to edit it in the composer")
           .on_click((_e, cx) => v.control(`queue:edit:${id}`, cx)))
@@ -458,6 +459,8 @@ export function queueChips(v, s, t) {
           .when(Boolean(editBtn), (x) => x.child(editBtn))
           .when(canMove, (x) => x.child(btn("move", kind === "steer" ? "Move to the follow-ups (after this run)" : "Steer with it now (next turn)", "move")))
           .child(btn("remove", "Remove from the queue", "remove")));
+      const reply = replies?.[i];
+      return reply ? v_flex().w_full().child(row).child(div().w_full().px(10).pt(2).pb(8).child(quickReplyView(reply, id ?? `${kind}-${i}`, t, { size: 12, lineH: 18, waiting: true }))) : row;
     });
     const sending = Boolean(v.sendingNow);
     const enterKey = keyHint("steer");
@@ -482,7 +485,7 @@ export function queueChips(v, s, t) {
         .when(Boolean(sendBtn), (e) => e.child(div().flex_1()).child(sendBtn)))
       .children(rows);
   };
-  const steer = lane("steer", q.steering, q.steeringIds, q.steeringRemovable, q.steeringFrom, t.ansi4, "corner-up-right", "Steer: next turn", { sendNow: Boolean(q.steeringSendNow) });
+  const steer = lane("steer", q.steering, q.steeringIds, q.steeringRemovable, q.steeringFrom, t.ansi4, "corner-up-right", "Steer: next turn", { sendNow: Boolean(q.steeringSendNow), replies: q.steeringReplies });
   const follow = lane("followUp", q.followUp, q.followUpIds, q.followUpRemovable, q.followUpFrom, t.ansi3, "clock", "Follow-up: after this run", { kinds: q.followUpKinds });
   if (!steer && !follow) return null;
   return v_flex().w_full().gap(6).children([steer, follow].filter(Boolean));

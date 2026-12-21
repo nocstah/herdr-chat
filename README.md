@@ -34,6 +34,9 @@ https://github.com/user-attachments/assets/cefe4c53-19f6-4c3b-8188-f8480f4c2816
 - **Approvals** - allow once, always, or deny with a reason, by key.
 - **Steer or queue** - while the agent works, Enter steers it and ⌥Enter
   queues a follow-up. Queued messages can be edited, moved or removed.
+- **Quick replies** - Claude Code answers a message you send while it works
+  within a few seconds, under the message, and the task goes on. The task
+  still reads the message at its next step and acts on it then.
 - **Pickers** - model, thinking effort and permission mode, from the chips
   under the composer or by key.
 - **The branch** - under the composer, a click copies it. It follows
@@ -155,6 +158,7 @@ it; every key is optional):
   "pi":     { "command": "/path/to/pi", "args": ["--model", "anthropic/claude-sonnet-4-5"] },
   "claude": { "env": { "CLAUDE_CONFIG_DIR": "/path/to/config" }, "face": "chat" },
   "codex":  { "tui": ["my-wrapper", "codex"], "face": "chat" },
+  "quickReplies": false,
   "updates": { "check": false },
   "machines": { "box": { "direct": true } }
 }
@@ -162,7 +166,9 @@ it; every key is optional):
 
 `env` is for every agent. Per agent: `command` (instead of the one install
 found), `args` (added to the agent's), `env`, and `tui` (the program `/tui`
-runs). A new chat picks up a change. `updates.check: false` stops the daily
+runs). A new chat picks up a change. `quickReplies: false` turns off Claude
+Code's quick replies to messages sent while it works (each is one short extra
+request to the chat's model); it counts from the next message. `updates.check: false` stops the daily
 look for a new release (a release install only); `updates.feed` points it at
 another URL with GitHub's release JSON. `machines.<name>.direct: true` is for
 a machine that shares this computer's loopback (a second herdr-core here):

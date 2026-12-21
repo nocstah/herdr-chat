@@ -737,7 +737,7 @@ async function control(rec) {
       if (init.hang) return;
       if (init.fail) return fail(init.fail);
       if (replay?.init) return ok({ ...replay.init, current_permission_mode: permissionMode });
-      return ok({ commands: COMMANDS, agents: [], models: MODELS, account: {}, pid: process.pid, claude_code_version: VERSION, current_permission_mode: permissionMode, session_state: "idle", capabilities: [] });
+      return ok({ commands: COMMANDS, agents: [], models: MODELS, account: {}, pid: process.pid, claude_code_version: VERSION, current_permission_mode: permissionMode, session_state: "idle", capabilities: scenario.sideQuestion ? ["side_question_message_v1"] : [] });
     }
     case "interrupt": {
       if (scenario.ignoreInterrupt) return;
@@ -774,6 +774,14 @@ async function control(rec) {
     }
     case "list_models":
       return ok({ models: MODELS });
+    case "side_question": {
+      // As 2.1.352: answered beside the turn, and refused once the turn has read the message it is about.
+      const side = scenario.sideQuestion;
+      if (!side) break;
+      await sleep(side.delayMs ?? 50);
+      if (![...steers, ...later].some((s) => s.uuid === request.message_uuid)) return fail("side_question cancelled");
+      return ok({ response: side.answer, synthetic: side.synthetic === true });
+    }
     case "cancel_async_message": {
       // "Drops a pending async user message from the command queue by uuid. No-op if already dequeued" (sdk.d.ts): either priority.
       let found = false;

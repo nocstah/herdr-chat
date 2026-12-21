@@ -85,6 +85,7 @@ export class ClaudeAdapter implements ProviderAdapter {
   private compactWaiter: { resolve: () => void; reject: (e: Error) => void } | null = null;
   /** True once `system/init` advertises `interrupt_send_now_v1` (safe to call `interrupt` with `send_now: true`). */
   private supportsSendNow = false;
+  private supportsSideQuestion = false;
 
   constructor(opts: AdapterOptions) {
     // `-- --model haiku` on the host's command line: the starting model, which /model can change later.
@@ -123,6 +124,7 @@ export class ClaudeAdapter implements ProviderAdapter {
     this.mapper = new ClaudeMapper();
     this.mapper.permissionMode = this.permissionMode;
     this.supportsSendNow = false;
+    this.supportsSideQuestion = false;
     let id: string;
     let resume = false;
     // A fork not on disk yet starts as that fork again (a /reload before its first prompt),
@@ -192,6 +194,7 @@ export class ClaudeAdapter implements ProviderAdapter {
     // MCP servers can hold up initialize; 30 s as T3 does.
     const init: Rec = await p.control({ subtype: "initialize" }, 30_000);
     if (Array.isArray(init.capabilities) && init.capabilities.includes("interrupt_send_now_v1")) this.supportsSendNow = true;
+    this.supportsSideQuestion = Array.isArray(init.capabilities) && init.capabilities.includes("side_question_message_v1");
     this.models = Array.isArray(init.models) ? init.models : [];
     this.commandList = Array.isArray(init.commands) ? init.commands : [];
     const version = typeof init.claude_code_version === "string" ? init.claude_code_version : null;
@@ -574,6 +577,17 @@ export class ClaudeAdapter implements ProviderAdapter {
     if (!this.canSendQueuedNow()) return false;
     const r: Rec = await this.require().control({ subtype: "interrupt", send_now: true, ...(id ? { message_uuid: id } : {}) }, 5_000);
     return r?.send_now !== "nothing_waiting";
+  }
+
+  /**
+   * `side_question` with `message_uuid`: Claude Code answers beside the turn, from the same conversation, and the turn
+   * reads that answer with the message. It refuses once the turn has read the message: that turn answers it then.
+   */
+  quickReply(p: { id: string; question: string }): Promise<string | null> | null {
+    if (!this.proc || !this.supportsSideQuestion) return null;
+    return this.proc.control({ subtype: "side_question", question: p.question, message_uuid: p.id }, 30_000)
+      // `synthetic`: Claude Code's own words for "no answer".
+      .then((r: Rec) => (r?.synthetic !== true && typeof r?.response === "string" ? r.response : null));
   }
 
   abort(): void {

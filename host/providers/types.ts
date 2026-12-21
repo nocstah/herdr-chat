@@ -442,6 +442,12 @@ export interface ProviderAdapter {
   sendQueuedNow?(id?: string): Promise<boolean>;
   /** Stops the run. Fire and forget: `run_settled` follows. */
   abort(): void;
+  /**
+   * Optional: the agent answers `question` beside its running turn, about the message `id` just sent into it
+   * (quick-reply.ts). Resolves null when there is no answer (the turn read the message first). Returns null when
+   * this agent can't, and the host then writes the reply another way.
+   */
+  quickReply?(p: { id: string; question: string }): Promise<string | null> | null;
   /** Optional: true while a user-initiated `!` shell command is still running in the attached terminal. */
   bangActive?(): boolean;
   /** Optional: one background task's detail (`background` events' tasks), or null when it isn't known (any more). */

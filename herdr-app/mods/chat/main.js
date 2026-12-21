@@ -6659,7 +6659,7 @@ export default class HerdrChat extends View {
       modUi: s.modUi ? { band: Boolean(s.modUi.band), panes: s.modUi.panes.map((p) => p.id), shown: s.modUi.shown, docked: Boolean(this.modDock), fields: [...this.modUi.fields.keys()] } : null, commandNames: s.commands.map((c) => c.name),
       items: this.store.items.map((it) => ({ id: it.id, kind: it.kind, ...(it.parent ? { parent: it.parent } : {}), ...(it.status ? { status: it.status } : {}), ...(it.streaming ? { streaming: true } : {}),
         ...(it.detail?.type === "agent" ? { live: cardLive(it, rows.children).map((x) => x.id) } : {}),
-        ...(it.kind === "user" ? { text: it.text.slice(0, 200), source: it.source, from: it.from ?? null, via: it.via ?? null, system: isSystemItem(it), skill: it.skill?.name ?? null } : {}),
+        ...(it.kind === "user" ? { text: it.text.slice(0, 200), source: it.source, from: it.from ?? null, via: it.via ?? null, system: isSystemItem(it), skill: it.skill?.name ?? null, quick: it.quickReply?.state ?? null } : {}),
         ...(it.kind === "tool" ? { name: it.name, title: it.title, images: it.images ?? [] } : {}),
         ...(it.kind === "assistant" ? { len: it.text.length, stopReason: it.stopReason ?? null } : {}),
         ...(it.kind === "notice" ? { level: it.level, text: (it.text ?? "").slice(0, 200), source: it.source ?? null } : {}) })),
