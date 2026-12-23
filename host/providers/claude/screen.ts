@@ -42,6 +42,8 @@ const ROW_RE = /^(\s*)(❯\s*)?(\d+)\.\s+(.*)$/;
 // A multiple choice's button: "Submit" on the last question, "Next" before it (Claude Code 2.1.332).
 const SUBMIT_RE = /^\s*(❯\s*)?(?:Submit|Next)$/;
 const SOLID_RE = /^\s*─{8,}/;
+// A dialog's top edge: a rule, or the half-block one over /model's "Switch model?" (Claude Code 2.1.354).
+const EDGE_RE = /^\s*(?:─{8,}|▔{8,})/;
 const DASHED_RE = /^\s*╌{8,}\s*$/;
 const BOX_RE = /^\[([ ✔✓xX])\]\s+(.*)$/;
 // "ctrl+g to edit in <editor>": the editor is $VISUAL/$EDITOR's name (Vim, Omarchy-launch-editor, …), shown while the cursor is on the row that takes text.
@@ -131,7 +133,7 @@ function rowOf(n: number | null, label: string, notes: string[], selected: boole
 /** What's above the dialog's rows, up to its top rule: its text lines, the margin taken off. */
 function above(lines: string[], first: number): string[] {
   let top = first - 1;
-  while (top >= 0 && !SOLID_RE.test(lines[top]!)) top--;
+  while (top >= 0 && !EDGE_RE.test(lines[top]!)) top--;
   const block = lines.slice(top + 1, first);
   while (block.length && blank(block[0]!)) block.shift();
   while (block.length && blank(block.at(-1)!)) block.pop();
@@ -386,6 +388,20 @@ export function readPrompt(screen: string): ScreenPrompt | null {
   }
   if (CONFIRM_HINT_RE.test(hint)) return parseConfirm(lines);
   return null;
+}
+
+/**
+ * A menu a command of the person's own opened while Claude Code is at rest, which its status doesn't tell
+ * (still "done" or "idle"): /model's "Switch model?". Read more strictly than a dialog it reports, as a reply
+ * may quote one: its hint is the screen's last line (no prompt under it), its top edge the half-block rule.
+ */
+export function readRestingPrompt(screen: string): ScreenPrompt | null {
+  const lines = screenLines(screen);
+  if (!/^\s*enter to confirm\s*·\s*esc to cancel$/i.test(lines.at(-1) ?? "")) return null;
+  let edge = lines.length - 1;
+  while (edge >= 0 && !EDGE_RE.test(lines[edge]!)) edge--;
+  if (edge < 0 || !/^\s*▔/.test(lines[edge]!)) return null;
+  return parseConfirm(lines.slice(edge));
 }
 
 /** What a dialog asks, without where its cursor is or what's checked: the same while only those change. */

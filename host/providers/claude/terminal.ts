@@ -26,7 +26,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, rea
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { homedir } from "node:os";
-import { claudeAtPrompt, movesTo, promptInput, promptKey, readClaudeSendNowKeys, readPrompt, readRewindChoices, readRewindList } from "./screen.ts";
+import { claudeAtPrompt, movesTo, promptInput, promptKey, readClaudeSendNowKeys, readPrompt, readRestingPrompt, readRewindChoices, readRewindList } from "./screen.ts";
 import { waitForPrompt } from "../prompt-wait.ts";
 import { forkFailed, forkingNow, refuseFork, refuseInput, sameRow, stepToRow } from "../terminal-fork.ts";
 import type { RewindList } from "../terminal-fork.ts";
@@ -58,6 +58,10 @@ const SESSION_MS = () => num(process.env.HERDR_CHAT_SESSION_MS, 1000);
 const SENT_TTL_MS = 10 * 60_000;
 /** How often the screen is read while Claude Code waits on a dialog. */
 const ASK_MS = () => num(process.env.HERDR_CHAT_ASK_MS, 500);
+/** At rest the screen is looked at less often: a menu there comes only from the person's own command. */
+const REST_ASK_MS = () => num(process.env.HERDR_CHAT_REST_ASK_MS, 2000);
+/** After a command typed from the chat, how long the screen is looked at as often as for a dialog. */
+const COMMAND_ASK_MS = 15_000;
 /** After an answer's keys: the screen settles before it's read again (or the old dialog would come back). */
 const ASK_SETTLE_MS = 700;
 /** The welcome banner is looked for this many times, this far apart, until it or a reply names the model. */
@@ -351,6 +355,10 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
   private askTimer: NodeJS.Timeout | null = null;
   private answering = false;
   private askHold = 0;
+  /** pollAsk is reading the screen. */
+  private askPolling = false;
+  /** Until then a menu may open at rest (a command typed from the chat). */
+  private askSoon = 0;
   /** A question's previews by stop, read once per dialog (the screen shows only the cursor's option's). */
   private previews: { key: string; byStop: Map<number, string> } | null = null;
   /** Until then, a review of the answers is sent as the card's last answer leaves it (the card asked them all). */
@@ -483,35 +491,50 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     if (!this.host) return;
     if (state === "working" || state === "blocked") this.runOn();
     else this.settle();
-    if (state === "blocked") this.watchAsk();
-    else this.closeAsk();
+    // Its card goes when it moves on; a menu open at rest stays through done → idle.
+    if (state === "working" || prev === "blocked") this.closeAsk();
+    this.watchAsk();
     if (this.queue.waiting.length && (prev === "blocked" || state === "blocked")) this.publishQueue();
   }
 
   // ---------------------------------------------------------------- its dialogs
 
+  /** Whether a dialog can be on the screen: Claude Code says it waits, or it's at rest (a command's own menu, which it doesn't tell). */
+  private askable(): boolean {
+    return !this.disposed && this.live && this.status !== "working" && !this.forking && (this.status === "blocked" || !this.quitSaid);
+  }
+
+  /** Look at the screen now, and on from there while it can hold a dialog. */
   private watchAsk(): void {
-    if (this.askTimer || this.disposed) return;
+    if (this.askPolling || this.disposed) return;
+    if (this.askTimer) clearTimeout(this.askTimer);
     this.askTimer = setTimeout(() => void this.pollAsk(), 0);
     this.askTimer.unref();
   }
 
   private async pollAsk(): Promise<void> {
-    if (!this.disposed && this.status === "blocked" && !this.answering && Date.now() >= this.askHold) {
-      const p = await this.withPreviews(await this.screenPrompt());
-      if (this.status === "blocked" && !this.answering && Date.now() >= this.askHold && p !== undefined) this.showAsk(p);
-    }
     this.askTimer = null;
-    if (!this.disposed && this.status === "blocked") {
-      this.askTimer = setTimeout(() => void this.pollAsk(), ASK_MS());
-      this.askTimer.unref();
+    this.askPolling = true;
+    try {
+      const status = this.status;
+      const ready = () => this.askable() && this.status === status && !this.answering && Date.now() >= this.askHold;
+      if (ready()) {
+        const p = await this.withPreviews(await this.screenPrompt());
+        if (ready() && p !== undefined) this.showAsk(p);
+      }
+    } finally {
+      this.askPolling = false;
     }
+    if (this.disposed || !this.live || this.status === "working") return;
+    const often = this.status === "blocked" || this.ask || this.answering || this.picking || Date.now() < Math.max(this.askSoon, this.askHold);
+    this.askTimer = setTimeout(() => void this.pollAsk(), often ? ASK_MS() : REST_ASK_MS());
+    this.askTimer.unref();
   }
 
   /** The dialog on the screen now; null: none it knows; undefined: the screen couldn't be read. */
   private async screenPrompt(): Promise<ScreenPrompt | null | undefined> {
     const text = await this.screenText();
-    return text === null ? undefined : readPrompt(text);
+    return text === null ? undefined : this.status === "blocked" ? readPrompt(text) : readRestingPrompt(text);
   }
 
   private async screenText(): Promise<string | null> {
@@ -1026,7 +1049,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     this.sessionTimer.unref();
     const streaming = this.status === "working" || this.status === "blocked";
     if (streaming) this.running = true;
-    if (this.status === "blocked") this.watchAsk();
+    this.watchAsk();
     const hasHistory = Boolean(this.file && existsSync(this.file));
     // The core reads the history when it started on a session or there is one (chat.ts boot).
     this.awaitingHistory = Boolean(session) || hasHistory;
@@ -1082,7 +1105,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     if (this.picking) throw new Error(PICKING);
     if (!this.registry()) throw new Error("Claude Code isn't running in its terminal. Start it there (Ctrl+Shift+J flips to it).");
     // Typing would answer its question (hc send refuses too).
-    if (this.status === "blocked") throw new Error(this.ask ? ASKING_CARD : ASKING);
+    if (this.status === "blocked" || this.ask) throw new Error(this.ask ? ASKING_CARD : ASKING);
     // `!command`: Claude Code's bash mode runs it in the agent's shell, and the agent sees what it
     // printed; it comes back as a Bash card (sessions.ts bashEvents). Only at rest, single-line, as Ctrl+! does.
     const trimmed = p.text.trim();
@@ -1097,6 +1120,10 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     // Noted before it's typed: the TUI writes its echo as Enter lands, before `hc send` returns.
     const sent = { id: p.id, text: p.text, at: Date.now() };
     if (!command) this.sent.push(sent);
+    else if (!bang) {
+      this.askSoon = Date.now() + COMMAND_ASK_MS; // it may open a menu
+      this.watchAsk();
+    }
     const r = await this.hc(["send", "--json", this.opts.terminal, text], 70_000);
     if (r.code !== 0) {
       this.sent = this.sent.filter((x) => x !== sent);
@@ -1330,7 +1357,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
   async sendQueuedNow(): Promise<boolean> {
     if (!this.live) throw new AgentError("Claude Code's terminal has ended.", true);
     if (!this.registry()) throw new Error("Claude Code isn't running in its terminal. Start it there (Ctrl+Shift+J flips to it).");
-    if (this.status === "blocked") throw new Error(this.ask ? ASKING_CARD : ASKING);
+    if (this.status === "blocked" || this.ask) throw new Error(this.ask ? ASKING_CARD : ASKING);
     if (!this.queue.waiting.length) return false;
     const screen = await this.screenText();
     const keys = (screen ? readClaudeSendNowKeys(screen) : null) ?? ["ctrl+x", "ctrl+s"];
@@ -1442,7 +1469,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     if (this.forking) throw new Error(forkingNow("Claude Code"));
     if (this.picking) throw new Error(PICKING);
     if (!this.registry()) throw new Error("Claude Code isn't running in its terminal. Start it there (Ctrl+Shift+J flips to it).");
-    if (this.status === "blocked") throw new Error(this.ask ? ASKING_CARD : ASKING);
+    if (this.status === "blocked" || this.ask) throw new Error(this.ask ? ASKING_CARD : ASKING);
     if (this.status === "working") throw new Error(BUSY_MODEL);
     const row = (rows: PickerRow[]) => {
       const i = rows.findIndex((r) => r.label === id || r.alias === id);
@@ -1481,6 +1508,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
       const seq = this.commandSeq;
       await this.pressKeys(["s"]);
       open = false;
+      this.watchAsk(); // "Switch model?" may come first: its card
       for (const t0 = Date.now(); Date.now() - t0 < MODEL_SET_MS && !this.disposed; await new Promise((res) => setTimeout(res, 100))) {
         this.tail();
         const out = this.commandOut;
@@ -1511,7 +1539,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     if (this.forking) throw new Error(forkingNow("Claude Code"));
     if (this.picking) throw new Error(PICKING);
     if (!this.registry()) throw new Error("Claude Code isn't running in its terminal. Start it there (Ctrl+Shift+J flips to it).");
-    if (this.status === "blocked") throw new Error(this.ask ? ASKING_CARD : ASKING);
+    if (this.status === "blocked" || this.ask) throw new Error(this.ask ? ASKING_CARD : ASKING);
     if (this.status === "working") throw new Error(BUSY_EFFORT);
     this.picking = true;
     let open = false;

@@ -3,7 +3,7 @@
 // view's cards and answers (keys) against a fake hc.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { movesTo, promptKey, readClaudeSendNowKeys, readPrompt } from "../../host/providers/claude/screen.ts";
+import { movesTo, promptKey, readClaudeSendNowKeys, readPrompt, readRestingPrompt } from "../../host/providers/claude/screen.ts";
 
 const RULE = "─".repeat(78);
 const DASH = "╌".repeat(78);
@@ -59,8 +59,29 @@ export const SCREENS = {
     RULE, " Accessing workspace:", "", " /tmp/demo", "", " Quick safety check: is this a project you trust?", "",
     " ❯ No, exit", "   Yes, I trust this folder", "", " Enter to confirm · Esc to cancel",
   ].join("\n"),
+  switchModel: [
+    "● Pick it with /model.", "", "✻ Cogitated for 20s · done 3:13 PM", "▔".repeat(78),
+    "  Switch model?", "  Your next response will be slower and use more tokens", "",
+    "  This conversation is cached for the current model. Switching to Opus 5.6 means the full",
+    "  history gets re-read.", "",
+    "  ❯ 1. Yes, switch to Opus 5.6", "    2. No, go back", "", "  enter to confirm · esc to cancel",
+  ].join("\n"),
   idle: ["● Done. Three steps:", "  1. Sort", "  2. Dedupe", "", RULE, "❯ ", RULE, "  ⏸ manual mode on · ? for shortcuts"].join("\n"),
 };
+
+test("/model's \"Switch model?\" at rest: its own words only, and never one a reply quotes", () => {
+  for (const p of [readPrompt(SCREENS.switchModel)!, readRestingPrompt(SCREENS.switchModel)!]) {
+    assert.equal(p.kind, "confirm");
+    if (p.kind !== "confirm") return;
+    assert.equal(p.title, "Switch model?");
+    assert.match(p.body, /^Your next response will be slower.*\n.*Switching to Opus 5\.6 means the full\nhistory gets re-read\.$/);
+    assert.deepEqual(p.rows.map((r) => [r.label, r.selected]), [["Yes, switch to Opus 5.6", true], ["No, go back", false]]);
+  }
+  // Quoted in a reply: the prompt is under it.
+  assert.equal(readRestingPrompt(`${SCREENS.switchModel}\n${RULE}\n❯ \n${RULE}`), null);
+  assert.equal(readRestingPrompt(SCREENS.idle), null);
+  assert.equal(readRestingPrompt(SCREENS.bash), null);
+});
 
 test("a tool's permission prompt: its title, what it runs as code, its rows", () => {
   const p = readPrompt(SCREENS.bash)!;

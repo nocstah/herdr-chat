@@ -464,6 +464,56 @@ test("Claude Code's dialogs: a card while it waits, the card's answer pressed as
   }
 });
 
+test("a menu open while Claude Code is at rest (/model's \"Switch model?\"): its card, kept from done to idle, answered, gone with it", async () => {
+  const { SCREENS } = await import("./screen.test.ts");
+  const r = rig();
+  const screen = (s: string) => writeFileSync(join(r.d, "screen.txt"), s);
+  const asks = () => r.events.filter((e) => e.type === "ask").map((e: any) => e.ask);
+  const closed = () => r.events.filter((e) => e.type === "ask_closed").length;
+  const keys = () => r.calls().filter((c) => c[0] === "keys");
+  process.env.HERDR_CHAT_ASK_MS = "40";
+  process.env.HERDR_CHAT_REST_ASK_MS = "80";
+  try {
+    const S1 = "11111111-1111-4111-8111-111111111111";
+    r.register(S1);
+    r.write(S1, [prompt("Hi")]);
+    screen(SCREENS.idle);
+    r.event({ terminals: [{ address: "t9", state: "live", foreground: { pid: r.pid, name: "claude", argv: ["claude"] }, status: { app: "claude", state: "done" } }] });
+    await r.adapter.start(null, r.host);
+    await r.adapter.history();
+    await new Promise((res) => setTimeout(res, 300));
+    assert.equal(asks().length, 0, "nothing at the prompt");
+
+    screen(SCREENS.switchModel);
+    await until("the card", () => asks().length === 1);
+    const a = asks()[0];
+    assert.equal(a.title, "Switch model?");
+    assert.deepEqual(a.choices.map((c: any) => [c.label, c.kind]), [["Yes, switch to Opus 5.6", "allow"], ["No, go back", "deny"]]);
+    assert.ok(!r.events.some((e) => e.type === "run_started"), "no run");
+    await assert.rejects(r.adapter.prompt({ id: "u-1", text: "hi", images: [], mode: "steer", busy: false }), /answer its card/);
+    r.status("idle");
+    await new Promise((res) => setTimeout(res, 300));
+    assert.deepEqual([asks().length, closed()], [1, 0], "the same card");
+
+    r.adapter.answer(a.id, { choice: a.choices[1].id });
+    await until("No pressed", () => keys().length === 1);
+    assert.deepEqual(keys()[0], ["keys", "--json", "t9", "down", "enter"]);
+    screen(SCREENS.idle);
+    await new Promise((res) => setTimeout(res, 1000));
+    assert.equal(asks().length, 1);
+
+    // Answered in the terminal instead: the card goes.
+    screen(SCREENS.switchModel);
+    await until("the card again", () => asks().length === 2);
+    screen(SCREENS.idle);
+    await until("the card gone", () => closed() === 1);
+  } finally {
+    delete process.env.HERDR_CHAT_ASK_MS;
+    delete process.env.HERDR_CHAT_REST_ASK_MS;
+    r.done();
+  }
+});
+
 /** A rig with Claude Code waiting on a question whose options have previews. */
 async function previewRig() {
   const { BOX, LEFT, REPLY, previewScreen } = await import("./screen.test.ts");
