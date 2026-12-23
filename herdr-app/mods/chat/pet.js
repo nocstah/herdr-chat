@@ -60,6 +60,8 @@ const DOUBLE_TAP_PX = 12;
 const GRAVITY_PX_S2 = 2400;
 const DONE_PARK_SPEED_X = 340;
 const DONE_PARK_SPEED_Y = 540;
+const JUMP_UP_MIN_MS = 320;
+const JUMP_UP_MAX_MS = 580;
 const MAX_SAVED_SPOTS = 32;
 const FORBIDDEN_SPOT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const POKE_QUIPS = ["hey!", "let's go!", "on it!", "hi!", "ready!", "boop!"];
@@ -146,23 +148,128 @@ export function resolveChatLedgeY({ x = 0, prevY = 0, width = 60, colOuterW = 80
 }
 
 /**
+ * Computes the rendered inline Chat pet sprite height in layout px, honoring `cfg.jarvisSize`
+ * independently for Jarvis (`jarvis-echo` / `inapse-pi` or the pinned Jarvis chat).
+ */
+export function resolveChatPetHeight(cfg, asset = null, isJarvis = false) {
+  const jarvisSized = Boolean(isJarvis || ["jarvis-echo", "inapse-pi"].includes(asset?.id));
+  const petSize = jarvisSized
+    ? (Number(cfg?.jarvisSize) || Number(cfg?.size) || 84)
+    : (Number(cfg?.size) || 84);
+  return Math.round(clamp(Math.round(petSize * 0.72), 44, 220, 62));
+}
+
+/**
+ * Computes the vertical perch offset (`y < 0`, relative to the composer top edge `y = 0`)
+ * for sitting on top of the latest user message bubble above the agent's reply, or `null`
+ * when no user message bubble with a reply below it is available (or the conversation is short
+ * enough that the composer perch already sits clear of the reply without headroom above the bubble).
+ */
+export function resolveDoneUserBubblePerch({
+  rows,
+  rowHeight,
+  viewH = 0,
+  top = 0,
+  sticky = true,
+  hasOlder = false,
+  petHeight = 62,
+  bottomGap = 20,
+  isUserBubble = null,
+} = {}) {
+  if (!Array.isArray(rows) || rows.length === 0 || !(Number(viewH) > 0)) return null;
+  const effViewH = Number(viewH);
+  const effTop = Math.max(0, Number(top) || 0);
+  const effGap = Math.max(0, Number(bottomGap) || 0);
+  const effPetH = Math.max(24, Number(petHeight) || 62);
+  if (effViewH + effGap <= effPetH + 16) return null;
+
+  const checkUser = typeof isUserBubble === "function"
+    ? isUserBubble
+    : (r) => r?.kind === "item" && r.item?.kind === "user";
+  const getH = typeof rowHeight === "function"
+    ? (r) => Math.max(0, Number(rowHeight(r)) || 0)
+    : (r) => Math.max(0, Number(r?.height ?? r?.estH) || 0);
+
+  let userIdx = -1;
+  let sawReplyAfter = false;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const r = rows[i];
+    if (!r) continue;
+    if (checkUser(r)) {
+      if (sawReplyAfter) userIdx = i;
+      break;
+    }
+    if (r.kind !== "activity") sawReplyAfter = true;
+  }
+  if (userIdx < 0) return null;
+
+  let total = 0;
+  let userOff = 0;
+  for (let i = 0; i < rows.length; i++) {
+    if (i === userIdx) userOff = total;
+    total += getH(rows[i]);
+  }
+  const bubbleGap = Math.max(0, Number(rows[userIdx]?.gap) || 0);
+  const bubbleContentY = userOff + bubbleGap;
+
+  let yInTimeline;
+  let contentBottomY;
+  if (total <= effViewH && !hasOlder) {
+    yInTimeline = bubbleContentY;
+    contentBottomY = total;
+  } else if (sticky || total <= effViewH) {
+    yInTimeline = effViewH - (total - bubbleContentY);
+    contentBottomY = effViewH;
+  } else {
+    yInTimeline = bubbleContentY - effTop;
+    contentBottomY = Math.min(effViewH, total - effTop);
+  }
+
+  // User scrolled far above the latest user bubble so it lies below the visible timeline viewport.
+  if (yInTimeline > effViewH) return null;
+
+  // Short top-pinned conversation where the composer perch does not touch any reply text and
+  // there is no headroom above the top-of-pane user bubble: stay clear on the composer.
+  const composerHeadY = effViewH + effGap + 6 - effPetH;
+  if (yInTimeline < effPetH - 16 && contentBottomY <= composerHeadY - 12) {
+    return null;
+  }
+
+  const rawY = -(effGap + (effViewH - yInTimeline));
+  const minTimelineY = -Math.max(effGap, Math.round(effViewH + effGap - effPetH - 6));
+  const y = Math.round(Math.max(minTimelineY, Math.min(-effGap, rawY)));
+  return {
+    y,
+    rowId: rows[userIdx]?.id ?? null,
+    bubbleY: Math.round(yInTimeline),
+    clampedTop: rawY < minTimelineY,
+  };
+}
+
+/**
  * Computes a text-safe resting spot for the Chat pet when the agent finishes (`done`),
  * preferring an empty side margin beside the composer (outside the centered text column)
  * so neither the pet nor its "done!" speech bubble covers the summary text.
+ * For Jarvis on narrow panes/pop-outs without side margins, jumps up onto the user message
+ * bubble above his reply so the reply (and any Recap card) underneath stays unobstructed.
  * Falls back to the far-right composer corner with a low-tucked side bubble on narrow panes.
  */
 export function resolveChatDoneSpot({
   paneW = 800,
   colOuterW = 800,
+  colPad = 24,
   width = 60,
   partyReserve = 0,
   floorY = 100,
   isEmpty = false,
   currentX = null,
   preferredSide = null,
+  isJarvis = false,
+  userBubblePerch = null,
 } = {}) {
   const effColOuterW = Math.max(160, Number(colOuterW) || 800);
   const effPaneW = Math.max(effColOuterW, Number(paneW) || effColOuterW);
+  const effPad = Math.max(0, Math.min(48, Number(colPad) || 0));
   const marginLeft = Math.max(0, Math.round((effPaneW - effColOuterW) / 2));
   const marginRight = Math.max(0, effPaneW - effColOuterW - marginLeft);
   const footprintW = Math.max(20, Number(width) || 60) + Math.max(0, Number(partyReserve) || 0);
@@ -180,7 +287,7 @@ export function resolveChatDoneSpot({
     if (preferredSide === "left" && canLeft) useLeft = true;
     else if (preferredSide === "right" && canRight) useLeft = false;
     else if (!canRight) useLeft = true;
-    else if (canLeft && Number.isFinite(Number(currentX))) {
+    else if (canLeft && currentX !== null && Number.isFinite(Number(currentX))) {
       const centerX = Number(currentX) + (Number(width) || 60) * 0.5;
       useLeft = centerX < effColOuterW * 0.35;
     }
@@ -190,6 +297,13 @@ export function resolveChatDoneSpot({
     }
     const x = Math.round(clamp(effColOuterW + marginGap, effColOuterW + 8, maxPaneX, maxPaneX));
     return { x, y: marginY, zone: "right-margin" };
+  }
+
+  const perchY = Number(userBubblePerch?.y);
+  if (isJarvis && !isEmpty && Number.isFinite(perchY) && perchY < 0) {
+    const bubbleRightX = effColOuterW - effPad - footprintW - 4;
+    const x = Math.round(clamp(bubbleRightX, minPaneX, maxPaneX, maxPaneX));
+    return { x, y: Math.round(perchY), zone: "user-bubble" };
   }
 
   return { x: maxPaneX, y: 0, zone: "right-corner" };
@@ -2016,8 +2130,9 @@ export class ChatPet {
         return;
       }
       const fallingNow = Boolean(this.fall && !this.fall.settled);
+      const jumpingNow = Boolean(this.donePark && !this.donePark.settled);
       const teamExpiringNow = this.teamPreviewUntil > 0 && Date.now() >= this.teamPreviewUntil;
-      if (win?.active === false && !this.dragging && !fallingNow && !teamExpiringNow) {
+      if (win?.active === false && !this.dragging && !fallingNow && !jumpingNow && !teamExpiringNow) {
         const prefs = typeof herdr.shared === "function" ? herdr.shared("paddock.prefs") : null;
         if (prefs?.pauseInactiveMotion) {
           this._schedule(cx, 1200, isClosed);
@@ -2123,8 +2238,11 @@ export class ChatPet {
     providerId = null,
     provider = null,
     chatKey = null,
+    isJarvis = false,
+    userBubblePerch = null,
     colW = 760,
     colOuterW = null,
+    colPad = 24,
     paneW = null,
     outerPaneW = null,
     paneH = null,
@@ -2300,7 +2418,8 @@ export class ChatPet {
       this.lastToolKey = null;
     }
 
-    const height = Math.round(clamp(Math.round((Number(cfg.size) || 84) * 0.72), 44, 96, 62));
+    const isJarvisPet = Boolean(isJarvis || asset?.id === "jarvis-echo");
+    const height = resolveChatPetHeight(cfg, asset, isJarvisPet);
     const cw = Number(asset.cellW) > 0 ? Number(asset.cellW) : CELL_W;
     const ch = Number(asset.cellH) > 0 ? Number(asset.cellH) : CELL_H;
     const width = Math.max(24, Math.round((height * cw) / ch));
@@ -2354,6 +2473,19 @@ export class ChatPet {
       }
     }
 
+    const jarvisIdlePerch = Boolean(
+      isJarvisPet
+      && this.anim.state === "idle"
+      && !isEmpty
+      && userBubblePerch
+      && Number.isFinite(Number(userBubblePerch.y))
+      && Number(userBubblePerch.y) < 0,
+    );
+    const shouldDonePark = !isEmpty && (
+      this.anim.state === "done"
+      || (this.anim.state === "idle" && (this.donePark !== null || jarvisIdlePerch))
+    );
+
     if (this.parkedPos !== null) {
       this.donePark = null;
       spriteLeft = Math.round(clamp(this.parkedPos.x, minPaneX, maxPaneX, 14));
@@ -2364,9 +2496,10 @@ export class ChatPet {
         this.anim.setWalk(null, now);
         this.anim.setFalling(false, now);
       }
-    } else if (this.anim.state === "done" || (this.anim.state === "idle" && this.donePark !== null)) {
+    } else if (shouldDonePark) {
       // Park clear of the summary text column (empty side margin beside the composer when wide enough,
-      // or flush-right corner paired with a low-tucked side bubble on narrow split panes).
+      // user message bubble above Jarvis's reply on narrow Jarvis panes, or flush-right corner with
+      // a low-tucked side bubble on other narrow split panes).
       const preferredSide = this.donePark?.zone === "left-margin"
         ? "left"
         : this.donePark?.zone === "right-margin"
@@ -2378,27 +2511,64 @@ export class ChatPet {
       const spot = resolveChatDoneSpot({
         paneW: effPaneW,
         colOuterW: effColOuterW,
+        colPad,
         width,
         partyReserve,
         floorY,
         isEmpty,
         currentX: this.donePark ? this.donePark.x : startX,
         preferredSide,
+        isJarvis: isJarvisPet,
+        userBubblePerch,
       });
       const winNow = winOverride !== undefined ? winOverride : herdr.window?.();
       const hiddenNow = winNow?.visible === false;
+      const coldPerch = this.anim.state === "idle" && !this.donePark;
       if (!this.donePark) {
-        const instant = !roamOn || isChecking() || hiddenNow || (Math.abs(spot.x - startX) < 12 && spot.y === 0);
+        const instant = spot.zone === "user-bubble"
+          ? (!transitions || coldPerch || isChecking() || hiddenNow || (Math.abs(spot.x - startX) < 12 && Math.abs(spot.y) < 12))
+          : (!roamOn || coldPerch || isChecking() || hiddenNow || (Math.abs(spot.x - startX) < 12 && spot.y === 0));
+        const jumpDist = Math.hypot(spot.x - startX, spot.y);
         this.donePark = {
           zone: spot.zone,
           x: instant ? spot.x : startX,
           y: instant ? spot.y : 0,
+          startX,
+          startY: 0,
           targetX: spot.x,
           targetY: spot.y,
+          jumpStartedAt: spot.zone === "user-bubble" && !instant ? now : null,
+          jumpDurationMs: spot.zone === "user-bubble" && !instant
+            ? Math.round(clamp(280 + jumpDist * 0.45, JUMP_UP_MIN_MS, JUMP_UP_MAX_MS, 420))
+            : null,
           settled: instant,
           lastStepAt: now,
         };
       } else {
+        const prevZone = this.donePark.zone;
+        const freshTurnJustEnded = this.anim.state === "done"
+          && this.anim.doneAt !== null
+          && now - this.anim.doneAt < 1_500;
+        if (
+          prevZone !== "user-bubble"
+          && spot.zone === "user-bubble"
+          && !Number.isFinite(this.donePark.jumpStartedAt)
+          && freshTurnJustEnded
+          && transitions
+          && !hiddenNow
+          && !isChecking()
+          && Math.abs(spot.y - this.donePark.y) >= 16
+        ) {
+          const sx = this.donePark.x;
+          const sy = this.donePark.y;
+          const jumpDist = Math.hypot(spot.x - sx, spot.y - sy);
+          this.donePark.startX = sx;
+          this.donePark.startY = sy;
+          this.donePark.jumpStartedAt = now;
+          this.donePark.jumpDurationMs = Math.round(clamp(280 + jumpDist * 0.45, JUMP_UP_MIN_MS, JUMP_UP_MAX_MS, 420));
+          this.donePark.settled = false;
+          this.donePark.lastStepAt = now;
+        }
         this.donePark.zone = spot.zone;
         this.donePark.targetX = spot.x;
         this.donePark.targetY = spot.y;
@@ -2420,6 +2590,33 @@ export class ChatPet {
         this.donePark.lastStepAt = now;
         this.anim.setWalk(null, now);
         this.anim.setFalling(false, now);
+      } else if (this.donePark.zone === "user-bubble" && Number.isFinite(this.donePark.jumpStartedAt)) {
+        const elapsed = Math.max(0, now - this.donePark.jumpStartedAt);
+        const dur = Math.max(120, Number(this.donePark.jumpDurationMs) || 420);
+        const p = clamp(elapsed / dur, 0, 1, 1);
+        this.donePark.lastStepAt = now;
+        if (p >= 1) {
+          this.donePark.x = this.donePark.targetX;
+          this.donePark.y = this.donePark.targetY;
+          this.donePark.settled = true;
+          this.anim.setWalk(null, now);
+          this.anim.setFalling(false, now);
+          if (this.anim.state === "done") {
+            this.anim._enter(this.anim._steady(now), now);
+          }
+        } else {
+          const ease = 1 - Math.pow(1 - p, 2.2);
+          const sx = Number(this.donePark.startX) || 0;
+          const sy = Number(this.donePark.startY) || 0;
+          const tx = this.donePark.targetX;
+          const ty = this.donePark.targetY;
+          const arcLift = Math.min(48, Math.max(20, Math.abs(ty - sy) * 0.16));
+          this.donePark.x = sx + (tx - sx) * ease;
+          this.donePark.y = Math.max(minPaneY, sy + (ty - sy) * ease - Math.sin(p * Math.PI) * arcLift);
+          this.anim.setFalling(true, now);
+          airborneNow = true;
+          nextDelay = 16;
+        }
       } else {
         const dt = Math.min(0.25, Math.max(0, (now - this.donePark.lastStepAt) / 1000));
         this.donePark.lastStepAt = now;

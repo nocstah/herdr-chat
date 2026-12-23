@@ -33,6 +33,8 @@ test("herdr-chat pet.js defines ChatPet, 2D drag-and-park, edge-flip bubbles, cr
   assert.match(src, /export const PET_CHAT_VISIBLE_SHARED = "herdr\.pet\.chatVisible"/);
   assert.match(src, /export const PET_CHAT_SPOTS_SHARED = "herdr\.pet\.chatSpots"/);
   assert.match(src, /export function resolveChatPetAsset/);
+  assert.match(src, /export function resolveChatPetHeight/);
+  assert.match(src, /export function resolveDoneUserBubblePerch/);
   assert.match(src, /export function resolveChatDoneSpot/);
   assert.match(src, /export function deriveChatPetStatus/);
   assert.match(src, /export function deriveChatBubble/);
@@ -78,9 +80,11 @@ test("herdr-chat pet.js defines ChatPet, 2D drag-and-park, edge-flip bubbles, cr
 
 test("herdr-chat main.js wires ChatPet with provider, pane bounds, swarm, activityLog, and draggable offset", () => {
   const mainSrc = readFileSync(resolve(here, "../../herdr-app/mods/chat/main.js"), "utf8");
-  assert.match(mainSrc, /import \{ ChatPet \} from "\.\/pet\.js"/);
+  assert.match(mainSrc, /import \{ ChatPet, resolveChatPetAsset, resolveChatPetHeight, resolveDoneUserBubblePerch \} from "\.\/pet\.js"/);
   assert.match(mainSrc, /this\.chatPet = new ChatPet\(\)/);
   assert.match(mainSrc, /providerId: this\.providerId\(\)/);
+  assert.match(mainSrc, /isJarvis: isJarvisChat/);
+  assert.match(mainSrc, /userBubblePerch/);
   assert.match(mainSrc, /paneW: petPaneW/);
   assert.match(mainSrc, /paneH: petPaneH/);
   assert.match(mainSrc, /isEmpty: empty/);
@@ -1227,6 +1231,306 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     mockMod.store.delete(petMod.PET_TEAM_SEEN_SHARED);
     mockMod.store.delete(petMod.TEAM_ROOM_SUMMARY_KEY);
     mockMod.setExecImpl(null);
+
+    // 17. Jarvis done jump-up onto user message bubble (narrow pop-out / no side margin):
+    //     - resolveChatPetHeight honors cfg.jarvisSize independently of cfg.size
+    //     - resolveDoneUserBubblePerch computes exact perch above reply (and Recap), clamps tall replies,
+    //       skips short 1-turn chats where composer is already clear, skips non-bubble reports/system cards,
+    //       and returns null when scrolled past the user bubble
+    //     - resolveChatDoneSpot prefers side margins when wide, jumps to "user-bubble" for Jarvis when narrow,
+    //       and leaves non-Jarvis pets unchanged ("right-corner")
+    //     - ChatPet animates parabolic jump up, rides up when Recap card arrives, tucks "done!" bubble left,
+    //       stays perched after settling to idle, returns to composer on next turn, and cold-opens cleanly perched
+    const echo = { id: "jarvis-echo", label: "Echo", cacheBase: "data/inapse-spaces/pets/jarvis-echo", cellW: 192, cellH: 208, hasGaze: true, ready: true };
+    assert.equal(petMod.resolveChatPetHeight({ size: 148, jarvisSize: 300 }, echo, true), 216);
+    assert.equal(petMod.resolveChatPetHeight({ size: 120, jarvisSize: 300 }, fox, false), 86);
+
+    const makeRows = (specs: Array<{ id: string; kind: string; itemKind?: string; gap?: number; h: number; report?: boolean }>) =>
+      specs.map((sp) => (sp.kind === "item"
+        ? { id: sp.id, kind: "item", item: { id: sp.id, kind: sp.itemKind ?? "assistant", from: sp.report ? "t9" : null }, gap: sp.gap ?? 0, estH: sp.h }
+        : { id: sp.id, kind: sp.kind, gap: sp.gap ?? 0, estH: sp.h }));
+
+    const isBubble = (r: any) => r?.kind === "item" && r.item?.kind === "user" && !r.item?.from;
+
+    // Multi-turn sticky conversation in 720×820 Jarvis pop-out (viewH=659, petHeight=216)
+    const multiRows = makeRows([
+      { id: "u1", kind: "item", itemKind: "user", gap: 8, h: 64 },
+      { id: "a1", kind: "item", itemKind: "assistant", gap: 16, h: 1456 },
+      { id: "u2", kind: "item", itemKind: "user", gap: 28, h: 84 }, // off=1520, bubble top=1548
+      { id: "a2", kind: "item", itemKind: "assistant", gap: 16, h: 196 }, // total=1800 -> dist from bottom=252
+    ]);
+    const perchNormal = petMod.resolveDoneUserBubblePerch({
+      rows: multiRows,
+      rowHeight: (r: any) => r.estH,
+      viewH: 659,
+      top: 1141,
+      sticky: true,
+      hasOlder: false,
+      petHeight: 216,
+      bottomGap: 20,
+      isUserBubble: isBubble,
+    });
+    assert.ok(perchNormal);
+    assert.equal(perchNormal.rowId, "u2");
+    assert.equal(perchNormal.y, -272); // -(20 + (1800 - 1548))
+    assert.equal(perchNormal.clampedTop, false);
+
+    // Recap card (+180px) inserted below reply shifts the user bubble perch higher automatically
+    const withRecapRows = [...multiRows, { id: "recap-footer-expanded", kind: "recap", gap: 14, estH: 180 }];
+    const perchWithRecap = petMod.resolveDoneUserBubblePerch({
+      rows: withRecapRows,
+      rowHeight: (r: any) => r.estH,
+      viewH: 659,
+      top: 1321,
+      sticky: true,
+      hasOlder: false,
+      petHeight: 216,
+      bottomGap: 20,
+      isUserBubble: isBubble,
+    });
+    assert.ok(perchWithRecap);
+    assert.equal(perchWithRecap.rowId, "u2");
+    assert.equal(perchWithRecap.y, -452); // -(20 + (1980 - 1548))
+    assert.equal(perchWithRecap.clampedTop, false);
+
+    // Very tall reply pushing user bubble near/above top clamps cleanly inside timeline viewport
+    const longReplyRows = makeRows([
+      { id: "u1", kind: "item", itemKind: "user", gap: 28, h: 84 },
+      { id: "a1", kind: "item", itemKind: "assistant", gap: 16, h: 720 },
+    ]);
+    const perchClamped = petMod.resolveDoneUserBubblePerch({
+      rows: longReplyRows,
+      rowHeight: (r: any) => r.estH,
+      viewH: 659,
+      top: 145,
+      sticky: true,
+      hasOlder: false,
+      petHeight: 216,
+      bottomGap: 20,
+      isUserBubble: isBubble,
+    });
+    assert.ok(perchClamped);
+    assert.equal(perchClamped.clampedTop, true);
+    assert.equal(perchClamped.y, -457); // -(659 + 20 - 216 - 6)
+
+    // Short 1-turn chat pinned at top where composer perch doesn't touch reply returns null
+    const shortOneTurn = makeRows([
+      { id: "u1", kind: "item", itemKind: "user", gap: 8, h: 56 },
+      { id: "a1", kind: "item", itemKind: "assistant", gap: 16, h: 96 },
+    ]);
+    assert.equal(
+      petMod.resolveDoneUserBubblePerch({
+        rows: shortOneTurn,
+        rowHeight: (r: any) => r.estH,
+        viewH: 659,
+        top: 0,
+        sticky: true,
+        hasOlder: false,
+        petHeight: 216,
+        bottomGap: 20,
+        isUserBubble: isBubble,
+      }),
+      null,
+    );
+
+    // Skips `hc send` report cards to find the actual user message bubble above them
+    const reportRows = makeRows([
+      { id: "u1", kind: "item", itemKind: "user", gap: 8, h: 64 },
+      { id: "a1", kind: "item", itemKind: "assistant", gap: 16, h: 900 },
+      { id: "u2", kind: "item", itemKind: "user", gap: 28, h: 84 },
+      { id: "rep1", kind: "item", itemKind: "user", gap: 16, h: 80, report: true },
+      { id: "a2", kind: "item", itemKind: "assistant", gap: 16, h: 100 },
+    ]);
+    const perchOverReport = petMod.resolveDoneUserBubblePerch({
+      rows: reportRows,
+      rowHeight: (r: any) => r.estH,
+      viewH: 659,
+      top: 569,
+      sticky: true,
+      hasOlder: false,
+      petHeight: 216,
+      bottomGap: 20,
+      isUserBubble: isBubble,
+    });
+    assert.equal(perchOverReport?.rowId, "u2");
+
+    // Trailing user bubble with no reply after it returns null
+    const noReplyRows = makeRows([
+      { id: "u1", kind: "item", itemKind: "user", gap: 8, h: 64 },
+      { id: "act", kind: "activity", gap: 8, h: 38 },
+    ]);
+    assert.equal(
+      petMod.resolveDoneUserBubblePerch({
+        rows: noReplyRows,
+        rowHeight: (r: any) => r.estH,
+        viewH: 659,
+        top: 0,
+        sticky: true,
+        hasOlder: false,
+        petHeight: 216,
+        bottomGap: 20,
+        isUserBubble: isBubble,
+      }),
+      null,
+    );
+
+    // Scrolled way up so the latest user bubble is below the visible viewport returns null
+    assert.equal(
+      petMod.resolveDoneUserBubblePerch({
+        rows: multiRows,
+        rowHeight: (r: any) => r.estH,
+        viewH: 659,
+        top: 0,
+        sticky: false,
+        hasOlder: false,
+        petHeight: 216,
+        bottomGap: 20,
+        isUserBubble: isBubble,
+      }),
+      null,
+    );
+
+    // resolveChatDoneSpot: Jarvis jumps to user-bubble when narrow, uses side margin when wide; non-Jarvis stays right-corner
+    const jarvisNarrowSpot = petMod.resolveChatDoneSpot({
+      paneW: 720,
+      colOuterW: 720,
+      colPad: 24,
+      width: 199,
+      floorY: 100,
+      isJarvis: true,
+      userBubblePerch: perchNormal,
+    });
+    assert.equal(jarvisNarrowSpot.zone, "user-bubble");
+    assert.equal(jarvisNarrowSpot.y, -272);
+    assert.equal(jarvisNarrowSpot.x, 720 - 24 - 199 - 4);
+
+    const jarvisWideSpot = petMod.resolveChatDoneSpot({
+      paneW: 1400,
+      colOuterW: 800,
+      colPad: 24,
+      width: 199,
+      floorY: 100,
+      isJarvis: true,
+      userBubblePerch: perchNormal,
+    });
+    assert.equal(jarvisWideSpot.zone, "right-margin");
+    assert.equal(jarvisWideSpot.y, 100);
+
+    const nonJarvisNarrowSpot = petMod.resolveChatDoneSpot({
+      paneW: 720,
+      colOuterW: 720,
+      colPad: 24,
+      width: 80,
+      floorY: 100,
+      isJarvis: false,
+      userBubblePerch: perchNormal,
+    });
+    assert.equal(nonJarvisNarrowSpot.zone, "right-corner");
+    assert.equal(nonJarvisNarrowSpot.y, 0);
+
+    // End-to-end ChatPet lifecycle for Jarvis in 720×820 pop-out
+    const realNowJarvis = Date.now;
+    let jNow = 1_798_100_000_000;
+    Date.now = () => jNow;
+    try {
+      mockMod.store.set(petMod.PET_SHARED, {
+        enabled: true,
+        chatView: "always",
+        floating: false,
+        roam: true,
+        bubbles: true,
+        bubbleScale: 1.5,
+        swarmParty: true,
+        size: 148,
+        jarvisSize: 300,
+        speed: 1,
+        transitions: true,
+        active: echo,
+        pets: { "jarvis-echo": echo },
+      });
+
+      const jarvisOpts = {
+        ...baseOpts,
+        providerId: "pi",
+        provider: "Pi",
+        chatKey: "jarvis-chat",
+        paneId: "p-jarvis",
+        isJarvis: true,
+        colW: 672,
+        colOuterW: 720,
+        colPad: 24,
+        paneW: 720,
+        paneH: 790,
+        bottomH: 105,
+        userBubblePerch: perchNormal,
+      };
+
+      const cpJarvis = new petMod.ChatPet();
+      const rWork = cpJarvis.render({ ...jarvisOpts, working: true });
+      assert.ok(rWork);
+      assert.equal(rWork.spriteHeight, 216);
+      assert.equal(rWork.offsetY, 0);
+      assert.equal(rWork.doneZone, null);
+
+      // Turn finishes -> launches parabolic jump UP to user message bubble
+      jNow += 100;
+      const rJumpStart = cpJarvis.render({ ...jarvisOpts, working: false });
+      assert.ok(rJumpStart);
+      assert.equal(rJumpStart.state, "done");
+      assert.equal(rJumpStart.doneZone, "user-bubble");
+      assert.equal(rJumpStart.row, "jumping");
+      assert.equal(findById(rJumpStart.el, "chat-pet-bubble"), null, "done bubble waits until jump lands");
+
+      // Mid-jump frame rises smoothly above the composer (y < 0)
+      jNow += 180;
+      const rJumpMid = cpJarvis.render({ ...jarvisOpts, working: false });
+      assert.ok(rJumpMid);
+      assert.equal(rJumpMid.row, "jumping");
+      assert.ok(rJumpMid.offsetY < -80, `expected mid-jump offsetY < -80, got ${rJumpMid.offsetY}`);
+
+      // Jump completes -> lands squarely on the user message bubble with "done!" bubble tucked left
+      jNow += 450;
+      const rLanded = cpJarvis.render({ ...jarvisOpts, working: false });
+      assert.ok(rLanded);
+      assert.equal(cpJarvis.donePark?.settled, true);
+      assert.equal(rLanded.doneZone, "user-bubble");
+      assert.equal(rLanded.offsetY, -272);
+      assert.equal(rLanded.row, "review");
+      assert.equal(rLanded.bubbleSide, "left");
+      assert.ok(findById(rLanded.el, "chat-pet-bubble"), "done bubble appears once perched on user bubble");
+
+      // Recap card arrives and pushes user bubble higher -> Echo rides up with the bubble automatically
+      jNow += 1200;
+      const rAfterRecap = cpJarvis.render({ ...jarvisOpts, working: false, userBubblePerch: perchWithRecap });
+      assert.ok(rAfterRecap);
+      assert.equal(rAfterRecap.offsetY, -452);
+      assert.equal(rAfterRecap.doneZone, "user-bubble");
+
+      // Settling from done -> idle after 90s keeps Echo perched on the user bubble
+      jNow += 100_000;
+      const rIdlePerched = cpJarvis.render({ ...jarvisOpts, working: false, userBubblePerch: perchWithRecap });
+      assert.ok(rIdlePerched);
+      assert.equal(rIdlePerched.state, "idle");
+      assert.equal(rIdlePerched.offsetY, -452);
+
+      // Starting a new turn brings Echo back down onto the composer box
+      jNow += 500;
+      const rNextWork = cpJarvis.render({ ...jarvisOpts, working: true, userBubblePerch: perchWithRecap });
+      assert.ok(rNextWork);
+      assert.equal(rNextWork.offsetY, 0);
+      assert.equal(rNextWork.doneZone, null);
+
+      // Cold-open idle Jarvis window with an existing reply starts immediately perched on the user bubble (no mid-air jump)
+      const cpCold = new petMod.ChatPet();
+      const rCold = cpCold.render({ ...jarvisOpts, chatKey: "jarvis-cold", working: false, userBubblePerch: perchNormal });
+      assert.ok(rCold);
+      assert.equal(rCold.state, "idle");
+      assert.equal(rCold.doneZone, "user-bubble");
+      assert.equal(rCold.offsetY, -272);
+      assert.equal(cpCold.donePark?.settled, true);
+    } finally {
+      Date.now = realNowJarvis;
+    }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

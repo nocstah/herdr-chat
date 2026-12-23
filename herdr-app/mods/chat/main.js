@@ -181,7 +181,7 @@ import { assembleMessageWithPastes, canUnpackInline, createPastedChip, findMatch
 import { failedSendSummary, mergeDraftIntoComposer, removeFailedSend, retainFailedSend } from "./unsent.js";
 import { beginEditingQueued, discardEditingQueued, resolveComposerUp, resolveEmptyComposerEnter } from "./queue-logic.js";
 import { GLASS_SHARED, glassColumnPalette, glassTint, resolveChatGlass } from "./glass.js";
-import { ChatPet } from "./pet.js";
+import { ChatPet, resolveChatPetAsset, resolveChatPetHeight, resolveDoneUserBubblePerch } from "./pet.js";
 import { validReplySpace } from "./plain-policy.js";
 import { DEFAULT_REPLY_STYLE, REPLY_STYLE_SHARED, REPLY_STYLES, normalizeReplyStyle, plainDisplayOf, usesRewrite, styleLabel, styleOptions, displayedText } from "./plain-prune.js";
 import { COVER_SHARED, READY_SHARED, instantLaunch, startupStatus, matchesStartupDraft, isChatPreparing, isCoveredByLauncher, preparingProgress } from "./preparing.js";
@@ -7511,142 +7511,179 @@ export default class HerdrChat extends View {
 
     const petCfg = shared("herdr.pet");
     const petActiveCfg = Boolean(petCfg && typeof petCfg === "object" && petCfg.enabled !== false && petCfg.chatView !== "off");
-    let chatPet = null;
-    if (!petActiveCfg) {
-      this.lastPetInput = null;
-      this.lastPetSig = "";
-      this.chatPet?.disable?.(this.place?.pane ?? null, Date.now(), this._frameFocusedPane ?? null);
-    } else {
-      let lastAssistantStop = null;
-      const chatItems = this.store.items;
-      if (Array.isArray(chatItems)) {
-        for (let i = chatItems.length - 1; i >= 0; i--) {
-          if (chatItems[i]?.kind === "assistant") { lastAssistantStop = chatItems[i]?.stopReason ?? null; break; }
-        }
-      }
-      const petZoom = appZoom();
-      const petPaneW = this.timeline.viewW || (this.width ? this.width / petZoom : 0) || COL_MAX;
-      const petHasModDock = this.modDocked();
-      const petHasGalleryDock = this.galleryDocked();
-      const petDockOpen = petHasModDock || petHasGalleryDock;
-      const petShowGallery = petHasGalleryDock && (!petHasModDock || this.rightDockTab !== "mod");
-      const petDockW = petDockOpen ? (petShowGallery ? this.galleryWidth() : this.modPaneW()) : 0;
-      const petOuterPaneW = petDockOpen
-        ? Math.max(petPaneW, (this.outerW ? this.outerW / petZoom : 0) || (petPaneW + petDockW))
-        : petPaneW;
-      const petColOuterW = Math.min(COL_MAX, petPaneW);
-      const petBottomH = this.bottomH ? this.bottomH / petZoom : 110;
-      const petPaneH = (this.height ? this.height / petZoom : 0) || ((this.timeline.viewH || 480) + petBottomH);
-      const petInput = {
-        working: this.isWorking(),
-        hasDialog: Boolean(s.dialog) || pendingArtifactsOf(s.artifacts).length > 0,
-        hasRunAsk: Boolean(this.runAsk),
-        viewStatus: this.viewStatus ?? null,
-        phase: s.phase ?? null,
-        lastStopReason: lastAssistantStop,
-        providerId: this.providerId(),
-        provider: this.providerName(),
-        chatKey: this.view || this.viewAttach || this.chat,
-        colW: this.colW(),
-        colOuterW: petColOuterW,
-        paneW: petPaneW,
-        outerPaneW: petOuterPaneW,
-        paneH: petPaneH,
-        bottomH: petBottomH,
-        isEmpty: empty,
-        zoom: petZoom,
-        activityLog: s.activityLog,
-        items: this.store.items,
-        swarm: s.swarm,
-        t,
-        paneId: this.place?.pane ?? null,
-        isClosed: () => Boolean(this.closed),
-      };
-      this.lastPetInput = petInput;
-      const actLogArr = Array.isArray(s.activityLog) ? s.activityLog : null;
-      const actTail = actLogArr && actLogArr.length ? actLogArr[actLogArr.length - 1] : null;
-      const itemTail = Array.isArray(chatItems) && chatItems.length ? chatItems[chatItems.length - 1] : null;
-      const swarmSig = Array.isArray(s.swarm?.workers)
-        ? s.swarm.workers.map((w) => `${w.id ?? ""}:${w.status ?? ""}:${w.activity ?? ""}`).join(",")
-        : "";
-      const rawPaneComm = shared("herdr.pane.comm");
-      const commEdge = rawPaneComm && typeof rawPaneComm === "object" && Array.isArray(rawPaneComm.edges) && petInput.paneId
-        ? rawPaneComm.edges.find((e) => e && (e.state === "active" || e.state === "blocked") && (e.fromPane === petInput.paneId || e.toPane === petInput.paneId))
-        : null;
-      const commIsSender = Boolean(commEdge && commEdge.fromPane === petInput.paneId);
-      const commGaze = commEdge
-        ? (Number.isInteger(commIsSender ? commEdge.fromGaze : commEdge.toGaze)
-          ? (commIsSender ? commEdge.fromGaze : commEdge.toGaze)
-          : -1)
-        : -1;
-      const commSig = commEdge
-        ? `${commEdge.key ?? ""}:${commEdge.state}:${commEdge.kind}:${commEdge.at}:${commIsSender ? "s" : "r"}:${commGaze}`
-        : "";
-      const winNow = frameWindow();
-      const petSig = [
-        petInput.working ? 1 : 0,
-        petInput.hasDialog ? 1 : 0,
-        petInput.hasRunAsk ? 1 : 0,
-        this.viewStatus ?? "",
-        s.phase ?? "",
-        lastAssistantStop ?? "",
-        petInput.providerId ?? "",
-        petInput.chatKey ?? "",
-        Math.round(petInput.colW),
-        Math.round(petPaneW),
-        Math.round(petOuterPaneW),
-        Math.round(petPaneH),
-        Math.round(petBottomH),
-        empty ? 1 : 0,
-        petZoom,
-        actLogArr ? actLogArr.length : 0,
-        actTail ? `${actTail.id ?? ""}:${actTail.tool ?? ""}:${actTail.status ?? ""}:${actTail.text ?? ""}` : "",
-        Array.isArray(chatItems) ? chatItems.length : 0,
-        itemTail ? `${itemTail.id ?? ""}:${itemTail.kind ?? ""}:${itemTail.tool ?? ""}:${itemTail.status ?? ""}:${itemTail.streaming ? 1 : 0}` : "",
-        swarmSig,
-        commSig,
-        petInput.paneId ?? "",
-        winNow?.active !== false ? 1 : 0,
-        t.background ?? "",
-        t.accent ?? "",
-      ].join("|");
-      let petOverlayEl = null;
-      if (this.petView) {
-        try {
-          if (petSig !== this.lastPetSig) {
-            this.lastPetSig = petSig;
-            this.petView.set_props({ ownerId: this.uid, rev: ++this.petRev });
+    const mainPi = petActiveCfg ? shared("inapse-spaces.main-pi") : null;
+    const isJarvisChat = Boolean(
+      petActiveCfg && (
+        (mainPi && typeof mainPi === "object" && (
+          (mainPi.chat && this.chat && mainPi.chat === this.chat)
+          || (mainPi.pane && this.place?.pane && mainPi.pane === this.place.pane)
+        ))
+        || petCfg?.active?.id === "jarvis-echo"
+      ),
+    );
+    const buildBottomWithPet = (activeTimelineRows = null) => {
+      let chatPet = null;
+      if (!petActiveCfg) {
+        this.lastPetInput = null;
+        this.lastPetSig = "";
+        this.chatPet?.disable?.(this.place?.pane ?? null, Date.now(), this._frameFocusedPane ?? null);
+      } else {
+        let lastAssistantStop = null;
+        const chatItems = this.store.items;
+        if (Array.isArray(chatItems)) {
+          for (let i = chatItems.length - 1; i >= 0; i--) {
+            if (chatItems[i]?.kind === "assistant") { lastAssistantStop = chatItems[i]?.stopReason ?? null; break; }
           }
-          petOverlayEl = div().absolute().top(0).left(0).right(0).h(0).child(this.petView);
-        } catch {
-          this.petView = null;
         }
+        const petZoom = appZoom();
+        const petPaneW = this.timeline.viewW || (this.width ? this.width / petZoom : 0) || COL_MAX;
+        const petHasModDock = this.modDocked();
+        const petHasGalleryDock = this.galleryDocked();
+        const petDockOpen = petHasModDock || petHasGalleryDock;
+        const petShowGallery = petHasGalleryDock && (!petHasModDock || this.rightDockTab !== "mod");
+        const petDockW = petDockOpen ? (petShowGallery ? this.galleryWidth() : this.modPaneW()) : 0;
+        const petOuterPaneW = petDockOpen
+          ? Math.max(petPaneW, (this.outerW ? this.outerW / petZoom : 0) || (petPaneW + petDockW))
+          : petPaneW;
+        const petColOuterW = Math.min(COL_MAX, petPaneW);
+        const petBottomH = this.bottomH ? this.bottomH / petZoom : 110;
+        const petPaneH = (this.height ? this.height / petZoom : 0) || ((this.timeline.viewH || 480) + petBottomH);
+        const petProviderId = this.providerId();
+        const petChatKey = this.view || this.viewAttach || this.chat;
+        let userBubblePerch = null;
+        if (isJarvisChat && !empty && Array.isArray(activeTimelineRows) && activeTimelineRows.length > 0 && this.timeline.viewH > 0) {
+          const petAsset = resolveChatPetAsset(petCfg, { providerId: petProviderId, chatKey: petChatKey });
+          const petH = resolveChatPetHeight(petCfg, petAsset, true);
+          userBubblePerch = resolveDoneUserBubblePerch({
+            rows: activeTimelineRows,
+            rowHeight: (r) => this.timeline.h(r),
+            viewH: this.timeline.viewH,
+            top: this.timeline.top,
+            sticky: this.timeline.sticky,
+            hasOlder: Boolean(this.store.hasOlder),
+            petHeight: petH,
+            bottomGap: 20,
+            isUserBubble: isUserBubbleRow,
+          });
+        }
+        const petInput = {
+          working: this.isWorking(),
+          hasDialog: Boolean(s.dialog) || pendingArtifactsOf(s.artifacts).length > 0,
+          hasRunAsk: Boolean(this.runAsk),
+          viewStatus: this.viewStatus ?? null,
+          phase: s.phase ?? null,
+          lastStopReason: lastAssistantStop,
+          providerId: this.providerId(),
+          provider: this.providerName(),
+          chatKey: petChatKey,
+          isJarvis: isJarvisChat,
+          userBubblePerch,
+          colW: this.colW(),
+          colOuterW: petColOuterW,
+          colPad: this.pad(),
+          paneW: petPaneW,
+          outerPaneW: petOuterPaneW,
+          paneH: petPaneH,
+          bottomH: petBottomH,
+          isEmpty: empty,
+          zoom: petZoom,
+          activityLog: s.activityLog,
+          items: this.store.items,
+          swarm: s.swarm,
+          t,
+          paneId: this.place?.pane ?? null,
+          isClosed: () => Boolean(this.closed),
+        };
+        this.lastPetInput = petInput;
+        const actLogArr = Array.isArray(s.activityLog) ? s.activityLog : null;
+        const actTail = actLogArr && actLogArr.length ? actLogArr[actLogArr.length - 1] : null;
+        const itemTail = Array.isArray(chatItems) && chatItems.length ? chatItems[chatItems.length - 1] : null;
+        const swarmSig = Array.isArray(s.swarm?.workers)
+          ? s.swarm.workers.map((w) => `${w.id ?? ""}:${w.status ?? ""}:${w.activity ?? ""}`).join(",")
+          : "";
+        const rawPaneComm = shared("herdr.pane.comm");
+        const commEdge = rawPaneComm && typeof rawPaneComm === "object" && Array.isArray(rawPaneComm.edges) && petInput.paneId
+          ? rawPaneComm.edges.find((e) => e && (e.state === "active" || e.state === "blocked") && (e.fromPane === petInput.paneId || e.toPane === petInput.paneId))
+          : null;
+        const commIsSender = Boolean(commEdge && commEdge.fromPane === petInput.paneId);
+        const commGaze = commEdge
+          ? (Number.isInteger(commIsSender ? commEdge.fromGaze : commEdge.toGaze)
+            ? (commIsSender ? commEdge.fromGaze : commEdge.toGaze)
+            : -1)
+          : -1;
+        const commSig = commEdge
+          ? `${commEdge.key ?? ""}:${commEdge.state}:${commEdge.kind}:${commEdge.at}:${commIsSender ? "s" : "r"}:${commGaze}`
+          : "";
+        const winNow = frameWindow();
+        const perchSig = userBubblePerch ? `${userBubblePerch.rowId ?? ""}:${userBubblePerch.y}` : "";
+        const petSig = [
+          petInput.working ? 1 : 0,
+          petInput.hasDialog ? 1 : 0,
+          petInput.hasRunAsk ? 1 : 0,
+          this.viewStatus ?? "",
+          s.phase ?? "",
+          lastAssistantStop ?? "",
+          petInput.providerId ?? "",
+          petInput.chatKey ?? "",
+          isJarvisChat ? 1 : 0,
+          perchSig,
+          Math.round(petInput.colW),
+          Math.round(petPaneW),
+          Math.round(petOuterPaneW),
+          Math.round(petPaneH),
+          Math.round(petBottomH),
+          empty ? 1 : 0,
+          petZoom,
+          actLogArr ? actLogArr.length : 0,
+          actTail ? `${actTail.id ?? ""}:${actTail.tool ?? ""}:${actTail.status ?? ""}:${actTail.text ?? ""}` : "",
+          Array.isArray(chatItems) ? chatItems.length : 0,
+          itemTail ? `${itemTail.id ?? ""}:${itemTail.kind ?? ""}:${itemTail.tool ?? ""}:${itemTail.status ?? ""}:${itemTail.streaming ? 1 : 0}` : "",
+          swarmSig,
+          commSig,
+          petInput.paneId ?? "",
+          winNow?.active !== false ? 1 : 0,
+          t.background ?? "",
+          t.accent ?? "",
+        ].join("|");
+        let petOverlayEl = null;
+        if (this.petView) {
+          try {
+            if (petSig !== this.lastPetSig) {
+              this.lastPetSig = petSig;
+              this.petView.set_props({ ownerId: this.uid, rev: ++this.petRev });
+            }
+            petOverlayEl = div().absolute().top(0).left(0).right(0).h(0).child(this.petView);
+          } catch {
+            this.petView = null;
+          }
+        }
+        // Pass per-frame host snapshots ONLY to the inline fallback (never into lastPetInput, so ChatPetView stays independently reactive).
+        chatPet = petOverlayEl
+          ? { overlay: petOverlayEl }
+          : (this.chatPet?.render({
+              ...petInput,
+              cfg: petCfg ?? null,
+              rawPaneComm: rawPaneComm ?? null,
+              focusedPane: this._frameFocusedPane ?? null,
+              win: winNow ?? null,
+              cx,
+            }) ?? null);
       }
-      // Pass per-frame host snapshots ONLY to the inline fallback (never into lastPetInput, so ChatPetView stays independently reactive).
-      chatPet = petOverlayEl
-        ? { overlay: petOverlayEl }
-        : (this.chatPet?.render({
-            ...petInput,
-            cfg: petCfg ?? null,
-            rawPaneComm: rawPaneComm ?? null,
-            focusedPane: this._frameFocusedPane ?? null,
-            win: winNow ?? null,
-            cx,
-          }) ?? null);
-    }
-    const petOffsetTop = chatPet && !chatPet.overlay ? (chatPet.top ?? -(chatPet.height - 6)) : 0;
-    const bottomWithPet = chatPet
-      ? v_flex().relative().w_full().child(bottom)
-          .child(chatPet.overlay ?? (chatPet.left !== null && chatPet.left !== undefined
-            ? div().absolute().top(petOffsetTop).left(chatPet.left).child(chatPet.el)
-            : div().absolute().top(petOffsetTop).right(10).child(chatPet.el)))
-      : bottom;
+      const petOffsetTop = chatPet && !chatPet.overlay ? (chatPet.top ?? -(chatPet.height - 6)) : 0;
+      const bottomWithPet = chatPet
+        ? v_flex().relative().w_full().child(bottom)
+            .child(chatPet.overlay ?? (chatPet.left !== null && chatPet.left !== undefined
+              ? div().absolute().top(petOffsetTop).left(chatPet.left).child(chatPet.el)
+              : div().absolute().top(petOffsetTop).right(10).child(chatPet.el)))
+        : bottom;
+      return bottomWithPet;
+    };
 
     if (empty) {
       // Startup notices (an extension's warning) don't end the empty state: they show under it.
       const notes = rows.filter((r) => r.kind === "item" && r.item.kind === "notice").slice(-3);
       return this.hud(root.child(v_flex().flex_1().min_h(0).justify_center().pb(40)
-        .child(this.column(v_flex().gap(18).child(emptyState(this, t)).child(bottomWithPet)
+        .child(this.column(v_flex().gap(18).child(emptyState(this, t)).child(buildBottomWithPet(null))
           .when(notes.length > 0, (e) => e.child(v_flex().gap(2).children(notes.map((r) => row(r, c)))))))), t, floats, c);
     }
     // Find's match or Gallery jump highlight: its row, or in a work group, its own step (cards.js, c.findItem).
@@ -7674,10 +7711,12 @@ export default class HerdrChat extends View {
       hasOlder: this.store.hasOlder,
       autoOlder: !this.autoOlderPaused && this.store.items.length < MAX_VIEW_ITEMS,
       thumb: alpha(t.muted, 0.35),
+      notifyOnStickyResize: Boolean(isJarvisChat && !working),
     });
     if (this.autoOlderPaused && this.timeline.viewH > 0 && this.timeline.total >= this.timeline.viewH + OVERSCAN) {
       this.autoOlderPaused = false;
     }
+    const bottomWithPet = buildBottomWithPet(timelineRows);
     const recordTimelineBounds = (e, cx) => {
       if (!e?.bounds) return;
       const b = e.bounds;
@@ -7848,6 +7887,17 @@ function oneLine(text) {
 function isReport(it) {
   if (it.source === "teammate" || unwrapTeammate(it.text).author) return false;
   return Boolean(it.from ?? unwrapHc(it.text).from);
+}
+
+// A timeline row rendered as a right-aligned user prompt bubble (excludes `hc send` reports and system cards).
+function isUserBubbleRow(r) {
+  if (r?.kind !== "item" || r.item?.kind !== "user") return false;
+  const it = r.item;
+  if (isReport(it)) return false;
+  const tm = unwrapTeammate(it.text);
+  const teammate = it.source === "teammate" ? (it.from || tm.author) : tm.author;
+  if (!teammate && parseSystemEnvelope(it)) return false;
+  return true;
 }
 
 // An argv with its program replaced (settings `<agent>.tui`), keeping an

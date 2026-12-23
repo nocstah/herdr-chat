@@ -192,7 +192,7 @@ export class Timeline {
   // items; hasOlder: older history exists above items[0]; autoOlder: whether a
   // sticky viewport shorter than viewH should auto-page older items; thumb: the
   // scrollbar's color (drawn at the pane's edge while scrolled up).
-  view(items, row, { onNearTop, hasOlder = false, autoOlder = true, thumb } = {}) {
+  view(items, row, { onNearTop, hasOlder = false, autoOlder = true, thumb, notifyOnStickyResize = false } = {}) {
     this.syncZoom();
     let total, offs, hs;
     const hit = this._offsCache;
@@ -309,8 +309,10 @@ export class Timeline {
       if (!this.sticky && off !== undefined && off + was <= this.laidOutTop + 1) {
         this.top = Math.max(0, this.top + (h - was));
       }
-      // Sticky, a known row growing needs no redraw: it's pinned to the bottom.
-      if (!this.sticky || old === undefined) cx.notify();
+      // Sticky, a known row growing needs no redraw while streaming: it's pinned to the bottom.
+      // When settled with a timeline-anchored overlay (e.g. Jarvis perched on a user bubble),
+      // notify once on meaningful height changes so the perch tracks footer/recap resizes cleanly.
+      if (!this.sticky || old === undefined || (notifyOnStickyResize && Math.abs(h - old) >= 1)) cx.notify();
     });
     return div().id(this.id).relative().flex_1().min_h(0).w_full().overflow_hidden()
       .on_size_change((s, cx) => {
