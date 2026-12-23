@@ -1,28 +1,27 @@
 // Open a file a tool touched or an answer linked (visual-v2.md §6, "clickable file paths"):
-// 0. a page of this computer (.html …) that another mod shares a click opener for (files-mod.js pageOpener: Inapse
-//    Spaces opens it in the space's browser, its card turned to it); if that refuses, on as below, with why;
-// 1. Herdr's files viewer mod (`my-files` or `better-files`) when active in the layout:
+// 0. a page of this computer (.html, .pdf …) that another mod shares a click opener for (files-mod.js pageOpener:
+//    Inapse Spaces opens it in the space's browser, its card turned to it); if that refuses, on as below, with why;
+// 1. direct audio/video media opens in the desktop's default media app;
+// 2. Herdr's files viewer mod (`my-files` or `better-files`) when active in the layout:
 //    opens the file in a centre viewer tab (reusing an open tab or the preview tab, and
 //    jumping to `:line` / `#L10` / `#anchor` in `my-files`), on both local and remote spaces;
-// 2. else herdr-nvim installed (mods/herdr-nvim/bin/herdr-nvim, as gitview's
+// 3. when no files viewer mod is active, safe passive non-text documents/images/media (.pdf, images, office docs)
+//    open in the desktop's default app and other binary files are refused — never handed to $EDITOR/nvim;
+// 4. else herdr-nvim installed (mods/herdr-nvim/bin/herdr-nvim, as gitview's
 //    nvim.js finds it): `herdr-nvim open --tab <tab> --space <space> <file>:<line>`;
-// 3. else $EDITOR (the login shell's; vi without one) in a terminal pane
-//    of the chat's tab (beside it, like the TUI hand-off), in the chat's folder.
+// 5. else $EDITOR (the login shell's; vi without one) in a terminal pane of the chat's tab (reusing an already-live
+//    editor terminal for the same file instead of spawning duplicate splits), in the chat's folder.
 // A chat in another machine's space (machines.js): its files are there, so the
 // files viewer reads them with `{on: machine}` and the editor fallback runs there
 // (`hc run --on`); herdr-nvim is this computer's.
 
 import os from "os";
-import { appHome, exec, hc, layout, panes, readTextFile, run, setShared, shared, spaces } from "herdr";
-import { bare } from "./machines.js";
+import { appHome, exec, hc, layout, panes, readTextFile, run, setShared, shared, spaces, terminals } from "herdr";
+import { bare, qualify } from "./machines.js";
 import {
-  findFilesMod,
-  isDirectMedia,
   matchUniqueSuffix,
-  openInFilesMod,
-  pageOpener,
+  openFileWithDeps,
   pickOpenExternalFolderCommand,
-  pickOpenMediaCommand,
   relativeSearchSpecs,
   revealFolderInFilesPanel,
 } from "./files-mod.js";
@@ -50,7 +49,9 @@ async function editorArgv(machine) {
   return argv;
 }
 
-const herdrApi = { layout, panes, run, setShared, shared, spaces };
+const herdrApi = { layout, panes, run, setShared, shared, spaces, terminals };
+const editorInFlight = new Map();
+const editorRecent = new Map();
 
 // Reveals a folder in Herdr's Files side panel if it lies within `cwd`; else null.
 export function openFolder(o) {
@@ -111,45 +112,48 @@ export async function resolveRelativeFallback(rawPath, cwd, machine = null) {
 }
 
 // {path (absolute), line, anchor, cwd, tab, space, machine (the space's, null for this computer)}
-//   → {how: "browser" | "default-app" | "my-files" | "better-files" | "herdr-nvim" | "editor", terminal?, refused?}
+//   → {how: "browser" | "default-app" | "my-files" | "better-files" | "herdr-nvim" | "editor", terminal?, reused?, refused?}
 // refused: why the page's opener didn't take it (its last line of complaint), when it was tried.
 export async function openFile(o) {
-  const page = pageOpener(o, herdrApi);
-  if (page) {
-    const r = await exec(page.command[0], [...page.command.slice(1), o.path], { timeout: 60000 }).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
-    if (r.code === 0) return { how: "browser" };
-    const refused = String(r.stderr || r.stdout || "").trim().split("\n").pop() || `${page.name} could not open it`;
-    return { ...(await openInViewer(o)), refused };
-  }
-  if (isDirectMedia(o)) {
-    const cmd = pickOpenMediaCommand(o.path, os.platform());
-    const r = await exec(cmd.program, cmd.args, { timeout: 15000 }).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
-    if (r.code === 0) return { how: "default-app" };
-  }
-  return openInViewer(o);
-}
-
-async function openInViewer(o) {
-  const filesMod = findFilesMod(layout());
-  if (filesMod) {
-    const opened = openInFilesMod(filesMod, o, herdrApi);
-    if (opened) return opened;
-  }
-  const machine = o.machine ?? null;
-  const nvim = machine ? null : await herdrNvim();
-  if (nvim && o.tab) {
-    const args = ["open", "--tab", String(o.tab)];
-    if (o.space) args.push("--space", String(o.space));
-    args.push(`${o.path}:${o.line || 1}`);
-    const r = await exec(nvim, args, { cwd: o.cwd });
-    if (r.code === 0) return { how: "herdr-nvim" };
-  }
-  const ed = await editorArgv(machine);
-  const argv = /(^|\/)(n?vim?|vi|hx|helix|kak|micro|nano|emacs)$/.test(ed[0]) ? [...ed, `+${o.line || 1}`, o.path] : [...ed, o.path];
-  if (!o.space || !o.tab) throw new Error("no tab to open the editor in");
-  // The labels name the tab as its own machine's document does.
-  const r = await hc(["run", "--bg", "--json", "--no-parent", ...(machine ? ["--on", machine] : []), "--cwd", o.cwd ?? "/",
-    "--label", `herdr.space=${bare(o.space)}`, "--label", `herdr.tab=${bare(o.tab)}`, "--label", "herdr-chat.editor=1", "--", ...argv]);
-  if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "hc run failed");
-  return { how: "editor", terminal: JSON.parse(r.stdout).address, argv };
+  return openFileWithDeps(o, {
+    api: herdrApi,
+    platform: os.platform(),
+    editorInFlight,
+    editorRecent,
+    execCmd: (program, args, timeout) =>
+      exec(program, args, { timeout }).catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) })),
+    openHerdrNvim: async (target) => {
+      const nvim = await herdrNvim();
+      if (!nvim) return null;
+      const args = ["open", "--tab", String(target.tab)];
+      if (target.space) args.push("--space", String(target.space));
+      args.push(`${target.path}:${target.line || 1}`);
+      const r = await exec(nvim, args, { cwd: target.cwd });
+      return r.code === 0 ? { how: "herdr-nvim" } : null;
+    },
+    spawnEditor: async (target, machine) => {
+      const ed = await editorArgv(machine);
+      const argv = /(^|\/)(n?vim?|vi|hx|helix|kak|micro|nano|emacs)$/.test(ed[0])
+        ? [...ed, `+${target.line || 1}`, target.path]
+        : [...ed, target.path];
+      const labels = [
+        "--label", `herdr.space=${bare(target.space)}`,
+        "--label", `herdr.tab=${bare(target.tab)}`,
+        "--label", "herdr-chat.editor=1",
+      ];
+      if (target.path && !/[\r\n\0]/.test(target.path)) {
+        labels.push("--label", `herdr-chat.editor-file=${target.path}`);
+      }
+      // The labels name the tab as its own machine's document does.
+      const r = await hc([
+        "run", "--bg", "--json", "--no-parent",
+        ...(machine ? ["--on", machine] : []),
+        "--cwd", target.cwd ?? "/",
+        ...labels,
+        "--", ...argv,
+      ]);
+      if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim() || "hc run failed");
+      return { how: "editor", terminal: qualify(machine, JSON.parse(r.stdout).address), argv };
+    },
+  });
 }

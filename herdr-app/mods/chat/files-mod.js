@@ -179,10 +179,67 @@ export function pageOpener(o, api) {
   return null;
 }
 
+/**
+ * External file-viewer bridge shared by Inapse Spaces (`inapse-spaces.open-file`)
+ * for standalone pop-out OS windows whose layout has no `my-files`/`better-files` mod.
+ * Returns `{ program, args }` or `null`.
+ */
+export function externalFileOpener(o, api) {
+  if (!o || !o.path) return null;
+  const entry = api.shared?.("inapse-spaces.open-file");
+  const command = Array.isArray(entry?.command) ? entry.command : [];
+  if (!command.length || !command.every((p) => typeof p === "string" && p)) return null;
+  const addFlag = (out, flag, val) => {
+    const s = String(val);
+    if (s.startsWith("-")) out.push(`${flag}=${s}`);
+    else out.push(flag, s);
+  };
+  const args = [...command.slice(1)];
+  addFlag(args, "--path", o.path);
+  if (o.space) addFlag(args, "--space", o.space);
+  if (o.cwd) addFlag(args, "--cwd", o.cwd);
+  if (typeof o.line === "number" && Number.isFinite(o.line) && o.line > 0) {
+    args.push("--line", String(Math.floor(o.line)));
+  }
+  if (o.anchor) addFlag(args, "--anchor", o.anchor);
+  if (o.machine) addFlag(args, "--machine", o.machine);
+  return { program: command[0], args };
+}
+
 /** Video/audio extensions GPUI cannot render inline — opened directly in the desktop's default media app. */
 export const DIRECT_MEDIA_EXTS = new Set([
   "mp4", "webm", "mov", "mkv", "avi", "m4v", "ogv",
   "mp3", "wav", "ogg", "flac", "m4a", "opus", "aac",
+]);
+
+/**
+ * Safe passive non-text document, image, and media extensions that must never
+ * fall back to a terminal text editor ($EDITOR / nvim). When no files viewer
+ * mod (`my-files` / `better-files`) is active in the layout, local files of
+ * these types open in the desktop's default app instead.
+ */
+export const DEFAULT_APP_FALLBACK_EXTS = new Set([
+  ...DIRECT_MEDIA_EXTS,
+  "pdf", "epub", "djvu",
+  "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+  "odt", "ods", "odp", "rtf", "pages", "numbers", "key",
+  "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "tiff", "tif", "avif", "heic", "heif", "psd",
+]);
+
+/**
+ * Binary file extensions that must never be passed to a terminal text editor
+ * ($EDITOR / nvim / herdr-nvim). Types outside DEFAULT_APP_FALLBACK_EXTS
+ * (archives, executables, installers, fonts, binary databases/models) are
+ * refused instead of being launched in either an editor or a default app.
+ */
+export const NON_TEXT_BINARY_EXTS = new Set([
+  ...DEFAULT_APP_FALLBACK_EXTS,
+  "zip", "tar", "gz", "tgz", "bz2", "xz", "zst", "7z", "rar",
+  "wasm", "bin", "exe", "dll", "so", "dylib", "o", "a", "class", "pyc", "pyo",
+  "dmg", "pkg", "iso", "img", "deb", "rpm", "apk", "msi", "appimage",
+  "sqlite", "sqlite3", "db", "parquet", "arrow", "feather", "pickle", "pkl",
+  "npy", "npz", "pt", "pth", "safetensors", "gguf", "onnx",
+  "ttf", "otf", "woff", "woff2", "eot",
 ]);
 
 const MAC_PACKAGE_EXTS = [
@@ -191,13 +248,181 @@ const MAC_PACKAGE_EXTS = [
   ".component", ".service", ".wdgt", ".scptd", ".osax",
 ];
 
+const extOf = (path) => {
+  const base = baseName(path);
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? base.slice(dot + 1).toLowerCase() : "";
+};
+
+const idMachine = (id) => {
+  const s = String(id ?? ""), at = s.indexOf("/");
+  return at > 0 ? s.slice(0, at) : null;
+};
+
+const idBare = (id) => {
+  const s = String(id ?? ""), at = s.indexOf("/");
+  return at > 0 ? s.slice(at + 1) : s;
+};
+
 /** Whether `o` is a local video/audio file clicked without a line number. */
 export function isDirectMedia(o) {
   if (!o || o.machine || (o.line ?? 0) > 0) return false;
-  const base = String(o.path ?? "").split("/").pop() ?? "";
-  const dot = base.lastIndexOf(".");
-  const ext = dot > 0 ? base.slice(dot + 1).toLowerCase() : "";
+  const ext = extOf(o.path);
   return Boolean(ext && DIRECT_MEDIA_EXTS.has(ext));
+}
+
+/** Whether `o` is a local passive document/image/media file safe to open in the desktop's default app when no files viewer mod is active. */
+export function isDefaultAppFallback(o) {
+  if (!o || o.machine) return false;
+  const ext = extOf(o.path);
+  return Boolean(ext && DEFAULT_APP_FALLBACK_EXTS.has(ext));
+}
+
+/** Whether `o` targets a known non-text binary file that must never be handed to a terminal text editor. */
+export function isNonTextBinary(o) {
+  if (!o) return false;
+  const ext = extOf(o.path);
+  return Boolean(ext && NON_TEXT_BINARY_EXTS.has(ext));
+}
+
+/**
+ * Finds a live `herdr-chat.editor` terminal already open for `o.path` in
+ * `o.space`/`o.tab` on `o.machine` (matching either `herdr-chat.editor-file`
+ * or `argv` so pre-existing editor terminals also deduplicate).
+ */
+export function findExistingEditorTerminal(o, api) {
+  if (!o || !o.space || !o.tab || !o.path) return null;
+  const wantMachine = o.machine ?? null;
+  const wantSpace = idBare(o.space);
+  const wantTab = idBare(o.tab);
+  const list = api.terminals?.() ?? [];
+  for (const t of list) {
+    if (!t || t.state !== "live") continue;
+    const labels = t.labels;
+    if (!labels || labels["herdr-chat.editor"] !== "1") continue;
+    if (idMachine(t.address) !== wantMachine) continue;
+    if (labels["herdr.space"] !== wantSpace || labels["herdr.tab"] !== wantTab) continue;
+    const sameFile = labels["herdr-chat.editor-file"] === o.path
+      || (Array.isArray(t.argv) && t.argv.includes(o.path));
+    if (sameFile) return t;
+  }
+  return null;
+}
+
+/**
+ * Reuses a live `herdr-chat.editor` terminal already showing `o.path` in the
+ * same tab instead of spawning a duplicate split pane. Focuses its pane if
+ * visible in the current window.
+ */
+export function reuseEditorTerminal(o, api) {
+  const existing = findExistingEditorTerminal(o, api);
+  if (!existing?.address) return null;
+  const tp = (api.panes?.() ?? []).find((p) => p.terminal === existing.address);
+  if (tp?.pane) api.run?.("pane.focus", { pane: tp.pane });
+  return { how: "editor", terminal: existing.address, reused: true };
+}
+
+export const RECENT_EDITOR_MS = 2500;
+
+export function editorOpenKey(o) {
+  if (!o || !o.space || !o.tab || !o.path) return null;
+  return `${o.machine ?? ""}\0${idBare(o.space)}\0${idBare(o.tab)}\0${o.path}`;
+}
+
+/**
+ * Full file-open fallback orchestration, parameterized with runtime adapters so
+ * unit tests can exercise every branch cleanly in Node.
+ */
+export async function openFileWithDeps(o, deps) {
+  const { api, execCmd, platform, openHerdrNvim, spawnEditor, editorInFlight, editorRecent } = deps;
+  const now = api.now ? () => api.now() : () => Date.now();
+
+  const tryDefaultApp = async () => {
+    const cmd = pickOpenMediaCommand(o.path, platform);
+    const r = await execCmd(cmd.program, cmd.args, 15000);
+    if (r.code === 0) return { how: "default-app" };
+    const error = String(r.stderr || r.stdout || "").trim().split("\n").pop()
+      || `Could not open ${baseName(o.path)} in default app`;
+    return { error };
+  };
+
+  const openInViewer = async ({ triedDefaultApp = false, defaultAppError = null } = {}) => {
+    const filesMod = findFilesMod(api.layout?.());
+    if (filesMod) {
+      const opened = openInFilesMod(filesMod, o, api);
+      if (opened) return opened;
+    }
+    const extViewer = externalFileOpener(o, api);
+    if (extViewer) {
+      const r = await execCmd(extViewer.program, extViewer.args, 15000);
+      if (r.code === 0) return { how: "my-files", action: "external" };
+    }
+    // Never hand binary documents, images, media, or other binary files to a terminal text editor ($EDITOR / nvim).
+    if (isDefaultAppFallback(o)) {
+      if (triedDefaultApp) throw new Error(defaultAppError || `Could not open ${baseName(o.path)} in default app`);
+      const opened = await tryDefaultApp();
+      if (opened.how) return opened;
+      throw new Error(opened.error);
+    }
+    if (isNonTextBinary(o)) {
+      throw new Error(`Cannot open binary file ${baseName(o.path)} in a terminal editor`);
+    }
+    const machine = o.machine ?? null;
+    if (!machine && o.tab && openHerdrNvim) {
+      const opened = await openHerdrNvim(o);
+      if (opened) return opened;
+    }
+    if (!o.space || !o.tab) throw new Error("no tab to open the editor in");
+
+    const reused = reuseEditorTerminal(o, api);
+    if (reused) return reused;
+
+    const key = editorOpenKey(o);
+    if (key && editorInFlight?.has(key)) {
+      const res = await editorInFlight.get(key);
+      return { ...res, reused: true };
+    }
+    if (key && editorRecent?.has(key)) {
+      const recent = editorRecent.get(key);
+      if (now() - recent.at < RECENT_EDITOR_MS) {
+        const seen = (api.terminals?.() ?? []).find((t) => t?.address === recent.terminal);
+        if (!seen || seen.state === "live") {
+          const tp = (api.panes?.() ?? []).find((p) => p.terminal === recent.terminal);
+          if (tp?.pane) api.run?.("pane.focus", { pane: tp.pane });
+          return { how: "editor", terminal: recent.terminal, reused: true };
+        }
+      }
+      editorRecent.delete(key);
+    }
+
+    const launch = Promise.resolve().then(() => spawnEditor(o, machine));
+    if (key && editorInFlight) editorInFlight.set(key, launch);
+    try {
+      const res = await launch;
+      if (key && editorRecent && res?.terminal) {
+        editorRecent.set(key, { terminal: res.terminal, at: now() });
+      }
+      return res;
+    } finally {
+      if (key && editorInFlight && editorInFlight.get(key) === launch) {
+        editorInFlight.delete(key);
+      }
+    }
+  };
+
+  const page = pageOpener(o, api);
+  if (page) {
+    const r = await execCmd(page.command[0], [...page.command.slice(1), o.path], 60000);
+    if (r.code === 0) return { how: "browser" };
+    const refused = String(r.stderr || r.stdout || "").trim().split("\n").pop() || `${page.name} could not open it`;
+    return { ...(await openInViewer()), refused };
+  }
+  if (isDirectMedia(o)) {
+    const opened = await tryDefaultApp();
+    if (opened.how) return opened;
+    return openInViewer({ triedDefaultApp: true, defaultAppError: opened.error });
+  }
+  return openInViewer();
 }
 
 /** Whether a folder path looks like a macOS executable package bundle (`open` would run it). */

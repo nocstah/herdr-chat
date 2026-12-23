@@ -3,16 +3,22 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  externalFileOpener,
+  findExistingEditorTerminal,
   findFilesMod,
   hasFilesPanel,
+  isDefaultAppFallback,
   isDirectMedia,
   isMacPackage,
+  isNonTextBinary,
   matchUniqueSuffix,
+  openFileWithDeps,
   openInFilesMod,
   pageOpener,
   pickOpenExternalFolderCommand,
   pickOpenMediaCommand,
   relativeSearchSpecs,
+  reuseEditorTerminal,
   revealFolderInFilesPanel,
   rootFor,
   // @ts-expect-error a plain JS module of the mod's
@@ -20,7 +26,8 @@ import {
 
 function makeApi({
   spaces = [{ id: "s1", active: true, tabs: [{ id: "t1" }] }],
-  panes = [{ pane: "p1", tab: "t1", mod: "chat" }],
+  panes = [{ pane: "p1", tab: "t1", mod: "chat" }] as Array<{ pane: string; tab: string; mod?: string; terminal?: string }>,
+  terminals = [] as Array<Record<string, any>>,
   shared = {} as Record<string, any>,
   layout = { id: "root", children: [{ id: "files", content: { mod: "my-files" } }] },
   now = 1_700_000_000_000,
@@ -28,17 +35,20 @@ function makeApi({
 } = {}) {
   const store: Record<string, any> = structuredClone(shared);
   const runs: Array<{ name: string; args?: Record<string, any> }> = [];
+  let clock = now;
   return {
     store,
     runs,
+    setNow: (v: number) => { clock = v; },
     api: {
       spaces: () => spaces,
       panes: () => panes,
+      terminals: () => terminals,
       layout: () => layout,
       shared: (k: string) => store[k],
       setShared: (k: string, v: any) => { store[k] = v; },
       run: (name: string, args?: Record<string, any>) => { runs.push({ name, args }); },
-      now: () => now,
+      now: () => clock,
       nonce: () => nonce,
     },
   };
@@ -252,4 +262,320 @@ test("relativeSearchSpecs and matchUniqueSuffix resolve sibling repos and unique
   assert.equal(matchUniqueSuffix(repoFiles, "util.js", false), null, "ambiguous suffix returns null");
   assert.equal(matchUniqueSuffix(repoFiles, "scripts", true), "integrations/claude-spaces/skills/omarchy-make-pet/scripts");
   assert.equal(matchUniqueSuffix(repoFiles, "missing.py", false), null);
+});
+
+test("isDefaultAppFallback and isNonTextBinary protect terminal editors from binary files without executing scripts", () => {
+  for (const p of ["/home/noc/Downloads/doc.pdf", "/tmp/shot.PNG", "/tmp/sheet.xlsx", "/tmp/clip.mp4"]) {
+    assert.equal(isDefaultAppFallback({ path: p, machine: null }), true, p);
+    assert.equal(isNonTextBinary({ path: p, machine: null }), true, p);
+  }
+  // Remote files never run local default apps, but are still blocked from terminal text editors
+  assert.equal(isDefaultAppFallback({ path: "/srv/doc.pdf", machine: "omac" }), false);
+  assert.equal(isNonTextBinary({ path: "/srv/doc.pdf", machine: "omac" }), true);
+
+  // Archives/executables/fonts/databases: never opened in default app AND never opened in nvim
+  for (const p of ["/tmp/a.zip", "/tmp/a.wasm", "/tmp/a.exe", "/tmp/a.sqlite", "/tmp/font.woff2", "/tmp/pkg.deb"]) {
+    assert.equal(isDefaultAppFallback({ path: p, machine: null }), false, p);
+    assert.equal(isNonTextBinary({ path: p, machine: null }), true, p);
+  }
+
+  // Scripts, source files, HTML, and SVG are text and never auto-dispatched to default app
+  for (const p of ["/tmp/run.sh", "/tmp/index.html", "/tmp/logo.svg", "/tmp/app.desktop", "/tmp/notes.md"]) {
+    assert.equal(isDefaultAppFallback({ path: p, machine: null }), false, p);
+    assert.equal(isNonTextBinary({ path: p, machine: null }), false, p);
+  }
+});
+
+test("openFileWithDeps opens PDFs/images/docs in default-app instead of nvim when layout has no files viewer (pop-out)", async () => {
+  const popoutLayout = { id: "popout-root", children: [{ id: "chat-popout-body", content: { mod: "chat" } }] };
+  const pdf = "/home/noc/Downloads/X870E-AORUS-MASTER-X3D-BIOS-Checklist.pdf";
+
+  // 1. Pop-out without my-files.open-with -> falls back directly to default-app, never spawns editor
+  {
+    const { api } = makeApi({ layout: popoutLayout });
+    const execs: Array<{ program: string; args: string[] }> = [];
+    let spawned = 0;
+    const res = await openFileWithDeps(
+      { path: pdf, line: null, anchor: null, cwd: "/home/noc/Jarvis", tab: "tb1", space: "sp1", machine: null },
+      {
+        api,
+        platform: "linux",
+        execCmd: async (program: string, args: string[]) => { execs.push({ program, args }); return { code: 0, stdout: "", stderr: "" }; },
+        spawnEditor: async () => { spawned++; return { how: "editor", terminal: "t99", argv: [] }; },
+      },
+    );
+    assert.deepEqual(res, { how: "default-app" });
+    assert.equal(spawned, 0);
+    assert.equal(execs.length, 1);
+    assert.equal(execs[0]!.args.at(-1), pdf);
+  }
+
+  // 2. Pop-out where pageOpener refuses -> falls back to default-app (not nvim) and preserves refused reason
+  {
+    const browser = { name: "this space's browser", command: ["python3", "/o/scripts/ovis.py", "workspace-browsers", "app-browse"], clicks: ["pdf"] };
+    const { api } = makeApi({ layout: popoutLayout, shared: { "my-files.open-with": { "inapse-spaces": browser } } });
+    const execs: Array<{ program: string; args: string[] }> = [];
+    let spawned = 0;
+    const res = await openFileWithDeps(
+      { path: pdf, line: null, anchor: null, cwd: "/home/noc/Jarvis", tab: "tb1", space: "sp1", machine: null },
+      {
+        api,
+        platform: "linux",
+        execCmd: async (program: string, args: string[]) => {
+          execs.push({ program, args });
+          if (program === "python3") return { code: 4, stdout: "", stderr: "Outside workspace project\n" };
+          return { code: 0, stdout: "", stderr: "" };
+        },
+        spawnEditor: async () => { spawned++; return { how: "editor", terminal: "t99", argv: [] }; },
+      },
+    );
+    assert.deepEqual(res, { how: "default-app", refused: "Outside workspace project" });
+    assert.equal(spawned, 0);
+    assert.equal(execs.length, 2);
+  }
+
+  // 3. Main window (has my-files) where pageOpener refuses -> still opens in my-files with refused reason
+  {
+    const browser = { name: "this space's browser", command: ["python3", "/o/scripts/ovis.py", "workspace-browsers", "app-browse"], clicks: ["pdf"] };
+    const { api } = makeApi({ shared: { "my-files.open-with": { "inapse-spaces": browser } } });
+    const res = await openFileWithDeps(
+      { path: pdf, line: null, anchor: null, cwd: "/home/noc/Jarvis", tab: "t1", space: "s1", machine: null },
+      {
+        api,
+        platform: "linux",
+        execCmd: async () => ({ code: 4, stdout: "", stderr: "Browser disabled\n" }),
+        spawnEditor: async () => { throw new Error("should not spawn editor"); },
+      },
+    );
+    assert.equal(res.how, "my-files");
+    assert.equal(res.refused, "Browser disabled");
+  }
+
+  // 4. Default-app failure on PDF in pop-out throws instead of falling through to herdr-nvim or $EDITOR
+  {
+    const { api } = makeApi({ layout: popoutLayout });
+    let nvimCalled = 0;
+    let editorCalled = 0;
+    await assert.rejects(
+      () => openFileWithDeps(
+        { path: pdf, line: null, anchor: null, cwd: "/home/noc/Jarvis", tab: "tb1", space: "sp1", machine: null },
+        {
+          api,
+          platform: "linux",
+          execCmd: async () => ({ code: 1, stdout: "", stderr: "No PDF viewer installed\n" }),
+          openHerdrNvim: async () => { nvimCalled++; return { how: "herdr-nvim" }; },
+          spawnEditor: async () => { editorCalled++; return { how: "editor", terminal: "t99", argv: [] }; },
+        },
+      ),
+      /No PDF viewer installed/,
+    );
+    assert.equal(nvimCalled, 0);
+    assert.equal(editorCalled, 0);
+  }
+
+  // 5. Non-allowlisted binaries (.zip) and remote binaries (.pdf on omac) are refused without spawning editor or default app
+  for (const target of [
+    { path: "/tmp/archive.zip", machine: null },
+    { path: "/srv/report.pdf", machine: "omac" },
+  ]) {
+    const { api } = makeApi({ layout: popoutLayout });
+    let execCalled = 0;
+    let editorCalled = 0;
+    await assert.rejects(
+      () => openFileWithDeps(
+        { ...target, line: null, anchor: null, cwd: "/tmp", tab: "tb1", space: "sp1" },
+        {
+          api,
+          platform: "linux",
+          execCmd: async () => { execCalled++; return { code: 0, stdout: "", stderr: "" }; },
+          spawnEditor: async () => { editorCalled++; return { how: "editor", terminal: "t99", argv: [] }; },
+        },
+      ),
+      /Cannot open binary file/,
+    );
+    assert.equal(execCalled, 0);
+    assert.equal(editorCalled, 0);
+  }
+
+  // 6. Direct media (.mp4) failure in pop-out does not invoke default-app twice and never falls through to editor
+  {
+    const { api } = makeApi({ layout: popoutLayout });
+    let execCalled = 0;
+    let editorCalled = 0;
+    await assert.rejects(
+      () => openFileWithDeps(
+        { path: "/tmp/demo.mp4", line: null, anchor: null, cwd: "/tmp", tab: "tb1", space: "sp1", machine: null },
+        {
+          api,
+          platform: "linux",
+          execCmd: async () => { execCalled++; return { code: 1, stdout: "", stderr: "gio failed\n" }; },
+          spawnEditor: async () => { editorCalled++; return { how: "editor", terminal: "t99", argv: [] }; },
+        },
+      ),
+      /gio failed/,
+    );
+    assert.equal(execCalled, 1);
+    assert.equal(editorCalled, 0);
+  }
+});
+
+test("findExistingEditorTerminal and openFileWithDeps reuse live/in-flight editor terminals instead of spawning duplicate splits", async () => {
+  const popoutLayout = { id: "popout-root", children: [{ id: "chat-popout-body", content: { mod: "chat" } }] };
+  const note = "/home/noc/Jarvis/notes.md";
+
+  // 1. Live terminal matched via herdr-chat.editor-file or legacy argv is reused and its pane focused
+  {
+    const terminals = [
+      {
+        address: "t3cb",
+        state: "live",
+        argv: ["omarchy-launch-editor", "--inline", note],
+        labels: { "herdr-chat.editor": "1", "herdr.space": "sp1", "herdr.tab": "tb1" },
+      },
+    ];
+    const panes = [{ pane: "p-ed", tab: "tb1", terminal: "t3cb" }];
+    const { api, runs } = makeApi({ layout: popoutLayout, terminals, panes });
+    const found = findExistingEditorTerminal({ path: note, space: "sp1", tab: "tb1", machine: null }, api);
+    assert.equal(found?.address, "t3cb");
+    assert.equal(findExistingEditorTerminal({ path: note, space: "sp1", tab: "tb2", machine: null }, api), null);
+    assert.equal(findExistingEditorTerminal({ path: note, space: "sp1", tab: "tb1", machine: "omac" }, api), null);
+    assert.deepEqual(reuseEditorTerminal({ path: note, space: "sp1", tab: "tb1", machine: null }, api), {
+      how: "editor",
+      terminal: "t3cb",
+      reused: true,
+    });
+    assert.deepEqual(runs, [{ name: "pane.focus", args: { pane: "p-ed" } }]);
+  }
+
+  // 2. Concurrent double-click and immediate follow-up click only spawn one editor; exiting allows fresh spawn
+  {
+    const terminals: Array<Record<string, any>> = [];
+    const { api, setNow } = makeApi({ layout: popoutLayout, terminals, now: 1_700_000_000_000 });
+    const editorInFlight = new Map();
+    const editorRecent = new Map();
+    let spawns = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+
+    const deps = {
+      api,
+      platform: "linux",
+      editorInFlight,
+      editorRecent,
+      execCmd: async () => ({ code: 0, stdout: "", stderr: "" }),
+      spawnEditor: async (target: any) => {
+        spawns++;
+        if (spawns === 1) await gate;
+        const addr = `t${100 + spawns}`;
+        return { how: "editor", terminal: addr, argv: ["nvim", target.path] };
+      },
+    };
+    const click = { path: note, line: null, anchor: null, cwd: "/home/noc/Jarvis", tab: "tb1", space: "sp1", machine: null };
+
+    const p1 = openFileWithDeps(click, deps);
+    const p2 = openFileWithDeps(click, deps);
+    release();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(spawns, 1, "concurrent clicks share one in-flight spawn");
+    assert.equal(r1.terminal, "t101");
+    assert.equal(r2.terminal, "t101");
+    assert.equal(r2.reused, true);
+
+    // Immediate 3rd click before terminals() reflects t101 reuses recent spawn
+    setNow(1_700_000_000_500);
+    const r3 = await openFileWithDeps(click, deps);
+    assert.equal(spawns, 1, "recent spawn deduplicates before terminals() updates");
+    assert.equal(r3.terminal, "t101");
+    assert.equal(r3.reused, true);
+
+    // Once t101 exits, clicking again spawns a fresh editor
+    terminals.push({
+      address: "t101",
+      state: "finished",
+      argv: ["nvim", note],
+      labels: { "herdr-chat.editor": "1", "herdr-chat.editor-file": note, "herdr.space": "sp1", "herdr.tab": "tb1" },
+    });
+    const r4 = await openFileWithDeps(click, deps);
+    assert.equal(spawns, 2, "exited editor terminal is not reused");
+    assert.equal(r4.terminal, "t102");
+  }
+});
+
+test("pop-out window forwards non-page files to Main Herdr via inapse-spaces.open-file and falls back when bridge fails", async () => {
+  const popoutLayout = { id: "popout-root", children: [{ id: "chat-popout-body", content: { mod: "chat" } }] };
+  const opener = { command: ["python3", "/opt/omarelay/scripts/popout_window.py", "open-file"] };
+
+  // 1. Pop-out window (no my-files in layout) forwards markdown/code/line/anchor/space/cwd to Main Herdr
+  {
+    const { api } = makeApi({ layout: popoutLayout, shared: { "inapse-spaces.open-file": opener } });
+    const execs: Array<{ program: string; args: string[] }> = [];
+    let editorSpawns = 0;
+    const target = {
+      path: "/home/noc/Jarvis/AGENTS.md",
+      line: 24,
+      anchor: null,
+      cwd: "/home/noc/Jarvis",
+      tab: "tb1",
+      space: "sp-jarvis",
+      machine: null,
+    };
+    assert.deepEqual(externalFileOpener(target, api), {
+      program: "python3",
+      args: [
+        "/opt/omarelay/scripts/popout_window.py",
+        "open-file",
+        "--path", "/home/noc/Jarvis/AGENTS.md",
+        "--space", "sp-jarvis",
+        "--cwd", "/home/noc/Jarvis",
+        "--line", "24",
+      ],
+    });
+    const res = await openFileWithDeps(target, {
+      api,
+      platform: "linux",
+      execCmd: async (program: string, args: string[]) => {
+        execs.push({ program, args });
+        return { code: 0, stdout: '{"ok":true}', stderr: "" };
+      },
+      spawnEditor: async () => { editorSpawns++; return { how: "editor", terminal: "t99" }; },
+    });
+    assert.deepEqual(res, { how: "my-files", action: "external" });
+    assert.equal(execs.length, 1);
+    assert.equal(editorSpawns, 0, "forwarded files never spawn $EDITOR");
+  }
+
+  // 2. When the external bridge fails (e.g. Main Herdr closed), text files still fall back to editor
+  {
+    const { api } = makeApi({ layout: popoutLayout, shared: { "inapse-spaces.open-file": opener } });
+    let editorSpawns = 0;
+    const res = await openFileWithDeps(
+      { path: "/home/noc/Jarvis/notes.md", line: null, anchor: null, cwd: "/home/noc/Jarvis", tab: "tb1", space: "sp-jarvis", machine: null },
+      {
+        api,
+        platform: "linux",
+        execCmd: async () => ({ code: 1, stdout: "", stderr: "Main Herdr window is not open" }),
+        spawnEditor: async () => { editorSpawns++; return { how: "editor", terminal: "t200" }; },
+      },
+    );
+    assert.equal(res.how, "editor");
+    assert.equal(editorSpawns, 1);
+  }
+
+  // 3. Inside Main Herdr (my-files present in layout), local openInFilesMod runs directly without calling external bridge
+  {
+    const { api, runs } = makeApi({ shared: { "inapse-spaces.open-file": opener } });
+    let execs = 0;
+    const res = await openFileWithDeps(
+      { path: "/home/noc/Jarvis/AGENTS.md", line: null, anchor: null, cwd: "/home/noc/Jarvis", tab: "t1", space: "s1", machine: null },
+      {
+        api,
+        platform: "linux",
+        execCmd: async () => { execs++; return { code: 0, stdout: "", stderr: "" }; },
+      },
+    );
+    assert.equal(res.how, "my-files");
+    assert.equal(res.action, "new");
+    assert.equal(execs, 0);
+    assert.equal(runs[0]?.name, "tab.new");
+  }
 });
