@@ -74,6 +74,9 @@ export function builtins(ctx: BuiltinContext): Command[] {
       ? B("fork", `Fork from an earlier message: a new session up to it. With a task: ${n} works on it in a copy, in the background`, "client", "[task]")
       : B("fork", "Fork from an earlier message: a new session up to it", "client"));
   }
+  if (caps.clone) out.push(B("clone", "Duplicate this session at the current position", "host"));
+  if (caps.exportHtml) out.push(B("export", "Export this session to HTML", "host", "[path]"));
+  if (caps.sessionInfo) out.push(B("session", "Show session info and stats", "host"));
   if (caps.tui) {
     for (const c of ctx.tuiCommands) {
       if (out.some((o) => o.name === c.name)) continue;

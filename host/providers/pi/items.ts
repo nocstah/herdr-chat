@@ -354,7 +354,9 @@ export class PiSessionFollower {
         const callId = newId("you-bash");
         const args = { command: m.command };
         const output = String(m.output ?? "");
-        out.push({ type: "tool_call", callId, name: "bash", args, ts });
+        const first = String(m.command ?? "").split(/\r?\n/, 1)[0] ?? "";
+        const label = m.excludeFromContext === true ? `$ ${first} (not in context)` : undefined;
+        out.push({ type: "tool_call", callId, name: "bash", args, ...(label ? { label } : {}), ts });
         out.push({
           type: "tool_ended",
           callId,

@@ -210,3 +210,137 @@ test("shutdown: bye, registry cleared, the Pi process group gone, the host exits
   assert.ok(!existsSync(lockPath(file)));
   h.artifact("shutdown");
 });
+
+test("native Pi !cmd and !!cmd: live streaming bash cards, abort_bash, queueing while working, and history replay", async () => {
+  const h = await startHost({
+    name: "pi-bang",
+    speed: 4,
+    scenario: {
+      prompts: [
+        { match: "^work$", steps: [{ wait: 180 }, { assistant: { text: "turn done" } }] },
+      ],
+      bash: [
+        { match: "^echo stream$", chunks: ["line one\n", "line two\n"], every: 15, output: "line one\nline two\n", exitCode: 0 },
+        { match: "^date$", chunks: ["2026-12-23\n"], every: 10, output: "2026-12-23\n", exitCode: 0 },
+        { match: "^sleep 30$", waitAbort: true, every: 20 },
+        { match: "^git status$", chunks: ["clean\n"], every: 10, output: "clean\n", exitCode: 0 },
+        { match: "^pwd$", chunks: ["/tmp\n"], every: 10, output: "/tmp\n", exitCode: 0 },
+      ],
+    },
+  });
+  try {
+    const c = h.client;
+    await c.waitFor(idle, 10_000);
+    assert.equal(c.state.capabilities.bash, true);
+
+    // 1. `!echo stream`: runs via RPC bash, streams into a you-bash card with no fake user bubble.
+    const r1 = await c.req("send", { text: "!echo stream" });
+    assert.equal(r1.disposition, "handled");
+    await c.waitFor((x) => x.items.some((i) => i.kind === "tool" && String(i.toolCallId).startsWith("you-bash") && i.status === "done"), 5000);
+    assert.equal(c.items.filter((i) => i.kind === "user").length, 0, "no fake user bubble for !cmd");
+    const b1 = c.items.find((i) => i.kind === "tool" && String(i.toolCallId).startsWith("you-bash"));
+    assert.equal(b1.title, "$ echo stream");
+    assert.equal(b1.output, "line one\nline two\n");
+    const cmd1 = h.piCommands().find((x) => x.type === "bash" && x.command === "echo stream");
+    assert.ok(cmd1);
+    assert.equal(cmd1.excludeFromContext, undefined);
+
+    // 2. `!!date`: sets excludeFromContext and labels the card `(not in context)`, preserved across /reload.
+    await c.req("send", { text: "!!date" });
+    await c.waitFor((x) => x.items.filter((i) => i.kind === "tool" && i.status === "done").length === 2, 5000);
+    const b2 = c.items.filter((i) => i.kind === "tool")[1];
+    assert.equal(b2.title, "$ date (not in context)");
+    assert.equal(b2.output, "2026-12-23\n");
+    const cmd2 = h.piCommands().find((x) => x.type === "bash" && x.command === "date");
+    assert.equal(cmd2?.excludeFromContext, true);
+
+    // Reload and confirm historyEvents reproduces both bashExecution cards and the `(not in context)` label.
+    await c.req("send", { text: "/reload" });
+    await c.waitFor((x) => idle(x) && x.items.filter((i) => i.kind === "tool").length === 2, 10_000);
+    assert.equal(c.items.filter((i) => i.kind === "tool")[1].title, "$ date (not in context)");
+
+    // 3. Running `!sleep 30` is cancelled by `abort` -> `abort_bash`.
+    await c.req("send", { text: "!sleep 30" });
+    await c.waitFor((x) => x.items.some((i) => i.kind === "tool" && i.status === "running"), 5000);
+    await c.req("abort");
+    await c.waitFor((x) => !x.items.some((i) => i.kind === "tool" && i.status === "running"), 5000);
+    const b3 = c.items.filter((i) => i.kind === "tool").at(-1);
+    assert.equal(b3.status, "error");
+    assert.match(b3.output, /Command cancelled/);
+    assert.ok(h.piCommands().some((x) => x.type === "abort_bash"));
+
+    // 4. `!git status` and `!pwd` sent while working queue as follow-up bangs and drain sequentially after settle.
+    await c.req("send", { text: "work" });
+    await c.waitFor((x) => x.state.phase === "working", 3000);
+    const q1 = await c.req("send", { text: "!git status" });
+    const q2 = await c.req("send", { text: "!pwd" });
+    assert.equal(q1.disposition, "queued");
+    assert.equal(q2.disposition, "queued");
+    assert.deepEqual(c.state.queue.followUp, ["!git status", "!pwd"]);
+    assert.deepEqual(c.state.queue.followUpKinds, ["bang", "bang"]);
+    await c.waitFor((x) => idle(x) && x.items.filter((i) => i.kind === "tool" && i.status === "done").length >= 4, 5000);
+    const doneCmds = c.items.filter((i) => i.kind === "tool" && i.status === "done").map((i) => i.detail?.command);
+    assert.deepEqual(doneCmds.slice(-2), ["git status", "pwd"]);
+    h.artifact("pi-bang");
+  } finally {
+    await h.stop();
+  }
+});
+
+test("native Pi /clone, /export [path], and /session run inline without a /tui handoff", async () => {
+  const h = await startHost({ name: "pi-native-cmds", speed: 4 });
+  try {
+    const c = h.client;
+    await c.waitFor(idle, 10_000);
+    assert.equal(c.state.capabilities.clone, true);
+    assert.equal(c.state.capabilities.exportHtml, true);
+    assert.equal(c.state.capabilities.sessionInfo, true);
+
+    // /clone on a brand-new empty session surfaces Pi's error cleanly.
+    await assert.rejects(c.req("send", { text: "/clone" }), /Cannot clone session/);
+
+    // Have one turn and name the session.
+    await c.req("send", { text: "hello pi" });
+    await c.waitFor((x) => idle(x) && lastAssistant(x)?.text === "ok: hello pi", 5000);
+    await c.req("send", { text: "/name Demo Session" });
+    await c.waitFor((x) => x.state.sessionName === "Demo Session", 2000);
+
+    // /session posts an inline info notice with stats (no handoff).
+    assert.equal((await c.req("send", { text: "/session" })).disposition, "handled");
+    await c.waitFor((x) => x.items.some((i) => i.kind === "notice" && /Messages: 2 \(1 user, 1 assistant/.test(i.text)), 3000);
+    const sessionNotice = c.items.find((i) => i.kind === "notice" && /Messages:/.test(i.text));
+    assert.match(sessionNotice.text, /Session: Demo Session/);
+    assert.match(sessionNotice.text, /Tokens: 1,202 total/);
+    assert.match(sessionNotice.text, /Context: 1,202 \/ 200,000/);
+    assert.match(sessionNotice.text, /Cost: \$0\.0123/);
+
+    // /export writes default HTML and posts a notice; custom path works; .jsonl points to /tui.
+    assert.equal((await c.req("send", { text: "/export" })).disposition, "handled");
+    await c.waitFor((x) => x.items.some((i) => i.kind === "notice" && /^Exported session to .*\.html$/.test(i.text)), 3000);
+    const defaultExport = c.items.find((i) => i.kind === "notice" && /^Exported session to /.test(i.text)).text.replace(/^Exported session to /, "");
+    assert.ok(existsSync(defaultExport), "default HTML export written");
+
+    const customRel = "exports/custom.html";
+    assert.equal((await c.req("send", { text: `/export ${customRel}` })).disposition, "handled");
+    const customAbs = join(h.cwd, customRel);
+    await c.waitFor((x) => x.items.some((i) => i.kind === "notice" && i.text === `Exported session to ${customAbs}`), 3000);
+    assert.ok(existsSync(customAbs), "custom HTML export written");
+
+    await assert.rejects(c.req("send", { text: "/export dump.jsonl" }), /JSONL export runs in Pi's terminal UI/);
+
+    // /clone duplicates the session, switches locks, preserves messages, and posts a notice.
+    const origFile = c.state.sessionFile;
+    const snapshots = c.records.filter((r) => r.t === "snapshot").length;
+    assert.equal((await c.req("send", { text: "/clone" })).disposition, "handled");
+    await c.waitFor((x) => x.records.filter((r) => r.t === "snapshot").length === snapshots + 1, 5000);
+    assert.notEqual(c.state.sessionFile, origFile);
+    assert.ok(!existsSync(lockPath(origFile)), "original session lock released");
+    assert.ok(existsSync(lockPath(c.state.sessionFile)), "cloned session lock acquired");
+    assert.ok(c.items.some((i) => i.kind === "user" && i.text === "hello pi"), "cloned history preserved");
+    assert.ok(c.items.some((i) => i.kind === "notice" && /^Cloned:/.test(i.text)), "clone notice posted");
+    assert.equal(c.state.phase, "idle");
+    h.artifact("pi-native-cmds");
+  } finally {
+    await h.stop();
+  }
+});

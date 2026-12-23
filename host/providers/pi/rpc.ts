@@ -140,10 +140,10 @@ export class PiProcess {
     return true;
   }
 
-  /** A command with a correlated reply. `timeoutMs: 0` waits forever (prompt, abort, compact). */
-  request(type: string, args: Record<string, unknown> = {}, timeoutMs = 30_000): Promise<unknown> {
+  /** Starts a correlated command and exposes its request `id` (needed to match streaming events like `bash_execution_update`). */
+  startRequest(type: string, args: Record<string, unknown> = {}, timeoutMs = 30_000): { id: string; promise: Promise<unknown> } {
     const id = `h${++this.nextId}`;
-    return new Promise((resolve, reject) => {
+    const promise = new Promise<unknown>((resolve, reject) => {
       if (this.exited) {
         reject(new PiRpcError(type, "Pi is not running"));
         return;
@@ -162,6 +162,12 @@ export class PiProcess {
         reject(new PiRpcError(type, "Pi is not running"));
       }
     });
+    return { id, promise };
+  }
+
+  /** A command with a correlated reply. `timeoutMs: 0` waits forever (prompt, abort, compact). */
+  request(type: string, args: Record<string, unknown> = {}, timeoutMs = 30_000): Promise<unknown> {
+    return this.startRequest(type, args, timeoutMs).promise;
   }
 
   waitExit(): Promise<ExitInfo> {

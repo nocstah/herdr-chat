@@ -3,7 +3,7 @@
 // LF-framed JSONL on stdin/stdout, like Pi. See README.md for the scenario format.
 import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, renameSync } from "node:fs";
 import { randomUUID, randomBytes } from "node:crypto";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 
 const VERSION = "1.5.0";
@@ -130,6 +130,7 @@ function runScenario() {
     followUp: [],
     isCompacting: false,
     run: null, // active run context
+    bashes: new Map(), // id -> { aborted, wake }
     dialogs: new Map(), // id -> resolve
     usedPrompts: new Set(),
     dialogSeq: 0,
@@ -574,6 +575,15 @@ function runScenario() {
     const u = S.lastUsage;
     const cw = S.model?.contextWindow ?? null;
     const tokens = u ? u.totalTokens : scenario.contextTokens ?? null;
+    const totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+    for (const m of S.messages) {
+      if (m.role !== "assistant" || !m.usage) continue;
+      totals.input += m.usage.input ?? 0;
+      totals.output += m.usage.output ?? 0;
+      totals.cacheRead += m.usage.cacheRead ?? 0;
+      totals.cacheWrite += m.usage.cacheWrite ?? 0;
+    }
+    totals.total = totals.input + totals.output + totals.cacheRead + totals.cacheWrite;
     return {
       sessionFile: S.sessionFile ?? undefined,
       sessionId: S.sessionId,
@@ -582,7 +592,7 @@ function runScenario() {
       toolCalls: S.messages.filter((m) => m.role === "assistant").reduce((a, m) => a + m.content.filter((c) => c.type === "toolCall").length, 0),
       toolResults: count("toolResult"),
       totalMessages: S.messages.length,
-      tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      tokens: totals,
       cost: scenario.cost ?? 0.0123,
       ...(cw ? { contextUsage: { tokens, contextWindow: cw, percent: tokens == null ? null : Math.round((tokens / cw) * 1000) / 10 } } : {}),
     };
@@ -633,6 +643,72 @@ function runScenario() {
       run.abortSteps = scenario.abort;
       (run.onSettled ??= []).push(() => respond(rec.id, "abort"));
       wake(run);
+    },
+    async bash(rec) {
+      const command = String(rec.command ?? "");
+      const excludeFromContext = rec.excludeFromContext === true;
+      const spec = (scenario.bash ?? []).find((b) => !b.match || new RegExp(b.match, "s").test(command)) ?? {};
+      if (spec.error) {
+        respond(rec.id, "bash", undefined, String(spec.error));
+        return;
+      }
+      const bctx = makeCtx("bash");
+      const key = String(rec.id ?? randomUUID());
+      S.bashes.set(key, bctx);
+      let acc = "";
+      try {
+        const every = spec.every ?? 20;
+        const chunks = Array.isArray(spec.chunks) ? spec.chunks : (spec.waitAbort ? [] : [`${spec.output ?? `ran: ${command}`}\n`]);
+        for (const delta of chunks) {
+          if (bctx.aborted) break;
+          acc += delta;
+          out({ type: "bash_execution_update", id: rec.id, delta });
+          if (every) await sleep(every, bctx);
+        }
+        if (spec.waitAbort) {
+          let n = 0;
+          while (!bctx.aborted) {
+            const delta = `tick ${++n}\n`;
+            acc += delta;
+            out({ type: "bash_execution_update", id: rec.id, delta });
+            await sleep(every, bctx);
+          }
+        } else if (spec.duration) {
+          await sleep(spec.duration, bctx);
+        }
+      } finally {
+        S.bashes.delete(key);
+      }
+      const cancelled = bctx.aborted;
+      const output = cancelled ? acc : (spec.output ?? acc);
+      const exitCode = cancelled ? null : (spec.exitCode ?? 0);
+      const truncated = spec.truncated === true;
+      const fullOutputPath = typeof spec.fullOutputPath === "string" ? spec.fullOutputPath : undefined;
+      persist({
+        role: "bashExecution",
+        command,
+        output,
+        exitCode,
+        cancelled,
+        truncated,
+        ...(fullOutputPath ? { fullOutputPath } : {}),
+        ...(excludeFromContext ? { excludeFromContext: true } : {}),
+        timestamp: Date.now(),
+      });
+      respond(rec.id, "bash", {
+        output,
+        exitCode,
+        cancelled,
+        truncated,
+        ...(fullOutputPath ? { fullOutputPath } : {}),
+      });
+    },
+    abort_bash(rec) {
+      for (const bctx of S.bashes.values()) {
+        bctx.aborted = true;
+        wake(bctx);
+      }
+      respond(rec.id, "abort_bash");
     },
     clear_queue(rec) {
       const data = { steering: S.steering.map((q) => q.text), followUp: S.followUp.map((q) => q.text) };
@@ -706,6 +782,32 @@ function runScenario() {
       for (const e of entries.slice(0, i)) persist(e.message);
       S.lastUsage = null;
       respond(rec.id, "fork", { text: textOfContent(entries[i].message.content), cancelled: false });
+    },
+    clone(rec) {
+      if (!S.lastEntryId) {
+        return respond(rec.id, "clone", undefined, "Cannot clone session: no current entry selected");
+      }
+      if (scenario.cancelClone) return respond(rec.id, "clone", { cancelled: true });
+      const parent = S.sessionFile;
+      const existing = [...S.messages];
+      S.sessionName = null;
+      openSessionFile(undefined);
+      if (S.sessionFile) {
+        mkdirSync(dirname(S.sessionFile), { recursive: true });
+        writeFileSync(S.sessionFile, JSON.stringify({ type: "session", version: 3, id: S.sessionId, timestamp: new Date().toISOString(), cwd, parentSession: parent }) + "\n");
+        S.headerWritten = true;
+      }
+      for (const m of existing) persist(m);
+      reportHandoff();
+      respond(rec.id, "clone", { cancelled: false });
+    },
+    export_html(rec) {
+      const outPath = typeof rec.outputPath === "string" && rec.outputPath.trim()
+        ? resolve(cwd, rec.outputPath.trim())
+        : join(cwd, `pi-session-${S.sessionId}.html`);
+      mkdirSync(dirname(outPath), { recursive: true });
+      writeFileSync(outPath, `<!doctype html><title>Pi Session ${S.sessionId}</title><body>${S.messages.length} messages</body>\n`);
+      respond(rec.id, "export_html", { path: outPath });
     },
     set_session_name(rec) {
       S.sessionName = rec.name || null;

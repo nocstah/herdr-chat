@@ -343,3 +343,118 @@ test("Chat in terminal-view mode does not create a .herdr-chat.lock file for Pi'
     r.done();
   }
 });
+
+test("Chat queue_send_now on Pi terminal view interrupts and submits restored editor text, falls back to resend, preserves held follow-ups, and disables while blocked", async () => {
+  const prevWait = process.env.HERDR_CHAT_SEND_NOW_WAIT_MS;
+  process.env.HERDR_CHAT_SEND_NOW_WAIT_MS = "400";
+  const r = rig();
+  try {
+    const s1 = r.sessionFile("2026-12-08T10-20-00Z_44444444-4444-4444-8444-444444444444.jsonl");
+    r.setLabel(s1);
+    r.write(s1, [
+      { type: "session", version: 3, id: "44444444-4444-4444-8444-444444444444", timestamp: "2026-12-08T10:20:00Z", cwd: r.cwd },
+      { type: "message", id: "e1", parentId: null, timestamp: "2026-12-08T10:20:01Z", message: { role: "user", content: "Run a long build", timestamp: 1000 } },
+    ]);
+    r.event({
+      terminals: [{
+        address: "t9", state: "live",
+        labels: { "herdr-chat.session": s1 },
+        foreground: { pid: 9999, name: "pi", argv: ["/usr/sbin/pi"] },
+        status: { app: "pi", state: "working" },
+      }],
+    });
+    const chat = new Chat({
+      chat: "tv-pi-send-now", cwd: r.cwd, session: null, adapter: r.adapter, terminal: "t-host", view: "t9",
+      log: () => {}, imageDir: join(r.d, "images"), attachments: new Attachments(join(r.d, "att")),
+      stateDir: r.d, appHome: r.d, hcCommand: r.hc,
+    });
+    chat.start(null);
+    await chat.whenReady(2500);
+
+    // Nothing queued -> no-op `{ sent: false }`.
+    assert.deepEqual(await chat.op("queue_send_now", {}), { sent: false });
+
+    // Queue a held Follow-up and a Steer while Pi is working.
+    await chat.op("send", { text: "Then run e2e", mode: "followUp" });
+    await chat.op("send", { text: "Stop and fix lint first" });
+    await until(
+      "steering queued with steeringSendNow",
+      () =>
+        chat.state.queue.steering[0] === "Stop and fix lint first"
+        && chat.state.queue.steeringSendNow === true
+        && chat.state.queue.followUp[0] === "Then run e2e",
+    );
+
+    // Simulate Pi TUI's Esc restoring the queued steer into its editor and transitioning to idle right after interrupt.
+    const RESTORED_SCREEN = [
+      RULE,
+      "Stop and fix lint first",
+      RULE,
+      "/proj",
+      "0.0%/1.0M (auto)                                  (inapse-local) qwen4-35b-a3b • high",
+    ].join("\n");
+    writeFileSync(join(r.d, "screen.txt"), RESTORED_SCREEN);
+    const sendPromise = chat.op("queue_send_now", {});
+    await until("interrupt issued", () => r.calls().some((c) => c[0] === "interrupt"));
+    r.status("idle");
+    assert.deepEqual(await sendPromise, { sent: true });
+    assert.equal(chat.state.queue.steering.length, 0, "steer lane clears immediately");
+    assert.equal(chat.state.queue.steeringSendNow, undefined);
+    assert.deepEqual(chat.state.queue.followUp, ["Then run e2e"], "held follow-up stays queued across internal interrupt");
+    assert.equal(chat.state.phase, "working", "chat stays seamlessly in working phase");
+    assert.deepEqual(r.calls().slice(-2), [
+      ["interrupt", "--json", "t9"],
+      ["keys", "--json", "t9", "enter"],
+    ]);
+
+    // Pi resumes on the submitted steer, writes echo + answer, then settles -> held follow-up drains!
+    r.status("working");
+    await new Promise((res) => setTimeout(res, 50));
+    r.write(s1, [
+      { type: "message", id: "e2", parentId: "e1", timestamp: "2026-12-08T10:20:02Z", message: { role: "user", content: "Stop and fix lint first", timestamp: 2000 } },
+      { type: "message", id: "e3", parentId: "e2", timestamp: "2026-12-08T10:20:03Z", message: { role: "assistant", provider: "inapse-local", model: "qwen4-35b-a3b", content: [{ type: "text", text: "Lint fixed." }], stopReason: "stop", timestamp: 3000 } },
+    ]);
+    await until("steer echoed", () => chat.snapshotData().items.some((i: any) => i.kind === "user" && i.text === "Stop and fix lint first" && i.source === "queued"));
+    writeFileSync(join(r.d, "screen.txt"), IDLE_SCREEN);
+    r.status("done");
+    await until("held follow-up drained after steered turn", () => r.calls().some((c) => c[0] === "send" && c[3] === "Then run e2e"));
+    assert.ok(
+      !chat.snapshotData().items.some((i: any) => i.kind === "notice" && /on its own/.test(i.text)),
+      "no bogus autonomous notice",
+    );
+
+    // Fallback when editor is empty after interrupt: re-sends the un-echoed steer text via `hc send`.
+    r.status("working");
+    await until("working for fallback steer", () => chat.state.phase === "working");
+    await new Promise((res) => setTimeout(res, 50));
+    await chat.op("send", { text: "Switch to vitest" });
+    await until("second steer queued", () => chat.state.queue.steering[0] === "Switch to vitest" && chat.state.queue.steeringSendNow === true);
+    writeFileSync(join(r.d, "screen.txt"), IDLE_SCREEN);
+    const beforeFallback = r.calls().length;
+    const p2 = chat.op("queue_send_now", {});
+    await until("second interrupt issued", () => r.calls().slice(beforeFallback).some((c) => c[0] === "interrupt"));
+    r.status("idle");
+    assert.deepEqual(await p2, { sent: true });
+    assert.deepEqual(r.calls().slice(beforeFallback), [
+      ["interrupt", "--json", "t9"],
+      ["send", "--json", "t9", "Switch to vitest"],
+    ]);
+
+    // While blocked on a dialog, steeringSendNow turns off and queue_send_now refuses.
+    r.status("working");
+    await new Promise((res) => setTimeout(res, 50));
+    await chat.op("send", { text: "Wait for confirmation" });
+    await until("third steer queued", () => chat.state.queue.steering[0] === "Wait for confirmation" && chat.state.queue.steeringSendNow === true);
+    r.status("blocked");
+    await until("blocked clears steeringSendNow", () => !chat.state.queue.steeringSendNow);
+    await assert.rejects(chat.op("queue_send_now", {}), /can't send queued messages immediately/);
+    r.status("working");
+    await until("working restores steeringSendNow", () => chat.state.queue.steeringSendNow === true);
+
+    await chat.stopAgent();
+  } finally {
+    if (prevWait === undefined) delete process.env.HERDR_CHAT_SEND_NOW_WAIT_MS;
+    else process.env.HERDR_CHAT_SEND_NOW_WAIT_MS = prevWait;
+    r.done();
+  }
+});

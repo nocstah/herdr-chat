@@ -62,9 +62,9 @@ With nothing typed in the composer, a card the agent waits on takes the keys:
 ## The queue
 
 The lanes above the composer hold what you sent while the agent works, oldest
-first. When the agent supports sending queued steers right away (Antigravity and
-Claude Code), the "Steer: next turn" header shows a **Send immediately** button
-(`sendNow`, default ⌥M / Alt+M). On each removable row you can:
+first. When the agent supports sending queued steers right away (Antigravity,
+Claude Code, and Pi), the "Steer: next turn" header shows a **Send immediately**
+button (`sendNow`, default ⌥M / Alt+M). On each removable row you can:
 - click it (or press ↑ on an empty composer to edit the most recent queued message): the text (and its images) goes back into the composer and leaves
   the queue before it executes. Sending puts it back: a follow-up back with the follow-ups, a
   steer as a steer. While editing, click **Delete** in the composer's editing bar (or clear the message and press Enter) to delete it completely;

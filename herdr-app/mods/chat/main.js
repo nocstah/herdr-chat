@@ -2407,7 +2407,8 @@ export default class HerdrChat extends View {
     }
     const snapshotChips = this.composer.chips.map((ch) => ({ ...ch }));
     const trimmedRaw = rawText.trim();
-    const bang = Boolean(this.view) && !hasAttachments && !/[\r\n]/.test(trimmedRaw) && trimmedRaw.length <= 4000 && /^!\s*[^\s=!]/.test(trimmedRaw);
+    const bangRe = this.providerId() === "pi" ? /^!!?\s*[^\s=!]/ : /^!\s*[^\s=!]/;
+    const bang = this.supportsBang() && !hasAttachments && !/[\r\n]/.test(trimmedRaw) && trimmedRaw.length <= 4000 && bangRe.test(trimmedRaw);
     const noBang = pastes.length > 0;
     const draft = {
       id: `s-${Date.now()}-${++this.sendSeq}`,
@@ -3701,7 +3702,7 @@ export default class HerdrChat extends View {
       case "cycleMode": return this.cycleMode(cx);
       case "stop":
         if (!MAC && this.textSelection?.text) return this.copySelectedText(cx);
-        if (!this.store.working()) return this.flash("Nothing to stop", cx);
+        if (!this.store.working() && !this.hasRunningBang()) return this.flash("Nothing to stop", cx);
         return this.abort(cx);
       case "tui":
         if (this.view) return this.showFace("terminal", cx);
@@ -4348,7 +4349,7 @@ export default class HerdrChat extends View {
       else if (this.store.state.dialog) this.answer("cancel", null, cx);
       else if (this.runAsk) this.runAsk = null;
       else if (this.editingQueued && !this.composer.value.trim() && !this.composer.chips.length) return this.deleteEditingQueued(cx);
-      else if (this.store.working()) this.abort(cx);
+      else if (this.store.working() || this.hasRunningBang()) this.abort(cx);
       else if (this.clearSelections(cx)) this.composer.focus();
       else if (this.recapReplies?.activeCard(this.recapFlags())) this.recapReplies.dismiss(cx);
       else if (this.activityOpen && this.activityLogEntries().length > 0) {
@@ -5307,6 +5308,16 @@ export default class HerdrChat extends View {
     return this.store.working() || this.viewStatus === "working";
   }
 
+  /** Whether `!` shell commands can execute directly inside this chat (terminal views or native Pi RPC). */
+  supportsBang() {
+    return Boolean(this.view) || this.caps()?.bash === true;
+  }
+
+  /** Whether a user-initiated `!cmd` / `!!cmd` bash card is currently running. */
+  hasRunningBang() {
+    return this.store.items.some((i) => i.kind === "tool" && i.status === "running" && String(i.toolCallId ?? "").startsWith("you-bash"));
+  }
+
   /** Returns `{ external: true, mainHome, ... }` when running inside a standalone companion pop-out OS window. */
   externalHost() {
     try {
@@ -5324,11 +5335,10 @@ export default class HerdrChat extends View {
   }
 
   // What the answers' run bars and links do: where a `!` command can run.
-  // `here`: the agent's name when it can run there (the terminal view: the
-  // TUI's shell command, Claude Code's bash mode), else null (a chat's own agent has no bash mode: a new tab only).
+  // `here`: the agent's name when it can run there (terminal views or native Pi RPC bash), else null (a new tab only).
   bangTarget() {
     return {
-      here: this.view ? this.providerName() : null,
+      here: this.supportsBang() ? this.providerName() : null,
       remote: this.remoteMachine() ?? (this.view ? machineOf(this.view) : null),
       working: this.isWorking(),
       terminalWindow: this.usesTerminalWindow(),
@@ -5531,8 +5541,8 @@ export default class HerdrChat extends View {
     }
     if (where === "agent") {
       const line = bangLine(commands);
-      if (!this.view || line === null) return;
-      if (this.viewStatus === "blocked") return this.flash(`${name} is asking something: answer it first`, cx);
+      if (!this.supportsBang() || line === null) return;
+      if (this.viewStatus === "blocked" || this.store.state.dialog) return this.flash(`${name} is asking something: answer it first`, cx);
       const shouldQueue = opts.queue === true || (opts.queue !== false && working);
       this.lastRun = { where, commands, queued: shouldQueue, at: Date.now() };
       this.markBangRan(commands, "agent", { barKey: opts.barKey ?? null, queued: shouldQueue });
@@ -5567,7 +5577,7 @@ export default class HerdrChat extends View {
   runCard(t) {
     const ask = this.runAsk;
     if (!ask) return null;
-    const here = this.view ? this.providerName() : null;
+    const here = this.supportsBang() ? this.providerName() : null;
     const remote = this.remoteMachine() ?? (this.view ? machineOf(this.view) : null);
     const working = this.isWorking();
     const terminalWindow = this.usesTerminalWindow();
@@ -7518,7 +7528,7 @@ export default class HerdrChat extends View {
           .child(icon("eye", 13.5).text_color(t.dim))
           .child(div().flex_1().min_w(0).whitespace_normal()
             .child(`View-only shared chat · Ask ${sharedMeta?.hostName || "the host"} to switch to Collaborate to send messages.`))
-      : Popup.new("composer-anchor", this.composer.view(t, { ...c, working, compact, plus: compact ? null : plus, mic,
+      : Popup.new("composer-anchor", this.composer.view(t, { ...c, working, stoppable: working || this.hasRunningBang(), compact, plus: compact ? null : plus, mic,
           editingQueuedBar: editBar, editingQueuedLane: this.editingQueued?.lane ?? null, editingQueuedColor: editColor,
           hint: compact ? null : hintText, hintColor, action: (a, cx) => this.action(a, cx) }))
           .anchor("bottom_left").w_full()

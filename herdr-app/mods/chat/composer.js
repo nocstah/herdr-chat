@@ -554,7 +554,7 @@ export class Composer {
       .token((tok, _cx) => skillPillEl(tok, t)));
     const working = c.working;
     const typed = Boolean(this.value.trim() || this.chips.length);
-    const stop = working && !typed;
+    const stop = (working || Boolean(c.stoppable)) && !typed;
     const side = compact ? 30 : 32;
     const sendTip = stop
       ? `Stop (Esc${keyHint("stop") ? ` · ${keyHint("stop")}` : ""})`

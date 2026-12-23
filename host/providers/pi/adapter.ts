@@ -15,7 +15,7 @@ import { jsonlFiles } from "../../jsonl.ts";
 import { newId } from "../../timeline.ts";
 import type {
   ProviderAdapter, AdapterHost, AdapterOptions, Capabilities, StartInfo, NormalizedEvent, AssistantBlock, AskAnswer, ImageBlock, BtwContext,
-  ModelInfo, AgentCommand, AgentModel, SessionSource, UsageInfo, PromptMode, Disposition, StopReason, Usage, EventOf, ForkPoint, ForkToTabPlan,
+  ModelInfo, AgentCommand, AgentModel, SessionSource, UsageInfo, SessionStatsInfo, PromptMode, Disposition, StopReason, Usage, EventOf, ForkPoint, ForkToTabPlan,
 } from "../types.ts";
 import { PI_TOOLS } from "./tools.ts";
 import { userText } from "./skill.ts";
@@ -132,7 +132,9 @@ export function historyEvents(messages: Rec[]): NormalizedEvent[] {
         const callId = newId("you-bash"); // "you-": the person's run, a card of its own (rows.js)
         const args = { command: m.command };
         const output = String(m.output ?? "");
-        out.push({ type: "tool_call", callId, name: "bash", args, ts });
+        const first = String(m.command ?? "").split(/\r?\n/, 1)[0] ?? "";
+        const label = m.excludeFromContext === true ? `$ ${first} (not in context)` : undefined;
+        out.push({ type: "tool_call", callId, name: "bash", args, ...(label ? { label } : {}), ts });
         out.push({
           type: "tool_ended", callId, name: "bash", isError: m.cancelled === true || (m.exitCode ?? 0) !== 0, output,
           result: { content: [{ type: "text", text: output }], structuredContent: { exit_code: m.exitCode ?? null } }, ts,
@@ -157,6 +159,7 @@ export class PiAdapter implements ProviderAdapter {
   readonly capabilities: Capabilities = {
     steer: true, followUp: true, thinkingLevels: PI_THINKING_LEVELS, permissions: false, permissionModes: [],
     extensionUi: true, compact: true, compactInstructions: true, rename: true, fork: true, images: true, cost: true, tui: true,
+    bash: true, clone: true, exportHtml: true, sessionInfo: true,
   };
   private opts: AdapterOptions;
   private proc: PiProcess | null = null;
@@ -174,8 +177,26 @@ export class PiAdapter implements ProviderAdapter {
   private unechoed: { id: string; kind: "prompt" | "steer" | "followUp"; text: string; images: ImageBlock[] }[] = [];
   /** Every entry of Pi's last queue_update is one of ours: a steer can be taken back (clear, re-add the others). */
   private queueOurs = false;
-  /** Removals run one at a time (each clears Pi's queue and re-adds). */
+  /** Number of steering messages reported by Pi's last `queue_update`. */
+  private steeringCount = 0;
+  /** Open extension UI asks (`select`/`confirm`/`input`/`editor`): Send immediately waits until answered. */
+  private openAsks = new Set<string>();
+  /** True while Pi is compacting (Send immediately waits for compaction to finish). */
+  private compacting = false;
+  /** True while `sendQueuedNow` runs `clear_queue -> abort -> prompt` so the internal abort stays inside the active run. */
+  private sendingNow = false;
+  /** In-flight `sendQueuedNow` promise so concurrent `prompt()` calls wait until the new run starts. */
+  private sendNowInFlight: Promise<unknown> | null = null;
+  /** Steers rescued by `sendQueuedNow` while awaiting `abort`; returned by `clearQueue()` if the user presses Esc. */
+  private rescuedSteers: { id: string | null; text: string; images: ImageBlock[] }[] = [];
+  /** Set by `abort()`/`clearQueue()`/`dispose()` to cancel an in-flight `sendQueuedNow` before it re-prompts. */
+  private sendNowCancelled = false;
+  /** Set when `agent_settled` arrived during `sendingNow` and was absorbed; emitted if re-prompting doesn't start a run. */
+  private suppressedSettle = false;
+  /** Queue mutations (removals and send-now) run one at a time so `clear_queue` sequences never interleave. */
   private queueOp: Promise<unknown> = Promise.resolve();
+  /** Active user `!cmd` / `!!cmd` shell executions, keyed by Pi RPC request id for `bash_execution_update`. */
+  private activeBangs = new Map<string, { callId: string; command: string; output: string; startedAt: number }>();
 
   constructor(opts: AdapterOptions) {
     this.opts = opts;
@@ -200,6 +221,15 @@ export class PiAdapter implements ProviderAdapter {
     this.host = host;
     this.unechoed = [];
     this.queueOurs = false;
+    this.steeringCount = 0;
+    this.openAsks.clear();
+    this.compacting = false;
+    this.sendingNow = false;
+    this.sendNowInFlight = null;
+    this.rescuedSteers = [];
+    this.sendNowCancelled = false;
+    this.suppressedSettle = false;
+    this.activeBangs.clear();
     const args = ["--mode", "rpc", ...this.opts.args, ...(session ? ["--session", session] : [])];
     host.log(`spawn ${this.opts.command} ${args.join(" ")}`);
     const env = { ...process.env, HERDR_CHAT_HOST: "1" };
@@ -211,6 +241,22 @@ export class PiAdapter implements ProviderAdapter {
     pi.onExit = (info) => {
       if (this.proc !== pi) return;
       this.proc = null;
+      this.steeringCount = 0;
+      this.openAsks.clear();
+      this.compacting = false;
+      this.sendingNow = false;
+      this.suppressedSettle = false;
+      this.rescuedSteers = [];
+      this.sendNowCancelled = true;
+      for (const [reqId, b] of [...this.activeBangs]) {
+        const output = b.output ? `${b.output}\n\nPi exited while command was running.` : "Pi exited while command was running.";
+        this.finishBang(reqId, {
+          isError: true,
+          output,
+          result: { content: [{ type: "text", text: output }], structuredContent: { exit_code: null } },
+          durationMs: Date.now() - b.startedAt,
+        });
+      }
       host.emit({
         type: "exited", code: info.code, signal: info.signal, stderrTail: info.stderr,
         ...(info.spawnError ? { spawnError: info.spawnError } : {}), command: this.opts.command,
@@ -260,6 +306,7 @@ export class PiAdapter implements ProviderAdapter {
   }
 
   async dispose(): Promise<void> {
+    this.sendNowCancelled = true;
     const pi = this.proc;
     if (!pi) return;
     this.proc = null;
@@ -289,13 +336,18 @@ export class PiAdapter implements ProviderAdapter {
         this.emit({ type: "run_started" });
         return;
       case "agent_end":
-        this.probe(3000);
+        if (!this.sendingNow) this.probe(3000);
         return;
       case "agent_settled":
         if (this.probeTimer) clearTimeout(this.probeTimer);
         this.probeTimer = null;
+        this.openAsks.clear();
         // A prompt's echo comes inside its run.
         this.unechoed = this.unechoed.filter((u) => u.kind !== "prompt");
+        if (this.sendingNow) {
+          this.suppressedSettle = true;
+          return;
+        }
         this.emit({ type: "run_settled", aborted: ev.aborted === true });
         return;
       case "turn_end":
@@ -337,9 +389,19 @@ export class PiAdapter implements ProviderAdapter {
         });
         return;
       }
+      case "bash_execution_update": {
+        const reqId = str(ev.id);
+        const b = reqId ? this.activeBangs.get(reqId) : (this.activeBangs.size === 1 ? [...this.activeBangs.values()][0] : undefined);
+        if (b && typeof ev.delta === "string") {
+          b.output += ev.delta;
+          this.emit({ type: "tool_progress", callId: b.callId, name: "bash", args: { command: b.command }, output: b.output });
+        }
+        return;
+      }
       case "queue_update": {
         const steering = (ev.steering ?? []).map(String);
         const followUp = (ev.followUp ?? []).map(String);
+        this.steeringCount = steering.length;
         // Ours, in order, when Pi's queue holds only ours.
         const ids = (kind: "steer" | "followUp", texts: string[]) => {
           const mine = this.unechoed.filter((u) => u.kind === kind);
@@ -352,11 +414,13 @@ export class PiAdapter implements ProviderAdapter {
         return;
       }
       case "compaction_start": {
+        this.compacting = true;
         const reason = String(ev.reason ?? "manual");
         this.emit({ type: "compaction", phase: "start", reason: reason === "overflow" ? "overflow" : reason === "manual" ? "manual" : "auto" });
         return;
       }
       case "compaction_end":
+        this.compacting = false;
         this.emit({
           type: "compaction", phase: "end", outcome: ev.result ? "done" : ev.aborted ? "aborted" : "failed",
           ...(ev.result ? { tokensBefore: ev.result.tokensBefore ?? 0, tokensAfter: ev.result.estimatedTokensAfter ?? 0 } : {}),
@@ -425,6 +489,7 @@ export class PiAdapter implements ProviderAdapter {
       case "confirm":
       case "input":
       case "editor":
+        this.openAsks.add(id);
         this.emit({
           type: "ask",
           ask: {
@@ -474,7 +539,7 @@ export class PiAdapter implements ProviderAdapter {
       this.probeTimer = null;
       const pi = this.proc;
       const host = this.host;
-      if (!pi || !host || rev !== this.activity) return;
+      if (!pi || !host || rev !== this.activity || this.sendingNow) return;
       if (!host.running && !host.working) return;
       let st: Rec;
       try {
@@ -518,8 +583,86 @@ export class PiAdapter implements ProviderAdapter {
 
   // ---------------------------------------------------------------- commands
 
-  async prompt(p: { id: string; text: string; images: ImageBlock[]; mode: PromptMode; busy: boolean }): Promise<{ disposition: Disposition }> {
+  bangActive(): boolean {
+    return this.activeBangs.size > 0;
+  }
+
+  private finishBang(reqId: string, end: { isError: boolean; output: string; result: unknown; durationMs: number }): void {
+    const b = this.activeBangs.get(reqId);
+    if (!b) return;
+    this.activeBangs.delete(reqId);
+    this.emit({
+      type: "tool_ended",
+      callId: b.callId,
+      name: "bash",
+      args: { command: b.command },
+      isError: end.isError,
+      output: end.output,
+      result: end.result,
+      durationMs: end.durationMs,
+    });
+  }
+
+  async prompt(p: { id: string; text: string; images: ImageBlock[]; mode: PromptMode; busy: boolean; noBang?: boolean }): Promise<{ disposition: Disposition }> {
+    let busy = p.busy;
+    if (this.sendNowInFlight) {
+      await this.sendNowInFlight.catch(() => {});
+      busy = this.host?.working ?? p.busy;
+    }
+    return this.sendPromptDirect({ ...p, busy });
+  }
+
+  private async sendPromptDirect(p: { id: string; text: string; images: ImageBlock[]; mode: PromptMode; busy: boolean; noBang?: boolean }): Promise<{ disposition: Disposition }> {
     const pi = this.require();
+    const trimmed = p.text.trim();
+    const bang = !p.noBang && !/[\r\n]/.test(trimmed) && trimmed.length <= 4000 ? /^(!!?)\s*([^\s=!].*)$/.exec(trimmed) : null;
+    if (bang) {
+      if (p.busy) throw new Error("Pi is working: run the command when it's done, or in a new tab.");
+      if (p.images.length) throw new Error("Images go with a message, not a command: send them on their own or with words.");
+      const command = bang[2]!.trim();
+      const excludeFromContext = bang[1] === "!!";
+      const callId = newId("you-bash");
+      const startedAt = Date.now();
+      const label = excludeFromContext ? `$ ${command} (not in context)` : undefined;
+      this.emit({ type: "tool_call", callId, name: "bash", args: { command }, ...(label ? { label } : {}) });
+      this.emit({ type: "tool_started", callId, name: "bash", args: { command } });
+      const { id: reqId, promise } = pi.startRequest("bash", { command, ...(excludeFromContext ? { excludeFromContext: true } : {}) }, 0);
+      const run = { callId, command, output: "", startedAt };
+      this.activeBangs.set(reqId, run);
+      promise.then(
+        (res) => {
+          const r = (res && typeof res === "object" ? res : {}) as Rec;
+          const output = typeof r.output === "string" ? r.output : run.output;
+          const cancelled = r.cancelled === true;
+          const exitCode = typeof r.exitCode === "number" ? r.exitCode : null;
+          const isError = cancelled || (exitCode !== null && exitCode !== 0);
+          const trimmedOut = output.replace(/\n+$/, "");
+          const text = cancelled ? (trimmedOut ? `${trimmedOut}\n\nCommand cancelled` : "Command cancelled") : output;
+          const truncatedNote = r.truncated && typeof r.fullOutputPath === "string" ? `\n\n[Output truncated — full output at ${r.fullOutputPath}]` : "";
+          const finalOutput = `${text}${truncatedNote}`;
+          this.finishBang(reqId, {
+            isError,
+            output: finalOutput,
+            result: {
+              content: [{ type: "text", text: finalOutput }],
+              structuredContent: { exit_code: exitCode, ...(cancelled ? { cancelled: true } : {}) },
+            },
+            durationMs: Date.now() - run.startedAt,
+          });
+        },
+        (err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          const output = run.output ? `${run.output}\n\n${msg}` : msg;
+          this.finishBang(reqId, {
+            isError: true,
+            output,
+            result: { content: [{ type: "text", text: output }], structuredContent: { exit_code: null } },
+            durationMs: Date.now() - run.startedAt,
+          });
+        },
+      );
+      return { disposition: "handled" };
+    }
     const behavior: "steer" | "followUp" | undefined = p.busy ? (p.mode === "followUp" ? "followUp" : "steer") : undefined;
     const images = p.images.map((i) => ({ type: "image", data: i.data, mimeType: i.mimeType }));
     // Before the request: the echo can come before the reply.
@@ -548,14 +691,16 @@ export class PiAdapter implements ProviderAdapter {
   }
 
   async clearQueue(): Promise<string[]> {
+    this.sendNowCancelled = true;
+    const rescued = this.rescuedSteers.splice(0).map((r) => r.text);
     const pi = this.proc;
-    if (!pi) return [];
+    if (!pi) return rescued;
     try {
       const q = (await pi.request("clear_queue", {}, 5_000)) as Rec;
       this.unechoed = this.unechoed.filter((u) => u.kind === "prompt");
-      return [...(q?.steering ?? []), ...(q?.followUp ?? [])].map(String);
+      return [...rescued, ...(q?.steering ?? []), ...(q?.followUp ?? [])].map(String);
     } catch {
-      return [];
+      return rescued;
     }
   }
 
@@ -584,7 +729,7 @@ export class PiAdapter implements ProviderAdapter {
     const found = ours.has(id);
     const busy = this.host?.running ?? true;
     if (back.length === steering.length) {
-      for (const u of back) if (u.id !== id) await this.prompt({ id: u.id, text: u.text, images: u.images, mode: "steer", busy });
+      for (const u of back) if (u.id !== id) await this.sendPromptDirect({ id: u.id, text: u.text, images: u.images, mode: "steer", busy });
     } else {
       // Not all ours after all (an extension queued one meanwhile): put back what Pi returned, as text.
       for (const text of steering) await pi.request("prompt", { message: text, streamingBehavior: "steer" }, 0);
@@ -593,16 +738,153 @@ export class PiAdapter implements ProviderAdapter {
     return found;
   }
 
+  canSendQueuedNow(): boolean {
+    return this.alive && !this.sendingNow && !this.compacting && this.openAsks.size === 0 && this.steeringCount > 0;
+  }
+
+  /**
+   * Deliver queued steering message(s) immediately by popping Pi's queue (`clear_queue`),
+   * aborting the active turn until idle (`abort`), and submitting the steer(s) as a fresh
+   * prompt without exposing an intermediate settle to the chat (preserving held follow-ups).
+   */
+  sendQueuedNow(id?: string): Promise<boolean> {
+    const run = this.queueOp.then(() => this.flushSteerNow(id));
+    this.queueOp = run.catch(() => {});
+    return run;
+  }
+
+  private async requeueSteer(pi: PiProcess, e: { id: string | null; text: string; images: ImageBlock[] }, busy: boolean): Promise<void> {
+    if (e.id) {
+      await this.sendPromptDirect({ id: e.id, text: e.text, images: e.images, mode: "steer", busy });
+      return;
+    }
+    const images = e.images.map((i) => ({ type: "image", data: i.data, mimeType: i.mimeType }));
+    await pi.request("prompt", { message: e.text, ...(images.length ? { images } : {}), ...(busy ? { streamingBehavior: "steer" } : {}) }, 0);
+  }
+
+  private async flushSteerNow(id?: string): Promise<boolean> {
+    const pi = this.require();
+    if (this.openAsks.size > 0) throw new Error("Pi is asking something: answer its card above the composer first, then send.");
+    if (this.compacting) throw new Error("Pi is compacting: wait until compaction finishes.");
+    if (this.steeringCount === 0) return false;
+    let doneInFlight!: () => void;
+    const inFlight = new Promise<void>((r) => (doneInFlight = r));
+    this.sendNowInFlight = inFlight;
+    this.sendingNow = true;
+    this.sendNowCancelled = false;
+    this.suppressedSettle = false;
+    this.rescuedSteers = [];
+    if (this.probeTimer) {
+      clearTimeout(this.probeTimer);
+      this.probeTimer = null;
+    }
+    try {
+      const q = (await pi.request("clear_queue", {}, 5_000)) as Rec;
+      const steering: string[] = (q?.steering ?? []).map(String);
+      const followUp: string[] = (q?.followUp ?? []).map(String);
+      const mine = this.unechoed.filter((u) => u.kind === "steer");
+      const back = steering.length <= mine.length ? mine.slice(mine.length - steering.length) : [];
+      const ours = new Set(back.map((u) => u.id));
+      this.unechoed = this.unechoed.filter((u) => !ours.has(u.id) && u.kind !== "followUp");
+
+      if (!steering.length) {
+        for (const text of followUp) await pi.request("prompt", { message: text, streamingBehavior: "followUp" }, 0).catch(() => {});
+        return false;
+      }
+
+      const entries: { id: string | null; text: string; images: ImageBlock[] }[] =
+        back.length === steering.length
+          ? back.map((u) => ({ id: u.id, text: u.text, images: u.images }))
+          : steering.map((text) => ({ id: null, text, images: [] }));
+
+      let toSend: { id: string | null; text: string; images: ImageBlock[] }[];
+      let keepSteers: { id: string | null; text: string; images: ImageBlock[] }[];
+      if (id) {
+        const hit = entries.find((e) => e.id === id);
+        if (!hit) {
+          for (const e of entries) await this.requeueSteer(pi, e, this.host?.running ?? true);
+          for (const text of followUp) await pi.request("prompt", { message: text, streamingBehavior: "followUp" }, 0).catch(() => {});
+          return false;
+        }
+        toSend = [hit];
+        keepSteers = entries.filter((e) => e !== hit);
+      } else {
+        toSend = entries;
+        keepSteers = [];
+      }
+
+      this.rescuedSteers = [...toSend, ...keepSteers];
+      if (this.sendNowCancelled || !this.alive) return false;
+
+      // Abort the active turn and wait until Pi's session settles to idle.
+      await pi.request("abort", {}, 30_000);
+      if (this.sendNowCancelled || !this.alive) return false;
+
+      const combinedText = toSend.map((e) => e.text).join("\n\n");
+      const combinedImages = toSend.flatMap((e) => e.images);
+      const primaryId = toSend[0]?.id ?? null;
+      const wireImages = combinedImages.map((i) => ({ type: "image", data: i.data, mimeType: i.mimeType }));
+      const promptEntry = primaryId
+        ? { id: primaryId, kind: "prompt" as const, text: combinedText, images: combinedImages }
+        : null;
+      if (promptEntry) this.unechoed.push(promptEntry);
+      this.rescuedSteers = [];
+
+      let d: Rec;
+      try {
+        d = (await pi.request("prompt", { message: combinedText, ...(wireImages.length ? { images: wireImages } : {}) }, 0)) as Rec;
+      } catch (e) {
+        if (promptEntry) {
+          const idx = this.unechoed.indexOf(promptEntry);
+          if (idx >= 0) this.unechoed.splice(idx, 1);
+        }
+        throw e;
+      }
+
+      const disposition = String(d?.disposition ?? "started");
+      if (disposition === "handled") {
+        if (promptEntry) {
+          const idx = this.unechoed.indexOf(promptEntry);
+          if (idx >= 0) this.unechoed.splice(idx, 1);
+        }
+        for (const e of keepSteers) await this.requeueSteer(pi, e, false);
+        for (const text of followUp) await pi.request("prompt", { message: text }, 0).catch(() => {});
+        return true;
+      }
+
+      this.suppressedSettle = false;
+      if (disposition === "started") this.probe(5000);
+      for (const e of keepSteers) await this.requeueSteer(pi, e, true);
+      for (const text of followUp) await pi.request("prompt", { message: text, streamingBehavior: "followUp" }, 0).catch(() => {});
+      return true;
+    } finally {
+      const shouldSettle = this.suppressedSettle && this.alive;
+      this.sendingNow = false;
+      this.suppressedSettle = false;
+      this.rescuedSteers = [];
+      if (this.sendNowInFlight === inFlight) this.sendNowInFlight = null;
+      doneInFlight();
+      if (shouldSettle) this.emit({ type: "run_settled", aborted: true });
+    }
+  }
+
   abort(): void {
+    this.sendNowCancelled = true;
     const pi = this.proc;
     if (!pi) return;
-    pi.request("abort", {}, 0)
-      .then(() => this.probe(300))
-      .catch(() => {});
-    this.probe(5000);
+    if (this.activeBangs.size > 0) {
+      pi.request("abort_bash", {}, 5_000).catch(() => {});
+    }
+    if (this.host?.running || this.host?.working || this.activeBangs.size === 0) {
+      pi.request("abort", {}, 0)
+        .then(() => this.probe(300))
+        .catch(() => {});
+      this.probe(5000);
+    }
   }
 
   answer(askId: string, a: AskAnswer): void {
+    this.openAsks.delete(askId);
     const resp = "cancelled" in a || "confirmed" in a || "value" in a ? a : { cancelled: true };
     this.proc?.write({ type: "extension_ui_response", id: askId, ...resp });
   }
@@ -672,11 +954,10 @@ export class PiAdapter implements ProviderAdapter {
   tuiCommands(): { name: string; description: string }[] {
     return [
       { name: "tree", description: "Navigate the session tree (switch branches)" },
-      { name: "export", description: "Export the session (HTML, or a .html/.jsonl path)" },
       { name: "import", description: "Import a JSONL session" },
       { name: "share", description: "Share the session" },
-      { name: "clone", description: "Duplicate the session at the current position" },
-      { name: "session", description: "Show session info and stats" },
+      { name: "llama", description: "Manage llama.cpp router models" },
+      { name: "mcp", description: "Manage MCP servers" },
       { name: "changelog", description: "Show Pi's changelog" },
       { name: "hotkeys", description: "Show Pi's keyboard shortcuts" },
       { name: "trust", description: "Save the project trust decision" },
@@ -737,6 +1018,47 @@ export class PiAdapter implements ProviderAdapter {
   async setName(name: string): Promise<void> {
     await this.require().request("set_session_name", { name }, 15_000);
     this.emit({ type: "session", name: name || null });
+  }
+
+  async cloneSession(): Promise<void> {
+    const d = (await this.require().request("clone", {}, 30_000)) as Rec;
+    if (d?.cancelled) throw new Error("An extension cancelled the clone");
+    await this.afterSessionChange();
+  }
+
+  async exportHtml(outputPath?: string): Promise<{ path: string }> {
+    const d = (await this.require().request("export_html", outputPath ? { outputPath } : {}, 30_000)) as Rec;
+    const path = typeof d?.path === "string" ? d.path : "";
+    if (!path) throw new Error("Pi did not return an export path");
+    return { path };
+  }
+
+  async sessionInfo(): Promise<SessionStatsInfo> {
+    const s = (await this.require().request("get_session_stats", {}, 15_000)) as Rec;
+    const t: Rec = s?.tokens && typeof s.tokens === "object" ? s.tokens : {};
+    const cu: Rec | null = s?.contextUsage && typeof s.contextUsage === "object" ? s.contextUsage : null;
+    return {
+      sessionId: str(s?.sessionId) ?? null,
+      sessionFile: str(s?.sessionFile) ?? this.sessionFile,
+      userMessages: num(s?.userMessages) ?? 0,
+      assistantMessages: num(s?.assistantMessages) ?? 0,
+      toolCalls: num(s?.toolCalls) ?? 0,
+      toolResults: num(s?.toolResults) ?? 0,
+      totalMessages: num(s?.totalMessages) ?? 0,
+      tokens: {
+        input: num(t.input) ?? 0,
+        output: num(t.output) ?? 0,
+        cacheRead: num(t.cacheRead) ?? 0,
+        cacheWrite: num(t.cacheWrite) ?? 0,
+        total: num(t.total) ?? 0,
+      },
+      cost: num(s?.cost) ?? null,
+      contextUsage: cu ? {
+        tokens: num(cu.tokens) ?? null,
+        contextWindow: num(cu.contextWindow) ?? null,
+        percent: num(cu.percent) ?? null,
+      } : null,
+    };
   }
 
   async forkPoints(): Promise<ForkPoint[]> {

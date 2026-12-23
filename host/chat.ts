@@ -29,7 +29,7 @@ import type { ModUi } from "./modui.ts";
 import { presentTool, prettyArgs } from "./tools.ts";
 import { AgentError } from "./providers/types.ts";
 import type {
-  ProviderAdapter, AdapterHost, NormalizedEvent, EventOf, Capabilities, Ask, AskAnswer, ModelInfo, PermissionChoice, Question, AgentModel, ForkPoint, ForkToTabPlan, PlanLimits, Background, QuotaWarning, SwarmSnapshot, ArtifactEntry, BtwState, BtwThread,
+  ProviderAdapter, AdapterHost, NormalizedEvent, EventOf, Capabilities, Ask, AskAnswer, ModelInfo, PermissionChoice, Question, AgentModel, ForkPoint, ForkToTabPlan, PlanLimits, Background, QuotaWarning, SwarmSnapshot, ArtifactEntry, BtwState, BtwThread, SessionStatsInfo,
 } from "./providers/types.ts";
 import { BtwManager } from "./btw.ts";
 import { QuickReplies, QuickReplyStore, digestReply, quickDigest, quickQuestion, wantsQuickReply } from "./quick-reply.ts";
@@ -1880,6 +1880,7 @@ export class Chat {
 
   private syncDialogs(): void {
     this.set({ dialog: this.dialogs[0] ?? null, dialogsPending: this.dialogs.length });
+    this.publishQueue();
     const d = this.dialogs.find(x => !(x.method === "questions" && x.nonBlocking));
     if (d) this.terminalState("blocked", d.title);
     else this.terminalState(this.runActive || this.state.phase === "working" || this.state.phase === "compacting" ? "working" : "idle");
@@ -2025,11 +2026,13 @@ export class Chat {
     const via = cleanVia(args.via);
     if (via) this.origins.record(text, via, this.originTerminal());
     const trimmed = text.trim();
-    const isBang = !args.noBang && !/[\r\n]/.test(trimmed) && trimmed.length <= 4000 && /^!\s*([^\s=!].*)$/.test(trimmed);
-    // A follow-up while working (or a `!command` in a terminal view while working): the host holds it and sends it when the run settles.
-    if ((args.mode === "followUp" || (isBang && Boolean(this.opts.view))) && this.busy && this.adapter.alive) {
-      const kind: QueueKind = isBang && (args.echo === false || Boolean(this.opts.view)) ? "bang" : "message";
-      const echo = kind === "bang" && args.echo === false ? false : args.echo;
+    const bangRe = this.adapter.id === "pi" ? /^!!?\s*([^\s=!].*)$/ : /^!\s*([^\s=!].*)$/;
+    const isBang = !args.noBang && !/[\r\n]/.test(trimmed) && trimmed.length <= 4000 && bangRe.test(trimmed);
+    const supportsBang = Boolean(this.opts.view) || this.state.capabilities.bash === true;
+    // A follow-up while working (or a `!command` while working on a bang-capable chat): the host holds it and sends it when the run settles.
+    if ((args.mode === "followUp" || (isBang && supportsBang)) && this.busy && this.adapter.alive) {
+      const kind: QueueKind = isBang && (args.echo === false || supportsBang) ? "bang" : "message";
+      const echo = kind === "bang" ? false : args.echo;
       this.held.push({
         id: randomUUID(),
         text,
@@ -2070,7 +2073,7 @@ export class Chat {
     const source: UserSource = working ? "queued" : args.source ?? "composer";
     // The message is on the timeline at once (the agent may echo it seconds later, when its turn starts); the echo confirms it.
     const id = randomUUID();
-    const shows = args.echo !== false;
+    const shows = args.echo !== false && !(isBang && supportsBang);
     const counted = !working && shows;
     const sent: Sent = {
       source,
@@ -2178,6 +2181,15 @@ export class Chat {
       case "name":
         if (!rest) throw new Error("Usage: /name <name>");
         return this.setName(rest);
+      case "clone":
+        await this.cloneSession();
+        return;
+      case "export":
+        await this.exportSession(rest || undefined);
+        return;
+      case "session":
+        await this.showSessionInfo();
+        return;
       case "reload":
         return this.resume();
       case "model": {
@@ -2210,8 +2222,8 @@ export class Chat {
     this.agentQueue = NO_QUEUE;
     this.publishQueue();
     this.clearDialogs(true);
-    if (this.busy || this.expectRun > 0) {
-      this.runAborted = true;
+    if (this.busy || this.expectRun > 0 || this.adapter.bangActive?.()) {
+      if (this.busy || this.expectRun > 0) this.runAborted = true;
       this.adapter.abort();
     }
     return { restored };
@@ -2517,6 +2529,60 @@ export class Chat {
 
   async setName(name: string): Promise<void> {
     await this.requireAgent().setName(name);
+  }
+
+  /** Duplicates the current session at its current position and switches to the clone. */
+  async cloneSession(): Promise<{ sessionFile: string | null }> {
+    const agent = this.requireAgent();
+    if (!agent.cloneSession) throw new Error(`${this.agent} can't clone from the chat`);
+    if (this.runActive) throw new Error(`Wait until ${this.agent} is done, or press Esc, before cloning.`);
+    await agent.cloneSession();
+    await this.afterSessionChange();
+    this.notice("info", "Cloned: now on a duplicate of this session. The original is unchanged (/resume).");
+    return { sessionFile: this.state.sessionFile };
+  }
+
+  /** Exports the current session to an HTML file via the adapter. */
+  async exportSession(outputPath?: string): Promise<{ path: string }> {
+    const raw = (outputPath ?? "").trim();
+    const cleaned = raw.replace(/^(['"])(.*)\1$/, "$2").trim();
+    if (/\.jsonl$/i.test(cleaned)) {
+      throw new Error(`JSONL export runs in ${this.agent}'s terminal UI: use /tui, then /export ${cleaned}`);
+    }
+    const agent = this.requireAgent();
+    if (!agent.exportHtml) throw new Error(`${this.agent} can't export from the chat`);
+    const { path } = await agent.exportHtml(cleaned || undefined);
+    this.notice("info", `Exported session to ${path}`);
+    return { path };
+  }
+
+  /** Formats and posts inline session info and stats as a timeline notice. */
+  async showSessionInfo(): Promise<SessionStatsInfo> {
+    const agent = this.requireAgent();
+    if (!agent.sessionInfo) throw new Error(`${this.agent} has no inline session info`);
+    const info = await agent.sessionInfo();
+    const fmt = (n: number) => n.toLocaleString("en-US");
+    const lines: string[] = [];
+    if (this.state.sessionName) lines.push(`Session: ${this.state.sessionName}`);
+    if (info.sessionId) lines.push(`ID: ${info.sessionId}`);
+    if (info.sessionFile) lines.push(`File: ${info.sessionFile}`);
+    lines.push(
+      `Messages: ${fmt(info.totalMessages)} (${fmt(info.userMessages)} user, ${fmt(info.assistantMessages)} assistant, ${fmt(info.toolCalls)} tool calls)`,
+    );
+    const { input, output, cacheRead, cacheWrite, total } = info.tokens;
+    const tokenParts = [`${fmt(input)} in`, `${fmt(output)} out`];
+    if (cacheRead > 0) tokenParts.push(`${fmt(cacheRead)} cache read`);
+    if (cacheWrite > 0) tokenParts.push(`${fmt(cacheWrite)} cache write`);
+    lines.push(`Tokens: ${fmt(total)} total (${tokenParts.join(", ")})`);
+    const ctx = info.contextUsage;
+    if (ctx && ctx.contextWindow !== null) {
+      const used = ctx.tokens !== null ? fmt(ctx.tokens) : "?";
+      const pct = ctx.percent !== null ? ` (${ctx.percent.toFixed(1)}%)` : "";
+      lines.push(`Context: ${used} / ${fmt(ctx.contextWindow)}${pct}`);
+    }
+    if (info.cost !== null) lines.push(`Cost: $${info.cost.toFixed(4)}`);
+    this.notice("info", lines.join("\n"));
+    return info;
   }
 
   /** /fork's list: the person's messages in this session, newest first. */
@@ -2953,6 +3019,12 @@ export class Chat {
       case "set_name":
         await this.setName(String(a.name ?? ""));
         return {};
+      case "clone":
+        return this.cloneSession();
+      case "export":
+        return this.exportSession(typeof a.path === "string" && a.path ? a.path : undefined);
+      case "session_info":
+        return this.showSessionInfo();
       case "fork_points":
         return this.forkPoints();
       case "fork":

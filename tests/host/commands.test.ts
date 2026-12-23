@@ -31,7 +31,8 @@ test("menus: Pi keeps its built-ins; Claude Code and Codex get theirs, named for
       ["login", "client", utility, { input: "/login" }], ["settings", "client", utility, { input: "/settings" }],
       ["scoped-models", "client", utility, { input: "/scoped-models" }],
       ["fork", "client"],
-      ...["tree", "export", "import", "share", "clone", "session", "changelog", "hotkeys", "trust", "logout", "bug"].map((n) => [n, "client", { input: `/${n}` }]),
+      ["clone", "host"], ["export", "host"], ["session", "host"],
+      ...["tree", "import", "share", "llama", "mcp", "changelog", "hotkeys", "trust", "logout", "bug"].map((n) => [n, "client", { input: `/${n}` }]),
     ]);
     namedFor(pi.client.state, "Pi");
     assert.deepEqual(await pi.client.req("utility", { name: "scoped-models" }), { argv: utility });

@@ -317,3 +317,116 @@ test("queue_tab (pi): held while working, run_tab delivered on settle, abort dro
     await h.stop();
   }
 });
+
+test("send immediately (pi): aborts active tool, runs queued steer right away, preserves held follow-up, and emits no autonomous notice", async () => {
+  const h = await pi("q-pi-send-now");
+  try {
+    const c = h.client;
+    assert.deepEqual(await c.req("queue_send_now"), { sent: false });
+
+    await c.req("send", { text: "long build" });
+    await c.waitFor((x) => x.items.some((i: any) => i.kind === "tool" && /unit 2/.test(i.output)), 5000, "ticking");
+    await c.req("send", { text: "after steer", mode: "followUp" });
+    await c.req("send", { text: "fix lint first" });
+    await c.waitFor(
+      (x) =>
+        x.state.queue.steering[0] === "fix lint first"
+        && x.state.queue.steeringSendNow === true
+        && x.state.queue.followUp[0] === "after steer",
+      2000,
+      "both lanes with steeringSendNow",
+    );
+
+    const res = await c.req("queue_send_now");
+    assert.deepEqual(res, { sent: true });
+
+    await c.waitFor(answered(/^ok: after steer/), 10_000, "steer and held follow-up both completed");
+    assert.deepEqual(users(c), ["composer:long build", "queued:fix lint first", "queued:after steer"]);
+    const tool = c.items.find((i: any) => i.kind === "tool");
+    assert.equal(tool.status, "error", "in-flight tool was aborted");
+    assert.match(tool.output, /Command aborted/);
+    assert.ok(
+      c.items.some((i: any) => i.kind === "assistant" && /^ok: fix lint first/.test(i.text)),
+      "steered prompt was answered",
+    );
+    assert.ok(
+      !c.items.some((i: any) => i.kind === "notice" && /on its own/.test(i.text)),
+      "internal abort -> reprompt must not look like an autonomous run",
+    );
+    assert.deepEqual(c.state.queue, { steering: [], followUp: [] });
+    await h.waitStatus(/^done/);
+    assert.deepEqual(runs(h), ["idle", "working", "done"], "no idle flicker between abort and immediate steer");
+
+    const cmds = h.piCommands().map((x) => (x.type === "prompt" ? `prompt:${x.message}${x.streamingBehavior ? `(${x.streamingBehavior})` : ""}` : x.type));
+    const cq = cmds.indexOf("clear_queue");
+    const ab = cmds.indexOf("abort");
+    const pr = cmds.indexOf("prompt:fix lint first");
+    const fu = cmds.indexOf("prompt:after steer");
+    assert.ok(cq > 0 && ab > cq && pr > ab && fu > pr, `expected clear_queue -> abort -> prompt(steer) -> prompt(followUp), got ${cmds.join(", ")}`);
+    h.artifact("queue-pi-send-now");
+  } finally {
+    await h.stop();
+  }
+});
+
+test("send immediately (pi): combines multiple steers with images, supports targeting one steer id, and disables during an extension dialog", async () => {
+  const scenario = {
+    prompts: [
+      ...SCENARIO.prompts,
+      {
+        match: "^ask",
+        once: false,
+        steps: [
+          { dialog: { method: "select", title: "Pick one", options: ["A", "B"] }, then: { "*": [{ assistant: { text: "Picked {answer}." } }] } },
+        ],
+      },
+    ],
+  };
+  const h = await startHost({ name: "q-pi-send-now-multi", scenario, speed: 1 });
+  try {
+    const c = h.client;
+    await c.waitFor(idle, 10_000);
+    const shot = join(h.cwd, "steer-shot.png");
+    writeFileSync(shot, png(8, 8));
+
+    // 1. Multiple queued steers with no target id: joined and sent immediately with images preserved.
+    await c.req("send", { text: "long build" });
+    await c.waitFor((x) => x.items.some((i: any) => i.kind === "tool" && /unit 2/.test(i.output)), 5000, "ticking 1");
+    await c.req("send", { text: "steer one" });
+    await c.req("send", { text: "steer two", images: [shot] });
+    await c.waitFor((x) => x.state.queue.steering.length === 2 && x.state.queue.steeringSendNow === true, 2000, "two steers");
+    assert.deepEqual(await c.req("queue_send_now"), { sent: true });
+    await c.waitFor(answered(/^ok: steer one/), 10_000, "combined steers answered");
+    const combinedUser = c.items.find((i: any) => i.kind === "user" && /steer one\n\nsteer two/.test(i.text));
+    assert.ok(combinedUser, "combined user message echoed");
+    assert.equal(combinedUser.source, "queued");
+    assert.equal(combinedUser.images, 1, "attached steer image preserved");
+
+    // 2. Targeted steer id: sends that steer immediately and keeps the other steer queued for the new run.
+    await c.req("send", { text: "long build" });
+    await c.waitFor((x) => x.items.filter((i: any) => i.kind === "tool" && i.status === "running").length === 1, 5000, "ticking 2");
+    await c.req("send", { text: "keep me queued" });
+    await c.req("send", { text: "send me first" });
+    await c.waitFor((x) => x.state.queue.steering.length === 2, 2000, "two steers for targeted send");
+    const targetId = c.state.queue.steeringIds[1];
+    assert.deepEqual(await c.req("queue_send_now", { message: targetId }), { sent: true });
+    await c.waitFor(answered(/^ok: keep me queued/), 10_000, "both targeted and remaining steer completed");
+    const recentPrompts = prompts(h).slice(-2);
+    assert.equal(recentPrompts[0].message, "send me first");
+    assert.equal(recentPrompts[0].streamingBehavior, undefined);
+    assert.equal(recentPrompts[1].message, "keep me queued");
+    assert.equal(recentPrompts[1].streamingBehavior, "steer");
+
+    // 3. While an extension dialog is open, steeringSendNow turns off and queue_send_now refuses.
+    await c.req("send", { text: "ask me" });
+    await c.waitFor((x) => x.state.dialog?.method === "select", 5000, "dialog open");
+    await c.req("send", { text: "wait for dialog" });
+    await c.waitFor((x) => x.state.queue.steering[0] === "wait for dialog", 2000, "steer queued while dialog open");
+    assert.equal(c.state.queue.steeringSendNow, undefined, "disabled while dialog is open");
+    await assert.rejects(c.req("queue_send_now"), /can't send queued messages immediately/);
+    await c.req("dialog_answer", { dialog: c.state.dialog.id, value: "A" });
+    await c.waitFor(answered(/^ok: wait for dialog/), 10_000, "dialog answered and steer ran");
+  } finally {
+    await h.stop();
+  }
+});

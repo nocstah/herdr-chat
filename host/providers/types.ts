@@ -75,6 +75,14 @@ export type Capabilities = {
   cost: boolean;
   /** A TUI hand-off exists. */
   tui: boolean;
+  /** Runs user `!cmd` / `!!cmd` shell commands directly through the adapter (Pi RPC). */
+  bash?: boolean;
+  /** `/clone`: duplicate the current session at its current position. */
+  clone?: boolean;
+  /** `/export [path]`: export the current session to HTML. */
+  exportHtml?: boolean;
+  /** `/session`: show session info and stats inline. */
+  sessionInfo?: boolean;
 };
 
 // ---------------------------------------------------------------- background work
@@ -362,6 +370,18 @@ export type SessionSource =
   | { kind: "files"; files(current: string | null, scope: SessionScope): string[]; describe(path: string): SessionInfo | null }
   | { kind: "agent"; list(scope: SessionScope): Promise<SessionInfo[]> };
 export type UsageInfo = { contextTokens: number | null; contextWindow: number | null; percent: number | null; cost: number | null };
+export type SessionStatsInfo = {
+  sessionId: string | null;
+  sessionFile: string | null;
+  userMessages: number;
+  assistantMessages: number;
+  toolCalls: number;
+  toolResults: number;
+  totalMessages: number;
+  tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number };
+  cost: number | null;
+  contextUsage: { tokens: number | null; contextWindow: number | null; percent: number | null } | null;
+};
 
 /** Errors from commands. `agentExited`: the agent went away before answering (the exit is reported separately). */
 export class AgentError extends Error {
@@ -544,6 +564,12 @@ export interface ProviderAdapter {
   newSession(): Promise<void>;
   switchSession(path: string): Promise<void>;
   setName(name: string): Promise<void>;
+  /** Optional, with `clone`: duplicates the current session at its current position and switches to it. */
+  cloneSession?(): Promise<void>;
+  /** Optional, with `exportHtml`: exports the current session to an HTML file and returns its path. */
+  exportHtml?(outputPath?: string): Promise<{ path: string }>;
+  /** Optional, with `sessionInfo`: returns structured session stats for inline `/session` output. */
+  sessionInfo?(): Promise<SessionStatsInfo>;
 
   // ---- fork (the person's messages, then a new session from before one of them)
   /** Optional, with `fork`: the person's messages in this session, oldest first. */

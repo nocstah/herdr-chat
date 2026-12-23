@@ -159,10 +159,15 @@ export class PiTerminalAdapter implements ProviderAdapter {
   private follower: PiSessionFollower | null = null;
   private offset = 0;
   private awaitingHistory = false;
+  private started = false;
   private running = false;
   private settling = false;
   private sent: { id: string; text: string; at: number }[] = [];
-  private queued: { id: string; text: string }[] = [];
+  private queued: { id: string; text: string; raw: string; sendText: string }[] = [];
+  private sendingNow = false;
+  private suppressedSettle = false;
+  private sendNowCancelled = false;
+  private sendNowSettleTimer: NodeJS.Timeout | null = null;
   private quitSaid = false;
   private noSessionSaid = false;
   private unsureSaid = false;
@@ -294,16 +299,31 @@ export class PiTerminalAdapter implements ProviderAdapter {
     if (this.host) void this.checkSession();
   }
 
+  private clearSendNowSettleTimer(): void {
+    if (this.sendNowSettleTimer) clearTimeout(this.sendNowSettleTimer);
+    this.sendNowSettleTimer = null;
+  }
+
   private onStatus(s: Rec | null): void {
     const app = typeof s?.app === "string" ? s.app : null;
     const state = s && (!app || AGENT_APPS.has(app)) && typeof s.state === "string" ? s.state : null;
     if (state === this.status) return;
     this.status = state;
-    if (!this.host) return;
-    if (state === "working" || state === "blocked") this.runOn();
-    else this.settle();
+    if (!this.host || !this.started) return;
+    if (state === "working" || state === "blocked") {
+      if (state === "working") {
+        this.clearSendNowSettleTimer();
+        this.suppressedSettle = false;
+      }
+      this.runOn();
+    } else if (this.sendingNow) {
+      this.suppressedSettle = true;
+    } else {
+      this.settle();
+    }
     if (state === "blocked") this.watchAsk();
     else this.closeAsk();
+    if (this.queued.length) this.publishQueue();
   }
 
   private publishQueue(): void {
@@ -325,6 +345,10 @@ export class PiTerminalAdapter implements ProviderAdapter {
   private gone(why: string): void {
     if (!this.live) return;
     this.live = false;
+    this.sendNowCancelled = true;
+    this.sendingNow = false;
+    this.suppressedSettle = false;
+    this.clearSendNowSettleTimer();
     this.log(why);
     this.settle();
     this.clearQueued();
@@ -506,12 +530,14 @@ export class PiTerminalAdapter implements ProviderAdapter {
       if (this.follower.turn !== before) ended = this.follower.turn === "ended";
     }
     this.usageNow = this.follower.usage();
-    if (ended && this.running && this.status !== "working" && this.status !== "blocked") this.settle();
+    if (ended && this.running && !this.sendingNow && this.status !== "working" && this.status !== "blocked") this.settle();
   }
 
   /** Matches a persisted user_message against one this chat sent, else marks it external (typed in TUI). */
   private matchEcho(ev: NormalizedEvent): NormalizedEvent {
     if (ev.type !== "user_message") return ev;
+    this.clearSendNowSettleTimer();
+    this.suppressedSettle = false;
     if (!this.running) this.runOn();
     if (ev.source === "system" || isSystemEnvelope(ev.text)) return { ...ev, source: "system" };
     const now = Date.now();
@@ -683,6 +709,7 @@ export class PiTerminalAdapter implements ProviderAdapter {
 
   async start(session: string | null, host: AdapterHost): Promise<StartInfo> {
     this.host = host;
+    this.started = false;
     this.watch();
     await Promise.race([this.snapshot, new Promise<void>((r) => setTimeout(r, 5000).unref())]);
     if (!this.live) throw new AgentError(`Terminal ${this.opts.terminal} has ended.`, true);
@@ -708,6 +735,7 @@ export class PiTerminalAdapter implements ProviderAdapter {
 
     const streaming = this.status === "working" || this.status === "blocked";
     if (streaming) this.running = true;
+    this.started = true;
     if (this.status === "blocked") this.watchAsk();
     this.awaitingHistory = Boolean(session) || hasHistory;
     return { streaming, hasHistory };
@@ -769,7 +797,7 @@ export class PiTerminalAdapter implements ProviderAdapter {
     const sent = { id: p.id, text: p.text, at: Date.now() };
     if (!command) this.sent.push(sent);
     const display = p.text.trim() || (p.images.length === 1 ? "[1 image]" : `[${p.images.length} images]`);
-    const queuedEntry = p.busy && !command ? { id: p.id, text: display } : null;
+    const queuedEntry = p.busy && !command ? { id: p.id, text: display, raw: p.text, sendText: text } : null;
     if (queuedEntry) {
       this.queued.push(queuedEntry);
       this.publishQueue();
@@ -906,11 +934,136 @@ export class PiTerminalAdapter implements ProviderAdapter {
   }
 
   async clearQueue(): Promise<string[]> {
+    this.sendNowCancelled = true;
     this.clearQueued();
     return [];
   }
 
+  canSendQueuedNow(): boolean {
+    return this.live && !this.disposed && !this.quitSaid && !this.sendingNow && this.status === "working" && this.queued.length > 0;
+  }
+
+  /**
+   * Interrupts Pi's active turn (Esc restores queued steering text(s) directly into Pi's TUI editor)
+   * and presses Enter to submit them immediately, keeping the chat seamlessly in its active run.
+   */
+  async sendQueuedNow(): Promise<boolean> {
+    if (!this.live) throw new AgentError("Pi's terminal has ended.", true);
+    if (this.forking) throw new Error(forkingNow("Pi"));
+    if (!this.piRuns()) throw new Error("Pi isn't running in its terminal. Start it there (Ctrl+Shift+J flips to it).");
+    if (this.status === "blocked") throw new Error(this.ask ? ASKING_CARD : ASKING);
+    this.tail();
+    if (!this.queued.length || this.status !== "working") return false;
+    if (this.sendingNow) return false;
+
+    const batch = [...this.queued];
+    this.sendingNow = true;
+    this.suppressedSettle = false;
+    this.sendNowCancelled = false;
+    this.clearSendNowSettleTimer();
+    this.queued = [];
+    this.publishQueue();
+
+    let failed = false;
+    try {
+      const ir = await this.hc(["interrupt", "--json", this.opts.terminal], 15_000);
+      if (ir.code !== 0) {
+        failed = true;
+        this.queued = [...batch, ...this.queued];
+        this.publishQueue();
+        throw new Error((ir.stderr || ir.stdout).trim() || `hc interrupt: exit ${ir.code}`);
+      }
+      if (this.sendNowCancelled || this.disposed || !this.live) return false;
+
+      // Wait for Pi's TUI to finish aborting (`status !== "working"`, i.e. `isStreaming === false`)
+      // before pressing Enter; pressing Enter while still working would re-queue it as a steer
+      // and leave the delayed `idle` event outside `sendingNow`.
+      const waitMs = num(process.env.HERDR_CHAT_SEND_NOW_WAIT_MS, 2500);
+      let screen: string | null = null;
+      let editor: string | null = null;
+      for (const t0 = Date.now(); ; ) {
+        if (this.sendNowCancelled || this.disposed || !this.live) return false;
+        if (this.status !== "working") {
+          screen = await this.screenText();
+          editor = screen === null ? null : piEditorText(screen);
+          break;
+        }
+        if (Date.now() - t0 >= waitMs) {
+          screen = await this.screenText();
+          editor = screen === null ? null : piEditorText(screen);
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      if (this.sendNowCancelled || this.disposed || !this.live) return false;
+
+      // Re-tail in case Pi had already taken the steer into the session JSONL right before Esc.
+      this.tail();
+      const remaining = batch.filter((b) => this.sent.some((s) => s.id === b.id));
+      if (!remaining.length) return true;
+
+      // If multiple queued steers were combined into Pi's editor, align `this.sent` so `matchEcho`
+      // attributes the resulting combined user message back to the chat's queued steer.
+      const consolidateSent = () => {
+        if (remaining.length <= 1) return;
+        const dropIds = new Set(remaining.map((b) => b.id));
+        this.sent = this.sent.filter((s) => !dropIds.has(s.id));
+        this.sent.push({ id: remaining[0]!.id, text: remaining.map((b) => b.raw).join("\n\n"), at: Date.now() });
+      };
+
+      if (editor !== null && editor.length > 0) {
+        consolidateSent();
+        this.log("queue: send now via interrupt + enter");
+        const kr = await this.hc(["keys", "--json", this.opts.terminal, "enter"], 10_000);
+        if (kr.code !== 0) {
+          failed = true;
+          throw new Error((kr.stderr || kr.stdout).trim() || `hc keys: exit ${kr.code}`);
+        }
+      } else if (editor === "") {
+        consolidateSent();
+        const payload = remaining.map((b) => b.sendText).join("\n\n");
+        this.log("queue: send now via interrupt + resend");
+        const sr = await this.hc(["send", "--json", this.opts.terminal, payload], 70_000);
+        if (sr.code !== 0) {
+          failed = true;
+          throw new Error(`Couldn't type into the terminal: ${sendError(sr.stdout || sr.stderr) || `hc exit ${sr.code}`}`);
+        }
+      } else {
+        consolidateSent();
+        this.log("queue: send now via interrupt + enter (screen unreadable)");
+        const kr = await this.hc(["keys", "--json", this.opts.terminal, "enter"], 10_000);
+        if (kr.code !== 0) {
+          failed = true;
+          throw new Error((kr.stderr || kr.stdout).trim() || `hc keys: exit ${kr.code}`);
+        }
+      }
+      return true;
+    } finally {
+      const suppressed = this.suppressedSettle;
+      this.sendingNow = false;
+      if (this.live && !this.disposed && suppressed && this.status !== "working") {
+        if (this.sendNowCancelled || failed) {
+          this.suppressedSettle = false;
+          this.settle();
+        } else {
+          // Safety net: if Pi never re-enters `working` after submit, settle cleanly instead of hanging.
+          this.clearSendNowSettleTimer();
+          this.sendNowSettleTimer = setTimeout(() => {
+            this.sendNowSettleTimer = null;
+            if (this.suppressedSettle && this.status !== "working" && this.status !== "blocked") {
+              this.suppressedSettle = false;
+              this.settle();
+            }
+          }, num(process.env.HERDR_CHAT_SEND_NOW_SETTLE_MS, 4000));
+          this.sendNowSettleTimer.unref();
+        }
+      }
+    }
+  }
+
   abort(): void {
+    this.sendNowCancelled = true;
+    this.clearSendNowSettleTimer();
     void this.hc(["interrupt", "--json", this.opts.terminal], 10_000).then((r) => {
       if (r.code !== 0) this.log(`interrupt: ${(r.stderr || r.stdout).trim()}`);
     });
@@ -938,6 +1091,8 @@ export class PiTerminalAdapter implements ProviderAdapter {
 
   kill(): void {
     this.disposed = true;
+    this.sendNowCancelled = true;
+    this.clearSendNowSettleTimer();
     for (const t of [this.tailTimer, this.sessionTimer, this.eventsRetry, this.askTimer]) if (t) clearTimeout(t);
     this.events?.kill();
     this.events = null;
