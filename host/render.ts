@@ -3,13 +3,13 @@
 // `prepare` runs right before items are sent (flush, snapshot, history), so
 // streaming text is re-split at most once per 50 ms flush. Closed code blocks
 // and mermaid renders are cached by content hash.
-import { createHash } from "node:crypto";
-import { closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { splitBlocks } from "./blocks.ts";
-import { imageSize } from "./imagesize.ts";
+import { imageSize, MAX_IMAGE_DIM, MAX_IMAGE_PIXELS } from "./imagesize.ts";
 import type { ImageSize } from "./imagesize.ts";
 import { isSafeSvg } from "./media.ts";
 import { highlight, langForPath, plainLines, MAX_LINES } from "./highlight.ts";
@@ -424,12 +424,33 @@ export class Renderer {
       const svg = /\.svg$/i.test(file);
       // An SVG is sized by the mod (its viewBox) and must pass strict safe-SVG checks; a raster's size comes from its header.
       const size = svg ? null : imageSize(bytes);
-      if (svg ? !isSafeSvg(bytes) : !size) return null;
+      if (svg ? !isSafeSvg(bytes) : (!size || size.w > MAX_IMAGE_DIM || size.h > MAX_IMAGE_DIM || size.w * size.h > MAX_IMAGE_PIXELS)) return null;
       // Its own name (the viewer's title says it) in a folder of its own per file content.
       const folder = join(this.dir!, `picture-${key}`);
       const path = join(folder, basename(file));
       mkdirSync(folder, { recursive: true, mode: 0o700 });
-      if (!existsSync(path)) writeFileSync(path, bytes, { mode: 0o600 });
+      let validExisting = false;
+      try {
+        const dstSt = lstatSync(path);
+        if (dstSt.isSymbolicLink() || !dstSt.isFile()) return null;
+        validExisting = dstSt.size > 0;
+      } catch {}
+      if (!validExisting) {
+        const tmp = join(folder, `.tmp-${process.pid}-${randomBytes(4).toString("hex")}`);
+        writeFileSync(tmp, bytes, { mode: 0o600, flag: "wx" });
+        try { chmodSync(tmp, 0o600); } catch {}
+        try {
+          renameSync(tmp, path);
+        } catch {
+          try { rmSync(tmp, { force: true }); } catch {}
+          try {
+            const dstSt = lstatSync(path);
+            if (!dstSt.isFile() || dstSt.size <= 0) return null;
+          } catch {
+            return null;
+          }
+        }
+      }
       return { path, size };
     } catch (e) {
       this.log(`picture: ${e instanceof Error ? e.message : String(e)}`);

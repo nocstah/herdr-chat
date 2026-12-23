@@ -5,7 +5,8 @@
 // before a compaction stays visible (with a compaction notice), as live.
 import { existsSync } from "node:fs";
 import { join, dirname } from "node:path";
-import { bashEvents, imageFile, isHumanPrompt, readAgentMeta, readTranscript, promptText, queuedPrompt, sentImages } from "./sessions.ts";
+import { bashEvents, CLAUDE_SKIP_HEAD_RE, imageFile, isHumanPrompt, readAgentMeta, readTranscript, promptText, queuedPrompt, sentImages } from "./sessions.ts";
+import { readJsonlFrom } from "../../jsonl.ts";
 import { imageLines } from "../sent-images.ts";
 import { imagesOf, shownBlock, textOf, toolEnded, usageOf } from "./mapper.ts";
 import { ReplScripts, endTexts, scriptEndTimes, type Relabel } from "./repl.ts";
@@ -156,6 +157,9 @@ function emitRecords(records: Rec[], ctx: Ctx, parent?: string): void {
         const md: Rec = r.compactMetadata ?? r.compact_metadata ?? {};
         const before = md.preTokens ?? md.pre_tokens;
         ctx.out.push({ type: "notice", level: "info", source: "compaction", text: `Compacted the conversation (${Math.round((typeof before === "number" ? before : 0) / 1000)}k tokens before).`, ...t });
+      } else if (r.subtype === "oversized_stub") {
+        const mb = typeof r.oversizedBytes === "number" ? (r.oversizedBytes / 1048576).toFixed(1) : ">64";
+        ctx.out.push({ type: "notice", level: "info", source: "host", text: `Skipped an oversized transcript record (${mb} MiB).`, ...t });
       } else if (r.subtype === "local_command" && typeof r.content === "string") {
         const stdout = localStdout(r.content);
         if (stdout !== null) {
@@ -266,8 +270,25 @@ export function forkPointsOf(records: Rec[], upTo?: string): { id: string; text:
   return out;
 }
 
-/** Whether a transcript has anything to show. */
+/** Whether a transcript has anything to show (streams with early stop). */
 export function hasMessages(path: string): boolean {
   if (!existsSync(path)) return false;
-  return readTranscript(path).some((r) => !r.isSidechain && (r.type === "assistant" || promptText(r) !== null));
+  let found = false;
+  try {
+    readJsonlFrom(
+      path,
+      { from: 0, completeOnly: false, skipHead: (h) => CLAUDE_SKIP_HEAD_RE.test(h) },
+      ({ line }) => {
+        if (!line.trim()) return;
+        try {
+          const r = JSON.parse(line);
+          if (r && typeof r === "object" && !r.isSidechain && (r.type === "assistant" || promptText(r) !== null)) {
+            found = true;
+            return false;
+          }
+        } catch {}
+      },
+    );
+  } catch {}
+  return found;
 }

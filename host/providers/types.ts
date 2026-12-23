@@ -26,6 +26,52 @@ export type ProviderId = "pi" | "claude" | "codex" | "antigravity" | (string & {
 /** Base64 image content, as it arrives from the agent. The core saves it to a file. */
 export type ImageBlock = { data: string; mimeType: string };
 
+/** Internal brand preventing untrusted parsed JSON objects from spoofing a `LazyImage`. */
+const LAZY_IMAGE_BRAND = Symbol("herdr.lazyImage");
+
+/**
+ * Deferred image reference extracted during transcript history scan.
+ * Keeps only lightweight metadata and a byte-range loader in memory; the raw
+ * base64 bytes are decoded and cached on disk only when rendered or zoomed.
+ */
+export type LazyImage = {
+  readonly [LAZY_IMAGE_BRAND]?: true;
+  lazy: true;
+  /** Deterministic content key (SHA-1 hex) for cross-restart caching and dedup. */
+  key: string;
+  mimeType: string;
+  size: { w: number; h: number } | null;
+  bytes: number;
+  sourcePath?: string;
+  name?: string;
+  /** Materializes the raw decoded image bytes on demand; returns null if unavailable. */
+  load: () => Buffer | null;
+};
+
+export type AnyImageBlock = ImageBlock | LazyImage;
+
+/** Constructs a branded, validated `LazyImage` that cannot be forged by `JSON.parse`. */
+export function createLazyImage(spec: Omit<LazyImage, "lazy" | typeof LAZY_IMAGE_BRAND>): LazyImage {
+  const img: LazyImage = { lazy: true, ...spec };
+  Object.defineProperty(img, LAZY_IMAGE_BRAND, { value: true, enumerable: false, configurable: false });
+  return img;
+}
+
+/** Safe runtime type guard: rejects primitives, null, and unbranded/malformed JSON objects. */
+export function isLazyImage(b: unknown): b is LazyImage {
+  if (!b || typeof b !== "object") return false;
+  const x = b as Record<PropertyKey, unknown>;
+  return (
+    x[LAZY_IMAGE_BRAND] === true &&
+    x.lazy === true &&
+    typeof x.key === "string" &&
+    x.key.length > 0 &&
+    typeof x.mimeType === "string" &&
+    x.mimeType.length > 0 &&
+    typeof x.load === "function"
+  );
+}
+
 /**
  * A skill a user message invokes (host/skill.ts). `command`: what the person
  * types to run it again, without the slash (Pi "skill:name", Claude Code and
@@ -239,7 +285,7 @@ export type NormalizedEvent = Common &
      * skill it invokes, when the adapter knows it; `text` is then only what
      * the person wrote after it. Without it the core checks `text` itself.
      */
-    | { type: "user_message"; text: string; images: number; imageBlocks?: ImageBlock[]; source?: UserSource; from?: string; via?: string; taskNotification?: TaskNotificationMeta; clientId?: string; skill?: SkillRef }
+    | { type: "user_message"; text: string; images: number; imageBlocks?: AnyImageBlock[]; source?: UserSource; from?: string; via?: string; taskNotification?: TaskNotificationMeta; clientId?: string; skill?: SkillRef }
     /**
      * A message whose `prompt()` returned `"started"`, but which the underlying TUI
      * never accepted (e.g. swallowed by an inline TUI overlay or dropped paste).
@@ -278,7 +324,7 @@ export type NormalizedEvent = Common &
      */
     | {
         type: "tool_ended"; callId: string; name: string; args?: unknown; isError: boolean; declined?: boolean;
-        output: string; images?: ImageBlock[]; result?: unknown; durationMs?: number; lostBytes?: number;
+        output: string; images?: AnyImageBlock[]; result?: unknown; durationMs?: number; lostBytes?: number;
       }
     /** What the agent runs in the background now (Claude Code's agents panel: claude/background.ts); null: nothing. */
     | { type: "background"; background: Background | null }

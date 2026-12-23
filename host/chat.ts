@@ -1,8 +1,8 @@
 // One chat: supervises the agent through its provider adapter, turns normalized
 // events into ChatState + Items, runs ops. Provider-neutral: it sees the agent
 // only through host/providers/types.ts.
-import { mkdirSync, writeFileSync, rmSync, readFileSync, existsSync } from "node:fs";
-import { join } from "node:path";
+import { mkdirSync, writeFileSync, rmSync, readFileSync, existsSync, lstatSync, unlinkSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { Timeline, toWire } from "./timeline.ts";
@@ -22,7 +22,8 @@ import { SessionCatalog } from "./sessions.ts";
 import type { SessionList } from "./sessions.ts";
 import { loadImages } from "./clipboard.ts";
 import { withAudioNames, type Attachments } from "./attachments.ts";
-import type { ImageFile } from "./imagesize.ts";
+import type { ImageFile, ImageSize } from "./imagesize.ts";
+import { ImageCache, isLazyImageRef, type MaterializedImage } from "./image-cache.ts";
 import { Renderer, diffLines } from "./render.ts";
 import { prepareModUi } from "./modui.ts";
 import type { ModUi } from "./modui.ts";
@@ -623,12 +624,20 @@ export class Chat {
   private quickItems = new Map<string, string>();
   private docPrep: DocPrepManager;
   private origins: OriginStore;
+  private imageCache: ImageCache | null;
+  private resolvedLazy = new Map<string, MaterializedImage>();
+  /** Files positively written by this chat's `newTimeline()` image saver (the ONLY files `replaceTimeline` may unlink). */
+  private ownedImages = new Set<string>();
   private media: MediaTracker;
+  /** Set by ChatServer: true when any connected client does not advertise `lazyImages` support. */
+  hasLegacyClients: () => boolean = () => false;
 
   constructor(opts: ChatOptions) {
     this.opts = opts;
     this.adapter = opts.adapter;
     this.origins = new OriginStore(opts.stateDir ?? null);
+    const cacheDir = opts.stateDir ? join(opts.stateDir, "image-cache") : (opts.imageDir ? join(opts.imageDir, "cache") : null);
+    this.imageCache = cacheDir ? new ImageCache({ dir: cacheDir, log: opts.log }) : null;
     this.timeline = this.newTimeline();
     this.render = new Renderer(opts.imageDir ?? null, (id) => this.timeline.rawOutput.get(id), opts.log, opts.cwd);
     const galleryDir = opts.stateDir ? join(opts.stateDir, "gallery", opts.chat) : (opts.imageDir ?? null);
@@ -728,8 +737,9 @@ export class Chat {
   }
 
   private newTimeline(): Timeline {
-    const dir = this.opts.imageDir;
-    if (!dir) return new Timeline(this.opts.cwd, null, this.adapter.tools);
+    const dir = this.opts.imageDir ? resolve(this.opts.imageDir) : null;
+    const peeker = this.imageCache ? (key: string, mime: string) => this.imageCache!.peek(key, mime) : null;
+    if (!dir) return new Timeline(this.opts.cwd, null, this.adapter.tools, peeker);
     const EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg", "image/gif": "gif", "image/webp": "webp" };
     return new Timeline(this.opts.cwd, ({ itemId, n, bytes, mimeType }) => {
       const ext = EXT[mimeType.toLowerCase()];
@@ -738,12 +748,265 @@ export class Chat {
         mkdirSync(dir, { recursive: true, mode: 0o700 });
         const path = join(dir, `${itemId}-${n}.${ext}`);
         writeFileSync(path, bytes, { mode: 0o600 });
+        this.ownedImages.add(path);
         return path;
       } catch (e) {
         this.opts.log(`could not save an image: ${errText(e)}`);
         return null;
       }
-    }, this.adapter.tools);
+    }, this.adapter.tools, peeker);
+  }
+
+  /**
+   * Reconciles any item slots pointing to evicted/missing ImageCache files back
+   * to their retained `lazy-img://` ref so clients transparently rehydrate them.
+   */
+  private reconcileEvictedSlots(items: Item[]): void {
+    if (!this.imageCache) return;
+    const cachePrefix = `${this.imageCache.dir}/`;
+    for (const it of items) {
+      if ((it.kind !== "tool" && it.kind !== "user") || !it.imageFiles?.length) continue;
+      for (let i = 0; i < it.imageFiles.length; i++) {
+        const f = it.imageFiles[i]!;
+        if (isLazyImageRef(f.path)) continue;
+        if (f.path.startsWith(cachePrefix) && !this.imageCache.hasValidFile(f.path)) {
+          const ref = this.timeline.findLazyRefForPath(f.path);
+          if (ref) {
+            this.resolvedLazy.delete(ref);
+            it.imageFiles[i] = { path: ref, size: f.size };
+          }
+        } else if (f.thumbPath && f.thumbPath.startsWith(cachePrefix) && !this.imageCache.hasValidFile(f.thumbPath)) {
+          it.imageFiles[i] = { path: f.path, size: f.size };
+        }
+      }
+    }
+  }
+
+  /**
+   * Bounded synchronous materialization overlay for legacy (non-lazy) clients:
+   * counts BOTH successes and failures against `maxAttempts`, bounds total bytes
+   * materialized, and does NOT mutate the shared timeline behind lazy clients.
+   */
+  private materializeRefsOverlay(
+    refs: string[],
+    maxAttempts = 32,
+    maxBytes = 16 * 1024 * 1024,
+  ): Map<string, MaterializedImage> {
+    const out = new Map<string, MaterializedImage>();
+    if (!this.imageCache || maxAttempts <= 0 || maxBytes <= 0) return out;
+    let attemptsLeft = maxAttempts;
+    let bytesUsed = 0;
+    const seen = new Set<string>();
+    for (const ref of refs) {
+      if (attemptsLeft <= 0 || bytesUsed >= maxBytes) break;
+      if (!isLazyImageRef(ref) || seen.has(ref)) continue;
+      seen.add(ref);
+      const prev = this.resolvedLazy.get(ref);
+      if (prev && this.imageCache.hasValidFile(prev.path)) {
+        out.set(ref, prev);
+        bytesUsed += prev.bytes;
+        continue;
+      }
+      if (prev) this.resolvedLazy.delete(ref);
+      const entry = this.timeline.lazyImages.get(ref);
+      if (!entry) continue;
+      attemptsLeft--;
+      const mat = this.imageCache.materializeSync(entry.lazy);
+      if (mat) {
+        out.set(ref, mat);
+        bytesUsed += mat.bytes;
+        this.resolvedLazy.set(ref, mat);
+      }
+    }
+    return out;
+  }
+
+  private collectLazyRefsFromItems(items: Item[]): string[] {
+    const refs: string[] = [];
+    for (let i = items.length - 1; i >= 0; i--) {
+      refs.push(...this.timeline.lazyRefsOf(items[i]!));
+    }
+    return refs;
+  }
+
+  private collectLazyRefsFromWire(items: WireItem[]): string[] {
+    const refs: string[] = [];
+    for (let i = items.length - 1; i >= 0; i--) {
+      const w = items[i]!;
+      const arr = w.kind === "user" ? w.imagePaths : w.kind === "tool" ? w.images : undefined;
+      if (!arr?.length) continue;
+      for (const p of arr) if (isLazyImageRef(p)) refs.push(p);
+    }
+    return refs;
+  }
+
+  /** Projects a WireItem for a legacy client: substitutes materialized overlay paths and strips any remaining `lazy-img://` tokens. */
+  private projectWireItemForLegacy(w: WireItem, overlay: Map<string, MaterializedImage>): WireItem {
+    if (w.kind !== "user" && w.kind !== "tool") return w;
+    const rawPaths = w.kind === "user" ? w.imagePaths : w.images;
+    if (!rawPaths?.length) return w;
+    if (!rawPaths.some(isLazyImageRef)) return w;
+    const rawSizes = w.imageSizes ?? [];
+    const rawThumbs = w.imageThumbs ?? [];
+    const nextPaths: string[] = [];
+    const nextSizes: (ImageSize | null)[] = [];
+    const nextThumbs: (string | null)[] = [];
+    let hasThumbs = false;
+    for (let i = 0; i < rawPaths.length; i++) {
+      const p = rawPaths[i]!;
+      if (isLazyImageRef(p)) {
+        const mat = overlay.get(p);
+        if (!mat || isLazyImageRef(mat.path)) continue;
+        nextPaths.push(mat.path);
+        nextSizes.push(mat.size ?? rawSizes[i] ?? null);
+        const tp = mat.thumbPath ?? null;
+        if (tp) hasThumbs = true;
+        nextThumbs.push(tp);
+      } else {
+        nextPaths.push(p);
+        nextSizes.push(rawSizes[i] ?? null);
+        const tp = rawThumbs[i] ?? null;
+        if (tp) hasThumbs = true;
+        nextThumbs.push(tp);
+      }
+    }
+    const copy: Record<string, unknown> = { ...w };
+    const key = w.kind === "user" ? "imagePaths" : "images";
+    if (nextPaths.length) {
+      copy[key] = nextPaths;
+      copy.imageSizes = nextSizes;
+      if (hasThumbs) copy.imageThumbs = nextThumbs;
+      else delete copy.imageThumbs;
+    } else {
+      delete copy[key];
+      delete copy.imageSizes;
+      delete copy.imageThumbs;
+    }
+    return copy as WireItem;
+  }
+
+  /** Projects `MediaItem[]` for a legacy client: substitutes resolved overlay paths and omits still-lazy entries/aliases. */
+  private projectMediaForLegacy(media: MediaItem[], overlay: Map<string, MaterializedImage>): MediaItem[] {
+    const out: MediaItem[] = [];
+    for (const m of media) {
+      let path = m.path;
+      let thumbPath = m.thumbPath;
+      let size = m.size;
+      let bytes = m.bytes;
+      let mimeType = m.mimeType;
+      if (isLazyImageRef(path)) {
+        const mat = overlay.get(path);
+        if (!mat || isLazyImageRef(mat.path)) continue;
+        path = mat.path;
+        if (mat.thumbPath) thumbPath = mat.thumbPath;
+        if (mat.size) size = mat.size;
+        if (mat.bytes > 0) bytes = mat.bytes;
+        if (mat.mimeType) mimeType = mat.mimeType;
+      } else if (m.lazy) {
+        continue;
+      }
+      const aliases = m.aliases
+        ?.map((a) => (isLazyImageRef(a) ? overlay.get(a)?.path ?? null : a))
+        .filter((a): a is string => Boolean(a) && !isLazyImageRef(a) && a !== path);
+      const next: MediaItem = {
+        ...m,
+        path,
+        mimeType,
+        size: size ? { ...size } : null,
+        bytes,
+        ...(thumbPath && !isLazyImageRef(thumbPath) ? { thumbPath } : {}),
+        ...(aliases?.length ? { aliases: [...new Set(aliases)] } : {}),
+      };
+      delete next.lazy;
+      if (!aliases?.length) delete next.aliases;
+      if (!thumbPath || isLazyImageRef(thumbPath)) delete next.thumbPath;
+      out.push(next);
+    }
+    return out;
+  }
+
+  /** Projects a broadcast patch per client capability (`lazyImages` vs legacy). */
+  projectPatch(p: Patch, lazyImages: boolean): Patch {
+    if (lazyImages) return p;
+    const refs = this.collectLazyRefsFromWire(p.upsert);
+    if (p.state.media?.length) {
+      for (const m of p.state.media) {
+        if (isLazyImageRef(m.path)) refs.push(m.path);
+      }
+    }
+    const overlay = refs.length ? this.materializeRefsOverlay(refs, 16, 8 * 1024 * 1024) : new Map<string, MaterializedImage>();
+    const state = p.state.media !== undefined
+      ? { ...p.state, media: this.projectMediaForLegacy(p.state.media, overlay) }
+      : p.state;
+    const upsert = p.upsert.map((w) => this.projectWireItemForLegacy(w, overlay));
+    return { state, upsert, remove: p.remove };
+  }
+
+  /** On-demand materialization RPC (`materialize_images`) for lazy-aware clients. Bounded to 16 refs per batch. */
+  async materializeImages(
+    refsArg: unknown,
+    opts: { mode?: "thumb" | "full" } = {},
+  ): Promise<{ resolved: Record<string, { path: string; thumbPath: string | null; size: ImageSize | null; bytes: number }>; failed: string[] }> {
+    const resolved: Record<string, { path: string; thumbPath: string | null; size: ImageSize | null; bytes: number }> = {};
+    const failed: string[] = [];
+    if (!Array.isArray(refsArg) || !this.imageCache) return { resolved, failed };
+    const wantThumb = opts.mode !== "full";
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of refsArg) {
+      if (typeof raw !== "string" || !isLazyImageRef(raw) || seen.has(raw)) continue;
+      seen.add(raw);
+      unique.push(raw);
+      if (unique.length >= 16) break;
+    }
+
+    const tl = this.timeline;
+    await Promise.all(unique.map(async (ref) => {
+      const prev = this.resolvedLazy.get(ref);
+      if (prev) {
+        if (this.imageCache!.hasValidFile(prev.path)) {
+          if (prev.thumbPath && !this.imageCache!.hasValidFile(prev.thumbPath)) {
+            prev.thumbPath = null;
+          }
+          if (wantThumb && !prev.thumbPath) {
+            const entryKey = prev.path.replace(/^.*\//, "").replace(/\.[^.]+$/, "");
+            const thumb = await this.imageCache!.ensureThumb(entryKey, prev.path, prev.mimeType, prev.size);
+            if (thumb && this.timeline === tl) prev.thumbPath = thumb;
+          }
+          resolved[ref] = { path: prev.path, thumbPath: prev.thumbPath, size: prev.size, bytes: prev.bytes };
+          return;
+        }
+        // Cached file was evicted or corrupted on disk: drop stale entry and rehydrate below.
+        this.resolvedLazy.delete(ref);
+      }
+      const entry = tl.lazyImages.get(ref);
+      if (!entry) {
+        failed.push(ref);
+        return;
+      }
+      const mat = await this.imageCache!.materialize(entry.lazy, { thumb: wantThumb });
+      if (!mat) {
+        failed.push(ref);
+        return;
+      }
+      if (this.timeline === tl) {
+        tl.resolveLazyImage(ref, mat);
+        this.media.resolveLazy(ref, mat);
+        this.resolvedLazy.set(ref, mat);
+        if (this.resolvedLazy.size > 1024) {
+          const first = this.resolvedLazy.keys().next().value;
+          if (first !== undefined) this.resolvedLazy.delete(first);
+        }
+      }
+      resolved[ref] = { path: mat.path, thumbPath: mat.thumbPath, size: mat.size, bytes: mat.bytes };
+    }));
+
+    if (this.timeline === tl && this.media.consumeDirty()) {
+      this.state.media = this.media.snapshot();
+      this.dirtyState.add("media");
+      this.schedule();
+    }
+    return { resolved, failed };
   }
 
   // ---------------------------------------------------------------- publishing
@@ -786,10 +1049,11 @@ export class Chat {
     this.dirtyState.clear();
     const upsert: Item[] = [];
     for (const it of this.timeline.items) if (this.timeline.dirty.has(it.id)) upsert.push(it);
+    const lazyLookup = (ref: string) => this.timeline.lazyImages.get(ref)?.lazy;
     for (const it of upsert) {
       this.render.prepare(it);
       if (it.kind === "assistant" && !it.streaming && it.blocks?.length) this.media.onAssistantItem(it);
-      else if (it.kind === "user" && it.imageFiles?.length) this.media.onUserItem(it);
+      else if (it.kind === "user" && it.imageFiles?.length) this.media.onUserItem(it, lazyLookup);
     }
     if (this.media.consumeDirty()) {
       this.state.media = this.media.snapshot();
@@ -802,41 +1066,78 @@ export class Chat {
     for (const s of this.sinks) s.patch(p);
   }
 
-  snapshotData(): { state: ChatState; items: WireItem[]; hasOlder: boolean } {
+  snapshotData(opts: { lazyImages?: boolean } = {}): { state: ChatState; items: WireItem[]; hasOlder: boolean } {
     const all = this.timeline.items;
     const slice = all.slice(-MAX_SNAPSHOT_ITEMS);
+    this.reconcileEvictedSlots(slice);
+    const lazyLookup = (ref: string) => this.timeline.lazyImages.get(ref)?.lazy;
     for (const it of slice) {
       this.render.prepare(it);
       if (it.kind === "assistant" && !it.streaming && it.blocks?.length) this.media.onAssistantItem(it);
-      else if (it.kind === "user" && it.imageFiles?.length) this.media.onUserItem(it);
+      else if (it.kind === "user" && it.imageFiles?.length) this.media.onUserItem(it, lazyLookup);
     }
     if (this.media.consumeDirty()) this.state.media = this.media.snapshot();
+    const isLazy = opts.lazyImages === true;
+    const overlay = isLazy ? null : this.materializeRefsOverlay(this.collectLazyRefsFromItems(slice), 32, 16 * 1024 * 1024);
     // The timeline's plan: `state.plan` catches up at the next flush.
     const state = structuredClone({ ...this.state, plan: this.timeline.plan });
-    const stateBytes = Buffer.byteLength(JSON.stringify(state));
+    if (!isLazy && overlay) {
+      state.media = this.projectMediaForLegacy(state.media, overlay);
+    }
+    // Enforce total snapshot byte budget so metadata/media can never exceed transport limits.
+    const maxStateBytes = Math.floor(MAX_SNAPSHOT_BYTES * 0.6);
+    let stateBytes = Buffer.byteLength(JSON.stringify(state));
+    if (stateBytes > maxStateBytes && state.media.length > 0) {
+      for (const m of state.media) delete m.aliases;
+      stateBytes = Buffer.byteLength(JSON.stringify(state));
+      while (stateBytes > maxStateBytes && state.media.length > 0) {
+        const dropIdx = state.media.findIndex((m) => !m.autoTrigger);
+        state.media.splice(dropIdx >= 0 ? dropIdx : 0, 1);
+        stateBytes = Buffer.byteLength(JSON.stringify(state));
+      }
+    }
     const budget = Math.max(64 * 1024, MAX_SNAPSHOT_BYTES - stateBytes - 1024);
-    const packed = packWireItems(slice.map(toWire), budget, MAX_SNAPSHOT_RICH_TOOL_BYTES, MAX_SNAPSHOT_RICH_TOOL_TAIL);
+    const wireSlice = isLazy
+      ? slice.map(toWire)
+      : slice.map((it) => this.projectWireItemForLegacy(toWire(it), overlay!));
+    const packed = packWireItems(wireSlice, budget, MAX_SNAPSHOT_RICH_TOOL_BYTES, MAX_SNAPSHOT_RICH_TOOL_TAIL);
     return { state, items: packed.items, hasOlder: packed.trimmed || slice.length < all.length };
   }
 
   /** Replace the whole timeline (new session, switch, resume). */
   private replaceTimeline(t: Timeline): void {
     this.plain.reset();
+    this.resolvedLazy.clear();
     this.flush();
     const old = this.timeline;
     this.timeline = t;
     t.dirty.clear();
     t.planChanged = false;
     this.state.plan = t.plan;
-    this.media.rebuildHistory(t.items, (id) => t.fullOutput.get(id), (it) => this.render.prepare(it));
+    const lazyLookup = (ref: string) => t.lazyImages.get(ref)?.lazy;
+    this.media.rebuildHistory(t.items, (id) => t.fullOutput.get(id), (it) => this.render.prepare(it), lazyLookup);
     this.media.consumeDirty();
     this.state.media = this.media.snapshot();
     this.dirtyState.clear();
     for (const s of this.sinks) s.snapshot();
-    // The old items' image files are no longer referenced.
+    // Only unlink per-run image files positively written by this chat inside `imageDir`
+    // (never unlink persistent image-cache files, user originals, or symlinks).
+    const imageDir = this.opts.imageDir ? resolve(this.opts.imageDir) : null;
     const files = (it: Item) => (it.kind === "tool" || it.kind === "user" ? it.imageFiles ?? [] : []).map((f) => f.path);
     const keep = new Set([...t.items.flatMap(files), ...this.media.referencedPaths()]);
-    for (const p of old.items.flatMap(files)) if (!keep.has(p)) rmSync(p, { force: true });
+    for (const p of old.items.flatMap(files)) {
+      if (!this.ownedImages.has(p) || isLazyImageRef(p) || keep.has(p)) continue;
+      if (!imageDir || dirname(resolve(p)) !== imageDir) continue;
+      try {
+        const st = lstatSync(p);
+        if (!st.isSymbolicLink() && st.isFile()) {
+          unlinkSync(p);
+          this.ownedImages.delete(p);
+        }
+      } catch {
+        this.ownedImages.delete(p);
+      }
+    }
     if (this.plainEnabled) this.backfillPlain();
   }
 
@@ -1257,7 +1558,16 @@ export class Chat {
 
   /** Waits until the agent answered (or exited). */
   whenReady(timeoutMs = 60_000): Promise<void> {
-    return Promise.race([this.ready, new Promise<void>((r) => setTimeout(r, timeoutMs))]);
+    let timer: NodeJS.Timeout | null = null;
+    return Promise.race([
+      this.ready,
+      new Promise<void>((r) => {
+        timer = setTimeout(r, timeoutMs);
+        timer.unref();
+      }),
+    ]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
   }
 
   // ---------------------------------------------------------------- events
@@ -1460,7 +1770,10 @@ export class Chat {
         const tid = this.timeline.toolsByCall.get(ev.callId);
         const it = tid ? this.timeline.get(tid) : undefined;
         if (it && it.kind === "tool") {
-          const added = this.media.onToolEnded(it, this.timeline.fullOutput.get(it.id) ?? it.output, { live: true });
+          const added = this.media.onToolEnded(it, this.timeline.fullOutput.get(it.id) ?? it.output, {
+            live: true,
+            lazyLookup: (ref) => this.timeline.lazyImages.get(ref)?.lazy,
+          });
           if (added.length) this.timeline.touch(it.id);
         }
       }
@@ -2653,10 +2966,16 @@ export class Chat {
     return { removed };
   }
 
-  history(before: string, limit?: number): { items: WireItem[]; hasOlder: boolean } {
+  history(before: string, limit?: number, opts: { lazyImages?: boolean } = {}): { items: WireItem[]; hasOlder: boolean } {
     const r = this.timeline.older(String(before ?? ""), typeof limit === "number" && limit > 0 ? Math.min(limit, 500) : 100);
+    this.reconcileEvictedSlots(r.items);
     for (const it of r.items) this.render.prepare(it);
-    const packed = packWireItems(r.items.map(toWire), MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_RICH_TOOL_BYTES, 8);
+    const isLazy = opts.lazyImages === true;
+    const overlay = isLazy ? null : this.materializeRefsOverlay(this.collectLazyRefsFromItems(r.items), 32, 16 * 1024 * 1024);
+    const wireSlice = isLazy
+      ? r.items.map(toWire)
+      : r.items.map((it) => this.projectWireItemForLegacy(toWire(it), overlay!));
+    const packed = packWireItems(wireSlice, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_RICH_TOOL_BYTES, 8);
     return { items: packed.items, hasOlder: r.hasOlder || packed.trimmed };
   }
 
@@ -2847,6 +3166,7 @@ export class Chat {
 
   async shutdown(): Promise<void> {
     this.media.dispose();
+    this.imageCache?.dispose();
     this.plain.reset();
     this.docPrep.cancelAll();
     this.quick.settle();
@@ -3086,7 +3406,9 @@ export class Chat {
       case "sweep_attachments":
         return this.sweepAttachments(a.open);
       case "history":
-        return this.history(a.before, a.limit);
+        return this.history(a.before, a.limit, { lazyImages: a.lazyImages === true });
+      case "materialize_images":
+        return this.materializeImages(a.refs, { mode: a.mode === "full" ? "full" : "thumb" });
       case "search":
         return this.timeline.search(String(a.query ?? ""), typeof a.limit === "number" && a.limit > 0 ? Math.min(a.limit, 5000) : 2000);
       case "tool_output":

@@ -23,19 +23,25 @@ export class ChatClient {
   private listeners = new Set<() => void>();
   seqErrors: string[] = [];
 
-  static async connect(port: number, token: string, kind = "test", timeoutMs = 5000): Promise<ChatClient> {
+  static async connect(
+    port: number,
+    token: string,
+    kind = "test",
+    timeoutMs = 5000,
+    opts: { lazyImages?: boolean } = {},
+  ): Promise<ChatClient> {
     const c = new ChatClient();
-    await c.open(port, token, kind, timeoutMs);
+    await c.open(port, token, kind, timeoutMs, opts.lazyImages === true);
     return c;
   }
 
-  static async fromRegistry(stateDir: string, chat: string, kind = "cli"): Promise<ChatClient> {
+  static async fromRegistry(stateDir: string, chat: string, kind = "cli", opts: { lazyImages?: boolean } = {}): Promise<ChatClient> {
     const reg: RegistryEntry | null = readRegistry(stateDir, chat);
     if (!reg || !reg.port) throw new Error(`No running host for chat ${chat} in ${stateDir}`);
-    return ChatClient.connect(reg.port, reg.token, kind);
+    return ChatClient.connect(reg.port, reg.token, kind, 5000, opts);
   }
 
-  private open(port: number, token: string, kind: string, timeoutMs: number): Promise<void> {
+  private open(port: number, token: string, kind: string, timeoutMs: number, lazyImages = false): Promise<void> {
     return new Promise((resolve, reject) => {
       const s = connect(port, "127.0.0.1");
       this.socket = s;
@@ -64,7 +70,7 @@ export class ChatClient {
         reject(new Error("Connection closed"));
         this.notify();
       });
-      s.on("connect", () => s.write(JSON.stringify({ t: "hello", v: 1, token, client: kind }) + "\n"));
+      s.on("connect", () => s.write(JSON.stringify({ t: "hello", v: 1, token, client: kind, ...(lazyImages ? { lazyImages: true } : {}) }) + "\n"));
     });
   }
 

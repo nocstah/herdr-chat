@@ -3,12 +3,67 @@
 // can't read.
 
 export type ImageSize = { w: number; h: number };
-/** A saved image: its file, and its pixel size as drawn (null when its header can't be read). */
-export type ImageFile = { path: string; size: ImageSize | null };
+/** A saved image: its file (or `lazy-img://` token before materialization), its pixel size, and optional thumbnail file. */
+export type ImageFile = { path: string; size: ImageSize | null; thumbPath?: string | null };
+
+/** Safety caps against decompression bombs (both for materialization and ImageMagick thumbnailing). */
+export const MAX_IMAGE_DIM = 32_768;
+export const MAX_IMAGE_PIXELS = 100_000_000;
+export const MAX_THUMB_DIM_INPUT = 16_384;
+export const MAX_THUMB_PIXELS_INPUT = 64_000_000;
 
 export function imageSize(b: Buffer): ImageSize | null {
   const size = header(b);
   return size && size.w > 0 && size.h > 0 ? size : null;
+}
+
+/** Exact decoded byte size of a base64 payload without allocating a Buffer (handles embedded whitespace). */
+export function base64DecodedBytes(b64: string): number {
+  const len = b64.length;
+  if (!len) return 0;
+  let chars = 0;
+  let last1 = 0;
+  let last2 = 0;
+  if (!/\s/.test(b64)) {
+    chars = len;
+    last1 = b64.charCodeAt(len - 1);
+    last2 = len >= 2 ? b64.charCodeAt(len - 2) : 0;
+  } else {
+    for (let i = 0; i < len; i++) {
+      const c = b64.charCodeAt(i);
+      if (c === 0x20 || c === 0x0a || c === 0x0d || c === 0x09 || c === 0x0c || c === 0x0b) continue;
+      chars++;
+      last2 = last1;
+      last1 = c;
+    }
+  }
+  if (!chars) return 0;
+  let pad = 0;
+  if (last1 === 61) pad++;
+  if (last2 === 61) pad++;
+  return Math.max(0, Math.floor((chars * 3) / 4) - pad);
+}
+
+/**
+ * Reads an image's pixel dimensions from only the leading base64 prefix
+ * (<= 48 B for PNG/GIF/WebP, <= 64 KiB for JPEG/EXIF) so multi-megabyte
+ * transcript images never need a full base64 decode during history scan.
+ */
+export function imageSizeFromBase64(b64: string, mimeType?: string): ImageSize | null {
+  if (!b64) return null;
+  const mime = (mimeType ?? "").toLowerCase();
+  const isJpeg = mime === "image/jpeg" || mime === "image/jpg" || b64.startsWith("/9j/");
+  // 64 base64 chars = 48 bytes (covers PNG IHDR=24, GIF=10, WebP=30); 87384 chars ≈ 64 KiB (covers JPEG EXIF + SOF).
+  const maxChars = isJpeg ? 87_384 : 64;
+  let prefix = b64.length > maxChars ? b64.slice(0, maxChars) : b64;
+  if (/[\s]/.test(prefix)) prefix = prefix.replace(/\s+/g, "");
+  const aligned = prefix.length - (prefix.length % 4);
+  if (aligned < 16) return null;
+  try {
+    return imageSize(Buffer.from(prefix.slice(0, aligned), "base64"));
+  } catch {
+    return null;
+  }
 }
 
 function header(b: Buffer): ImageSize | null {

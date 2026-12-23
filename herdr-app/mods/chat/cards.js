@@ -99,14 +99,15 @@ export function item(it, c, footer, slot = true) {
 // (protocol.md v3.7), so the row has its final height in its first frame.
 // Without one (an older host), a 16:10 box. A file image() can't show
 // (outside the app home) is a named chip.
-function images(paths, sizes, owner, c) {
+function images(paths, sizes, owner, c, thumbs = null) {
   if (!paths?.length) return null;
   const maxW = Math.min(320, c.colW * 0.6);
   return h_flex().gap(8).flex_wrap().children(paths.map((path, i) => {
     const size = sizes?.[i] ?? null;
+    const thumbPath = thumbs?.[i] ?? null;
     const k = size && Math.min(1, maxW / size.w, 320 / size.h);
     const [w, h] = (size ? [size.w * k, size.h * k] : [maxW, (maxW * 10) / 16]).map((v) => Math.max(1, Math.round(v)));
-    return thumbnail(`img-${owner}-${i}`, { path, size }, w, h, c)
+    return thumbnail(`img-${owner}-${i}`, { path, thumbPath, size }, w, h, c)
       ?? fileChip(`img-${owner}-${i}`, path.split("/").pop(), c.t).cursor_pointer().on_click((_e, cx) => c.enlarge(path, size, cx));
   }));
 }
@@ -277,7 +278,7 @@ function user(it, c) {
       .when(tags.length > 0, (e) => e.child(h_flex().gap(8).text_size(11).text_color(t.dim).children(tags)))
       .children(content)
       .children(more)
-      .children([images(it.imagePaths, it.imageSizes, it.id, c)].filter(Boolean)))
+      .children([images(it.imagePaths, it.imageSizes, it.id, c, it.imageThumbs)].filter(Boolean)))
     .when(Boolean(it.quickReply), (e) => e.child(div().w_full().pt(10).child(quickReplyView(it.quickReply, it.id, t, {
       onLink: c.onLink,
       opts: {
@@ -658,7 +659,7 @@ export function tool(it, c, { flat = false } = {}) {
     const under = [
       ...(body ? [body] : []),
       ...(open && it.status === "declined" ? [div().py(4).text_size(11.5).text_color(t.blocked).child("Declined: not run")] : []),
-      ...((open || showInline) && it.images?.length ? [div().py(4).child(images(it.images, it.imageSizes, it.id, c))] : []),
+      ...((open || showInline) && it.images?.length ? [div().py(4).child(images(it.images, it.imageSizes, it.id, c, it.imageThumbs))] : []),
     ];
     return v_flex().on_mouse_down("right", rightCopy).child(head)
       .when(under.length > 0, (e) => e.child(v_flex().ml(9).mt(2).mb(6).pl(14).border_l_1().border_color(t.border).gap(6).children(under)));
@@ -668,7 +669,7 @@ export function tool(it, c, { flat = false } = {}) {
     .on_mouse_down("right", rightCopy)
     .child(head).children(body ? [body] : [])
     .when(it.status === "declined", (e) => e.child(div().border_t_1().border_color(c.line).px(10).py(5).text_size(11.5).text_color(t.blocked).child("Declined: not run")))
-    .children((open || showInline) && it.images?.length ? [div().px(10).pb(10).child(images(it.images, it.imageSizes, it.id, c))] : []);
+    .children((open || showInline) && it.images?.length ? [div().px(10).pb(10).child(images(it.images, it.imageSizes, it.id, c, it.imageThumbs))] : []);
 }
 
 function hasStyledSpans(lines) {
@@ -816,7 +817,7 @@ function groupImagesOf(items) {
     m.images.forEach((path, i) => {
       if (!path || seen.has(path)) return;
       seen.add(path);
-      out.push({ path, size: m.imageSizes?.[i] ?? null, itemId: m.id });
+      out.push({ path, thumbPath: m.imageThumbs?.[i] ?? null, size: m.imageSizes?.[i] ?? null, itemId: m.id });
     });
   }
   return out;
@@ -869,7 +870,7 @@ function group(r, c) {
         const k = size ? Math.min(1, 76 / size.w, 52 / size.h) : 1;
         const w = size ? Math.max(24, Math.round(size.w * k)) : 68;
         const h = size ? Math.max(24, Math.round(size.h * k)) : 48;
-        return thumbnail(`grp-th-${r.id}-${i}`, { path: im.path, size }, w, h, c)
+        return thumbnail(`grp-th-${r.id}-${i}`, { path: im.path, thumbPath: im.thumbPath, size }, w, h, c)
           ?? fileChip(`grp-th-${r.id}-${i}`, im.path.split("/").pop(), t).cursor_pointer().on_click((_e, cx) => c.enlarge(im.path, size, cx));
       }))
       .when(extra > 0, (e) => e.child(

@@ -20,7 +20,7 @@
 // an answer is the key the dialog shows for it, or the moves and Enter.
 import { spawn } from "node:child_process";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { basename, join } from "node:path";
 import { homedir } from "node:os";
 import { bindRollout, findRollout, isCodexTui, LINUX_IO, resolveCodexHome } from "./bind.ts";
@@ -34,9 +34,11 @@ import { codexAtPrompt, codexHooksOverlayOpen, codexMovesTo, codexPromptKey, cod
 import { waitForPrompt } from "../prompt-wait.ts";
 import type { PromptWait } from "../prompt-wait.ts";
 import type { CodexPrompt, CodexRow } from "./screen.ts";
-import { readImageFile } from "./adapter.ts";
+import { readImageFileLazy } from "./adapter.ts";
 import { CODEX_TOOLS } from "./tools.ts";
 import { isSystemEnvelope } from "../../envelopes.ts";
+import { createTailCursor, readJsonlFrom, resetTailCursor, TailGuard, type JsonlTailCursor, type OversizedLineInfo } from "../../jsonl.ts";
+import { makeJsonlLazyImage } from "../../image-cache.ts";
 import { AgentError } from "../types.ts";
 import type {
   AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BtwContext, Capabilities, Disposition, ForkToTabPlan, ImageBlock, NormalizedEvent,
@@ -111,38 +113,151 @@ export type CodexTerminalOptions = AdapterOptions & {
 /** The text a user message and a sent one are compared by. */
 const norm = (s: string) => s.replace(/\s+/g, " ").trim();
 
-/** Consume whole lines only. The live cursor must come from the same read as
- * the history snapshot, or a tool that finishes during parsing can be skipped. */
-function rolloutLines(file: string, from: number): { lines: string[]; next: number } {
-  try {
-    const size = statSync(file).size;
-    if (size < from) from = 0;
-    if (size === from) return { lines: [], next: from };
-    const buf = Buffer.alloc(size - from);
-    const fd = openSync(file, "r");
-    let bytes: number;
-    try {
-      bytes = readSync(fd, buf, 0, buf.length, from);
-    } finally {
-      closeSync(fd);
-    }
-    const end = buf.subarray(0, bytes).lastIndexOf(0x0a);
-    if (end >= 0) return { lines: buf.subarray(0, end).toString("utf8").split("\n"), next: from + end + 1 };
-  } catch {
-    // The TUI can move a session between stat and open. Try again on the next tick.
+const DATA_IMAGE_RE = /^data:(image\/(?:png|jpe?g|gif|webp));base64,([a-zA-Z0-9+/=\s]+)$/;
+
+function parseDataImage(url: unknown): { mimeType: string; base64: string } | null {
+  if (typeof url !== "string" || !url.startsWith("data:image/")) return null;
+  const m = DATA_IMAGE_RE.exec(url);
+  return m ? { mimeType: m[1]!, base64: m[2]! } : null;
+}
+
+/**
+ * Filters unused `response_item` records (which duplicate large base64 images
+ * already carried by `item_completed` or unused by the timeline) and replaces
+ * embedded base64 images inside Codex rollout items with byte-range `LazyImage` pointers.
+ * Returns `null` when a record carries no timeline/panel/plan state and should be dropped.
+ */
+function slimCodexRecord(r: Rec, file: string, start: number, end: number): Rec | null {
+  if (r?.type === "response_item") {
+    const p = r.payload;
+    const isPlanCall =
+      p &&
+      typeof p === "object" &&
+      ((p.type === "function_call" && p.name === "update_plan") ||
+        (p.type === "custom_tool_call" && p.name === "exec" && typeof p.input === "string" && p.input.includes("update_plan")));
+    return isPlanCall ? r : null;
   }
-  return { lines: [], next: from };
+  const item = r?.type === "event_msg" && r.payload?.type === "item_completed" ? r.payload.item : null;
+  if (!item || typeof item !== "object") return r;
+  if (item.type === "UserMessage" && Array.isArray(item.content)) {
+    for (let i = 0; i < item.content.length; i++) {
+      const c = item.content[i];
+      if (!c || typeof c !== "object" || c.type !== "image") continue;
+      const key = typeof c.image_url === "string" ? "image_url" : typeof c.url === "string" ? "url" : null;
+      const parsed = key ? parseDataImage(c[key]) : null;
+      if (!parsed) continue;
+      c.lazy = makeJsonlLazyImage({
+        file,
+        start,
+        end,
+        mimeType: parsed.mimeType,
+        base64: parsed.base64,
+        extractBase64: (p) => parseDataImage(p?.payload?.item?.content?.[i]?.[key!])?.base64 ?? null,
+      });
+      delete c.image_url;
+      delete c.url;
+    }
+  } else if ((item.type === "FunctionCallOutput" || item.type === "DynamicToolCall") && Array.isArray(item.type === "FunctionCallOutput" ? item.output : item.content_items)) {
+    const field = item.type === "FunctionCallOutput" ? "output" : "content_items";
+    const arr = item[field] as Rec[];
+    for (let i = 0; i < arr.length; i++) {
+      const c = arr[i];
+      if (!c || typeof c !== "object" || (c.type !== "input_image" && c.type !== "inputImage")) continue;
+      const key = typeof c.image_url === "string" ? "image_url" : typeof c.imageUrl === "string" ? "imageUrl" : null;
+      const parsed = key ? parseDataImage(c[key]) : null;
+      if (!parsed) continue;
+      c.lazy = makeJsonlLazyImage({
+        file,
+        start,
+        end,
+        mimeType: parsed.mimeType,
+        base64: parsed.base64,
+        extractBase64: (p) => parseDataImage(p?.payload?.item?.[field]?.[i]?.[key!])?.base64 ?? null,
+      });
+      delete c.image_url;
+      delete c.imageUrl;
+    }
+  } else if (item.type === "McpToolCall" && Array.isArray(item.result?.content)) {
+    const arr = item.result.content as Rec[];
+    for (let i = 0; i < arr.length; i++) {
+      const b = arr[i];
+      if (!b || typeof b !== "object" || b.type !== "image" || typeof b.data !== "string" || !b.data.length) continue;
+      const mimeType = typeof b.mimeType === "string" ? b.mimeType : "image/png";
+      b.lazy = makeJsonlLazyImage({
+        file,
+        start,
+        end,
+        mimeType,
+        base64: b.data,
+        extractBase64: (p) => {
+          const d = p?.payload?.item?.result?.content?.[i]?.data;
+          return typeof d === "string" ? d : null;
+        },
+      });
+      delete b.data;
+    }
+  } else if (item.type === "ImageGeneration" && typeof item.result === "string" && /^[A-Za-z0-9+/=\s]{64,}$/.test(item.result.slice(0, 200))) {
+    const mimeType = typeof item.mime_type === "string" && item.mime_type.trim()
+      ? item.mime_type.trim()
+      : typeof item.mimeType === "string" && item.mimeType.trim()
+        ? item.mimeType.trim()
+        : "image/png";
+    item.lazy_result = makeJsonlLazyImage({
+      file,
+      start,
+      end,
+      mimeType,
+      base64: item.result,
+      extractBase64: (p) => (typeof p?.payload?.item?.result === "string" ? p.payload.item.result : null),
+    });
+    delete item.result;
+  }
+  return r;
+}
+
+/** Consume complete rollout lines in bounded 1 MiB chunks. Propagates non-ENOENT I/O errors so TailGuard backs off. */
+function readRolloutRecords(
+  file: string,
+  from: number,
+  opts: { onOversized?: (info: OversizedLineInfo) => void; cursor?: JsonlTailCursor | null } = {},
+): { entries: Array<{ rec: Rec; end: number }>; records: Rec[]; next: number; truncated: boolean } {
+  const entries: Array<{ rec: Rec; end: number }> = [];
+  const records: Rec[] = [];
+  const collect = ({ line, start, end }: { line: string; start: number; end: number }) => {
+    if (!line.trim()) return;
+    try {
+      const r = JSON.parse(line);
+      if (r && typeof r === "object") {
+        const slim = slimCodexRecord(r, file, start, end);
+        if (slim) {
+          records.push(slim);
+          entries.push({ rec: slim, end: end + 1 });
+        }
+      }
+    } catch {}
+  };
+  let res = readJsonlFrom(file, { from, completeOnly: true, onOversized: opts.onOversized, cursor: opts.cursor }, collect);
+  const truncated = res.truncated;
+  if (res.truncated) {
+    entries.length = 0;
+    records.length = 0;
+    if (opts.cursor) resetTailCursor(opts.cursor);
+    res = readJsonlFrom(file, { from: 0, completeOnly: true, onOversized: opts.onOversized, cursor: opts.cursor }, collect);
+  }
+  return { entries, records, next: res.next, truncated };
 }
 
 /** A fork begins with the source's records up to the fork point. */
-export function rolloutRecords(path: string, home: string, depth = 0, lines = rolloutLines(path, 0).lines): Rec[] {
-  const own: Rec[] = [];
-  for (const l of lines) {
-    if (!l.trim()) continue;
+export function rolloutRecords(path: string, home: string, depth = 0, preloaded?: Rec[]): Rec[] {
+  let own: Rec[];
+  if (preloaded) {
+    own = preloaded;
+  } else {
     try {
-      const r = JSON.parse(l);
-      if (r && typeof r === "object") own.push(r);
-    } catch {}
+      own = readRolloutRecords(path, 0).records;
+    } catch {
+      own = [];
+    }
   }
   const base = own[0]?.type === "session_meta" ? own[0]!.payload?.history_base : null;
   if (depth < 4 && base && typeof base.thread_id === "string" && typeof base.end_ordinal_exclusive === "number") {
@@ -222,6 +337,8 @@ export class CodexTerminalAdapter implements ProviderAdapter {
   private follower: RolloutFollower | null = null;
   private panels = new CodexPanels("");
   private offset = 0;
+  private tailCursor: JsonlTailCursor = createTailCursor();
+  private tailGuard: TailGuard;
   private awaitingHistory = false;
   private running = false;
   private settling = false;
@@ -257,6 +374,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
   constructor(opts: CodexTerminalOptions) {
     this.opts = opts;
     this.io = opts.io ?? LINUX_IO;
+    this.tailGuard = new TailGuard((msg) => this.log(msg));
     this.snapshot = new Promise((r) => (this.gotSnapshot = r));
     if (opts.sentDir) pruneImages(opts.sentDir);
   }
@@ -594,6 +712,8 @@ export class CodexTerminalAdapter implements ProviderAdapter {
       this.panels = new CodexPanels(b.id);
       this.follower = null;
       this.offset = 0;
+      resetTailCursor(this.tailCursor);
+      this.tailGuard.reset();
       this.clearQueued();
       // A late first binding is existing history too. Load it as a snapshot,
       // rather than replaying old user messages as fresh turns/activity.
@@ -614,36 +734,41 @@ export class CodexTerminalAdapter implements ProviderAdapter {
 
   private tail(): void {
     if (!this.file || this.disposed || this.awaitingHistory) return;
+    this.tailGuard.run(() => this.tailOnce());
+  }
+
+  private tailOnce(): void {
+    if (!this.file || this.disposed || this.awaitingHistory) return;
     if (!this.follower) {
       if (!existsSync(this.file)) return;
       // No history was read: from the start (a conversation that began after the view did).
-      this.follower = new RolloutFollower({ readImage: readImageFile });
+      this.follower = new RolloutFollower({ readImage: readImageFileLazy });
       this.offset = 0;
+      resetTailCursor(this.tailCursor);
     }
-    const { lines, next } = rolloutLines(this.file, this.offset);
-    if (!lines.length) return;
-    this.offset = next;
+    const { entries, next } = readRolloutRecords(this.file, this.offset, {
+      cursor: this.tailCursor,
+      onOversized: ({ bytes }) => this.log(`skipped oversized rollout line (${(bytes / (1024 * 1024)).toFixed(1)} MiB)`),
+    });
+    if (!entries.length) {
+      this.offset = next;
+      return;
+    }
     // Whether these lines end a turn (not an end read before: settle reads too, and would come back here).
     const panelsBefore = this.panels.version;
     let ended = false;
-    for (const l of lines) {
-      if (!l.trim()) continue;
-      let r: unknown;
-      try {
-        r = JSON.parse(l);
-      } catch {
-        continue;
-      }
+    for (const { rec: r, end } of entries) {
       for (const id of this.asyncQuestions.feed(r)) this.showAsyncQuestion(id);
       this.panels.feed(r);
-      const record = r as Rec | null;
-      if (record?.type === "event_msg" && record.payload?.type === "error" && typeof record.payload.message === "string") {
-        this.showWarning(record.payload.message);
+      if (r?.type === "event_msg" && r.payload?.type === "error" && typeof r.payload.message === "string") {
+        this.showWarning(r.payload.message);
       }
       const before = this.follower.turn;
       for (const ev of this.follower.feed(r)) this.emit(this.matchEcho(withImages(ev)));
       if (this.follower.turn !== before) ended = this.follower.turn === "ended";
+      this.offset = end;
     }
+    this.offset = next;
     if (this.panels.version !== panelsBefore) this.publishPanels();
     const usage = this.follower.usage();
     if (usage.contextTokens !== null && (usage.contextTokens !== this.usageNow.contextTokens || usage.contextWindow !== this.usageNow.contextWindow)) {
@@ -910,10 +1035,20 @@ export class CodexTerminalAdapter implements ProviderAdapter {
       if (this.status !== "blocked") this.watchWorkStatus();
       return [];
     }
-    const snapshot = rolloutLines(file, 0);
+    this.tailGuard.reset();
+    resetTailCursor(this.tailCursor);
+    let snapshot: { records: Rec[]; next: number };
+    try {
+      snapshot = readRolloutRecords(file, 0, {
+        cursor: this.tailCursor,
+        onOversized: ({ bytes }) => this.log(`skipped oversized rollout line (${(bytes / (1024 * 1024)).toFixed(1)} MiB)`),
+      });
+    } catch {
+      snapshot = { records: [], next: 0 };
+    }
     this.offset = snapshot.next;
-    const records = rolloutRecords(file, this.home(), 0, snapshot.lines);
-    const past = new RolloutFollower({ history: true, readImage: readImageFile });
+    const records = rolloutRecords(file, this.home(), 0, snapshot.records);
+    const past = new RolloutFollower({ history: true, readImage: readImageFileLazy });
     const out: NormalizedEvent[] = [];
     // The model, effort and limits it had last are the chat's state, not its history: sent as they are now.
     const now = new Map<string, NormalizedEvent>();
@@ -937,7 +1072,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     out.push(...past.mapper.turnCompleted(past.thread ?? "", { status: "completed" }).filter((e) => e.type === "assistant_end"));
     this.usageNow = past.usage();
     if (this.usageNow.contextTokens !== null) this.emit({ type: "turn_end" });
-    this.follower = new RolloutFollower({ readImage: readImageFile });
+    this.follower = new RolloutFollower({ readImage: readImageFileLazy });
     this.follower.thread = past.thread;
     this.follower.mapper.reset(past.thread);
     this.follower.model = past.model;

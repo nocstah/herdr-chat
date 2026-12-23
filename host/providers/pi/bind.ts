@@ -9,7 +9,7 @@
 // loaded yet or disabled), we fall back to `--session <path|id>` on the Pi
 // process's argv and finally to the newest session JSONL created/modified in
 // Pi's session folder for `cwd` since the TUI process started.
-import { existsSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, statSync } from "node:fs";
 import { basename, isAbsolute, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { processStart, processTree } from "../tui.ts";
@@ -281,10 +281,29 @@ export const LINUX_IO: PiBindIO = {
     }
   },
   readText: (p) => {
+    // Bounded regular-file read (256 KiB): covers settings.json and line 1 of huge JSONL transcripts.
+    const MAX_BIND_READ = 256 * 1024;
+    let fd: number | null = null;
     try {
-      return readFileSync(p, "utf8");
+      fd = openSync(p, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+      const st = fstatSync(fd);
+      if (!st.isFile() || st.size < 0) return null;
+      const len = Math.min(st.size, MAX_BIND_READ);
+      if (len === 0) return "";
+      const buf = Buffer.allocUnsafe(len);
+      let got = 0;
+      while (got < len) {
+        const n = readSync(fd, buf, got, len - got, got);
+        if (n <= 0) break;
+        got += n;
+      }
+      return buf.subarray(0, got).toString("utf8");
     } catch {
       return null;
+    } finally {
+      if (fd !== null) {
+        try { closeSync(fd); } catch {}
+      }
     }
   },
 };

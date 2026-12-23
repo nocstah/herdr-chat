@@ -2,9 +2,10 @@
 // else the newest rollout in its folder written since it started (a TUI on the
 // shared daemon leaves the file to the daemon). The model and effort are the
 // last turn's (`turn_context`).
-import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { readdirSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { eachLine } from "../../jsonl.ts";
 import { openFiles, processStart, processTree, type TuiQuery, type TuiSession } from "../tui.ts";
 import { bindRollout, LINUX_IO, rolloutMeta } from "./bind.ts";
 
@@ -38,17 +39,19 @@ function rollouts(since: number): string[] {
 
 function meta(file: string): { cwd: string | null; model: string | null; effort: string | null } {
   let cwd: string | null = null, model: string | null = null, effort: string | null = null;
-  for (const line of readFileSync(file, "utf8").split("\n")) {
-    if (!line.includes('"session_meta"') && !line.includes('"turn_context"')) continue;
-    try {
-      const e = JSON.parse(line);
-      if (e.type === "session_meta" && typeof e.payload?.cwd === "string") cwd ??= e.payload.cwd;
-      if (e.type === "turn_context") {
-        if (typeof e.payload?.model === "string") model = e.payload.model;
-        if (typeof e.payload?.effort === "string") effort = e.payload.effort;
-      }
-    } catch {}
-  }
+  try {
+    eachLine(file, () => true, (line) => {
+      if (!line.includes('"session_meta"') && !line.includes('"turn_context"')) return;
+      try {
+        const e = JSON.parse(line);
+        if (e.type === "session_meta" && typeof e.payload?.cwd === "string") cwd ??= e.payload.cwd;
+        if (e.type === "turn_context") {
+          if (typeof e.payload?.model === "string") model = e.payload.model;
+          if (typeof e.payload?.effort === "string") effort = e.payload.effort;
+        }
+      } catch {}
+    });
+  } catch {}
   return { cwd, model, effort };
 }
 

@@ -16,6 +16,7 @@ import {
   svgSize,
 } from "../../host/media.ts";
 import { AgyTranscriptFollower } from "../../host/providers/antigravity/items.ts";
+import { isLazyImage } from "../../host/providers/types.ts";
 import type { AssistantItem, ToolItem, UserItem } from "../../host/timeline.ts";
 import { startHost, idle } from "./harness.ts";
 
@@ -293,7 +294,9 @@ test("AgyTranscriptFollower extracts r.media[] images on GENERIC tool results an
     assert.equal(evTool.length, 1);
     assert.equal(evTool[0]!.type, "tool_ended");
     assert.equal((evTool[0] as any).images.length, 1);
-    assert.equal((evTool[0] as any).images[0].data, bytes.toString("base64"));
+    const img = (evTool[0] as any).images[0];
+    assert.equal(isLazyImage(img), true);
+    assert.deepEqual(img.load(), bytes);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

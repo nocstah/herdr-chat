@@ -11,7 +11,7 @@
 import { fileURLToPath } from "node:url";
 import { CodexMapper } from "./map.ts";
 import { planCalls, planOf } from "./rollout.ts";
-import type { ImageBlock, ModelInfo, NormalizedEvent } from "../types.ts";
+import { isLazyImage, type AnyImageBlock, type ModelInfo, type NormalizedEvent } from "../types.ts";
 
 type Rec = Record<string, any>;
 
@@ -27,6 +27,7 @@ const lowerCamel = (s: string) => camel(s.charAt(0).toLowerCase() + s.slice(1));
 function camelKeys(v: unknown): unknown {
   if (Array.isArray(v)) return v.map(camelKeys);
   if (!isObj(v)) return v;
+  if (isLazyImage(v)) return v;
   const out: Rec = {};
   for (const [k, x] of Object.entries(v)) out[camel(k)] = camelKeys(x);
   return out;
@@ -73,7 +74,7 @@ function durationMs(d: unknown): number | undefined {
 function userInput(c: Rec): Rec {
   const t = str(c.type) ?? "";
   if (t === "text") return { type: "text", text: str(c.text) ?? "" };
-  if (t === "image") return { type: "image", url: str(c.image_url) ?? str(c.url) ?? "" };
+  if (t === "image") return c.lazy ? { type: "image", lazy: c.lazy } : { type: "image", url: str(c.image_url) ?? str(c.url) ?? "" };
   if (t === "local_image") return { type: "localImage", path: localPath(c.path) };
   return { ...(camelKeys(c) as Rec), type: lowerCamel(t) };
 }
@@ -161,7 +162,7 @@ export function limitsText(rl: unknown): string | null {
   return text ? `limits ${text}` : null;
 }
 
-export type FollowerOptions = { history?: boolean; readImage?: (p: string) => ImageBlock | null };
+export type FollowerOptions = { history?: boolean; readImage?: (p: string) => AnyImageBlock | null };
 
 /**
  * One rollout's records → the chat's events, a record at a time (history: the

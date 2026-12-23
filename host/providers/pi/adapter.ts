@@ -3,13 +3,13 @@
 // the core's commands. The settle fallback (a `get_state` probe after a quiet
 // spell) lives here because it is Pi's.
 import { execFile } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { existsSync } from "node:fs";
+import { basename, dirname } from "node:path";
 import { PiProcess } from "./rpc.ts";
 import type { PiRecord, Oversized } from "./rpc.ts";
 import { contentText, echoText, countImages, imageBlocks, resultText, resultImages } from "./content.ts";
-import { agentDir, describeSession, sessionDirs, readSettings } from "./sessions.ts";
+import { agentDir, clonePiSessionForFork, describeSession, readPiEntriesFrom, readSettings, sessionDirs } from "./sessions.ts";
+import { activeBranchEntries, PiSessionFollower } from "./items.ts";
 import { probeLocalModelAvailability } from "./models.ts";
 import { jsonlFiles } from "../../jsonl.ts";
 import { newId } from "../../timeline.ts";
@@ -890,8 +890,27 @@ export class PiAdapter implements ProviderAdapter {
   }
 
   async history(): Promise<NormalizedEvent[]> {
-    const data = (await this.require().request("get_messages", {}, 30_000)) as Rec;
-    return historyEvents(Array.isArray(data?.messages) ? data.messages : []);
+    try {
+      const data = (await this.require().request("get_messages", {}, 30_000)) as Rec;
+      return historyEvents(Array.isArray(data?.messages) ? data.messages : []);
+    } catch (e) {
+      // Fallback when Pi RPC hits its 8 MiB line framing limit on a large session:
+      // stream the JSONL transcript directly on disk with lazy image refs.
+      const file = this.sessionFile;
+      if (!file || !existsSync(file)) throw e;
+      this.host?.log(`get_messages RPC failed (${e instanceof Error ? e.message : String(e)}); streaming ${basename(file)} from disk`);
+      const { records } = readPiEntriesFrom(file, { from: 0, completeOnly: false });
+      const { header, branch } = activeBranchEntries(records);
+      const past = new PiSessionFollower({ history: true });
+      if (header) past.feed(header);
+      const out: NormalizedEvent[] = [];
+      for (const entry of branch) {
+        for (const ev of past.feed(entry)) {
+          if (ev.type !== "model" && ev.type !== "thinking" && ev.type !== "session") out.push(ev);
+        }
+      }
+      return out;
+    }
   }
 
   // As Pi's own picker (Tab for `all`), plus the current session's folder (a --session given by path).
@@ -1081,35 +1100,11 @@ export class PiAdapter implements ProviderAdapter {
     return Boolean(this.proc && this.sessionFile && existsSync(this.sessionFile));
   }
 
-  /** Clones Pi's current session JSONL with a fresh session id + parentSession so a sibling tab opens the fork without touching the live run. */
+  /** Clones Pi's current session JSONL atomically with a fresh session id + parentSession so a sibling tab opens the fork without touching the live run. */
   async planForkToTab(p: { text: string; images: ImageBlock[]; imagePaths: string[] }): Promise<ForkToTabPlan> {
     const src = this.sessionFile;
     if (!src || !existsSync(src)) throw new Error("No active Pi session file to fork yet.");
-    const lines = readFileSync(src, "utf8").split("\n").filter((l) => l.trim().length > 0);
-    const id = randomUUID();
-    const now = new Date().toISOString();
-    const out: string[] = [];
-    let wroteHeader = false;
-    for (const line of lines) {
-      let parsed: Rec;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        continue; // ignore a partial line mid-write
-      }
-      if (!wroteHeader && parsed.type === "session") {
-        out.push(JSON.stringify({ ...parsed, id, timestamp: now, parentSession: src }));
-        wroteHeader = true;
-      } else {
-        out.push(line);
-      }
-    }
-    if (!wroteHeader) {
-      out.unshift(JSON.stringify({ type: "session", version: 3, id, timestamp: now, cwd: this.opts.cwd, parentSession: src }));
-    }
-    const stamp = now.replace(/[:.]/g, "-");
-    const dest = join(dirname(src), `${stamp}_${id}.jsonl`);
-    writeFileSync(dest, out.join("\n") + "\n", { mode: 0o600 });
+    const dest = clonePiSessionForFork(src, this.opts.cwd);
     return {
       kind: "chat",
       provider: "pi",

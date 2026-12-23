@@ -244,16 +244,29 @@ export function homeRel(p, appHomeDir) {
   return resolveHomeRel(p, appHomeDir);
 }
 
+/** True when `p` is an opaque deferred image token (`lazy-img://...`) not yet materialized on host disk. */
+export function isLazyImage(p) {
+  return typeof p === "string" && p.startsWith("lazy-img://");
+}
+
 // An image file as a w×h thumbnail that enlarges on click (`c`: the render context), or null when
 // image() can't show it: it takes only app-home-relative paths. `size`: its pixel size from the
-// host (protocol.md v3.7), for the viewer; null when unknown.
-export function thumbnail(id, { path, size }, w, h, c) {
-  // c.imageRel: the view's (main.js): a host on another machine's file is shown from its copy here.
-  const rel = c.imageRel ? c.imageRel(path) : homeRel(path, appHome());
-  // On its way from the host's machine: its box now, so the row keeps its height when it lands.
-  if (!rel && c.imagePending?.(path)) return h_flex().id(id).flex_none().w(w).h(h).rounded(10).border_1().border_color(c.t.border).bg(c.t.hover);
+// host (protocol.md v3.7), for the viewer; null when unknown. Prefers a lightweight `thumbPath`
+// (<= 480 px) for inline drawing while keeping `path` (full resolution) for click-to-zoom.
+export function thumbnail(id, { path, thumbPath = null, size }, w, h, c) {
+  const preview = thumbPath || c.imageThumb?.(path) || path;
+  // c.imageRel: the view's (main.js): materializes lazy images on demand and mirrors remote files.
+  const rel = c.imageRel
+    ? (c.imageRel(preview) ?? (preview !== path ? c.imageRel(path) : null))
+    : homeRel(preview, appHome());
+  // Materializing on the host or mirroring from another machine: keep the exact w×h box so there is no layout shift.
+  if (!rel && (c.imagePending?.(preview) || (preview !== path && c.imagePending?.(path)))) {
+    return h_flex().id(id).flex_none().w(w).h(h).rounded(10).items_center().justify_center()
+      .border_1().border_color(c.t.border).bg(c.t.hover)
+      .when(w >= 28 && h >= 28, (e) => e.child(icon("image", Math.min(16, Math.round(Math.min(w, h) * 0.4))).text_color(c.t.dim)));
+  }
   if (!rel) return null;
-  c.traceThumb(path, w, h);
+  c.traceThumb(preview, w, h);
   return h_flex().id(id).flex_none().cursor_pointer().rounded(10).overflow_hidden().border_1().border_color(c.t.border)
     .on_click((_e, cx) => c.enlarge(path, size, cx))
     .child(image(rel).w(w).h(h));

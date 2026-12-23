@@ -161,7 +161,7 @@ import { CodeView, owners } from "./codeview.js";
 import { Viewer, readSvgSize } from "./viewer.js";
 import { TermBar } from "./termbar.js";
 import { DOCK_MIN, ModUi } from "./modui.js";
-import { DEFAULT_PROVIDER, MOD, PROVIDERS, PROVIDER_NAMES, alpha, beginChatFrame, endChatFrame, frameWindow, homeRel, icon, message, monoFont, plural, relTime, spansText, spinner, tildePath, typedText, unwrapHc, unwrapTeammate } from "./util.js";
+import { DEFAULT_PROVIDER, MOD, PROVIDERS, PROVIDER_NAMES, alpha, beginChatFrame, endChatFrame, frameWindow, homeRel, icon, isLazyImage, message, monoFont, plural, relTime, spansText, spinner, tildePath, typedText, unwrapHc, unwrapTeammate } from "./util.js";
 import { isSystemItem, parseSystemEnvelope } from "./envelopes.js";
 import { themeSig } from "./flavor.js";
 import { MAC } from "./platform.js";
@@ -364,6 +364,13 @@ export default class HerdrChat extends View {
     this.uid = `v${++VIEWS}`;
     owners.set(this.uid, this);
     this.svgSizes = new Map(); // image path → {w, h} | null (loading)
+    this.lazyGen = 0;
+    this.lazyResolved = new Map(); // lazy-img:// ref → { path, thumbPath, size, bytes }
+    this.lazyState = new Map(); // lazy-img:// ref → "wanted" | "loading" | "ready" | "retry" | "failed"
+    this.lazyWanted = new Set();
+    this.lazyRetries = new Map(); // lazy-img:// ref → retry count on transient errors
+    this.lazyLoading = false;
+    this.mirrorInFlight = new Map(); // rel → Promise<"here" | "too_large" | "failed">
     this.thumbsSeen = null; // debug only: image path → [[ms, w, h]…], the boxes its thumbnail was drawn at
     this.width = 0;
     this.height = 0;
@@ -809,6 +816,7 @@ export default class HerdrChat extends View {
       && !this.olderWanted
       && !this.svgWanted?.size
       && !this.mirrorWanted?.size
+      && !this.lazyWanted?.size
       && !this.copiedAt.size
       && !this.flashText
       && !this.confirmClose
@@ -933,6 +941,7 @@ export default class HerdrChat extends View {
     }
     if (this.svgWanted?.size) this.loadSizes(cx);
     if (this.mirrorWanted?.size) this.loadMirrors(cx);
+    if (this.lazyWanted?.size && !this.lazyLoading && this.conn.status === "connected") this.loadLazyImages(cx);
     if (!this.sharedChat && Date.now() - (this.sweptAt ?? 0) > 30000) this.sweepOrphans(cx);
     // Elapsed seconds (thinking, the activity line) while Pi works: data, once a second while visible.
     const sec = Math.floor(Date.now() / 1000);
@@ -1389,6 +1398,7 @@ export default class HerdrChat extends View {
     this.galleryState = openGalleryState(this.galleryState, this.sessionMedia());
     this.rightDockTab = "gallery";
     this.publishGalleryPane();
+    this.scheduleLazyFlush(cx);
     this.debug.mark();
     cx.notify();
   }
@@ -1413,6 +1423,7 @@ export default class HerdrChat extends View {
     };
     this.rightDockTab = "gallery";
     this.publishGalleryPane();
+    this.scheduleLazyFlush(cx);
     this.debug.mark();
     cx.notify();
   }
@@ -1431,11 +1442,20 @@ export default class HerdrChat extends View {
 
   copyImageToClipboard(m, cx) {
     if (!m) return;
-    const rel = this.imageRel(m.path);
-    const absTarget = rel ? `${appHome().replace(/\/$/, "")}/${rel}` : m.sourcePath || m.path;
     const key = `gal-img:${m.id}`;
+    const gen = this.lazyGen ?? 0;
+    const isRemote = Boolean(this.remoteMachine());
     cx.spawn(async (cx) => {
-      const ok = await copyImageFileToClipboard(exec, absTarget, m.mimeType, { mac: MAC });
+      if (isLazyImage(m.path) || isRemote) {
+        this.flash(isRemote ? `Fetching ${m.name || "image"} from ${this.remoteMachine()}…` : `Loading ${m.name || "image"}…`, cx);
+      }
+      const ensured = await this.ensureLocalImage(m.path, cx, { full: true });
+      if (gen !== (this.lazyGen ?? 0)) return;
+      // On a remote machine, ONLY copy a verified local mirrored copy — never pass a remote path to a local clipboard command.
+      const absTarget = ensured.ok && ensured.localPath
+        ? ensured.localPath
+        : (!isRemote ? (m.sourcePath || (ensured.path && !isLazyImage(ensured.path) ? ensured.path : "")) : "");
+      const ok = absTarget ? await copyImageFileToClipboard(exec, absTarget, m.mimeType, { mac: MAC }) : false;
       if (ok) {
         this.copiedAt.set(key, Date.now());
         this.flash(`Copied ${m.name || "image"} to clipboard`, cx);
@@ -1446,7 +1466,13 @@ export default class HerdrChat extends View {
           cx.notify();
         }
       } else {
-        this.copy(`gal:${m.id}`, m.sourcePath || m.path, cx);
+        if (isRemote && ensured.reason === "too_large") {
+          this.flash("Image is over 20 MB — copied path instead", cx);
+        } else if (isRemote) {
+          this.flash("Could not mirror remote image — copied path instead", cx);
+        }
+        const fallbackText = m.sourcePath || (ensured.path && !isLazyImage(ensured.path) ? ensured.path : m.name || "");
+        this.copy(`gal:${m.id}`, fallbackText, cx);
       }
     });
   }
@@ -2047,8 +2073,15 @@ export default class HerdrChat extends View {
       this.codeSelectionTop = null;
       if (!this.cwd) this.cwd = this.store.state.cwd;
       this.full.clear();
+      this.lazyGen = (this.lazyGen ?? 0) + 1;
+      this.lazyLoading = false;
+      this.lazyResolved?.clear();
+      this.lazyState?.clear();
+      this.lazyWanted?.clear();
+      this.lazyRetries?.clear();
       this.afterState(cx);
       this.syncGallery(true, cx);
+      this.scheduleLazyFlush(cx);
       if (!this.sharedChat && !this.sessionIdx) this.sessionIndex();
       this.syncCode(cx);
       this.syncPlainHost(cx);
@@ -2082,7 +2115,10 @@ export default class HerdrChat extends View {
         dropped = this.store.trim(KEEP_ITEMS, TRIM_AT, { minIndex });
         if (dropped.length > 0 && dropped.length > minIndex) this.autoOlderPaused = true;
       }
-      for (const it of dropped) this.full.delete(it.id);
+      for (const it of dropped) {
+        this.full.delete(it.id);
+        this.forgetLazyForItem(it);
+      }
       if (dropped.length || rec.upsert?.some((it) => (it.kind === "assistant" && (it.blocks || it.plain)) || (it.kind === "tool" && this.expanded.has(it.id)))) this.syncCode(cx);
     } else if (rec.t === "toast") {
       notify({ title: this.providerName(), body: rec.text, level: rec.level === "warning" ? "warning" : rec.level === "error" ? "error" : "info" });
@@ -4440,6 +4476,7 @@ export default class HerdrChat extends View {
     }
     if (id.startsWith("code:")) this.setCodeProps(id.slice(5), null, cx);
     else if (!id.startsWith("g-")) this.syncCode(cx);
+    this.scheduleLazyFlush(cx);
     this.debug.mark();
     cx.notify();
   }
@@ -4897,36 +4934,147 @@ export default class HerdrChat extends View {
 
   // An image or diagram, big, in a dialog over the window (wired to the full session gallery when matched).
   enlarge(path, size, cx, opts = {}) {
-    const rel = this.imageRel(path);
-    if (!rel) return this.flash(this.remoteMachine() && this.remoteHome ? "That image is still on its way from the other machine" : "Can't show a file outside the app's folder", cx);
-    const w = Math.min(1400, Math.max(320, (size?.w ?? 900) + 48));
-    const h = Math.min(1000, Math.max(240, (size?.h ?? 600) + 80));
-    this.enlarged = path;
     const allMedia = this.sessionMedia();
     const outputs = filterGalleryMedia(allMedia, "outputs");
     const allOrdered = filterGalleryMedia(allMedia, "all");
     const preferAll = this.galleryState?.filter === "all";
     const primary = preferAll ? allOrdered : outputs;
     const secondary = preferAll ? outputs : allOrdered;
-    let pool = findGalleryIndex(primary, path) >= 0 ? primary : findGalleryIndex(secondary, path) >= 0 ? secondary : [];
-    if (opts?.compare && pool !== allOrdered) {
-      const targetItem = pool.find((m) => m && (m.path === path || m.thumbPath === path || m.sourcePath === path || m.aliases?.includes(path)));
-      if (targetItem && !findComparePair(pool, targetItem) && findComparePair(allOrdered, targetItem)) {
-        pool = allOrdered;
+    const matchesTarget = (m, target) => {
+      if (!m || !target) return false;
+      const resPath = isLazyImage(m.path) ? this.lazyResolved?.get(m.path)?.path : null;
+      return m.path === target || resPath === target || m.thumbPath === target || m.sourcePath === target || (Array.isArray(m.aliases) && m.aliases.includes(target));
+    };
+    const pickPool = (target) => {
+      let p = (findGalleryIndex(primary, target) >= 0 || primary.some((m) => matchesTarget(m, target)))
+        ? primary
+        : (findGalleryIndex(secondary, target) >= 0 || secondary.some((m) => matchesTarget(m, target))) ? secondary : [];
+      if (opts?.compare && p !== allOrdered) {
+        const targetItem = p.find((m) => matchesTarget(m, target));
+        if (targetItem && !findComparePair(p, targetItem) && findComparePair(allOrdered, targetItem)) {
+          p = allOrdered;
+        }
       }
+      return p;
+    };
+
+    const rawPath = path;
+    const hit = isLazyImage(path) ? this.lazyResolved?.get(path) : null;
+    if (hit?.path && !isLazyImage(hit.path)) {
+      path = hit.path;
+      size = hit.size ?? size;
     }
+
+    const pool = pickPool(path).length ? pickPool(path) : pickPool(rawPath);
+    const activeMediaIdx = pool.findIndex((m) => matchesTarget(m, path) || matchesTarget(m, rawPath));
+    const targetItem = activeMediaIdx >= 0 ? pool[activeMediaIdx] : null;
+    const comparePair = opts?.compare && targetItem ? findComparePair(pool, targetItem) : null;
+    const partnerItem = comparePair ? (comparePair.before === targetItem ? comparePair.after : comparePair.before) : null;
+    const partnerPath = partnerItem ? (isLazyImage(partnerItem.path) ? (this.lazyResolved?.get(partnerItem.path)?.path ?? partnerItem.path) : partnerItem.path) : null;
+
+    const needsMainLazy = isLazyImage(path);
+    const needsPartnerLazy = Boolean(partnerPath && isLazyImage(partnerPath));
+    const isRemote = Boolean(this.remoteMachine());
+    const mainLocalReady = !needsMainLazy && Boolean(this.imageRel(path, { full: true }));
+    const partnerLocalReady = !partnerPath || (!needsPartnerLazy && Boolean(this.imageRel(partnerPath, { full: true })));
+
+    // Resolve clicked image, compare partner, and nearby gallery neighbors asynchronously so zoom works on the first click.
+    if (!opts._resolved && (needsMainLazy || needsPartnerLazy || (isRemote && (!mainLocalReady || !partnerLocalReady)))) {
+      const gen = this.lazyGen ?? 0;
+      this.flash(isRemote ? `Fetching full-resolution image from ${this.remoteMachine()}…` : "Loading full-resolution image…", cx);
+      cx.spawn(async (cx) => {
+        const fullRefs = [];
+        if (needsMainLazy) fullRefs.push(path);
+        if (needsPartnerLazy && partnerPath && !fullRefs.includes(partnerPath)) fullRefs.push(partnerPath);
+        const neighborRefs = [];
+        if (activeMediaIdx >= 0) {
+          for (let d = 1; d <= 3; d++) {
+            for (const j of [activeMediaIdx - d, activeMediaIdx + d]) {
+              const nm = pool[j];
+              if (!nm || !isLazyImage(nm.path)) continue;
+              if (this.lazyResolved?.get(nm.path)?.path) continue;
+              if (!fullRefs.includes(nm.path) && !neighborRefs.includes(nm.path)) neighborRefs.push(nm.path);
+            }
+          }
+        }
+        const batchRefs = [...fullRefs, ...neighborRefs.slice(0, Math.max(0, 8 - fullRefs.length))];
+        if (batchRefs.length) {
+          await this.materializeLazyBatch(batchRefs, "full", gen);
+        }
+        if (gen !== (this.lazyGen ?? 0)) return;
+        const resolvedMain = isLazyImage(path) ? this.lazyResolved?.get(path) : null;
+        const finalPath = isLazyImage(path) ? (resolvedMain?.path ?? null) : path;
+        const finalSize = resolvedMain?.size ?? size;
+        if (!finalPath || isLazyImage(finalPath)) {
+          this.flash("Could not load that image from the session transcript", cx);
+          return;
+        }
+        const mainEnsured = await this.ensureLocalImage(finalPath, cx, { full: true });
+        if (gen !== (this.lazyGen ?? 0)) return;
+        if (!mainEnsured.ok) {
+          this.flash(
+            mainEnsured.reason === "too_large"
+              ? "That image is over 20 MB and cannot be mirrored from the remote machine"
+              : isRemote
+                ? "Could not fetch that image from the other machine"
+                : "Can't show a file outside the app's folder",
+            cx,
+          );
+          return;
+        }
+        if (partnerItem) {
+          const pResolved = isLazyImage(partnerItem.path) ? this.lazyResolved?.get(partnerItem.path)?.path : partnerItem.path;
+          if (pResolved && !isLazyImage(pResolved)) {
+            await this.ensureLocalImage(pResolved, cx, { full: true });
+          }
+        }
+        if (gen !== (this.lazyGen ?? 0)) return;
+        this.enlarge(finalPath, finalSize, cx, { ...opts, _resolved: true });
+        cx.notify();
+      });
+      return;
+    }
+
+    const rel = this.imageRel(path, { full: true });
+    if (!rel) {
+      const mirrorState = isRemote && this.remoteHome ? this.mirrors?.get(homeRel(path, this.remoteHome) ?? "") : null;
+      return this.flash(
+        mirrorState === "too_large"
+          ? "That image is over 20 MB and cannot be mirrored from the remote machine"
+          : isRemote && this.remoteHome
+            ? "Could not fetch that image from the other machine"
+            : "Can't show a file outside the app's folder",
+        cx,
+      );
+    }
+
+    // Opportunistically warm up any still-lazy neighbors for smooth gallery navigation without blocking open.
+    if (!opts._resolved && activeMediaIdx >= 0) {
+      const gen = this.lazyGen ?? 0;
+      const warm = [];
+      for (let d = 1; d <= 3 && warm.length < 6; d++) {
+        for (const j of [activeMediaIdx - d, activeMediaIdx + d]) {
+          const nm = pool[j];
+          if (nm && isLazyImage(nm.path) && !this.lazyResolved?.get(nm.path)?.path) warm.push(nm.path);
+        }
+      }
+      if (warm.length) cx.spawn(async () => { await this.materializeLazyBatch(warm, "thumb", gen); });
+    }
+
+    const w = Math.min(1400, Math.max(320, (size?.w ?? 900) + 48));
+    const h = Math.min(1000, Math.max(240, (size?.h ?? 600) + 80));
+    this.enlarged = path;
     const viewerImages = [];
     let activeIdx = 0;
     for (const m of pool) {
-      const mRel = this.imageRel(m.path);
+      const resolved = isLazyImage(m.path) ? this.lazyResolved?.get(m.path) : null;
+      const fullPath = resolved?.path ?? (isLazyImage(m.path) ? null : m.path);
+      if (!fullPath) continue;
+      const mRel = this.imageRel(fullPath, { full: true });
       if (!mRel) continue;
-      const tRel = m.thumbPath ? this.imageRel(m.thumbPath) : null;
-      if (
-        m.path === path ||
-        m.thumbPath === path ||
-        m.sourcePath === path ||
-        (Array.isArray(m.aliases) && m.aliases.includes(path))
-      ) {
+      const thumbPath = m.thumbPath || resolved?.thumbPath || null;
+      const tRel = thumbPath ? this.imageRel(thumbPath) : null;
+      if (matchesTarget(m, path) || matchesTarget(m, rawPath)) {
         activeIdx = viewerImages.length;
       }
       viewerImages.push({
@@ -4984,11 +5132,47 @@ export default class HerdrChat extends View {
     return this.place ? machineOf(this.place.pane) : null;
   }
 
-  // A file the host names (a path on its machine: an attachment, a rendered diagram) as image()
-  // takes it: relative to this app's home, else null. A host on another machine keeps them under
-  // its app home there; the same relative path here gets a copy (loadMirrors, through herdr-core),
-  // and until it has one, this is null (the row shows its fallback and redraws once it's here).
-  imageRel(path) {
+  /** Lightweight <= 480 px thumbnail path for `path` when already materialized/tracked, else null. */
+  imageThumb(path) {
+    if (!path) return null;
+    if (isLazyImage(path)) return this.lazyResolved?.get(path)?.thumbPath ?? null;
+    const media = this.store.state.media;
+    if (Array.isArray(media)) {
+      for (const m of media) {
+        if (!m?.thumbPath) continue;
+        if (m.path === path || (Array.isArray(m.aliases) && m.aliases.includes(path))) return m.thumbPath;
+      }
+    }
+    return null;
+  }
+
+  // A file the host names (a path on its machine: an attachment, a rendered diagram, or a deferred
+  // `lazy-img://` token) as image() takes it: relative to this app's home, else null. Deferred tokens
+  // are materialized on demand via `materialize_images` (preferring lightweight thumbnails unless
+  // `opts.full` is true), and remote host files are mirrored through herdr-core (loadMirrors).
+  imageRel(path, opts = {}) {
+    if (!path) return null;
+    if (isLazyImage(path)) {
+      const hit = this.lazyResolved?.get(path);
+      if (hit?.path && !isLazyImage(hit.path)) {
+        path = opts.full ? hit.path : (hit.thumbPath || hit.path);
+      } else {
+        const st = (this.lazyState ??= new Map()).get(path);
+        if (!st) {
+          this.lazyState.set(path, "wanted");
+          const wanted = (this.lazyWanted ??= new Set());
+          wanted.add(path);
+          // Bound queued refs during fast scrolling: drop oldest unstarted entries so they re-request only if scrolled back to.
+          while (wanted.size > 64) {
+            const oldest = wanted.values().next().value;
+            if (oldest === undefined) break;
+            wanted.delete(oldest);
+            if (this.lazyState.get(oldest) === "wanted") this.lazyState.delete(oldest);
+          }
+        }
+        return null;
+      }
+    }
     const machine = this.remoteMachine();
     if (!machine) return homeRel(path, appHome());
     if (!this.remoteHome || !path) return null;
@@ -5003,35 +5187,299 @@ export default class HerdrChat extends View {
     return null;
   }
 
-  // A file of the host's machine on its way here (imageRel asked for it, it isn't here yet).
+  // A deferred image being materialized on the host or a remote file on its way here.
   imagePending(path) {
+    if (!path) return false;
+    if (isLazyImage(path)) {
+      const hit = this.lazyResolved?.get(path);
+      if (hit?.path && !isLazyImage(hit.path)) return this.imagePending(hit.thumbPath || hit.path);
+      const st = this.lazyState?.get(path);
+      return st === "wanted" || st === "loading" || st === "retry";
+    }
     if (!this.remoteMachine() || !this.remoteHome) return Boolean(this.remoteMachine());
     const st = this.mirrors?.get(homeRel(path, this.remoteHome) ?? "");
     return st === "wanted" || st === "loading";
   }
 
-  // Copies the wanted files of the host's machine here, at most 6 MB each (an exec's output is
-  // base64), then redraws. One already here (an earlier open) isn't fetched again.
+  /** Caps `lazyResolved` and `lazyState` to 512 entries so long sessions stay memory-bounded. */
+  rememberLazyResolved(ref, mat) {
+    const map = (this.lazyResolved ??= new Map());
+    if (map.has(ref)) map.delete(ref);
+    map.set(ref, mat);
+    while (map.size > 512) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
+      if (this.lazyState?.get(oldest) === "ready") this.lazyState.delete(oldest);
+    }
+    if (this.lazyState && this.lazyState.size > 512) {
+      for (const [k, v] of this.lazyState) {
+        if (this.lazyState.size <= 512) break;
+        if (v === "ready" || v === "failed") this.lazyState.delete(k);
+      }
+    }
+  }
+
+  /** Drops lazy-image client cache entries owned by trimmed timeline items. */
+  forgetLazyForItem(it) {
+    if (!it?.id) return;
+    const prefix = `lazy-img://${it.id}/`;
+    const dropRef = (ref) => {
+      this.lazyResolved?.delete(ref);
+      this.lazyState?.delete(ref);
+      this.lazyWanted?.delete(ref);
+      this.lazyRetries?.delete(ref);
+    };
+    const arr = it.kind === "user" ? it.imagePaths : it.kind === "tool" ? it.images : null;
+    if (Array.isArray(arr)) {
+      for (const p of arr) if (isLazyImage(p)) dropRef(p);
+    }
+    if (this.lazyResolved) for (const k of [...this.lazyResolved.keys()]) if (k.startsWith(prefix)) dropRef(k);
+    if (this.lazyState) for (const k of [...this.lazyState.keys()]) if (k.startsWith(prefix)) dropRef(k);
+  }
+
+  /** Schedules a short post-paint flush so newly visible lazy thumbnails start loading immediately. */
+  scheduleLazyFlush(cx) {
+    if (this.lazyFlushPending) return;
+    this.lazyFlushPending = true;
+    cx.timer.after(25, (cx) => {
+      this.lazyFlushPending = false;
+      if (this.lazyWanted?.size && !this.lazyLoading && this.conn.status === "connected") {
+        this.loadLazyImages(cx);
+      }
+    });
+  }
+
+  /** Materializes a small batch of refs immediately (guarded by snapshot generation). */
+  async materializeLazyBatch(refs, mode = "full", gen = this.lazyGen ?? 0) {
+    const clean = refs.filter((r) => isLazyImage(r)).slice(0, 16);
+    if (!clean.length || this.conn.status !== "connected") return {};
+    (this.lazyState ??= new Map());
+    for (const ref of clean) {
+      this.lazyWanted?.delete(ref);
+      if (this.lazyState.get(ref) !== "ready") this.lazyState.set(ref, "loading");
+    }
+    try {
+      const d = await this.conn.req("materialize_images", { refs: clean, mode }, 30_000);
+      if (gen !== (this.lazyGen ?? 0)) return {};
+      const res = d?.resolved ?? {};
+      for (const ref of clean) {
+        const mat = res[ref];
+        if (mat?.path) {
+          this.rememberLazyResolved(ref, mat);
+          this.lazyState.set(ref, "ready");
+          this.lazyRetries?.delete(ref);
+        } else {
+          this.lazyState.set(ref, "failed");
+        }
+      }
+      return res;
+    } catch (e) {
+      if (gen !== (this.lazyGen ?? 0)) return {};
+      const msg = message(e);
+      for (const ref of clean) {
+        if (/Unknown op/.test(msg)) this.lazyState.set(ref, "failed");
+        else if (this.lazyState.get(ref) === "loading") this.lazyState.delete(ref);
+      }
+      this.log(`materialize_images: ${msg}`);
+      return {};
+    }
+  }
+
+  /** Materializes one lazy ref immediately (used for Zoom / Copy to clipboard). */
+  async materializeLazyOne(ref, mode = "full") {
+    const hit = this.lazyResolved?.get(ref);
+    if (hit?.path && !isLazyImage(hit.path)) return hit;
+    const gen = this.lazyGen ?? 0;
+    const res = await this.materializeLazyBatch([ref], mode, gen);
+    return res[ref] ?? null;
+  }
+
+  /** Batched on-demand materialization of viewport/gallery lazy images (max 8 refs per RPC, LIFO, generation-guarded, transient retry). */
+  loadLazyImages(cx) {
+    if (this.lazyLoading || !this.lazyWanted?.size || this.conn.status !== "connected") return;
+    const gen = this.lazyGen ?? 0;
+    const all = [...this.lazyWanted];
+    const batch = all.slice(-8).reverse();
+    for (const ref of batch) this.lazyWanted.delete(ref);
+    if (!batch.length) return;
+    this.lazyLoading = true;
+    (this.lazyState ??= new Map());
+    (this.lazyRetries ??= new Map());
+    for (const ref of batch) this.lazyState.set(ref, "loading");
+    cx.spawn(async (cx) => {
+      try {
+        const d = await this.conn.req("materialize_images", { refs: batch, mode: "thumb" }, 30_000);
+        if (gen !== (this.lazyGen ?? 0)) return;
+        const res = d?.resolved ?? {};
+        for (const ref of batch) {
+          const mat = res[ref];
+          if (mat?.path) {
+            this.rememberLazyResolved(ref, mat);
+            this.lazyState.set(ref, "ready");
+            this.lazyRetries.delete(ref);
+          } else {
+            this.lazyState.set(ref, "failed");
+          }
+        }
+      } catch (e) {
+        if (gen !== (this.lazyGen ?? 0)) return;
+        const msg = message(e);
+        if (/Unknown op/.test(msg)) {
+          for (const ref of batch) this.lazyState.set(ref, "failed");
+          for (const ref of this.lazyWanted) this.lazyState.set(ref, "failed");
+          this.lazyWanted.clear();
+        } else {
+          // Transient timeout / reconnect error: allow up to 2 bounded retries with backoff.
+          for (const ref of batch) {
+            const tries = (this.lazyRetries.get(ref) ?? 0) + 1;
+            this.lazyRetries.set(ref, tries);
+            if (tries <= 2) {
+              this.lazyState.set(ref, "retry");
+              cx.timer.after(1500 * tries, (cx) => {
+                if (gen !== (this.lazyGen ?? 0)) return;
+                if (this.lazyState?.get(ref) === "retry") {
+                  this.lazyState.set(ref, "wanted");
+                  (this.lazyWanted ??= new Set()).add(ref);
+                  this.scheduleLazyFlush(cx);
+                }
+              });
+            } else {
+              this.lazyState.set(ref, "failed");
+            }
+          }
+        }
+        this.log(`materialize_images: ${msg}`);
+      } finally {
+        if (gen === (this.lazyGen ?? 0)) {
+          this.lazyLoading = false;
+          this.debug.mark();
+          cx.notify();
+          if (this.lazyWanted?.size && this.conn.status === "connected") {
+            this.loadLazyImages(cx);
+          }
+        }
+      }
+    });
+  }
+
+  /**
+   * Ensures a single remote file is mirrored locally (bounded chunked transfer
+   * up to 20 MiB, deduplicated per `rel`). Returns `"here" | "too_large" | "failed"`.
+   */
+  mirrorOne(rel, machine, path, cx) {
+    const cur = (this.mirrors ??= new Map()).get(rel);
+    if (cur === "here") return Promise.resolve("here");
+    const existing = (this.mirrorInFlight ??= new Map()).get(rel);
+    if (existing) return existing;
+    this.mirrors.set(rel, "loading");
+    const local = `${appHome().replace(/\/+$/, "")}/${rel}`;
+    const MAX_MIRROR_BYTES = 20 * 1024 * 1024;
+    const CHUNK_BYTES = 4 * 1024 * 1024;
+    const work = (async () => {
+      try {
+        if ((await exec("test", ["-f", local])).code !== 0) {
+          const statRes = await exec(
+            "/bin/sh",
+            ["-c", '[ -f "$1" ] || exit 3; sz=$(wc -c < "$1" | tr -d " "); [ "$sz" -gt 0 ] || exit 3; [ "$sz" -le 20971520 ] || exit 4; printf "%s\n" "$sz"', "sh", path],
+            { on: machine, timeout: 30000 },
+          );
+          if (statRes.code === 4) {
+            this.mirrors.set(rel, "too_large");
+            return "too_large";
+          }
+          if (statRes.code !== 0) {
+            throw new Error(statRes.code === 3 ? "not there" : (statRes.stderr || "").trim() || `exit ${statRes.code}`);
+          }
+          const totalBytes = Number(statRes.stdout.trim());
+          if (!Number.isFinite(totalBytes) || totalBytes <= 0 || totalBytes > MAX_MIRROR_BYTES) {
+            this.mirrors.set(rel, "too_large");
+            return "too_large";
+          }
+          let bytes;
+          if (totalBytes <= CHUNK_BYTES) {
+            const r = await exec("/bin/sh", ["-c", '[ -f "$1" ] || exit 3; base64 < "$1"', "sh", path], { on: machine, timeout: 60000 });
+            if (r.code !== 0) throw new Error((r.stderr || "").trim() || `exit ${r.code}`);
+            bytes = Buffer.from(r.stdout.replace(/\s+/g, ""), "base64");
+          } else {
+            const chunks = [];
+            const count = Math.ceil(totalBytes / CHUNK_BYTES);
+            for (let i = 0; i < count; i++) {
+              const r = await exec(
+                "/bin/sh",
+                ["-c", 'dd if="$1" bs=4194304 skip="$2" count=1 2>/dev/null | base64', "sh", path, String(i)],
+                { on: machine, timeout: 60000 },
+              );
+              if (r.code !== 0) throw new Error((r.stderr || "").trim() || `chunk ${i} exit ${r.code}`);
+              chunks.push(Buffer.from(r.stdout.replace(/\s+/g, ""), "base64"));
+            }
+            bytes = Buffer.concat(chunks);
+          }
+          if (!bytes.length || bytes.length > MAX_MIRROR_BYTES) {
+            throw new Error("invalid mirrored byte length");
+          }
+          await fs.mkdir(local.slice(0, local.lastIndexOf("/")), { recursive: true });
+          await fs.writeFile(local, bytes);
+        }
+        this.mirrors.set(rel, "here");
+        return "here";
+      } catch (e) {
+        if (this.mirrors.get(rel) !== "too_large") this.mirrors.set(rel, "failed");
+        this.log(`${machine}:${path}: ${message(e)}`);
+        return this.mirrors.get(rel) === "too_large" ? "too_large" : "failed";
+      } finally {
+        this.mirrorInFlight.delete(rel);
+        this.debug.mark();
+        cx?.notify?.();
+      }
+    })();
+    this.mirrorInFlight.set(rel, work);
+    return work;
+  }
+
+  /**
+   * Materializes (if lazy) and mirrors (if remote) a single image, returning a
+   * verified local path ONLY once the local copy actually exists.
+   */
+  async ensureLocalImage(path, cx, { full = true } = {}) {
+    if (!path) return { ok: false, reason: "missing", path: null, rel: null, localPath: null };
+    if (isLazyImage(path)) {
+      const mat = await this.materializeLazyOne(path, full ? "full" : "thumb");
+      if (!mat?.path || isLazyImage(mat.path)) {
+        return { ok: false, reason: "materialize_failed", path: null, rel: null, localPath: null };
+      }
+      path = full ? mat.path : (mat.thumbPath || mat.path);
+    }
+    const machine = this.remoteMachine();
+    if (!machine) {
+      const rel = homeRel(path, appHome());
+      return {
+        ok: Boolean(rel),
+        reason: rel ? null : "outside_app_home",
+        path,
+        rel,
+        localPath: rel ? `${appHome().replace(/\/+$/, "")}/${rel}` : null,
+      };
+    }
+    if (!this.remoteHome) return { ok: false, reason: "no_remote_home", path, rel: null, localPath: null };
+    const rel = homeRel(path, this.remoteHome);
+    if (!rel) return { ok: false, reason: "outside_app_home", path, rel: null, localPath: null };
+    const status = await this.mirrorOne(rel, machine, path, cx);
+    if (status === "here") {
+      return { ok: true, reason: null, path, rel, localPath: `${appHome().replace(/\/+$/, "")}/${rel}` };
+    }
+    return { ok: false, reason: status, path, rel: null, localPath: null };
+  }
+
+  // Copies the wanted files of the host's machine here (bounded chunked transfer up to 20 MB each),
+  // then redraws. One already here (an earlier open) isn't fetched again.
   loadMirrors(cx) {
     const want = [...this.mirrorWanted];
     this.mirrorWanted.clear();
-    for (const [rel] of want) this.mirrors.set(rel, "loading");
+    if (!want.length) return;
     cx.spawn(async (cx) => {
       for (const [rel, { machine, path }] of want) {
-        const local = `${appHome().replace(/\/+$/, "")}/${rel}`;
-        try {
-          // fs here may write the app's data folder but not read it: test(1) says whether it's here.
-          if ((await exec("test", ["-f", local])).code !== 0) {
-            const r = await exec("/bin/sh", ["-c", '[ -f "$1" ] || exit 3; [ "$(wc -c < "$1")" -le 6000000 ] || exit 4; base64 < "$1"', "sh", path], { on: machine, timeout: 60000 });
-            if (r.code !== 0) throw new Error(r.code === 3 ? "not there" : r.code === 4 ? "over 6 MB" : (r.stderr || "").trim() || `exit ${r.code}`);
-            await fs.mkdir(local.slice(0, local.lastIndexOf("/")), { recursive: true });
-            await fs.writeFile(local, Buffer.from(r.stdout.replace(/\s+/g, ""), "base64"));
-          }
-          this.mirrors.set(rel, "here");
-        } catch (e) {
-          this.mirrors.set(rel, "failed");
-          this.log(`${machine}:${path}: ${message(e)}`);
-        }
+        await this.mirrorOne(rel, machine, path, cx);
       }
       this.debug.mark();
       cx.notify();
@@ -7307,7 +7755,7 @@ export default class HerdrChat extends View {
       toggleDocMode: (id, cx) => this.toggleDocMode(id, cx),
       // A terminal's chat view: its terminal, back to the chat once the TUI is at its prompt (a question answered there).
       terminalView: this.view ? (cx) => this.visitTerminal(cx) : null,
-      imageRel: (p) => this.imageRel(p), imagePending: (p) => this.imagePending(p),
+      imageRel: (p, opts) => this.imageRel(p, opts), imagePending: (p) => this.imagePending(p), imageThumb: (p) => this.imageThumb(p),
       quote: (/** @type {any} */ it, /** @type {import("gpui-kit").Context} */ cx, /** @type {string | null} */ shownText = null) => this.quote(it, cx, shownText),
       messageMenu: (/** @type {any} */ it, /** @type {string} */ text, /** @type {string | null} */ original = null) => this.openMessageMenu({ it, text, original }),
       plainMode, replyStyle: this.replyStyle(), displayFor: (it) => this.displayFor(it),
@@ -7933,6 +8381,7 @@ export default class HerdrChat extends View {
         this.timeline.prepended();
         this.store.prepend(older, d?.hasOlder);
         this.syncCode(cx);
+        this.scheduleLazyFlush(cx);
         const space = this.replySpace();
         if (usesRewrite(this.replyStyle()) && space) {
           let asked = 0;

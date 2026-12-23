@@ -1,7 +1,8 @@
 // Claude Code stream-json records → normalized events. No I/O: the adapter
 // feeds it records (and tells it what it sent) and forwards what comes out.
 // Control requests and responses are the adapter's.
-import type { NormalizedEvent, EventOf, AssistantBlock, ImageBlock, PlanLimits, StopReason, Usage } from "../types.ts";
+import type { NormalizedEvent, EventOf, AssistantBlock, ImageBlock, AnyImageBlock, PlanLimits, StopReason, Usage } from "../types.ts";
+import { isLazyImage } from "../types.ts";
 import { ClaudePlans } from "./plans.ts";
 import { isSystemEnvelope, launchInfoOf, parseTaskNotificationMeta, taskNotificationCause, type LaunchInfo } from "../../envelopes.ts";
 
@@ -26,11 +27,18 @@ export function usageOf(u: Rec | undefined): Usage | undefined {
   return { input: n(u.input_tokens), output: n(u.output_tokens), cacheRead: n(u.cache_read_input_tokens), cacheWrite: n(u.cache_creation_input_tokens), cost: null };
 }
 
-export function imagesOf(content: unknown): ImageBlock[] {
+export function imagesOf(content: unknown): AnyImageBlock[] {
   if (!Array.isArray(content)) return [];
-  return content
-    .filter((b: Rec) => b?.type === "image" && b.source?.type === "base64" && typeof b.source.data === "string" && b.source.data.length)
-    .map((b: Rec) => ({ data: b.source.data, mimeType: typeof b.source.media_type === "string" ? b.source.media_type : "image/png" }));
+  const out: AnyImageBlock[] = [];
+  for (const b of content as Rec[]) {
+    if (b?.type !== "image" || !b.source || typeof b.source !== "object") continue;
+    if (b.source.type === "lazy" && b.source.lazy && isLazyImage(b.source.lazy)) {
+      out.push(b.source.lazy);
+    } else if (b.source.type === "base64" && typeof b.source.data === "string" && b.source.data.length) {
+      out.push({ data: b.source.data, mimeType: typeof b.source.media_type === "string" ? b.source.media_type : "image/png" });
+    }
+  }
+  return out;
 }
 
 export function textOf(content: unknown): string {
@@ -98,7 +106,12 @@ function protoField(buf: Buffer | undefined, want: number): Buffer | undefined {
  * comes from the permission metadata.
  */
 export function toolEnded(b: Rec, name: string, tur: unknown, declined: boolean, parent?: string): EventOf<"tool_ended"> {
-  const t: Rec | null = tur && typeof tur === "object" && !Array.isArray(tur) ? (tur as Rec) : null;
+  let t: Rec | null = tur && typeof tur === "object" && !Array.isArray(tur) ? (tur as Rec) : null;
+  // Drop duplicated raw base64 payloads from toolUseResult (already extracted from content blocks).
+  if (t?.file && typeof t.file === "object" && typeof t.file.base64 === "string") {
+    const { base64: _drop, ...fileRest } = t.file;
+    t = { ...t, file: fileRest };
+  }
   let output = textOf(b.content);
   // Read numbers its lines ("1\tfoo"); the file content is what a reader wants.
   if (name === "Read" && typeof t?.file?.content === "string") output = t.file.content;

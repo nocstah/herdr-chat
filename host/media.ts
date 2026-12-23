@@ -26,11 +26,13 @@ import {
 } from "node:fs";
 import { promises as fsp } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { imageSize, type ImageFile, type ImageSize } from "./imagesize.ts";
+import { imageSize, MAX_THUMB_DIM_INPUT, MAX_THUMB_PIXELS_INPUT, type ImageFile, type ImageSize } from "./imagesize.ts";
+import { isLazyImageRef } from "./image-cache.ts";
 import { MAX_PICTURE, pictureFiles } from "./render.ts";
 import type { AssistantItem, Item, ToolItem, UserItem } from "./timeline.ts";
+import type { LazyImage } from "./providers/types.ts";
 
 export type MediaOrigin = "command" | "tool_result" | "write" | "read" | "markdown" | "user";
 
@@ -53,10 +55,35 @@ export type MediaItem = {
   label?: string;
   revision?: number;
   autoTrigger: boolean;
+  /** True while `path` is a deferred `lazy-img://` token not yet materialized on disk. */
+  lazy?: boolean;
 };
 
 export const MAX_MEDIA_ITEMS = 120;
 export const MAX_IMAGES_PER_TOOL = 12;
+const MAX_ALIASES_PER_ITEM = 16;
+const MAX_THUMB_QUEUE = 64;
+const MAX_LABEL_CHARS = 200;
+
+function normalizeMediaMime(raw: string | undefined): string {
+  const m = (raw ?? "image/png").trim().toLowerCase().slice(0, 64);
+  if (m === "image/jpg") return "image/jpeg";
+  if (m === "image/png" || m === "image/jpeg" || m === "image/gif" || m === "image/webp" || m === "image/svg+xml") return m;
+  return "image/png";
+}
+
+function clampLabel(label: string | undefined): string | undefined {
+  if (!label) return undefined;
+  return label.length > MAX_LABEL_CHARS ? label.slice(0, MAX_LABEL_CHARS - 1) + "…" : label;
+}
+
+function addAlias(item: MediaItem, alias: string): boolean {
+  if (!alias || alias === item.path) return false;
+  item.aliases ??= [];
+  if (item.aliases.includes(alias) || item.aliases.length >= MAX_ALIASES_PER_ITEM) return false;
+  item.aliases.push(alias);
+  return true;
+}
 
 const PICTURE_EXT = /\.(?:png|jpe?g|gif|webp|svg)$/i;
 const PICTURE_EXT_ANY = /\.(?:png|jpe?g|gif|webp|svg)(?=[^A-Za-z0-9]|$)/i;
@@ -625,8 +652,10 @@ export class MediaTracker {
   private onAsyncUpdate?: (info: { toolId?: string; newToolImages?: ImageFile[] }) => void;
 
   private items: MediaItem[] = [];
-  /** SHA-1 hex digest -> MediaItem (for content deduplication). */
+  /** SHA-1 hex digest (or lazy content key) -> MediaItem (for content deduplication). */
   private byHash = new Map<string, MediaItem>();
+  /** Deferred `lazy-img://` token -> MediaItem (updated in place when materialized). */
+  private byLazyRef = new Map<string, MediaItem>();
   /** Normalized `sourcePath` -> list of MediaItems in chronological revision order. */
   private bySource = new Map<string, MediaItem[]>();
   /** Tool item id -> host timestamp & baseline captured when tool started. */
@@ -639,6 +668,7 @@ export class MediaTracker {
   private processedAssistantPaths = new Set<string>();
   private generation = 0;
   private disposed = false;
+  private deferThumbs = false;
 
   private thumbQueue: ThumbJob[] = [];
   private thumbRunning = 0;
@@ -660,6 +690,7 @@ export class MediaTracker {
     this.generation++;
     this.items = [];
     this.byHash.clear();
+    this.byLazyRef.clear();
     this.bySource.clear();
     this.toolStarts.clear();
     this.processedTools.clear();
@@ -668,6 +699,7 @@ export class MediaTracker {
     this.thumbQueue.length = 0;
     this.baselineReady = false;
     this.baseline.clear();
+    this.deferThumbs = false;
     this.dirty = true;
   }
 
@@ -678,12 +710,22 @@ export class MediaTracker {
   }
 
   /** Current gallery items (chronological order, capped at `MAX_MEDIA_ITEMS`). */
-  snapshot(): MediaItem[] {
-    return this.items.map((m) => ({
-      ...m,
-      ...(m.size ? { size: { ...m.size } } : { size: null }),
-      ...(m.aliases?.length ? { aliases: [...m.aliases] } : {}),
-    }));
+  snapshot(opts: { lazyImages?: boolean } = {}): MediaItem[] {
+    const includeLazy = opts.lazyImages !== false;
+    const out: MediaItem[] = [];
+    for (const m of this.items) {
+      if (!includeLazy && (m.lazy || isLazyImageRef(m.path))) continue;
+      const aliases = m.aliases?.length
+        ? (includeLazy ? [...m.aliases] : m.aliases.filter((a) => !isLazyImageRef(a)))
+        : undefined;
+      out.push({
+        ...m,
+        ...(m.size ? { size: { ...m.size } } : { size: null }),
+        ...(aliases?.length ? { aliases } : { aliases: undefined }),
+      });
+    }
+    for (const m of out) if (m.aliases === undefined) delete m.aliases;
+    return out;
   }
 
   consumeDirty(): boolean {
@@ -692,12 +734,12 @@ export class MediaTracker {
     return was;
   }
 
-  /** All staged paths (main + thumb) currently referenced by tracked media. */
+  /** All staged on-disk paths (main + thumb) currently referenced by tracked media. */
   referencedPaths(): string[] {
     const out: string[] = [];
     for (const m of this.items) {
-      out.push(m.path);
-      if (m.thumbPath) out.push(m.thumbPath);
+      if (!isLazyImageRef(m.path)) out.push(m.path);
+      if (m.thumbPath && !isLazyImageRef(m.thumbPath)) out.push(m.thumbPath);
     }
     return out;
   }
@@ -734,39 +776,126 @@ export class MediaTracker {
     this.toolStarts.set(item.id, { startMs, baseline: new Map(base) });
   }
 
-  /** Rebuild gallery metadata from a loaded history timeline (no Tier B live scan). */
+  /** Rebuild gallery metadata from a loaded history timeline (no Tier B live scan; deferred images stay zero-I/O). */
   rebuildHistory(
     timelineItems: Item[],
     fullOutputOf: (id: string) => string | undefined,
     prepareAssistant?: (it: AssistantItem) => void,
+    lazyLookup?: (ref: string) => LazyImage | undefined,
   ): void {
     this.reset();
-    for (const it of timelineItems) {
-      if (it.kind === "user") {
-        this.onUserItem(it);
-      } else if (it.kind === "tool") {
-        if (it.status === "done" || it.status === "error" || it.status === "declined") {
-          this.onToolEnded(it, fullOutputOf(it.id) ?? it.output, { live: false });
+    this.deferThumbs = true;
+    try {
+      for (const it of timelineItems) {
+        if (it.kind === "user") {
+          this.onUserItem(it, lazyLookup);
+        } else if (it.kind === "tool") {
+          if (it.status === "done" || it.status === "error" || it.status === "declined") {
+            this.onToolEnded(it, fullOutputOf(it.id) ?? it.output, { live: false, lazyLookup });
+          }
+        } else if (it.kind === "assistant" && !it.streaming) {
+          if (prepareAssistant && !it.blocks && (it.text.includes("![") || PICTURE_EXT_ANY.test(it.text))) {
+            prepareAssistant(it);
+          }
+          this.onAssistantItem(it);
         }
-      } else if (it.kind === "assistant" && !it.streaming) {
-        if (prepareAssistant && !it.blocks && (it.text.includes("![") || PICTURE_EXT_ANY.test(it.text))) {
-          prepareAssistant(it);
-        }
-        this.onAssistantItem(it);
       }
+    } finally {
+      this.deferThumbs = false;
+    }
+    // Enqueue thumbnails only for surviving non-lazy items (never for items evicted during history scan).
+    for (const [hash, m] of this.byHash) {
+      if (!m.lazy && !m.thumbPath) this.maybeEnqueueThumb(m, hash);
     }
     // Capture post-history baseline so subsequent live commands don't re-discover pre-existing files.
     this.baseline = scanCwdImagesSync(this.cwd);
     this.baselineReady = true;
   }
 
+  /** Updates a deferred gallery item in place once its `lazy-img://` ref has been materialized on disk. */
+  resolveLazy(
+    ref: string,
+    mat: { path: string; thumbPath?: string | null; size?: ImageSize | null; bytes?: number; mimeType?: string; contentHash?: string },
+  ): boolean {
+    const m = this.byLazyRef.get(ref);
+    if (!m) return false;
+    this.byLazyRef.delete(ref);
+    // If raw bytes match an already-tracked item (e.g. a bash/markdown output), merge cleanly instead of duplicating.
+    const dup = mat.contentHash ? this.byHash.get(mat.contentHash) : undefined;
+    if (dup && dup !== m) {
+      addAlias(dup, mat.path);
+      if (!dup.thumbPath && mat.thumbPath) dup.thumbPath = mat.thumbPath;
+      if ((dup.origin === "user" || dup.origin === "read") && m.origin !== "user" && m.origin !== "read") {
+        dup.origin = m.origin;
+        dup.autoTrigger = dup.autoTrigger || m.autoTrigger;
+      }
+      const idx = this.items.indexOf(m);
+      if (idx >= 0) this.items.splice(idx, 1);
+      for (const [h, item] of this.byHash) if (item === m) this.byHash.delete(h);
+      for (const [r, item] of this.byLazyRef) if (item === m) this.byLazyRef.set(r, dup);
+      if (this.thumbQueue.length) this.thumbQueue = this.thumbQueue.filter((j) => j.mediaId !== m.id);
+      if (m.sourcePath) {
+        const list = this.bySource.get(m.sourcePath);
+        if (list) {
+          const next = list.filter((x) => x !== m);
+          if (next.length) this.bySource.set(m.sourcePath, next);
+          else this.bySource.delete(m.sourcePath);
+        }
+      }
+      this.dirty = true;
+      return true;
+    }
+    if (m.path === ref) {
+      m.path = mat.path;
+    } else if (isLazyImageRef(m.path)) {
+      // Alias resolved before primary lazy ref: promote concrete path to `m.path` so `m` never stays lazy with `m.lazy` cleared.
+      m.path = mat.path;
+      if (m.aliases) {
+        m.aliases = m.aliases.filter((a) => a !== ref && a !== mat.path);
+        if (!m.aliases.length) delete m.aliases;
+      }
+    } else if (m.aliases) {
+      const i = m.aliases.indexOf(ref);
+      if (i >= 0) {
+        if (mat.path === m.path || m.aliases.includes(mat.path)) m.aliases.splice(i, 1);
+        else m.aliases[i] = mat.path;
+        if (!m.aliases.length) delete m.aliases;
+      }
+    }
+    if (mat.thumbPath) m.thumbPath = mat.thumbPath;
+    if (mat.size) m.size = mat.size;
+    if (typeof mat.bytes === "number" && mat.bytes > 0) m.bytes = mat.bytes;
+    if (mat.mimeType) m.mimeType = normalizeMediaMime(mat.mimeType);
+    if (mat.contentHash) this.byHash.set(mat.contentHash, m);
+    if (!isLazyImageRef(m.path)) delete m.lazy;
+    this.dirty = true;
+    return true;
+  }
+
   /** Track user-attached images (`origin: "user"`, `autoTrigger: false`). */
-  onUserItem(item: UserItem): void {
+  onUserItem(item: UserItem, lazyLookup?: (ref: string) => LazyImage | undefined): void {
     if (!item.imageFiles?.length || this.processedUsers.has(item.id)) return;
     this.processedUsers.add(item.id);
     for (const f of item.imageFiles) {
+      if (isLazyImageRef(f.path)) {
+        const lazy = lazyLookup?.(f.path);
+        if (lazy) {
+          this.ingestLazyImage({
+            ref: f.path,
+            lazy,
+            itemId: item.id,
+            origin: "user",
+            name: safeBasename(lazy.name ?? lazy.sourcePath ?? f.path, "attachment.png"),
+            ts: item.ts,
+            label: "User attachment",
+            autoTrigger: false,
+          });
+        }
+        continue;
+      }
       this.ingestStagedFile({
         stagedPath: f.path,
+        thumbPath: f.thumbPath ?? undefined,
         itemId: item.id,
         origin: "user",
         name: safeBasename(f.path, "attachment.png"),
@@ -807,7 +936,7 @@ export class MediaTracker {
    * - Source 3 (Tier B, live only): async bounded cwd scan if a shell/script tool had no Tier A hits
    * Returns any newly discovered staged `ImageFile`s that were also appended onto `item.imageFiles`.
    */
-  onToolEnded(item: ToolItem, fullOutput: string, opts: { live: boolean }): ImageFile[] {
+  onToolEnded(item: ToolItem, fullOutput: string, opts: { live: boolean; lazyLookup?: (ref: string) => LazyImage | undefined }): ImageFile[] {
     if (this.processedTools.has(item.id)) return [];
     this.processedTools.add(item.id);
 
@@ -819,8 +948,9 @@ export class MediaTracker {
     const label = toolLabel(item);
     const addedToolFiles: ImageFile[] = [];
 
-    // Source 1: explicit tool_result imageFiles (already saved under imageDir by Timeline).
+    // Source 1: explicit tool_result imageFiles (saved under imageDir / image-cache or deferred lazy-img:// refs).
     const readTool = isReadLikeTool(item);
+    const hadEmbeddedImages = Boolean(item.imageFiles?.length);
     if (item.imageFiles?.length) {
       const sourceHint = item.detail.type === "read" || item.detail.type === "write" || item.detail.type === "edit"
         ? item.detail.path
@@ -829,8 +959,26 @@ export class MediaTracker {
         const displayName = sourceHint && item.imageFiles.length === 1
           ? safeBasename(sourceHint, safeBasename(f.path, "image.png"))
           : safeBasename(f.path, "image.png");
+        if (isLazyImageRef(f.path)) {
+          const lazy = opts.lazyLookup?.(f.path);
+          if (lazy) {
+            this.ingestLazyImage({
+              ref: f.path,
+              lazy,
+              sourcePath: sourceHint && item.imageFiles.length === 1 ? sourceHint : lazy.sourcePath,
+              itemId: item.id,
+              origin: readTool ? "read" : "tool_result",
+              name: displayName,
+              ts: endMs,
+              label,
+              autoTrigger: !readTool,
+            });
+          }
+          continue;
+        }
         this.ingestStagedFile({
           stagedPath: f.path,
+          thumbPath: f.thumbPath ?? undefined,
           sourcePath: sourceHint && item.imageFiles.length === 1 ? sourceHint : undefined,
           itemId: item.id,
           origin: readTool ? "read" : "tool_result",
@@ -842,8 +990,9 @@ export class MediaTracker {
       }
     }
 
-    // Referenced / read images: attach compact inline thumbnails & list under Gallery -> All without auto-triggering.
+    // Referenced / read images: only scan disk when the Read tool did not already embed image data.
     if (item.status !== "declined" && readTool) {
+      if (hadEmbeddedImages) return addedToolFiles;
       const readCands: string[] = [];
       const seenRead = new Set<string>();
       const addReadCand = (p: string) => {
@@ -1001,8 +1150,63 @@ export class MediaTracker {
     return true;
   }
 
+  /** Registers a deferred `LazyImage` in gallery metadata with zero disk I/O and zero thumbnailing. */
+  private ingestLazyImage(p: {
+    ref: string;
+    lazy: LazyImage;
+    sourcePath?: string;
+    itemId: string;
+    origin: MediaOrigin;
+    name: string;
+    ts: number;
+    label?: string;
+    autoTrigger: boolean;
+  }): MediaItem {
+    const hash = p.lazy.key;
+    const existing = this.byHash.get(hash);
+    if (existing) {
+      let changed = false;
+      if (addAlias(existing, p.ref)) changed = true;
+      this.byLazyRef.set(p.ref, existing);
+      if ((existing.origin === "user" || existing.origin === "read") && p.origin !== "user" && p.origin !== "read") {
+        existing.origin = p.origin;
+        existing.autoTrigger = existing.autoTrigger || p.autoTrigger;
+        changed = true;
+      }
+      if (!existing.sourcePath && p.sourcePath) {
+        existing.sourcePath = p.sourcePath;
+        existing.sourceGroup = sourceGroupFor(p.sourcePath);
+        changed = true;
+      }
+      if (changed) this.dirty = true;
+      return existing;
+    }
+
+    const item = this.recordNew({
+      hash,
+      stagedPath: p.ref,
+      sourcePath: p.sourcePath,
+      itemId: p.itemId,
+      origin: p.origin,
+      name: p.name,
+      mimeType: normalizeMediaMime(p.lazy.mimeType),
+      size: p.lazy.size,
+      bytes: p.lazy.bytes,
+      ts: p.ts,
+      label: clampLabel(p.label),
+      autoTrigger: p.autoTrigger,
+      lazy: true,
+    });
+    // Register `byLazyRef` ONLY if the new item survived `recordNew()` eviction.
+    if (this.items.includes(item)) {
+      this.byLazyRef.set(p.ref, item);
+    }
+    return item;
+  }
+
   private ingestStagedFile(p: {
     stagedPath: string;
+    thumbPath?: string;
     sourcePath?: string;
     itemId: string;
     origin: MediaOrigin;
@@ -1023,12 +1227,10 @@ export class MediaTracker {
     const existing = this.byHash.get(hash);
     if (existing) {
       let changed = false;
-      if (p.stagedPath !== existing.path) {
-        existing.aliases ??= [];
-        if (!existing.aliases.includes(p.stagedPath)) {
-          existing.aliases.push(p.stagedPath);
-          changed = true;
-        }
+      if (addAlias(existing, p.stagedPath)) changed = true;
+      if (!existing.thumbPath && p.thumbPath) {
+        existing.thumbPath = p.thumbPath;
+        changed = true;
       }
       // Upgrade metadata if a richer source arrives (e.g., command/markdown with real filename vs user/read).
       if ((existing.origin === "user" || existing.origin === "read") && p.origin !== "user" && p.origin !== "read") {
@@ -1051,6 +1253,7 @@ export class MediaTracker {
     const item = this.recordNew({
       hash,
       stagedPath: p.stagedPath,
+      thumbPath: p.thumbPath,
       sourcePath: p.sourcePath,
       itemId: p.itemId,
       origin: p.origin,
@@ -1111,7 +1314,15 @@ export class MediaTracker {
 
     const name = safeBasename(p.absPath, `image${MIME_TO_EXT[mimeType] ?? ".png"}`);
     const diskName = safeDiskFilename(name, mimeType);
-    const stagedPath = this.stageBytes(hash, diskName, bytes) ?? p.absPath;
+    let stagedPath: string;
+    if (this.imageDir) {
+      const staged = this.stageBytes(hash, diskName, bytes);
+      // Fail closed when gallery staging fails (e.g. ENOSPC): never attach the user's original path as a staged copy.
+      if (!staged) return null;
+      stagedPath = staged;
+    } else {
+      stagedPath = p.absPath;
+    }
 
     const item = this.recordNew({
       hash,
@@ -1124,7 +1335,7 @@ export class MediaTracker {
       size,
       bytes: bytes.length,
       ts: p.ts,
-      label: p.label,
+      label: clampLabel(p.label),
       autoTrigger: p.autoTrigger,
     });
     return { item, stagedPath: item.path, size: item.size };
@@ -1136,9 +1347,23 @@ export class MediaTracker {
       const folder = join(this.imageDir, `gallery-${hash.slice(0, 16)}`);
       const dest = join(folder, diskName);
       mkdirSync(folder, { recursive: true, mode: 0o700 });
-      if (!existsSync(dest)) {
-        writeFileSync(dest, bytes, { mode: 0o600 });
-        try { chmodSync(dest, 0o600); } catch {}
+      try {
+        const st = lstatSync(dest);
+        if (st.isSymbolicLink() || !st.isFile()) return null;
+        if (st.size > 0) return dest;
+      } catch {}
+      const tmp = join(folder, `.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`);
+      writeFileSync(tmp, bytes, { mode: 0o600, flag: "wx" });
+      try { chmodSync(tmp, 0o600); } catch {}
+      try {
+        renameSync(tmp, dest);
+      } catch {
+        try { rmSync(tmp, { force: true }); } catch {}
+        try {
+          const st = lstatSync(dest);
+          if (st.isFile() && st.size > 0) return dest;
+        } catch {}
+        return null;
       }
       return dest;
     } catch (e) {
@@ -1150,6 +1375,7 @@ export class MediaTracker {
   private recordNew(p: {
     hash: string;
     stagedPath: string;
+    thumbPath?: string;
     sourcePath?: string;
     itemId: string;
     origin: MediaOrigin;
@@ -1160,6 +1386,7 @@ export class MediaTracker {
     ts: number;
     label?: string;
     autoTrigger: boolean;
+    lazy?: boolean;
   }): MediaItem {
     let revision: number | undefined;
     if (p.sourcePath) {
@@ -1177,15 +1404,17 @@ export class MediaTracker {
       itemId: p.itemId,
       origin: p.origin,
       path: p.stagedPath,
+      ...(p.thumbPath ? { thumbPath: p.thumbPath } : {}),
       ...(p.sourcePath ? { sourcePath: p.sourcePath, sourceGroup: sourceGroupFor(p.sourcePath) } : {}),
-      name: p.name,
-      mimeType: p.mimeType,
+      name: safeBasename(p.name, "image.png"),
+      mimeType: normalizeMediaMime(p.mimeType),
       size: p.size,
       bytes: p.bytes,
       ts: p.ts,
-      ...(p.label ? { label: p.label } : {}),
+      ...(clampLabel(p.label) ? { label: clampLabel(p.label) } : {}),
       ...(revision !== undefined ? { revision } : {}),
       autoTrigger: p.autoTrigger,
+      ...(p.lazy ? { lazy: true } : {}),
     };
 
     this.items.push(item);
@@ -1197,13 +1426,20 @@ export class MediaTracker {
     }
 
     // Cap list length to protect QuickJS heap & snapshot size.
+    // Prefer evicting non-output references (read/user) before evicting produced outputs.
     while (this.items.length > MAX_MEDIA_ITEMS) {
-      const dropped = this.items.shift()!;
+      const nonOutIdx = this.items.findIndex((m) => !m.autoTrigger);
+      const dropIdx = nonOutIdx >= 0 ? nonOutIdx : 0;
+      const dropped = this.items.splice(dropIdx, 1)[0]!;
+      // Remove EVERY hash key (lazy key + raw contentHash) pointing to the evicted item.
       for (const [h, m] of this.byHash) {
-        if (m === dropped) {
-          this.byHash.delete(h);
-          break;
-        }
+        if (m === dropped) this.byHash.delete(h);
+      }
+      for (const [ref, m] of this.byLazyRef) {
+        if (m === dropped) this.byLazyRef.delete(ref);
+      }
+      if (this.thumbQueue.length) {
+        this.thumbQueue = this.thumbQueue.filter((j) => j.mediaId !== dropped.id);
       }
       if (dropped.sourcePath) {
         const list = this.bySource.get(dropped.sourcePath);
@@ -1220,25 +1456,33 @@ export class MediaTracker {
     trimSet(this.processedAssistantPaths);
 
     this.dirty = true;
-    this.maybeEnqueueThumb(item, p.hash);
+    if (!item.lazy && !item.thumbPath && !this.deferThumbs) {
+      this.maybeEnqueueThumb(item, p.hash);
+    }
     return item;
   }
 
   private maybeEnqueueThumb(item: MediaItem, hash: string): void {
-    if (!this.generateThumbs || !this.magickAvailable || !this.imageDir) return;
+    if (!this.generateThumbs || !this.magickAvailable || !this.imageDir || item.lazy || item.thumbPath) return;
     if (item.mimeType === "image/svg+xml") return;
     if (!MIME_TO_MAGICK_CODER[item.mimeType]) return;
     if (!item.size || (item.size.w <= THUMB_THRESHOLD && item.size.h <= THUMB_THRESHOLD)) return;
+    if (item.size.w > MAX_THUMB_DIM_INPUT || item.size.h > MAX_THUMB_DIM_INPUT || item.size.w * item.size.h > MAX_THUMB_PIXELS_INPUT) return;
     // Refuse to pass any path containing ImageMagick metacharacters (`[]:@%` / control chars).
     if (/[\x00-\x1f[\]:@%]/.test(item.path)) return;
+    if (this.thumbQueue.length >= MAX_THUMB_QUEUE) return;
 
     const ext = item.mimeType === "image/jpeg" ? "jpg" : "png";
     const folder = join(this.imageDir, `gallery-${hash.slice(0, 16)}`);
     const destPath = join(folder, `thumb.${ext}`);
-    if (existsSync(destPath)) {
-      item.thumbPath = destPath;
-      return;
-    }
+    try {
+      const st = lstatSync(destPath);
+      if (st.isSymbolicLink() || !st.isFile()) return;
+      if (st.size > 0) {
+        item.thumbPath = destPath;
+        return;
+      }
+    } catch {}
     this.thumbQueue.push({ mediaId: item.id, srcPath: item.path, destPath, mimeType: item.mimeType });
     this.pumpThumbQueue();
   }
@@ -1252,17 +1496,23 @@ export class MediaTracker {
       if (!coder || /[\x00-\x1f[\]:@%]/.test(job.srcPath)) continue;
       this.thumbRunning++;
       try {
-        mkdirSync(join(job.destPath, ".."), { recursive: true, mode: 0o700 });
+        mkdirSync(dirname(job.destPath), { recursive: true, mode: 0o700 });
       } catch {
         this.thumbRunning--;
         continue;
       }
       const tmpPath = `${job.destPath}.tmp.${process.pid}.${Date.now()}`;
-      const inputSpec = job.mimeType === "image/gif" ? `${coder}:${job.srcPath}[0]` : `${coder}:${job.srcPath}`;
+      const inputSpec = job.mimeType === "image/gif" || job.mimeType === "image/webp"
+        ? `${coder}:${job.srcPath}[0]`
+        : `${coder}:${job.srcPath}`;
       const outCoder = job.destPath.endsWith(".jpg") ? "jpeg" : "png";
       const args = [
         "-limit", "memory", "128MiB",
         "-limit", "map", "256MiB",
+        "-limit", "disk", "256MiB",
+        "-limit", "area", "128MiB",
+        "-limit", "width", String(MAX_THUMB_DIM_INPUT),
+        "-limit", "height", String(MAX_THUMB_DIM_INPUT),
         "-limit", "time", "6",
         inputSpec,
         "-auto-orient",
@@ -1282,6 +1532,14 @@ export class MediaTracker {
           }
         } else if (!this.disposed && gen === this.generation) {
           try {
+            try {
+              const dstSt = lstatSync(job.destPath);
+              if (dstSt.isSymbolicLink() || !dstSt.isFile()) {
+                try { rmSync(tmpPath, { force: true }); } catch {}
+                this.pumpThumbQueue();
+                return;
+              }
+            } catch {}
             try { chmodSync(tmpPath, 0o600); } catch {}
             renameSync(tmpPath, job.destPath);
             try { chmodSync(job.destPath, 0o600); } catch {}

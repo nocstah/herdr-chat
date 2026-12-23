@@ -1,12 +1,14 @@
 // Claude Code's session files: ~/.claude/projects/<cwd, non-alphanumerics → '-'>/<id>.jsonl
 // ($CLAUDE_CONFIG_DIR instead of ~/.claude), and the CLI's live-process registry
 // ~/.claude/sessions/<pid>.json.
-import { readdirSync, statSync, readFileSync, realpathSync, openSync, readSync, closeSync, existsSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { join, basename } from "node:path";
 import { homedir } from "node:os";
 import { createHash } from "node:crypto";
 import type { ImageBlock, NormalizedEvent, SessionInfo, SessionScope } from "../types.ts";
-import { jsonlFiles, subdirs } from "../../jsonl.ts";
+import { jsonlFiles, readJsonlFrom, subdirs, type JsonlTailCursor, type OversizedLineInfo } from "../../jsonl.ts";
+import { makeJsonlLazyImage } from "../../image-cache.ts";
+import { MAX_PICTURE } from "../../render.ts";
 import { isSystemEnvelope } from "../../envelopes.ts";
 
 type Rec = Record<string, any>;
@@ -36,33 +38,211 @@ export function sessionIdOf(path: string): string {
   return basename(path).replace(/\.jsonl$/, "");
 }
 
-const MAX_READ = 32 * 1024 * 1024;
+/**
+ * Claude Code telemetry/housekeeping JSONL records that carry no UI timeline
+ * state (including `api-request-blob`, which duplicates hundreds of MiB of
+ * base64 images). Their `"type"` field is written at byte 1, so we skip them
+ * before buffering or decoding the line.
+ */
+export const CLAUDE_SKIP_HEAD_RE =
+  /^\{"type":"(?:api-request-blob|api-request|api-request-route|api-request-shape|call-started|file-history-snapshot|last-prompt|ai-title|atis-latch|mode|session-owner|tools-used)"[,}]/;
 
-/** The records of a transcript (at most 32 MiB of it); unparsable lines are skipped. */
-export function readTranscript(path: string): Rec[] {
-  let size: number;
+function dimensionsHint(tur: unknown): { w: number; h: number } | null {
+  const d = (tur as Rec)?.file?.dimensions;
+  if (!d || typeof d !== "object") return null;
+  const w = Number(d.displayWidth ?? d.originalWidth);
+  const h = Number(d.displayHeight ?? d.originalHeight);
+  return Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0 ? { w: Math.round(w), h: Math.round(h) } : null;
+}
+
+/**
+ * Strips duplicated `toolUseResult.file.base64` payloads and replaces embedded
+ * base64 image blocks with lightweight byte-range `LazyImage` pointers so a
+ * parsed transcript keeps tens of MiB in heap instead of gigabytes.
+ */
+export function slimClaudeRecord(r: Rec, file: string, start: number, end: number): Rec {
+  if (!r || typeof r !== "object") return r;
+  if (r.type === "user") {
+    let sizeHint: { w: number; h: number } | null = null;
+    if (r.toolUseResult && typeof r.toolUseResult === "object" && !Array.isArray(r.toolUseResult)) {
+      sizeHint = dimensionsHint(r.toolUseResult);
+      if (r.toolUseResult.file && typeof r.toolUseResult.file === "object" && typeof r.toolUseResult.file.base64 === "string") {
+        const { base64: _drop, ...fileRest } = r.toolUseResult.file;
+        r.toolUseResult = { ...r.toolUseResult, file: fileRest };
+      }
+    }
+    const content = r.message?.content;
+    if (Array.isArray(content)) {
+      for (let ci = 0; ci < content.length; ci++) {
+        const b = content[ci];
+        if (!b || typeof b !== "object") continue;
+        if (b.type === "image" && b.source?.type === "base64" && typeof b.source.data === "string" && b.source.data.length) {
+          const mimeType = typeof b.source.media_type === "string" ? b.source.media_type : "image/png";
+          b.source = {
+            type: "lazy",
+            lazy: makeJsonlLazyImage({
+              file,
+              start,
+              end,
+              mimeType,
+              base64: b.source.data,
+              extractBase64: (p) => {
+                const s = p?.message?.content?.[ci]?.source;
+                return typeof s?.data === "string" ? s.data : null;
+              },
+            }),
+          };
+        } else if (b.type === "tool_result" && Array.isArray(b.content)) {
+          for (let si = 0; si < b.content.length; si++) {
+            const sub = b.content[si];
+            if (!sub || typeof sub !== "object") continue;
+            if (sub.type === "image" && sub.source?.type === "base64" && typeof sub.source.data === "string" && sub.source.data.length) {
+              const mimeType = typeof sub.source.media_type === "string" ? sub.source.media_type : "image/png";
+              sub.source = {
+                type: "lazy",
+                lazy: makeJsonlLazyImage({
+                  file,
+                  start,
+                  end,
+                  mimeType,
+                  base64: sub.source.data,
+                  sizeHint: b.content.length === 1 ? sizeHint : null,
+                  extractBase64: (p) => {
+                    const s = p?.message?.content?.[ci]?.content?.[si]?.source;
+                    return typeof s?.data === "string" ? s.data : null;
+                  },
+                }),
+              };
+            }
+          }
+        }
+      }
+    }
+  } else if (r.type === "attachment" && r.attachment?.type === "queued_command" && Array.isArray(r.attachment.prompt)) {
+    const prompt = r.attachment.prompt;
+    for (let pi = 0; pi < prompt.length; pi++) {
+      const b = prompt[pi];
+      if (!b || typeof b !== "object") continue;
+      if (b.type === "image" && b.source?.type === "base64" && typeof b.source.data === "string" && b.source.data.length) {
+        const mimeType = typeof b.source.media_type === "string" ? b.source.media_type : "image/png";
+        b.source = {
+          type: "lazy",
+          lazy: makeJsonlLazyImage({
+            file,
+            start,
+            end,
+            mimeType,
+            base64: b.source.data,
+            extractBase64: (p) => {
+              const s = p?.attachment?.prompt?.[pi]?.source;
+              return typeof s?.data === "string" ? s.data : null;
+            },
+          }),
+        };
+      }
+    }
+  }
+  return r;
+}
+
+function extractJsonStringField(text: string, field: string): string | null {
+  const re = new RegExp(`"${field}"\\s*:\\s*"((?:\\\\.|[^"\\\\]){1,256})"`);
+  const m = re.exec(text);
+  if (!m) return null;
   try {
-    size = statSync(path).size;
+    const val = JSON.parse(`"${m[1]}"`);
+    return typeof val === "string" && val.length > 0 ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildOversizedClaudeStub(info: OversizedLineInfo): Rec | null {
+  const edge = `${info.head}\n${info.tail}`;
+  if (/"isSidechain"\s*:\s*true\b/.test(edge)) return null;
+  const uuid = extractJsonStringField(info.head, "uuid") ?? extractJsonStringField(info.tail, "uuid");
+  if (!uuid) return null;
+  const parentUuid = extractJsonStringField(info.head, "parentUuid") ?? extractJsonStringField(info.tail, "parentUuid");
+  const logicalParentUuid = extractJsonStringField(info.head, "logicalParentUuid") ?? extractJsonStringField(info.tail, "logicalParentUuid");
+  const timestamp = extractJsonStringField(info.head, "timestamp") ?? extractJsonStringField(info.tail, "timestamp");
+  return {
+    type: "system",
+    subtype: "oversized_stub",
+    uuid,
+    ...(parentUuid ? { parentUuid } : {}),
+    ...(logicalParentUuid ? { logicalParentUuid } : {}),
+    ...(timestamp ? { timestamp } : {}),
+    oversizedBytes: info.bytes,
+  };
+}
+
+export type ReadClaudeTranscriptResult = {
+  records: Rec[];
+  /** Records paired with the file byte offset immediately after their newline (for per-record cursor commits). */
+  entries: Array<{ rec: Rec; end: number }>;
+  next: number;
+  size: number;
+  truncated: boolean;
+  missing: boolean;
+  oversized: number;
+};
+
+/**
+ * Streams a Claude Code JSONL transcript from byte `from`, skipping telemetry
+ * records, slimming embedded base64 images into byte-range `LazyImage`s, and
+ * preserving `uuid`/`parentUuid` chain stubs for skipped >64 MiB lines.
+ */
+export function readClaudeTranscriptFrom(
+  path: string,
+  opts: {
+    from?: number;
+    completeOnly?: boolean;
+    maxLineBytes?: number;
+    cursor?: JsonlTailCursor | null;
+    onOversized?: (info: OversizedLineInfo) => void;
+  } = {},
+): ReadClaudeTranscriptResult {
+  const records: Rec[] = [];
+  const entries: Array<{ rec: Rec; end: number }> = [];
+  const res = readJsonlFrom(
+    path,
+    {
+      from: opts.from ?? 0,
+      completeOnly: opts.completeOnly ?? false,
+      ...(opts.maxLineBytes !== undefined ? { maxLineBytes: opts.maxLineBytes } : {}),
+      cursor: opts.cursor,
+      skipHead: (head) => CLAUDE_SKIP_HEAD_RE.test(head),
+      onOversized: (info) => {
+        opts.onOversized?.(info);
+        const stub = buildOversizedClaudeStub(info);
+        if (stub) {
+          records.push(stub);
+          entries.push({ rec: stub, end: info.end + 1 });
+        }
+      },
+    },
+    ({ line, start, end }) => {
+      if (!line.trim()) return;
+      try {
+        const r = JSON.parse(line);
+        if (r && typeof r === "object") {
+          const slim = slimClaudeRecord(r, path, start, end);
+          records.push(slim);
+          entries.push({ rec: slim, end: end + 1 });
+        }
+      } catch {}
+    },
+  );
+  return { records, entries, next: res.next, size: res.size, truncated: res.truncated, missing: res.missing, oversized: res.oversized };
+}
+
+/** The records of a transcript (streamed safely past 512 MiB); unparsable and telemetry lines are skipped. */
+export function readTranscript(path: string): Rec[] {
+  try {
+    return readClaudeTranscriptFrom(path, { from: 0, completeOnly: false }).records;
   } catch {
     return [];
   }
-  const n = Math.min(size, MAX_READ);
-  const buf = Buffer.alloc(n);
-  const fd = openSync(path, "r");
-  try {
-    readSync(fd, buf, 0, n, 0);
-  } finally {
-    closeSync(fd);
-  }
-  const out: Rec[] = [];
-  for (const line of buf.toString("utf8").split("\n")) {
-    if (!line.trim()) continue;
-    try {
-      const r = JSON.parse(line);
-      if (r && typeof r === "object") out.push(r);
-    } catch {}
-  }
-  return out;
 }
 
 /**
@@ -73,7 +253,23 @@ export function readTranscript(path: string): Rec[] {
  * so it can't be resumed here" (2.1.329), so a chat can't take it over.
  */
 export function codeModeSession(path: string): boolean {
-  return readTranscript(path).some((r) => r.type === "repl-mode" && r.replMode === true);
+  let found = false;
+  try {
+    readJsonlFrom(
+      path,
+      { from: 0, completeOnly: false, skipHead: (head) => !head.includes('"repl-mode"') },
+      ({ line }) => {
+        try {
+          const r = JSON.parse(line);
+          if (r?.type === "repl-mode" && r.replMode === true) {
+            found = true;
+            return false;
+          }
+        } catch {}
+      },
+    );
+  } catch {}
+  return found;
 }
 
 /** A user record that a person typed (not a tool result, a CLI marker or a meta record). */
@@ -131,14 +327,37 @@ export function sentImages(text: string): { text: string; files: string[] } {
   return files.length ? { text: rest, files } : { text, files };
 }
 
-/** A sent image's file as an image block, while it's there. */
+/** A sent image's file as an image block, safely read with O_NONBLOCK, regular-file check, size cap and magic bytes. */
 export function imageFile(path: string): ImageBlock | null {
-  const ext = path.replace(/^.*\./, "").toLowerCase();
-  const mimeType = ext === "jpg" || ext === "jpeg" ? "image/jpeg" : ext === "gif" ? "image/gif" : ext === "webp" ? "image/webp" : "image/png";
+  if (!path || path.includes("\0")) return null;
+  let fd: number | null = null;
   try {
-    return { data: readFileSync(path).toString("base64"), mimeType };
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size <= 0 || st.size > MAX_PICTURE) return null;
+    const cap = Math.min(MAX_PICTURE, st.size) + 1;
+    const buf = Buffer.allocUnsafe(cap);
+    let total = 0;
+    while (total < cap) {
+      const n = readSync(fd, buf, total, cap - total, total);
+      if (n <= 0) break;
+      total += n;
+    }
+    if (total <= 0 || total > MAX_PICTURE) return null;
+    const bytes = buf.subarray(0, total);
+    let mimeType: string | null = null;
+    if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) mimeType = "image/png";
+    else if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) mimeType = "image/jpeg";
+    else if (bytes.length >= 6 && /^GIF8[79]a$/.test(bytes.subarray(0, 6).toString("latin1"))) mimeType = "image/gif";
+    else if (bytes.length >= 12 && bytes.subarray(0, 4).toString("latin1") === "RIFF" && bytes.subarray(8, 12).toString("latin1") === "WEBP") mimeType = "image/webp";
+    if (!mimeType) return null;
+    return { data: bytes.toString("base64"), mimeType };
   } catch {
     return null;
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch {}
+    }
   }
 }
 
@@ -229,20 +448,34 @@ export function describeSession(path: string): SessionInfo | null {
   let count = 0;
   let cwd: string | null = null;
   const ids = new Set<string>();
-  for (const r of readTranscript(path)) {
-    if (r.type === "custom-title" && typeof r.customTitle === "string") name = r.customTitle || null;
-    if (!cwd && typeof r.cwd === "string" && r.cwd) cwd = r.cwd;
-    if (r.isSidechain) continue;
-    const p = promptText(r);
-    if (p !== null) {
-      count++;
-      if (!first && isHumanPrompt(r, p)) first = p.slice(0, 200);
-    } else if (r.type === "assistant" && !r.isVirtual && typeof r.message?.id === "string" && !ids.has(r.message.id)) {
-      // (Code Mode records each call its code made as an assistant record of its own, `isVirtual`: not a message.)
-      ids.add(r.message.id);
-      count++;
-    }
-  }
+  try {
+    readJsonlFrom(
+      path,
+      { from: 0, completeOnly: false, skipHead: (head) => CLAUDE_SKIP_HEAD_RE.test(head) },
+      ({ line }) => {
+        if (!line.trim()) return;
+        let r: Rec;
+        try {
+          r = JSON.parse(line);
+          if (!r || typeof r !== "object") return;
+        } catch {
+          return;
+        }
+        if (r.type === "custom-title" && typeof r.customTitle === "string") name = r.customTitle || null;
+        if (!cwd && typeof r.cwd === "string" && r.cwd) cwd = r.cwd;
+        if (r.isSidechain) return;
+        const p = promptText(r);
+        if (p !== null) {
+          count++;
+          if (!first && isHumanPrompt(r, p)) first = p.slice(0, 200);
+        } else if (r.type === "assistant" && !r.isVirtual && typeof r.message?.id === "string" && !ids.has(r.message.id)) {
+          // (Code Mode records each call its code made as an assistant record of its own, `isVirtual`: not a message.)
+          ids.add(r.message.id);
+          count++;
+        }
+      },
+    );
+  } catch {}
   return { path, name, firstMessage: first, modified: st.mtimeMs, messageCount: count, cwd };
 }
 

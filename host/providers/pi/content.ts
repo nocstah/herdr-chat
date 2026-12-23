@@ -1,5 +1,5 @@
 // Pi's content blocks ({type:"text",text} | {type:"image",data,mimeType}) → text and images.
-import type { ImageBlock } from "../types.ts";
+import { isLazyImage, type AnyImageBlock } from "../types.ts";
 
 type Rec = Record<string, any>;
 
@@ -28,11 +28,15 @@ export function countImages(content: unknown): number {
   return Array.isArray(content) ? content.filter((b) => b && b.type === "image").length : 0;
 }
 
-export function imageBlocks(content: unknown): ImageBlock[] {
+export function imageBlocks(content: unknown): AnyImageBlock[] {
   if (!Array.isArray(content)) return [];
-  return content
-    .filter((b) => b && b.type === "image" && typeof b.data === "string" && b.data.length > 0)
-    .map((b) => ({ data: b.data, mimeType: typeof b.mimeType === "string" ? b.mimeType : "image/png" }));
+  const out: AnyImageBlock[] = [];
+  for (const b of content as Rec[]) {
+    if (!b || b.type !== "image") continue;
+    if (b.lazy && isLazyImage(b.lazy)) out.push(b.lazy);
+    else if (typeof b.data === "string" && b.data.length > 0) out.push({ data: b.data, mimeType: typeof b.mimeType === "string" ? b.mimeType : "image/png" });
+  }
+  return out;
 }
 
 /** A tool result's text: `{content}` blocks, a string, or JSON. */
@@ -47,6 +51,6 @@ export function resultText(result: unknown): string {
   }
 }
 
-export function resultImages(result: unknown): ImageBlock[] {
+export function resultImages(result: unknown): AnyImageBlock[] {
   return result && typeof result === "object" ? imageBlocks((result as Rec).content) : [];
 }

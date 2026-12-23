@@ -22,9 +22,8 @@
 //   level (`/thinking <level>`).
 import { execFile, spawn } from "node:child_process";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { randomUUID } from "node:crypto";
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { bindPiSession, isPiTui, LINUX_IO } from "./bind.ts";
 import type { PiBindIO, PiBinding } from "./bind.ts";
 import { activeBranchEntries, PiSessionFollower } from "./items.ts";
@@ -35,13 +34,14 @@ import type { PiCatalogModel } from "./models.ts";
 import { piAtPrompt, piEditorText, piMovesTo, piPromptKey, readPiFooter, readPiPrompt } from "./screen.ts";
 import type { PiFooterInfo, PiPrompt } from "./screen.ts";
 import { PI_THINKING_LEVELS, modelEnabled } from "./adapter.ts";
-import { agentDir, readSettings } from "./sessions.ts";
+import { agentDir, clonePiSessionForFork, readPiEntriesFrom, readSettings } from "./sessions.ts";
 import { PI_TOOLS } from "./tools.ts";
 import { imageLines, pruneImages, saveImages } from "../sent-images.ts";
 import { waitForPrompt } from "../prompt-wait.ts";
 import { forkingNow, refuseFork, refuseInput, typeUntil } from "../terminal-fork.ts";
 import { typedText } from "../../skill.ts";
 import { isSystemEnvelope } from "../../envelopes.ts";
+import { createTailCursor, resetTailCursor, TailGuard, type JsonlTailCursor } from "../../jsonl.ts";
 import type { PromptWait } from "../prompt-wait.ts";
 import { AgentError } from "../types.ts";
 import type {
@@ -158,6 +158,8 @@ export class PiTerminalAdapter implements ProviderAdapter {
   private tuiArgv: string[] = [];
   private follower: PiSessionFollower | null = null;
   private offset = 0;
+  private tailCursor: JsonlTailCursor = createTailCursor();
+  private tailGuard: TailGuard;
   private awaitingHistory = false;
   private started = false;
   private running = false;
@@ -190,6 +192,7 @@ export class PiTerminalAdapter implements ProviderAdapter {
   constructor(opts: PiTerminalOptions) {
     this.opts = opts;
     this.io = opts.io ?? LINUX_IO;
+    this.tailGuard = new TailGuard((msg) => this.log(msg));
     this.snapshot = new Promise((r) => (this.gotSnapshot = r));
     if (opts.sentDir) pruneImages(opts.sentDir);
   }
@@ -455,6 +458,8 @@ export class PiTerminalAdapter implements ProviderAdapter {
       this.sessionId = b.id;
       this.follower = null;
       this.offset = 0;
+      resetTailCursor(this.tailCursor);
+      this.tailGuard.reset();
       this.clearQueued();
       if (!first) this.awaitingHistory = true;
       this.emit({ type: "session", id: b.id, file: b.path, ...(first ? {} : { reload: true }) });
@@ -463,58 +468,44 @@ export class PiTerminalAdapter implements ProviderAdapter {
     }
   }
 
-  /** Reads complete lines from `this.file` starting at byte `from`. */
-  private read(from: number): { lines: string[]; next: number } {
-    const file = this.file;
-    if (!file) return { lines: [], next: from };
-    let size: number;
-    try {
-      size = statSync(file).size;
-    } catch {
-      return { lines: [], next: from };
-    }
-    if (size <= from) return { lines: [], next: from };
-    const buf = Buffer.alloc(size - from);
-    const fd = openSync(file, "r");
-    try {
-      readSync(fd, buf, 0, buf.length, from);
-    } finally {
-      closeSync(fd);
-    }
-    const end = buf.lastIndexOf(0x0a);
-    if (end < 0) return { lines: [], next: from };
-    return { lines: buf.subarray(0, end).toString("utf8").split("\n"), next: from + end + 1 };
-  }
-
-  private parse(lines: string[]): Rec[] {
-    const out: Rec[] = [];
-    for (const l of lines) {
-      if (!l.trim()) continue;
-      try {
-        const r = JSON.parse(l);
-        if (r && typeof r === "object") out.push(r);
-      } catch {}
-    }
-    return out;
+  /** Streams complete slimmed entries from `file` starting at byte `from`. */
+  private readEntries(from: number, file = this.file, cursor: JsonlTailCursor | null = null): {
+    entries: Array<{ rec: Rec; end: number }>;
+    records: Rec[];
+    next: number;
+    truncated: boolean;
+  } {
+    if (!file) return { entries: [], records: [], next: from, truncated: false };
+    return readPiEntriesFrom(file, {
+      from,
+      completeOnly: true,
+      cursor,
+      onOversized: ({ bytes }) => this.log(`skipped oversized session line (${(bytes / (1024 * 1024)).toFixed(1)} MiB)`),
+    });
   }
 
   private tail(): void {
+    if (!this.file || this.disposed || this.awaitingHistory) return;
+    this.tailGuard.run(() => this.tailOnce());
+  }
+
+  private tailOnce(): void {
     if (!this.file || this.disposed || this.awaitingHistory) return;
     if (!this.follower) {
       if (!existsSync(this.file)) return;
       this.follower = new PiSessionFollower({ lookupModel: this.lookupModel });
       if (this.footerInfo?.contextWindow) this.follower.setContextWindow(this.footerInfo.contextWindow);
       this.offset = 0;
+      resetTailCursor(this.tailCursor);
     }
-    try {
-      if (statSync(this.file).size < this.offset) this.offset = 0;
-    } catch {
-      return;
+    let { entries, next, truncated } = this.readEntries(this.offset, this.file, this.tailCursor);
+    if (truncated) {
+      this.offset = 0;
+      resetTailCursor(this.tailCursor);
+      ({ entries, next } = this.readEntries(0, this.file, this.tailCursor));
     }
-    const { lines, next } = this.read(this.offset);
-    this.offset = next;
     let ended = false;
-    for (const r of this.parse(lines)) {
+    for (const { rec: r, end } of entries) {
       const before = this.follower.turn;
       const evs = this.follower.feed(r);
       if (this.follower.branched) {
@@ -522,13 +513,16 @@ export class PiTerminalAdapter implements ProviderAdapter {
         this.log("session tree branch changed: reloading history");
         this.follower = null;
         this.offset = 0;
+        resetTailCursor(this.tailCursor);
         this.awaitingHistory = true;
         this.emit({ type: "session", id: this.sessionId, file: this.file, reload: true });
         return;
       }
       for (const ev of evs) this.emit(this.matchEcho(ev));
       if (this.follower.turn !== before) ended = this.follower.turn === "ended";
+      this.offset = end;
     }
+    this.offset = next;
     this.usageNow = this.follower.usage();
     if (ended && this.running && !this.sendingNow && this.status !== "working" && this.status !== "blocked") this.settle();
   }
@@ -748,9 +742,11 @@ export class PiTerminalAdapter implements ProviderAdapter {
       if (!this.modelNow) this.emitInitialModelState();
       return [];
     }
-    const { lines, next } = this.read(0);
+    this.tailGuard.reset();
+    resetTailCursor(this.tailCursor);
+    const { records, next } = this.readEntries(0, file, this.tailCursor);
     this.offset = next;
-    const { header, branch } = activeBranchEntries(this.parse(lines));
+    const { header, branch } = activeBranchEntries(records);
     const past = new PiSessionFollower({ history: true, lookupModel: this.lookupModel });
     if (this.footerInfo?.contextWindow) past.setContextWindow(this.footerInfo.contextWindow);
     if (header) past.feed(header);
@@ -826,7 +822,7 @@ export class PiTerminalAdapter implements ProviderAdapter {
   private points(): ForkPoint[] {
     const file = this.file;
     if (!file || !existsSync(file)) return [];
-    const { branch } = activeBranchEntries(this.parse(this.read(0).lines));
+    const { branch } = activeBranchEntries(this.readEntries(0, file).records);
     const out: ForkPoint[] = [];
     for (const e of branch) {
       const m = e?.type === "message" ? e.message : null;
@@ -880,35 +876,11 @@ export class PiTerminalAdapter implements ProviderAdapter {
     return this.live && !this.disposed && !this.quitSaid && Boolean(this.file && existsSync(this.file));
   }
 
-  /** Clones Pi's session JSONL with a fresh UUID + parentSession and launches a sibling Pi terminal tab. */
+  /** Clones Pi's session JSONL atomically with a fresh UUID + parentSession and launches a sibling Pi terminal tab. */
   async planForkToTab(p: { text: string; images: ImageBlock[]; imagePaths: string[] }): Promise<ForkToTabPlan> {
     const src = this.file;
     if (!src || !existsSync(src)) throw new Error("No active Pi session file to fork yet.");
-    const lines = readFileSync(src, "utf8").split("\n").filter((l) => l.trim().length > 0);
-    const id = randomUUID();
-    const now = new Date().toISOString();
-    const out: string[] = [];
-    let wroteHeader = false;
-    for (const line of lines) {
-      let parsed: Rec;
-      try {
-        parsed = JSON.parse(line);
-      } catch {
-        continue;
-      }
-      if (!wroteHeader && parsed.type === "session") {
-        out.push(JSON.stringify({ ...parsed, id, timestamp: now, parentSession: src }));
-        wroteHeader = true;
-      } else {
-        out.push(line);
-      }
-    }
-    if (!wroteHeader) {
-      out.unshift(JSON.stringify({ type: "session", version: 3, id, timestamp: now, cwd: this.opts.cwd, parentSession: src }));
-    }
-    const stamp = now.replace(/[:.]/g, "-");
-    const dest = join(dirname(src), `${stamp}_${id}.jsonl`);
-    writeFileSync(dest, out.join("\n") + "\n", { mode: 0o600 });
+    const dest = clonePiSessionForFork(src, this.opts.cwd);
 
     const files = p.images.length && this.opts.sentDir ? saveImages(this.opts.sentDir, p.images) : p.imagePaths;
     const argv = [this.opts.command, "--session", dest];

@@ -100,6 +100,7 @@ class Client {
   seq = 0;
   ready = false;
   kind = "unknown";
+  lazyImages = false;
   replySpace: string | null = null;
   constructor(peer: Peer) {
     this.peer = peer;
@@ -137,6 +138,10 @@ export class ChatServer implements Sink {
     this.log = log;
     this.server = createServer((s) => this.acceptTcp(s));
     chat.sinks.push(this);
+    chat.hasLegacyClients = () => {
+      for (const c of this.clients) if (c.ready && !c.lazyImages) return true;
+      return false;
+    };
     this.pinger = setInterval(() => {
       for (const c of this.clients) if (c.peer.keepalive) c.send({ t: "ping" });
     }, PING_MS);
@@ -224,6 +229,7 @@ export class ChatServer implements Sink {
         clearTimeout(timer);
         client.ready = true;
         client.kind = String(rec.client ?? "unknown");
+        client.lazyImages = rec.lazyImages === true;
         // Flush pending changes to the others first: this client starts from the snapshot.
         this.chat.flush();
         this.clients.add(client);
@@ -263,7 +269,8 @@ export class ChatServer implements Sink {
     const id = rec.id;
     const op = String(rec.op ?? "");
     try {
-      const payload = op === "queue_tab" && client.kind === "mod" ? { ...rec, ownerCid: client.cid } : rec;
+      let payload = op === "queue_tab" && client.kind === "mod" ? { ...rec, ownerCid: client.cid } : rec;
+      if (op === "history" && client.lazyImages) payload = { ...payload, lazyImages: true };
       const data = op === "set_plain_mode" ? this.setReplyScope(client, rec)
         : op === "simplify_item" && (!client.replySpace || client.replySpace !== rec.space) ? { queued: false }
         : await this.chat.op(op, payload);
@@ -277,17 +284,27 @@ export class ChatServer implements Sink {
   }
 
   private sendSnapshot(client: Client): void {
-    const snap = this.chat.snapshotData();
+    const snap = this.chat.snapshotData({ lazyImages: client.lazyImages });
     client.send({ t: "snapshot", seq: ++client.seq, ...snap });
   }
 
   // Sink
   patch(p: Patch): void {
-    for (const c of this.clients) c.send({ t: "patch", seq: ++c.seq, state: p.state, upsert: p.upsert, remove: p.remove });
+    let legacyPatch: Patch | null = null;
+    for (const c of this.clients) {
+      const wire = c.lazyImages ? p : (legacyPatch ??= this.chat.projectPatch(p, false));
+      c.send({ t: "patch", seq: ++c.seq, state: wire.state, upsert: wire.upsert, remove: wire.remove });
+    }
   }
   snapshot(): void {
-    const snap = this.chat.snapshotData();
-    for (const c of this.clients) c.send({ t: "snapshot", seq: ++c.seq, ...snap });
+    let lazySnap: ReturnType<Chat["snapshotData"]> | null = null;
+    let eagerSnap: ReturnType<Chat["snapshotData"]> | null = null;
+    for (const c of this.clients) {
+      const snap = c.lazyImages
+        ? (lazySnap ??= this.chat.snapshotData({ lazyImages: true }))
+        : (eagerSnap ??= this.chat.snapshotData({ lazyImages: false }));
+      c.send({ t: "snapshot", seq: ++c.seq, ...snap });
+    }
   }
   toast(level: "info" | "warning" | "error", text: string): void {
     for (const c of this.clients) c.send({ t: "toast", level, text });

@@ -4,17 +4,21 @@
 import { stripAnsi, toSpans } from "./ansi.ts";
 import type { Span } from "./ansi.ts";
 import { presentTool, applyResult, prettyArgs, NO_TOOLS, type ToolMap } from "./tools.ts";
-import type { NormalizedEvent, EventOf, ImageBlock, AssistantBlock, SkillRef, TaskNotificationMeta } from "./providers/types.ts";
+import type { NormalizedEvent, EventOf, ImageBlock, AnyImageBlock, LazyImage, AssistantBlock, SkillRef, TaskNotificationMeta } from "./providers/types.ts";
+import { isLazyImage } from "./providers/types.ts";
 import { imageSize, type ImageFile, type ImageSize } from "./imagesize.ts";
+import { lazyImageRef, isLazyImageRef } from "./image-cache.ts";
 import type { QuickReply } from "./quick-reply.ts";
 
-export type { ImageBlock, SkillRef, TaskNotificationMeta };
+export type { ImageBlock, AnyImageBlock, LazyImage, SkillRef, TaskNotificationMeta };
 
 export const LIMITS = {
   imagesPerItem: 8,
   output: 16 * 1024,
   args: 4 * 1024,
   fullOutput: 1024 * 1024,
+  totalFullOutput: 16 * 1024 * 1024,
+  totalRawOutput: 4 * 1024 * 1024,
   text: 256 * 1024,
 };
 
@@ -86,7 +90,10 @@ export type Item = UserItem | AssistantItem | ThinkingItem | ToolItem | NoticeIt
  * (`imagePaths` on user items, `images` on tool items) and `imageSizes` (v3.7),
  * so a mod older than the sizes still finds its paths.
  */
-type WireImages<K extends string> = { [P in K]?: string[] } & { imageSizes?: (ImageSize | null)[] };
+type WireImages<K extends string> = { [P in K]?: string[] } & {
+  imageSizes?: (ImageSize | null)[];
+  imageThumbs?: (string | null)[];
+};
 export type WireItem =
   | Exclude<Item, UserItem | ToolItem>
   | (Omit<UserItem, "imageFiles"> & WireImages<"imagePaths">)
@@ -96,11 +103,25 @@ export function toWire(item: Item): WireItem {
   const it = structuredClone(item);
   if (it.kind === "user") {
     const { imageFiles, ...rest } = it;
-    return imageFiles ? { ...rest, imagePaths: imageFiles.map((f) => f.path), imageSizes: imageFiles.map((f) => f.size) } : rest;
+    if (!imageFiles) return rest;
+    const hasThumbs = imageFiles.some((f) => Boolean(f.thumbPath));
+    return {
+      ...rest,
+      imagePaths: imageFiles.map((f) => f.path),
+      imageSizes: imageFiles.map((f) => f.size),
+      ...(hasThumbs ? { imageThumbs: imageFiles.map((f) => f.thumbPath ?? null) } : {}),
+    };
   }
   if (it.kind === "tool") {
     const { imageFiles, ...rest } = it;
-    return imageFiles ? { ...rest, images: imageFiles.map((f) => f.path), imageSizes: imageFiles.map((f) => f.size) } : rest;
+    if (!imageFiles) return rest;
+    const hasThumbs = imageFiles.some((f) => Boolean(f.thumbPath));
+    return {
+      ...rest,
+      images: imageFiles.map((f) => f.path),
+      imageSizes: imageFiles.map((f) => f.size),
+      ...(hasThumbs ? { imageThumbs: imageFiles.map((f) => f.thumbPath ?? null) } : {}),
+    };
   }
   return it;
 }
@@ -119,13 +140,24 @@ export function newId(prefix = "i"): string {
   return `${prefix}${(++idCounter).toString(36)}`;
 }
 
+/** Forces a detached flat copy when a slice is smaller than its parent string so V8 never retains huge backing strings. */
+function detachSlice(s: string, parentLen: number): string {
+  if (s.length >= parentLen || s.length === 0) return s;
+  return Buffer.from(s, "utf8").toString("utf8");
+}
+
 function bounded(text: string, max = LIMITS.text): string {
   if (text.length <= max) return text;
-  return text.slice(0, max) + "\n\n… [truncated]";
+  return detachSlice(text.slice(0, max), text.length) + "\n\n… [truncated]";
 }
 
 /** Writes an item's `n`th image; returns its absolute path, or null. Injected so the timeline stays pure. */
 export type ImageSaver = (img: { itemId: string; n: number; bytes: Buffer; mimeType: string }) => string | null;
+
+/** Non-blocking cache peek for deferred transcript images; returns cached paths if already on disk. */
+export type ImageCachePeeker = (key: string, mimeType: string) => { path: string; thumbPath: string | null } | null;
+
+export type LazyImageEntry = { itemId: string; index: number; lazy: LazyImage };
 
 type MsgCtx = { blocks: Map<number, string>; thinkingStart: Map<number, number>; toolArgsText: Map<number, string>; autonomous: boolean; startedAt?: number };
 
@@ -165,8 +197,10 @@ export class Timeline {
   toolsByCall = new Map<string, string>(); // toolCallId -> item id
   /** Titles an adapter gave (tool_call `label`, tool_label), by item id: they outlast a call's args shown again. */
   private labels = new Map<string, string>();
-  fullOutput = new Map<string, string>(); // tool item id -> full text (≤ 1 MiB)
+  fullOutput = new Map<string, string>(); // tool item id -> full text (≤ 1 MiB each, globally bounded)
   rawOutput = new Map<string, string>(); // tool item id -> output tail with its ANSI escapes, for `outputLines`
+  private fullOutputChars = 0;
+  private rawOutputChars = 0;
   /** Usage and time of assistant messages with no text item yet; added to the next one (so a run's items sum to its total). */
   private carry: { usage?: Usage; durationMs?: number } = {};
   cwd: string;
@@ -175,6 +209,11 @@ export class Timeline {
   /** Set by the session while a run nobody prompted is active. */
   autonomous = false;
   saveImage: ImageSaver | null = null;
+  peekImageCache: ImageCachePeeker | null = null;
+  /** Lazy image refs (`lazy-img://...`) owned by items on this timeline (kept until item removal for cache rehydration). */
+  lazyImages = new Map<string, LazyImageEntry>();
+  /** Per-item owned lazy refs so `remove()` cleans them even after disk materialization. */
+  private itemLazyRefs = new Map<string, string[]>();
   /** The message being streamed, per parent (a subagent streams beside the main agent). */
   private msgs = new Map<string, MsgCtx>();
   /** The top-level agent's plan. A new one replaces it; a finished one goes at the next user message. Never changed in place. */
@@ -188,21 +227,80 @@ export class Timeline {
   /** The callId of the event being applied's parent, if any. */
   private parentCall: string | undefined;
 
-  constructor(cwd: string, saveImage: ImageSaver | null = null, tools: ToolMap = NO_TOOLS) {
+  constructor(cwd: string, saveImage: ImageSaver | null = null, tools: ToolMap = NO_TOOLS, peekImageCache: ImageCachePeeker | null = null) {
     this.cwd = cwd;
     this.saveImage = saveImage;
     this.tools = tools;
+    this.peekImageCache = peekImageCache;
   }
 
-  private attachImages(item: UserItem | ToolItem, blocks: ImageBlock[]): void {
-    if (!this.saveImage) return;
+  private attachImages(item: UserItem | ToolItem, blocks: AnyImageBlock[]): void {
+    if (!this.saveImage && !this.peekImageCache) return;
     const files: ImageFile[] = [];
     for (const img of blocks.slice(0, LIMITS.imagesPerItem)) {
+      if (isLazyImage(img)) {
+        const idx = files.length;
+        const fallbackName = item.kind === "tool" && (item.detail.type === "read" || item.detail.type === "write" || item.detail.type === "edit")
+          ? item.detail.path
+          : undefined;
+        const ref = lazyImageRef(item.id, idx, img.name ?? img.sourcePath ?? fallbackName);
+        // Always retain the lightweight loader until item removal so evicted cache files can be rehydrated.
+        this.lazyImages.set(ref, { itemId: item.id, index: idx, lazy: img });
+        const owned = this.itemLazyRefs.get(item.id) ?? [];
+        owned.push(ref);
+        this.itemLazyRefs.set(item.id, owned);
+        const hit = this.peekImageCache?.(img.key, img.mimeType);
+        if (hit) {
+          files.push({ path: hit.path, size: img.size, ...(hit.thumbPath ? { thumbPath: hit.thumbPath } : {}) });
+        } else {
+          files.push({ path: ref, size: img.size });
+        }
+        continue;
+      }
+      if (!this.saveImage) continue;
+      if (typeof img.data !== "string" || typeof img.mimeType !== "string") continue;
       const bytes = Buffer.from(img.data, "base64");
       const path = this.saveImage({ itemId: item.id, n: files.length + 1, bytes, mimeType: img.mimeType });
       if (path) files.push({ path, size: imageSize(bytes) });
     }
     if (files.length) item.imageFiles = files;
+  }
+
+  /**
+   * Updates a deferred image slot on its item with the materialized on-disk path
+   * (and optional thumbnail). Retains the underlying loader in `lazyImages` so
+   * subsequent cache evictions can transparently rehydrate the image.
+   */
+  resolveLazyImage(ref: string, resolved: { path: string; thumbPath?: string | null; size?: ImageSize | null }): boolean {
+    const entry = this.lazyImages.get(ref);
+    if (!entry) return false;
+    const it = this.byId.get(entry.itemId);
+    if (!it || (it.kind !== "tool" && it.kind !== "user") || !it.imageFiles) return false;
+    const slot = it.imageFiles[entry.index];
+    if (!slot) return false;
+    it.imageFiles[entry.index] = {
+      path: resolved.path,
+      size: resolved.size ?? slot.size,
+      ...(resolved.thumbPath ? { thumbPath: resolved.thumbPath } : {}),
+    };
+    return true;
+  }
+
+  /** Finds a retained lazy entry whose item slot currently points at `diskPath` (used for rehydration after eviction). */
+  findLazyRefForPath(diskPath: string): string | null {
+    for (const [ref, entry] of this.lazyImages) {
+      const it = this.byId.get(entry.itemId);
+      if (!it || (it.kind !== "tool" && it.kind !== "user") || !it.imageFiles) continue;
+      const slot = it.imageFiles[entry.index];
+      if (slot && (slot.path === diskPath || slot.thumbPath === diskPath)) return ref;
+    }
+    return null;
+  }
+
+  /** Returns all currently unmaterialized lazy image refs carried by `item`. */
+  lazyRefsOf(item: Item): string[] {
+    if ((item.kind !== "tool" && item.kind !== "user") || !item.imageFiles?.length) return [];
+    return item.imageFiles.map((f) => f.path).filter((p) => isLazyImageRef(p) && this.lazyImages.has(p));
   }
 
   private add<T extends Item>(item: T): T {
@@ -228,7 +326,7 @@ export class Timeline {
     source: UserSource,
     from?: string,
     ts = Date.now(),
-    blocks: ImageBlock[] = [],
+    blocks: AnyImageBlock[] = [],
     skill?: SkillRef,
     extra?: { via?: string; taskNotification?: TaskNotificationMeta },
   ): UserItem {
@@ -255,7 +353,7 @@ export class Timeline {
   }
 
   /** A sent message's echo: the agent's text (an expanded template), the skill it ran, its images and time. */
-  confirmUser(item: UserItem, text: string, blocks: ImageBlock[], ts?: number, skill?: SkillRef): void {
+  confirmUser(item: UserItem, text: string, blocks: AnyImageBlock[], ts?: number, skill?: SkillRef): void {
     if (skill) {
       item.skill = skill;
       item.text = bounded(text);
@@ -274,6 +372,25 @@ export class Timeline {
   remove(id: string): boolean {
     const i = this.items.findIndex((x) => x.id === id);
     if (i < 0) return false;
+    const removedItem = this.items[i]!;
+    const ownedRefs = this.itemLazyRefs.get(id);
+    if (ownedRefs) {
+      for (const ref of ownedRefs) this.lazyImages.delete(ref);
+      this.itemLazyRefs.delete(id);
+    }
+    if ((removedItem.kind === "tool" || removedItem.kind === "user") && removedItem.imageFiles?.length) {
+      for (const f of removedItem.imageFiles) this.lazyImages.delete(f.path);
+    }
+    const prevFull = this.fullOutput.get(id);
+    if (prevFull !== undefined) {
+      this.fullOutputChars = Math.max(0, this.fullOutputChars - prevFull.length);
+      this.fullOutput.delete(id);
+    }
+    const prevRaw = this.rawOutput.get(id);
+    if (prevRaw !== undefined) {
+      this.rawOutputChars = Math.max(0, this.rawOutputChars - prevRaw.length);
+      this.rawOutput.delete(id);
+    }
     this.items.splice(i, 1);
     this.byId.delete(id);
     this.dirty.delete(id);
@@ -401,14 +518,57 @@ export class Timeline {
     this.dirty.add(item.id);
   }
 
+  private putFullOutput(id: string, value: string): void {
+    const prev = this.fullOutput.get(id);
+    if (prev !== undefined) {
+      this.fullOutputChars = Math.max(0, this.fullOutputChars - prev.length);
+      this.fullOutput.delete(id);
+    }
+    this.fullOutput.set(id, value);
+    this.fullOutputChars += value.length;
+    while (this.fullOutputChars > LIMITS.totalFullOutput && this.fullOutput.size > 1) {
+      const oldestKey = this.fullOutput.keys().next().value;
+      if (oldestKey === undefined || oldestKey === id) break;
+      const oldestVal = this.fullOutput.get(oldestKey);
+      this.fullOutput.delete(oldestKey);
+      if (oldestVal !== undefined) this.fullOutputChars = Math.max(0, this.fullOutputChars - oldestVal.length);
+    }
+  }
+
+  private putRawOutput(id: string, value: string | null): void {
+    const prev = this.rawOutput.get(id);
+    if (prev !== undefined) {
+      this.rawOutputChars = Math.max(0, this.rawOutputChars - prev.length);
+      this.rawOutput.delete(id);
+    }
+    if (value === null) return;
+    this.rawOutput.set(id, value);
+    this.rawOutputChars += value.length;
+    while (this.rawOutputChars > LIMITS.totalRawOutput && this.rawOutput.size > 1) {
+      const oldestKey = this.rawOutput.keys().next().value;
+      if (oldestKey === undefined || oldestKey === id) break;
+      const oldestVal = this.rawOutput.get(oldestKey);
+      this.rawOutput.delete(oldestKey);
+      if (oldestVal !== undefined) this.rawOutputChars = Math.max(0, this.rawOutputChars - oldestVal.length);
+    }
+  }
+
   private setToolOutput(item: ToolItem, text: string): void {
     const clean = stripAnsi(text);
-    if (clean.length !== text.length) this.rawOutput.set(item.id, text.length > LIMITS.output * 4 ? text.slice(-LIMITS.output * 4) : text);
-    else this.rawOutput.delete(item.id);
-    const full = clean.length > LIMITS.fullOutput ? clean.slice(-LIMITS.fullOutput) : clean;
-    this.fullOutput.set(item.id, full);
+    if (clean.length !== text.length) {
+      const raw = text.length > LIMITS.output * 4
+        ? detachSlice(text.slice(-LIMITS.output * 4), text.length)
+        : text;
+      this.putRawOutput(item.id, raw);
+    } else {
+      this.putRawOutput(item.id, null);
+    }
+    const full = clean.length > LIMITS.fullOutput
+      ? detachSlice(clean.slice(-LIMITS.fullOutput), clean.length)
+      : clean;
+    this.putFullOutput(item.id, full);
     if (clean.length > LIMITS.output) {
-      item.output = clean.slice(-LIMITS.output);
+      item.output = detachSlice(clean.slice(-LIMITS.output), clean.length);
       item.outputTruncated = true;
     } else {
       item.output = clean;

@@ -3,7 +3,7 @@
 
 import { div, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { alpha, icon, relTime } from "./util.js";
+import { alpha, icon, isLazyImage, relTime } from "./util.js";
 import { keyHint } from "./shortcuts.js";
 import {
   filterGalleryMedia,
@@ -30,9 +30,9 @@ function fitBox(size, boxW, boxH) {
 /** Render a single image preview inside an alpha-friendly frame. */
 function previewImage(id, m, boxW, boxH, c, { rounded = 6 } = {}) {
   const t = c.t;
-  const preferredPath = m.thumbPath || m.path;
-  const rel = c.imageRel(preferredPath) ?? (m.thumbPath ? c.imageRel(m.path) : null);
-  const pending = !rel && (c.imagePending?.(preferredPath) || c.imagePending?.(m.path));
+  const preferredPath = m.thumbPath || c.imageThumb?.(m.path) || m.path;
+  const rel = c.imageRel(preferredPath) ?? (preferredPath !== m.path ? c.imageRel(m.path) : null);
+  const pending = !rel && (c.imagePending?.(preferredPath) || (preferredPath !== m.path && c.imagePending?.(m.path)));
   const frameBg = alpha(t.foreground, 0.05);
 
   if (!rel) {
@@ -40,7 +40,7 @@ function previewImage(id, m, boxW, boxH, c, { rounded = 6 } = {}) {
       .bg(frameBg).border_1().border_color(alpha(t.border, 0.5))
       .child(v_flex().items_center().gap(4).text_size(11).text_color(t.dim)
         .child(icon("image", 16).text_color(t.dim))
-        .child(pending ? "Syncing…" : "Unavailable"));
+        .child(pending ? (isLazyImage(m.path) ? "Loading…" : "Syncing…") : "Unavailable"));
   }
 
   const fit = fitBox(m.size, boxW - 4, boxH - 4);

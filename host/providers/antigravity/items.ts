@@ -13,13 +13,13 @@
 // - ERROR_MESSAGE: transient API/system error notice;
 // - SYSTEM_MESSAGE: internal harness reminders (skipped) or background task
 //   completion reports (surfaced as a compact info notice).
-import { closeSync, constants as fsConstants, fstatSync, openSync, readSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { cleanToolOutput, decodeToolArgs } from "./tools.ts";
 import { findModelGroup, parseModelId, type AgyModelGroup } from "./models.ts";
 import { isSystemEnvelope } from "../../envelopes.ts";
-import { imageSize } from "../../imagesize.ts";
-import type { AssistantBlock, ImageBlock, ModelInfo, NormalizedEvent, PlanStep, StopReason, Usage } from "../types.ts";
+import { base64DecodedBytes, imageSizeFromBase64 } from "../../imagesize.ts";
+import { makeFileLazyImage } from "../../image-cache.ts";
+import { isLazyImage, type AnyImageBlock, type AssistantBlock, type ModelInfo, type NormalizedEvent, type PlanStep, type StopReason, type Usage } from "../types.ts";
 
 type Rec = Record<string, any>;
 
@@ -33,14 +33,18 @@ const AGY_RASTER_MIME = new Set(["image/png", "image/jpeg", "image/jpg", "image/
 const MAX_AGY_MEDIA_BYTES = 32 * 1024 * 1024;
 const MAX_AGY_MEDIA_PER_STEP = 8;
 
-/** Read local raster media attachments from an Antigravity transcript step (`r.media[]`). */
-export function extractAgyMedia(raw: unknown): ImageBlock[] {
+/** Extract raster media attachments from an Antigravity transcript step (`r.media[]`) lazily without eager disk/base64 decoding. */
+export function extractAgyMedia(raw: unknown): AnyImageBlock[] {
   if (!Array.isArray(raw) || raw.length === 0) return [];
-  const out: ImageBlock[] = [];
+  const out: AnyImageBlock[] = [];
   for (const entry of raw) {
     if (out.length >= MAX_AGY_MEDIA_PER_STEP) break;
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
     const item = entry as Rec;
+    if (item.lazy && isLazyImage(item.lazy)) {
+      out.push(item.lazy);
+      continue;
+    }
     const rawMime = typeof item.mime_type === "string"
       ? item.mime_type.trim().toLowerCase()
       : typeof item.mimeType === "string"
@@ -49,12 +53,10 @@ export function extractAgyMedia(raw: unknown): ImageBlock[] {
     if (!AGY_RASTER_MIME.has(rawMime)) continue;
     const mimeType = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
     if (typeof item.data === "string" && item.data.length > 0) {
-      try {
-        const bytes = Buffer.from(item.data, "base64");
-        if (bytes.length > 0 && bytes.length <= MAX_AGY_MEDIA_BYTES && imageSize(bytes)) {
-          out.push({ data: item.data, mimeType });
-        }
-      } catch {}
+      const approxBytes = base64DecodedBytes(item.data);
+      if (approxBytes > 0 && approxBytes <= MAX_AGY_MEDIA_BYTES && imageSizeFromBase64(item.data, mimeType)) {
+        out.push({ data: item.data, mimeType });
+      }
       continue;
     }
     const uri = typeof item.uri === "string" ? item.uri.trim() : "";
@@ -67,29 +69,8 @@ export function extractAgyMedia(raw: unknown): ImageBlock[] {
     } catch {
       continue;
     }
-    if (filePath.includes("\0")) continue;
-    let fd: number | null = null;
-    try {
-      fd = openSync(filePath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
-      const st = fstatSync(fd);
-      if (!st.isFile() || st.size <= 0 || st.size > MAX_AGY_MEDIA_BYTES) continue;
-      const cap = st.size + 1;
-      const buf = Buffer.allocUnsafe(cap);
-      let total = 0;
-      while (total < cap) {
-        const n = readSync(fd, buf, total, cap - total, null);
-        if (n <= 0) break;
-        total += n;
-      }
-      if (total <= 0 || total > MAX_AGY_MEDIA_BYTES) continue;
-      const bytes = buf.subarray(0, total);
-      if (!imageSize(bytes)) continue;
-      out.push({ data: bytes.toString("base64"), mimeType });
-    } catch {} finally {
-      if (fd !== null) {
-        try { closeSync(fd); } catch {}
-      }
-    }
+    const lazy = makeFileLazyImage(filePath, { maxBytes: MAX_AGY_MEDIA_BYTES });
+    if (lazy) out.push(lazy);
   }
   return out;
 }

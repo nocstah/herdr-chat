@@ -5,7 +5,7 @@
 //   from OmaRelay/Ovis into `<cwd>/.ovis/paste-….jpg` or paths pasted into the terminal).
 // The chat loads those files (checked by size and magic bytes) so the timeline renders
 // actual thumbnails from its own image store.
-import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, fstatSync, mkdirSync, openSync, readdirSync, readSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import type { ImageBlock } from "./types.ts";
@@ -28,17 +28,33 @@ function sniffMime(b: Buffer): string | null {
   return null;
 }
 
-/** Reads an existing local raster image file (checked by regular-file stat, size cap and magic bytes), or null. */
+/** Reads an existing local raster image file safely with O_NONBLOCK + fd-bound fstat + size cap + magic bytes, or null. */
 export function readLocalImage(path: string): ImageBlock | null {
+  if (!path || path.includes("\0")) return null;
+  let fd: number | null = null;
   try {
-    const st = statSync(path);
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+    const st = fstatSync(fd);
     if (!st.isFile() || st.size <= 0 || st.size > MAX_LOCAL_IMAGE_BYTES) return null;
-    const bytes = readFileSync(path);
+    const cap = Math.min(MAX_LOCAL_IMAGE_BYTES, st.size) + 1;
+    const buf = Buffer.allocUnsafe(cap);
+    let total = 0;
+    while (total < cap) {
+      const n = readSync(fd, buf, total, cap - total, total);
+      if (n <= 0) break;
+      total += n;
+    }
+    if (total <= 0 || total > MAX_LOCAL_IMAGE_BYTES) return null;
+    const bytes = buf.subarray(0, total);
     const mimeType = sniffMime(bytes);
     if (!mimeType) return null;
     return { data: bytes.toString("base64"), mimeType };
   } catch {
     return null;
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch {}
+    }
   }
 }
 

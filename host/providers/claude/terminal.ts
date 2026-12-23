@@ -22,7 +22,7 @@
 // own picker sets it for this session only, with the `s` of /model's picker.
 import { spawn } from "node:child_process";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { randomBytes } from "node:crypto";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -37,7 +37,8 @@ import { TuiQueue } from "./tui-queue.ts";
 import { BackgroundPoller } from "./background.ts";
 import { activeBranch, forkPointsOf, historyOf } from "./history.ts";
 import { ClaudePlans } from "./plans.ts";
-import { configDir, describeSession, promptText, queuedPrompt, sessionFiles, sessionIdOf, sessionPath } from "./sessions.ts";
+import { configDir, describeSession, promptText, queuedPrompt, readClaudeTranscriptFrom, sessionFiles, sessionIdOf, sessionPath } from "./sessions.ts";
+import { createTailCursor, resetTailCursor, TailGuard, type JsonlTailCursor } from "../../jsonl.ts";
 import { imageLines } from "../sent-images.ts";
 import { processTree } from "../tui.ts";
 import { CLAUDE_TOOLS } from "./tools.ts";
@@ -325,6 +326,8 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
   private file: string | null = null;
   private follower: TranscriptFollower | null = null;
   private offset = 0;
+  private tailCursor: JsonlTailCursor = createTailCursor();
+  private tailGuard: TailGuard;
   private plans = new ClaudePlans();
   /** The core reads this session's history next (start, or a session change): the tail waits for it, or it would show the session again as live. */
   private awaitingHistory = false;
@@ -378,6 +381,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
 
   constructor(opts: TerminalAdapterOptions) {
     this.opts = opts;
+    this.tailGuard = new TailGuard((msg) => this.log(msg));
     this.snapshot = new Promise((r) => (this.gotSnapshot = r));
     if (opts.sentDir) this.pruneSent(opts.sentDir);
   }
@@ -857,6 +861,8 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     this.file = file;
     this.follower = null;
     this.offset = 0;
+    resetTailCursor(this.tailCursor);
+    this.tailGuard.reset();
     this.plans = new ClaudePlans();
     // The core reads the new session's history (history()), and the follower starts from there.
     if (!first) this.awaitingHistory = true;
@@ -865,63 +871,48 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
 
   // ---------------------------------------------------------------- the transcript
 
-  /** The transcript's whole lines from `from`, and where the next read starts (after the last newline). */
-  private read(from: number): { lines: string[]; next: number } {
-    const file = this.file;
-    if (!file) return { lines: [], next: from };
-    let size: number;
-    try {
-      size = statSync(file).size;
-    } catch {
-      return { lines: [], next: from };
-    }
-    if (size <= from) return { lines: [], next: from };
-    const buf = Buffer.alloc(size - from);
-    const fd = openSync(file, "r");
-    try {
-      readSync(fd, buf, 0, buf.length, from);
-    } finally {
-      closeSync(fd);
-    }
-    const end = buf.lastIndexOf(0x0a);
-    if (end < 0) return { lines: [], next: from };
-    return { lines: buf.subarray(0, end).toString("utf8").split("\n"), next: from + end + 1 };
-  }
-
-  private parse(lines: string[]): Rec[] {
-    const out: Rec[] = [];
-    for (const l of lines) {
-      if (!l.trim()) continue;
-      try {
-        const r = JSON.parse(l);
-        if (r && typeof r === "object") out.push(r);
-      } catch {}
-    }
-    return out;
+  /** Streams complete slimmed transcript records from `from`, advancing `next` past the last `\n`. */
+  private readRecords(
+    from: number,
+    file = this.file,
+    completeOnly = true,
+    cursor: JsonlTailCursor | null = null,
+  ): { entries: Array<{ rec: Rec; end: number }>; records: Rec[]; next: number; truncated: boolean } {
+    if (!file) return { entries: [], records: [], next: from, truncated: false };
+    const res = readClaudeTranscriptFrom(file, {
+      from,
+      completeOnly,
+      cursor,
+      onOversized: ({ bytes }) => this.log(`skipped oversized transcript line (${(bytes / (1024 * 1024)).toFixed(1)} MiB)`),
+    });
+    return { entries: res.entries, records: res.records, next: res.next, truncated: res.truncated };
   }
 
   /** New records since the last look: their events. */
   private tail(): void {
+    if (!this.file || this.disposed || this.awaitingHistory) return;
+    this.tailGuard.run(() => this.tailOnce());
+  }
+
+  private tailOnce(): void {
     if (!this.file || this.disposed || this.awaitingHistory) return;
     if (!this.follower) {
       // No history was read (the session had no transcript yet): from its start.
       if (!existsSync(this.file)) return;
       this.follower = new TranscriptFollower(this.file);
       this.offset = 0;
+      resetTailCursor(this.tailCursor);
     }
-    try {
-      if (statSync(this.file).size < this.offset) {
-        // Rewritten (not appended): from the start again, records already shown are skipped.
-        this.offset = 0;
-      }
-    } catch {
-      return;
+    let { entries, next, truncated } = this.readRecords(this.offset, this.file, true, this.tailCursor);
+    if (truncated) {
+      // Rewritten or replaced inode: from the start again, records already shown are skipped.
+      this.offset = 0;
+      resetTailCursor(this.tailCursor);
+      ({ entries, next } = this.readRecords(0, this.file, true, this.tailCursor));
     }
-    const { lines, next } = this.read(this.offset);
-    this.offset = next;
     let ended = false;
     let queued = false;
-    for (const r of this.parse(lines)) {
+    for (const { rec: r, end } of entries) {
       if (r.type === "assistant" && !r.isSidechain) this.noteModel(r.message ?? {});
       this.noteCommand(r);
       this.noteSettings(r);
@@ -932,7 +923,9 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
         if (ev.type === "user_message" && !ev.parent && this.queue.shown(ev.text)) queued = true;
         this.emit(this.matchEcho(ev));
       }
+      this.offset = end;
     }
+    this.offset = next;
     if (queued) this.publishQueue();
     // A turn that ended while the terminal never showed it working (a quick answer, a local command's output).
     if (ended && this.running && this.status !== "working" && this.status !== "blocked") this.settle();
@@ -1058,10 +1051,11 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
 
   async history(): Promise<NormalizedEvent[]> {
     this.awaitingHistory = false;
+    this.tailGuard.reset();
+    resetTailCursor(this.tailCursor);
     const file = this.file;
     if (!file || !existsSync(file)) return [];
-    const { lines, next } = this.read(0);
-    const records = this.parse(lines);
+    const { records, next } = this.readRecords(0, file, true, this.tailCursor);
     this.offset = next;
     this.follower = new TranscriptFollower(file);
     this.follower.prime(records);
@@ -1192,7 +1186,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
   private points(): { id: string; text: string; at: string | null }[] {
     const file = this.file;
     if (!file || !existsSync(file)) return [];
-    const records = this.parse(this.read(0).lines);
+    const { records } = this.readRecords(0, file, true);
     return forkPointsOf(records, this.cutOf(file, records)).filter((p) => !/^\/\S/.test(p.text));
   }
 
@@ -1268,7 +1262,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
       if ((size > 0 && size === last) || Date.now() - t0 > ms) break;
       last = size;
     }
-    return existsSync(file) ? this.parse(readFileSync(file, "utf8").split("\n")) : [];
+    return existsSync(file) ? this.readRecords(0, file, false).records : [];
   }
 
   /** The screen once `f` finds what it looks for there, or null after `ms`. */

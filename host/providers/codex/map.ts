@@ -8,7 +8,7 @@
 // (a tool, a user message) closes the segment. Tools are their own cards.
 // A subagent's thread (collabAgentToolCall spawnAgent → receiverThreadIds)
 // maps every event to `parent: <the spawn call id>`.
-import type { NormalizedEvent, AssistantBlock, ImageBlock, Usage, PlanStep, SkillRef } from "../types.ts";
+import { isLazyImage, type NormalizedEvent, type AssistantBlock, type ImageBlock, type AnyImageBlock, type Usage, type PlanStep, type SkillRef } from "../types.ts";
 import { withAudioNames } from "../../attachments.ts";
 import { isSystemEnvelope } from "../../envelopes.ts";
 
@@ -22,8 +22,8 @@ export type MapperOptions = {
   history?: boolean;
   /** "provider/id" of the model that is answering, for assistant_end. */
   model?: () => string | undefined;
-  /** Reads a local image (a localImage input, an imageView path) for the core to save. */
-  readImage?: (path: string) => ImageBlock | null;
+  /** Reads a local image (a localImage input, an imageView path) for the core to save or load lazily. */
+  readImage?: (path: string) => AnyImageBlock | null;
 };
 
 const TEXT_ITEMS = new Set(["agentMessage", "reasoning", "plan"]);
@@ -49,11 +49,11 @@ function num(v: unknown): number | undefined {
 }
 
 /** A user message's text and image inputs (`UserInput[]`). */
-export function userContent(content: unknown, readImage?: (p: string) => ImageBlock | null): { text: string; images: number; imageBlocks: ImageBlock[]; skill?: SkillRef } {
+export function userContent(content: unknown, readImage?: (p: string) => AnyImageBlock | null): { text: string; images: number; imageBlocks: AnyImageBlock[]; skill?: SkillRef } {
   const parts: Rec[] = Array.isArray(content) ? content : [];
   const texts: string[] = [];
   const audio: string[] = [];
-  const imageBlocks: ImageBlock[] = [];
+  const imageBlocks: AnyImageBlock[] = [];
   let images = 0;
   let skill: SkillRef | undefined;
   for (const p of parts) {
@@ -67,8 +67,12 @@ export function userContent(content: unknown, readImage?: (p: string) => ImageBl
       if (b) imageBlocks.push(b);
     } else if (p.type === "image") {
       images++;
-      const m = typeof p.url === "string" ? /^data:([\w/+.-]+);base64,(.*)$/s.exec(p.url) : null;
-      if (m) imageBlocks.push({ mimeType: m[1]!, data: m[2]! });
+      if (p.lazy && isLazyImage(p.lazy)) {
+        imageBlocks.push(p.lazy);
+      } else {
+        const m = typeof p.url === "string" ? /^data:([\w/+.-]+);base64,(.*)$/s.exec(p.url) : null;
+        if (m) imageBlocks.push({ mimeType: m[1]!, data: m[2]! });
+      }
     }
   }
   let text = texts.join("\n");
@@ -126,11 +130,11 @@ function webResults(results: unknown): string {
 }
 
 /** A finished tool item → its card's output, images and error state. */
-function toolResult(item: Rec, streamed: string, readImage?: (p: string) => ImageBlock | null): { output: string; images: ImageBlock[]; isError: boolean; declined: boolean } {
+function toolResult(item: Rec, streamed: string, readImage?: (p: string) => AnyImageBlock | null): { output: string; images: AnyImageBlock[]; isError: boolean; declined: boolean } {
   const status = str(item.status);
   const declined = status === "declined";
   const failed = status === "failed" || status === "interrupted";
-  const images: ImageBlock[] = [];
+  const images: AnyImageBlock[] = [];
   switch (item.type) {
     case "commandExecution": {
       const output = str(item.aggregatedOutput) ?? streamed;
@@ -143,6 +147,7 @@ function toolResult(item: Rec, streamed: string, readImage?: (p: string) => Imag
       const parts: string[] = [];
       for (const b of (item.result?.content ?? []) as Rec[]) {
         if (b?.type === "text" && typeof b.text === "string") parts.push(b.text);
+        else if (b?.type === "image" && b.lazy && isLazyImage(b.lazy)) images.push(b.lazy);
         else if (b?.type === "image" && typeof b.data === "string") images.push({ data: b.data, mimeType: str(b.mimeType) ?? "image/png" });
       }
       if (!parts.length && item.result?.structuredContent != null) parts.push(JSON.stringify(item.result.structuredContent, null, 2));
@@ -157,9 +162,13 @@ function toolResult(item: Rec, streamed: string, readImage?: (p: string) => Imag
       if (Array.isArray(body)) for (const c of body) {
         if (c?.type === "inputText" || c?.type === "input_text") parts.push(String(c.text ?? ""));
         if (c?.type === "inputImage" || c?.type === "input_image") {
-          const data = str(c.imageUrl ?? c.image_url) ?? "";
-          const m = /^data:(image\/(?:png|jpe?g|gif|webp));base64,([a-zA-Z0-9+/=\s]+)$/.exec(data);
-          if (m) images.push({ mimeType: m[1]!, data: m[2]! });
+          if (c.lazy && isLazyImage(c.lazy)) {
+            images.push(c.lazy);
+          } else {
+            const data = str(c.imageUrl ?? c.image_url) ?? "";
+            const m = /^data:(image\/(?:png|jpe?g|gif|webp));base64,([a-zA-Z0-9+/=\s]+)$/.exec(data);
+            if (m) images.push({ mimeType: m[1]!, data: m[2]! });
+          }
         }
       }
       return { output: parts.join("\n"), images, isError: failed || item.success === false, declined };
@@ -172,7 +181,8 @@ function toolResult(item: Rec, streamed: string, readImage?: (p: string) => Imag
       return { output: "", images, isError: failed, declined };
     }
     case "imageGeneration": {
-      if (typeof item.result === "string" && /^[A-Za-z0-9+/=\s]{64,}$/.test(item.result.slice(0, 200))) images.push({ data: item.result, mimeType: "image/png" });
+      if (item.lazyResult && isLazyImage(item.lazyResult)) images.push(item.lazyResult);
+      else if (typeof item.result === "string" && /^[A-Za-z0-9+/=\s]{64,}$/.test(item.result.slice(0, 200))) images.push({ data: item.result, mimeType: "image/png" });
       const output = item.failure ? String(item.failure.message ?? JSON.stringify(item.failure)) : str(item.savedPath) ?? "";
       return { output, images, isError: failed || !!item.failure, declined };
     }

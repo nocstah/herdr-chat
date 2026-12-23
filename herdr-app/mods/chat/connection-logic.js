@@ -252,7 +252,7 @@ export async function connectOnce(conn, deps, cx) {
     link.close();
   });
   try {
-    await link.send({ t: "hello", v: 1, token: entry.token, client: "mod" });
+    await link.send({ t: "hello", v: 1, token: entry.token, client: "mod", lazyImages: true });
     for (let texts; (texts = await link.next()) !== null; ) {
       const recs = [];
       badSnapshot = null;

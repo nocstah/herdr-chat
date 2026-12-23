@@ -6,10 +6,12 @@
 // elicitations), settings (model, effort, permission presets, plan mode),
 // sessions, and the settle fallback and stall watchdog.
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readdirSync, readSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { basename, extname, join } from "node:path";
 import { homedir, tmpdir } from "node:os";
+import { makeFileLazyImage } from "../../image-cache.ts";
+import type { LazyImage } from "../types.ts";
 import { CodexProcess, CodexRpcError } from "./rpc.ts";
 import type { RequestId } from "./rpc.ts";
 import { CodexMapper, userContent } from "./map.ts";
@@ -115,20 +117,55 @@ function policyLabel(s: Settings): string {
 const IMAGE_EXT: Record<string, string> = { ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif", ".webp": "image/webp" };
 const MIME_EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg", "image/gif": "gif", "image/webp": "webp" };
 
-/** A local image file for the core to show (bounded). Accepts plain paths or `file://` URIs. */
+/** A local image file for the core to show (bounded O_NONBLOCK regular-file read + magic bytes). Accepts plain paths or `file://` URIs. */
 export function readImageFile(rawPath: string): ImageBlock | null {
   let path = rawPath;
   if (path.startsWith("file://")) {
     try { path = fileURLToPath(path); } catch { return null; }
   }
-  const mimeType = IMAGE_EXT[extname(path).toLowerCase()];
-  if (!mimeType) return null;
+  if (!path || path.includes("\0")) return null;
+  if (!IMAGE_EXT[extname(path).toLowerCase()]) return null;
+  const maxBytes = 16 * 1024 * 1024;
+  let fd: number | null = null;
   try {
-    if (statSync(path).size > 16 * 1024 * 1024) return null;
-    return { data: readFileSync(path).toString("base64"), mimeType };
+    fd = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size <= 0 || st.size > maxBytes) return null;
+    const cap = Math.min(maxBytes, st.size) + 1;
+    const buf = Buffer.allocUnsafe(cap);
+    let total = 0;
+    while (total < cap) {
+      const n = readSync(fd, buf, total, cap - total, total);
+      if (n <= 0) break;
+      total += n;
+    }
+    if (total <= 0 || total > maxBytes) return null;
+    const bytes = buf.subarray(0, total);
+    let mimeType: string | null = null;
+    if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a) mimeType = "image/png";
+    else if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) mimeType = "image/jpeg";
+    else if (bytes.length >= 6 && /^GIF8[79]a$/.test(bytes.subarray(0, 6).toString("latin1"))) mimeType = "image/gif";
+    else if (bytes.length >= 12 && bytes.subarray(0, 4).toString("latin1") === "RIFF" && bytes.subarray(8, 12).toString("latin1") === "WEBP") mimeType = "image/webp";
+    if (!mimeType) return null;
+    return { data: bytes.toString("base64"), mimeType };
   } catch {
     return null;
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch {}
+    }
   }
+}
+
+/** Deferred local image reader for history scans (reads header only, loads bytes on demand). */
+export function readImageFileLazy(rawPath: string): LazyImage | null {
+  let path = rawPath;
+  if (path.startsWith("file://")) {
+    try { path = fileURLToPath(path); } catch { return null; }
+  }
+  if (!path || path.includes("\0")) return null;
+  if (!IMAGE_EXT[extname(path).toLowerCase()]) return null;
+  return makeFileLazyImage(path, { maxBytes: 16 * 1024 * 1024 });
 }
 
 function codexHome(): string {
@@ -1141,7 +1178,7 @@ export class CodexAdapter implements ProviderAdapter {
     const thread = this.requireThread();
     if (this.fresh) return [];
     const { turns, more } = await this.turnsOf(thread, HISTORY_TURNS);
-    const m = new CodexMapper({ history: true, model: () => this.modelRef(), readImage: readImageFile });
+    const m = new CodexMapper({ history: true, model: () => this.modelRef(), readImage: readImageFileLazy });
     m.reset(thread);
     const out: NormalizedEvent[] = [];
     if (more) out.push({ type: "notice", level: "info", source: "host", text: `Showing the last ${HISTORY_TURNS} turns of this session.`, ts: (num(turns[0]?.startedAt) ?? 0) * 1000 });

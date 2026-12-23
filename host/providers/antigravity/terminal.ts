@@ -19,7 +19,7 @@
 //   and permission mode (`Shift+Tab` verified against the status bar).
 import { spawn } from "node:child_process";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
-import { closeSync, existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { bindConversation, isAgyTui, LINUX_IO } from "./bind.ts";
@@ -36,6 +36,8 @@ import { AgyBtwManager, parseBtwCommand } from "./btw.ts";
 import type { BtwRunner, BtwThread } from "./btw.ts";
 import { AgyBackgroundTracker } from "./background.ts";
 import { isSystemEnvelope } from "../../envelopes.ts";
+import { createTailCursor, readJsonlFrom, resetTailCursor, TailGuard, type JsonlTailCursor } from "../../jsonl.ts";
+import { makeJsonlLazyImage } from "../../image-cache.ts";
 import { sendAgyBang } from "./bang.ts";
 import {
   applyScreenSwarmOverlay,
@@ -129,37 +131,75 @@ export function withoutRewound(records: Rec[]): Rec[] {
   return out;
 }
 
+const AGY_RASTER_MIMES = new Set(["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"]);
+
+/** Replaces inline base64 payloads inside Antigravity `r.media[]` with byte-range `LazyImage` pointers. */
+function slimAgyRecord(r: Rec, file: string, start: number, end: number): Rec {
+  if (!r || typeof r !== "object" || !Array.isArray(r.media)) return r;
+  for (let i = 0; i < r.media.length; i++) {
+    const item = r.media[i];
+    if (!item || typeof item !== "object" || typeof item.data !== "string" || !item.data.length) continue;
+    const rawMime = typeof item.mime_type === "string"
+      ? item.mime_type.trim().toLowerCase()
+      : typeof item.mimeType === "string"
+        ? item.mimeType.trim().toLowerCase()
+        : "";
+    if (!AGY_RASTER_MIMES.has(rawMime)) continue;
+    const mimeType = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
+    item.lazy = makeJsonlLazyImage({
+      file,
+      start,
+      end,
+      mimeType,
+      base64: item.data,
+      extractBase64: (p) => {
+        const d = p?.media?.[i]?.data;
+        return typeof d === "string" ? d : null;
+      },
+    });
+    delete item.data;
+  }
+  return r;
+}
+
 /** A transcript's records (one cut short in it read from `transcript_full.jsonl`), what a rewind dropped left out. */
 function transcriptRecords(file: string): Rec[] {
-  let text: string;
-  try {
-    text = readFileSync(file, "utf8");
-  } catch {
-    return [];
-  }
-  const parse = (t: string): Rec[] => {
+  const parseFile = (p: string): Rec[] => {
     const out: Rec[] = [];
-    for (const line of t.split("\n")) {
-      if (!line.trim()) continue;
-      try {
-        const r = JSON.parse(line);
-        if (r && typeof r === "object" && !Array.isArray(r)) out.push(r);
-      } catch {}
-    }
+    try {
+      readJsonlFrom(p, { from: 0, completeOnly: false }, ({ line, start, end }) => {
+        if (!line.trim()) return;
+        try {
+          const r = JSON.parse(line);
+          if (r && typeof r === "object" && !Array.isArray(r)) out.push(slimAgyRecord(r, p, start, end));
+        } catch {}
+      });
+    } catch {}
     return out;
   };
-  const records = parse(text);
+  const records = parseFile(file);
   const full = fullTranscriptPath(file);
-  if (full && records.some((r) => stepOf(r) !== null && isTruncatedRecord(r))) {
-    let fullText = "";
-    try {
-      fullText = readFileSync(full, "utf8");
-    } catch {}
+  const wanted = new Set<number>();
+  for (const r of records) {
+    const step = stepOf(r);
+    if (step !== null && isTruncatedRecord(r)) wanted.add(step);
+  }
+  if (full && wanted.size > 0) {
     const byStep = new Map<number, Rec>();
-    for (const r of parse(fullText)) if (stepOf(r) !== null) byStep.set(stepOf(r)!, r);
+    try {
+      readJsonlFrom(full, { from: 0, completeOnly: false }, ({ line, start, end }) => {
+        if (!line.trim()) return;
+        try {
+          const r = JSON.parse(line);
+          if (!r || typeof r !== "object" || Array.isArray(r)) return;
+          const s = stepOf(r);
+          if (s !== null && wanted.has(s)) byStep.set(s, slimAgyRecord(r, full, start, end));
+        } catch {}
+      });
+    } catch {}
     for (let i = 0; i < records.length; i++) {
       const step = stepOf(records[i]!);
-      if (step !== null && isTruncatedRecord(records[i]!)) records[i] = byStep.get(step) ?? records[i]!;
+      if (step !== null && wanted.has(step)) records[i] = byStep.get(step) ?? records[i]!;
     }
   }
   return withoutRewound(records);
@@ -330,7 +370,10 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
   private dataDir: string | null = null;
   private follower: AgyTranscriptFollower | null = null;
   private offset = 0;
+  private tailCursor: JsonlTailCursor = createTailCursor();
+  private tailGuard: TailGuard;
   private fullOffset = 0;
+  private fullTailCursor: JsonlTailCursor = createTailCursor();
   private fullCache = new Map<number, Rec>();
   private fullWait: { step: number; since: number } | null = null;
   private awaitingHistory = false;
@@ -407,6 +450,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
   constructor(opts: AntigravityTerminalOptions) {
     this.opts = opts;
     this.io = opts.io ?? LINUX_IO;
+    this.tailGuard = new TailGuard((msg) => this.log(msg));
     this.snapshot = new Promise((r) => (this.gotSnapshot = r));
     this.btw = new AgyBtwManager({
       cwd: opts.cwd,
@@ -1003,8 +1047,11 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       this.conversationId = b.id;
       this.follower = null;
       this.offset = 0;
+      resetTailCursor(this.tailCursor);
       this.fullOffset = 0;
+      resetTailCursor(this.fullTailCursor);
       this.fullCache.clear();
+      this.tailGuard.reset();
       this.fullWait = null;
       this.lastStepSeen = -1;
       this.dbGapWait = null;
@@ -1053,90 +1100,100 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     }
   }
 
-  /** Whole JSONL lines of `file` from byte offset `from`, each with the byte offset after its newline. */
-  private readLines(file: string, from: number): { lines: Array<{ text: string; end: number }>; next: number } {
-    let size: number;
-    try {
-      size = statSync(file).size;
-    } catch {
-      return { lines: [], next: from };
-    }
-    if (size <= from) return { lines: [], next: from };
-    const buf = Buffer.alloc(size - from);
-    const fd = openSync(file, "r");
-    try {
-      readSync(fd, buf, 0, buf.length, from);
-    } finally {
-      closeSync(fd);
-    }
-    const end = buf.lastIndexOf(0x0a);
-    if (end < 0) return { lines: [], next: from };
-    const lines: Array<{ text: string; end: number }> = [];
-    let pos = 0;
-    while (pos <= end) {
-      const nl = buf.indexOf(0x0a, pos);
-      const stop = nl < 0 || nl > end ? end : nl;
-      lines.push({ text: buf.subarray(pos, stop).toString("utf8"), end: from + stop + 1 });
-      pos = stop + 1;
-    }
-    return { lines, next: from + end + 1 };
+  /** Streams slimmed parsed JSONL records from `file` starting at byte `from` (propagates non-ENOENT errors to TailGuard). */
+  private readRecords(
+    file: string,
+    from: number,
+    cursor: JsonlTailCursor | null = null,
+    filter?: (rec: Rec) => boolean,
+  ): { entries: Array<{ rec: Rec; end: number }>; next: number; truncated: boolean } {
+    const entries: Array<{ rec: Rec; end: number }> = [];
+    const res = readJsonlFrom(
+      file,
+      {
+        from,
+        completeOnly: true,
+        cursor,
+        onOversized: ({ bytes }) => this.log(`skipped oversized transcript line (${(bytes / (1024 * 1024)).toFixed(1)} MiB)`),
+      },
+      ({ line, start, end }) => {
+        if (!line.trim()) return;
+        let r: unknown;
+        try {
+          r = JSON.parse(line);
+        } catch {
+          return;
+        }
+        if (!r || typeof r !== "object" || Array.isArray(r)) return;
+        const rec = r as Rec;
+        if (filter && !filter(rec)) return;
+        entries.push({ rec: slimAgyRecord(rec, file, start, end), end: end + 1 });
+      },
+    );
+    return { entries, next: res.next, truncated: res.truncated };
   }
 
   /** Incrementally index records from sibling `transcript_full.jsonl` (only `wanted` steps when given). */
   private syncFull(fullFile: string, wanted?: Set<number>): void {
     try {
-      if (statSync(fullFile).size < this.fullOffset) {
+      let { entries, next, truncated } = this.readRecords(
+        fullFile,
+        this.fullOffset,
+        this.fullTailCursor,
+        (r) => typeof r.step_index === "number" && (!wanted || wanted.has(r.step_index)),
+      );
+      if (truncated) {
         this.fullOffset = 0;
+        resetTailCursor(this.fullTailCursor);
         this.fullCache.clear();
+        ({ entries, next } = this.readRecords(
+          fullFile,
+          0,
+          this.fullTailCursor,
+          (r) => typeof r.step_index === "number" && (!wanted || wanted.has(r.step_index)),
+        ));
       }
-    } catch {
-      return;
-    }
-    const { lines, next } = this.readLines(fullFile, this.fullOffset);
-    this.fullOffset = next;
-    for (const { text } of lines) {
-      if (!text.trim()) continue;
-      let r: unknown;
-      try {
-        r = JSON.parse(text);
-      } catch {
-        continue;
+      this.fullOffset = next;
+      for (const { rec } of entries) {
+        if (typeof rec.step_index === "number") this.fullCache.set(rec.step_index, rec);
       }
-      if (r && typeof r === "object" && !Array.isArray(r) && typeof (r as Rec).step_index === "number") {
-        const step = (r as Rec).step_index as number;
-        if (!wanted || wanted.has(step)) this.fullCache.set(step, r as Rec);
-      }
-    }
+    } catch {}
   }
 
   private tail(): void {
+    if (!this.file || this.disposed || this.awaitingHistory) return;
+    this.tailGuard.run(() => this.tailOnce());
+  }
+
+  private tailOnce(): void {
     if (!this.file || this.disposed || this.awaitingHistory) return;
     this.btw.syncFromDisk();
     if (!this.follower) {
       if (!existsSync(this.file)) return;
       this.follower = new AgyTranscriptFollower({ catalog: () => this.catalog });
       this.offset = 0;
+      resetTailCursor(this.tailCursor);
       this.fullOffset = 0;
+      resetTailCursor(this.fullTailCursor);
       this.fullCache.clear();
       this.fullWait = null;
       this.lastStepSeen = -1;
       this.dbGapWait = null;
       this.activeDbWarning = null;
     }
-    try {
-      if (statSync(this.file).size < this.offset) {
-        this.offset = 0;
-        this.fullOffset = 0;
-        this.fullCache.clear();
-        this.fullWait = null;
-        this.lastStepSeen = -1;
-        this.dbGapWait = null;
-        this.activeDbWarning = null;
-      }
-    } catch {
-      return;
+    let { entries, next, truncated } = this.readRecords(this.file, this.offset, this.tailCursor);
+    if (truncated) {
+      this.offset = 0;
+      resetTailCursor(this.tailCursor);
+      this.fullOffset = 0;
+      resetTailCursor(this.fullTailCursor);
+      this.fullCache.clear();
+      this.fullWait = null;
+      this.lastStepSeen = -1;
+      this.dbGapWait = null;
+      this.activeDbWarning = null;
+      ({ entries, next } = this.readRecords(this.file, 0, this.tailCursor));
     }
-    const { lines } = this.readLines(this.file, this.offset);
     const fullFile = fullTranscriptPath(this.file);
     const dbInfo = readAgyDbSpecialSteps(agyConversationDbPath(this.file));
     let ended = false;
@@ -1172,40 +1229,30 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       if (follower.turn !== before) ended = follower.turn === "ended";
     };
 
-    for (const { text, end } of lines) {
-      if (!text.trim()) {
-        this.offset = end;
-        continue;
-      }
-      let r: unknown;
-      try {
-        r = JSON.parse(text);
-      } catch {
-        this.offset = end;
-        continue;
-      }
-      if (r && typeof r === "object" && !Array.isArray(r) && isTruncatedRecord(r as Rec) && typeof (r as Rec).step_index === "number") {
-        const step = (r as Rec).step_index as number;
+    let paused = false;
+    for (const { rec: rawRec, end } of entries) {
+      let rec = rawRec;
+      if (isTruncatedRecord(rec) && typeof rec.step_index === "number") {
+        const step = rec.step_index as number;
         if (fullFile && existsSync(fullFile)) {
           if (!this.fullCache.has(step)) this.syncFull(fullFile);
           const full = this.fullCache.get(step);
           if (full) {
-            r = full;
+            rec = full;
             this.fullWait = null;
           } else if (!this.fullWait || this.fullWait.step !== step) {
             // Compact line arrived ahead of transcript_full.jsonl: pause before it until the next tick.
             this.fullWait = { step, since: Date.now() };
+            paused = true;
             break;
           } else if (Date.now() - this.fullWait.since < FULL_WAIT_MS) {
+            paused = true;
             break;
           } else {
             this.fullWait = null;
           }
         }
       }
-      this.offset = end;
-      if (!r || typeof r !== "object" || Array.isArray(r)) continue;
-      const rec = r as Rec;
       if (typeof rec.step_index === "number") {
         const step = rec.step_index;
         for (const k of this.fullCache.keys()) if (k <= step) this.fullCache.delete(k);
@@ -1218,7 +1265,10 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
         }
       }
       processRecord(rec);
+      this.offset = end;
     }
+    // Advance past blank, unparseable, or skipped oversized trailing lines when not paused on `fullWait`.
+    if (!paused) this.offset = next;
 
     // Flush trailing DB-only settled steps (e.g. step_type=17 `Verification Required` or `Quota reached`
     // that Antigravity never writes to `transcript.jsonl`).
@@ -2018,23 +2068,21 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       if (this.status === "working" && this.running) this.watchWorkStatus();
       return [];
     }
-    const { lines, next } = this.readLines(file, 0);
+    resetTailCursor(this.tailCursor);
+    resetTailCursor(this.fullTailCursor);
+    this.tailGuard.reset();
+    let entries: Array<{ rec: Rec; end: number }> = [];
+    let next = 0;
+    try {
+      ({ entries, next } = this.readRecords(file, 0, this.tailCursor));
+    } catch {}
     this.offset = next;
     this.fullOffset = 0;
     this.fullCache.clear();
     this.fullWait = null;
     const parsed: Rec[] = [];
     const truncated = new Set<number>();
-    for (const { text } of lines) {
-      if (!text.trim()) continue;
-      let r: unknown;
-      try {
-        r = JSON.parse(text);
-      } catch {
-        continue;
-      }
-      if (!r || typeof r !== "object" || Array.isArray(r)) continue;
-      const rec = r as Rec;
+    for (const { rec } of entries) {
       parsed.push(rec);
       if (isTruncatedRecord(rec) && typeof rec.step_index === "number") truncated.add(rec.step_index);
     }
