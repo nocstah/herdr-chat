@@ -8,12 +8,14 @@
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { icon, plural } from "./util.js";
+import { alpha, icon, plural } from "./util.js";
 import { copyField, pasteField, rank } from "./composer.js";
 import { shieldTyping } from "./claim.js";
 
 export const ROWS = 8;
 const ROW_H = 28;
+const MODEL_ROWS = 7;
+const MODEL_ROW_H = 44;
 
 // The rows on screen: `m.top` is the first, kept around the selection by the
 // keys (follow) and moved on its own by the wheel (scroll).
@@ -31,11 +33,11 @@ export function follow(m, rows = ROWS) {
 }
 
 // The wheel: px (positive = up, as GPUI reports it) → whole rows.
-export function wheel(m, dy, n, rows = ROWS) {
+export function wheel(m, dy, n, rows = ROWS, rowH = ROW_H) {
   m.acc = (m.acc ?? 0) + dy;
-  const steps = Math.trunc(m.acc / ROW_H);
+  const steps = Math.trunc(m.acc / rowH);
   if (!steps) return false;
-  m.acc -= steps * ROW_H;
+  m.acc -= steps * rowH;
   const before = m.top ?? 0;
   m.top = Math.max(0, Math.min(before - steps, Math.max(0, n - rows)));
   m.wheeled = (m.wheeled ?? 0) + 1;
@@ -134,6 +136,14 @@ export class Picker {
     });
   }
 
+  visibleRows() {
+    return this.kind === "model" ? MODEL_ROWS : 10;
+  }
+
+  rowHeight() {
+    return this.kind === "model" ? MODEL_ROW_H : ROW_H;
+  }
+
   // A new list. The selected row stays selected if it's still there (a list that
   // grows while it's read), else the current item's, else the first. An Enter
   // that waited for it picks now (cx).
@@ -149,7 +159,7 @@ export class Picker {
       this.sel = this.query ? 0 : Math.max(0, items.findIndex((x) => x.current));
       this.top = null;
     }
-    follow(this, 10);
+    follow(this, this.visibleRows());
     if (this.enterWaits && cx) {
       this.enterWaits = false;
       this.choose(null, cx);
@@ -174,18 +184,18 @@ export class Picker {
   items() {
     if (!this.query || this.onQuery) return this.all;
     return this.all
-      .map((x) => ({ x, r: Math.max(rank(x.label, this.query), rank(x.value, this.query), rank(x.detail ?? "", this.query) * 0.5, rank(x.meta ?? "", this.query) * 0.5) }))
-      .filter((y) => y.r > 0).sort((a, b) => b.r - a.r).map((y) => y.x);
+      .map((x) => ({ x, r: Math.max(rank(x.label, this.query), rank(x.value, this.query), rank(x.detail ?? "", this.query) * 0.5, rank(x.meta ?? "", this.query) * 0.5, rank(x.badge ?? "", this.query) * 0.4) }))
+      .filter((y) => y.r > 0).sort((a, b) => b.r - a.r || (a.x.rank ?? 0) - (b.x.rank ?? 0)).map((y) => y.x);
   }
 
   move(d) {
     const n = this.items().length;
     if (n) this.sel = (this.sel + d + n) % n;
-    follow(this, 10);
+    follow(this, this.visibleRows());
   }
 
   wheel(dy) {
-    return wheel(this, dy, this.items().length, 10);
+    return wheel(this, dy, this.items().length, this.visibleRows(), this.rowHeight());
   }
 
   // i: a row (a click on what's shown); null: the selection (Enter), which waits for a list on its way.
@@ -219,31 +229,67 @@ export class Picker {
   // actions(a, cx): the view's key handler; o: {onOutside(cx)}
   view(t, actions, o = {}) {
     const items = this.items();
-    const { start, list } = windowOf(items, this, 10);
+    const visible = this.visibleRows();
+    const { start, list } = windowOf(items, this, visible);
     let wrap = div().id("picker-input").key_context("HerdrChatMenu");
     for (const a of ["herdrchat_enter", "herdrchat_up", "herdrchat_down", "herdrchat_tab", "herdrchat_escape"]) wrap = wrap.on_action(a, (_e, cx) => actions(a, cx));
     wrap = wrap.on_action("herdrchat_copy", (_e, cx) => copyField(this.input, cx))
       .on_action("herdrchat_paste", (_e, cx) => pasteField(this.input, cx));
     wrap = shieldTyping(wrap.child(Input.new(this.input).h(30).px(8).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12.5)));
-    const more = items.length > 10 ? ` · ${start + 1}–${start + list.length} of ${items.length}` : "";
+    const more = items.length > visible ? ` · ${start + 1}–${start + list.length} of ${items.length}` : "";
     const p = this.progress;
     const reading = p ? (p.total ? ` · reading ${p.done}/${p.total}…` : " · reading…") : "";
     const keys = `↑↓ choose · Enter pick${this.scopes ? " · Tab " + this.scopes.labels[(this.scopes.index + 1) % this.scopes.labels.length].toLowerCase() : ""} · Esc close`;
+    const availColor = t.done ?? t.ansi2 ?? t.accent;
     return card(t, { id: "picker-card", onWheel: (dy, cx) => { if (this.wheel(dy)) cx.notify(); }, onOutside: o.onOutside }).w_full().gap(4)
       .child(h_flex().px(6).pt(2).gap(8).items_center().child(div().flex_1().min_w(0).truncate().text_size(12).font_semibold().text_color(t.foreground).child(this.title))
         .when(Boolean(this.hint), (e) => e.child(div().text_size(11).text_color(t.dim).child(this.hint)))
         .child(div().id("picker-close").flex_none().cursor_pointer().text_color(t.dim).on_click((_e, cx) => { cx.stop_propagation(); actions("herdrchat_escape", cx); }).child(icon("x", 12))))
       .when(Boolean(this.scopes), (e) => e.child(this.scopeTabs(t)))
       .child(wrap)
-      .when(!this.loading, (e) => e.child(v_flex().gap(1).children(list.map((it, k) => {
+      .when(!this.loading, (e) => e.child(v_flex().gap(2).children(list.map((it, k) => {
         const i = start + k;
+        const sel = i === this.sel;
+        const isAvail = it.tone === "available";
+        const isMuted = it.tone === "muted";
+        if (it.twoLine) {
+          let row = h_flex().id(`pick-${i}`).min_h(40).px(8).py(5).gap(8).items_start().rounded(6).cursor_pointer()
+            .hover((s) => s.bg(sel ? t.selected : isAvail ? alpha(availColor, 0.18) : t.hover))
+            .on_click((_e, cx) => { cx.stop_propagation(); this.choose(i, cx); });
+          if (sel) row = row.bg(t.selected);
+          else if (isAvail) row = row.bg(alpha(availColor, 0.11));
+          if (isAvail) row = row.border_1().border_color(alpha(availColor, sel ? 0.65 : 0.36));
+          if (isMuted && !sel) row = row.opacity(0.76);
+          if (it.tip) row = row.tooltip(it.tip);
+          const lead = it.current
+            ? icon("check", 12).text_color(isAvail ? availColor : t.accent)
+            : isAvail
+              ? div().size(7).rounded_full().bg(availColor)
+              : div();
+          return row
+            .child(div().w(14).pt(3).flex_none().flex().items_center().justify_center().child(lead))
+            .child(v_flex().flex_1().min_w(0).gap(1)
+              .child(div().w_full().whitespace_normal().text_size(12.5).line_height("17px")
+                .when(isAvail, (el) => el.font_semibold())
+                .text_color(isMuted ? t.muted : isAvail ? availColor : t.foreground)
+                .child(it.label))
+              .when(Boolean(it.detail), (el) => el.child(div().w_full().whitespace_normal().text_size(11).line_height("15px")
+                .text_color(t.dim).child(it.detail))))
+            .when(Boolean(it.badge || it.meta), (el) => el.child(h_flex().flex_none().pt(1).gap(5).items_center()
+              .when(Boolean(it.badge), (b) => b.child(div().id(`pick-badge-${i}`).flex_none().px(6).py(1).rounded(4)
+                .bg(alpha(availColor, 0.18)).border_1().border_color(alpha(availColor, 0.48))
+                .text_size(10).font_semibold().text_color(availColor).child(it.badge)))
+              .when(Boolean(it.meta), (m) => m.child(div().flex_none().text_size(11).text_color(t.dim).child(it.meta)))));
+        }
         let row = h_flex().id(`pick-${i}`).h(ROW_H).px(8).gap(10).items_center().rounded(6).cursor_pointer()
           .hover((s) => s.bg(t.hover)).on_click((_e, cx) => { cx.stop_propagation(); this.choose(i, cx); })
           .child(div().w(12).flex_none().child(it.current ? icon("check", 12).text_color(t.accent) : div()))
-          .child(div().min_w(0).truncate().text_size(12.5).text_color(t.foreground).child(it.label))
+          .child(div().min_w(0).truncate().text_size(12.5).text_color(isMuted ? t.muted : isAvail ? availColor : t.foreground).child(it.label))
           .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(it.detail ?? ""))
           .when(Boolean(it.meta), (e) => e.child(div().flex_none().text_size(11.5).text_color(t.dim).child(it.meta)));
-        if (i === this.sel) row = row.bg(t.selected);
+        if (sel) row = row.bg(t.selected);
+        else if (isAvail) row = row.bg(alpha(availColor, 0.11));
+        if (it.tip) row = row.tooltip(it.tip);
         return row;
       }))))
       .when(this.loading || items.length === 0, (e) => e.child(div().px(8).py(6).text_size(12).text_color(t.dim).child(this.loading ? "Loading…" : this.progress ? "Reading sessions…" : this.query ? "Nothing matches" : this.empty)))

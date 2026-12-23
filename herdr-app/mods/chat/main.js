@@ -109,6 +109,7 @@ import { fileLink, resolveFilePath } from "./paths.js";
 import { buildChatSessionIndex, extractSessionTokens, linkSessions, resolveSessionTarget, sessionLink } from "./session-links.js";
 import { findAutoRan, hasTabBlock, localFolderCandidates, oneLine as bangLine, pickLocalSpace, pickSpawnTerminalCommand, runLink, runMarkKey, shouldSpawnTerminalWindow, tabScript, terminalScript } from "./bang.js";
 import { Find, searchLoaded } from "./find.js";
+import { isLoopbackUrl, loopbackModelsUrl, parseOpenAiModelsPayload, prepareModelPicker } from "./model-picker.js";
 import { buildRows, cardLive, defaultOpen, groupCards, plainProgress } from "./rows.js";
 import { space } from "./space.js";
 import { ACTIVITY_HEIGHT_MIN, activityDrawer, backgroundStrip, clampActivityHeight, editingQueuedBar, effortLabel, emptyState, micButton, planStrip, plusButton, preparingState, queueChips, queueLabels, sharedUnavailableState, underRow, widgetTray } from "./chrome.js";
@@ -4031,20 +4032,108 @@ export default class HerdrChat extends View {
     this.debug.mark();
   }
 
+  isJarvisChat() {
+    if (props()?.assistant === true) return true;
+    const mainPi = shared("inapse-spaces.main-pi");
+    if (!mainPi || typeof mainPi !== "object") return false;
+    return Boolean(
+      (mainPi.chat && this.chat && mainPi.chat === this.chat)
+      || (mainPi.pane && this.place?.pane && mainPi.pane === this.place.pane),
+    );
+  }
+
+  /** Fallback when connected to an already-running older herdr-chat-host that omits `available` or misreports unset `enabledModels`. */
+  async enrichPiModelsIfNeeded(models) {
+    if (this.providerId() !== "pi" || !models.length) return models;
+    if (models.some((m) => typeof m.available === "boolean")) return models;
+    if (typeof herdr.readTextFile !== "function") return models;
+    const h = typeof home === "function" ? home() : null;
+    if (!h) return models;
+    const piDir = `${h}/.pi/agent`;
+    let fixAllDisabled = false;
+    if (models.every((m) => m.enabled === false)) {
+      let enabledPatterns;
+      for (const p of [`${piDir}/settings.json`, ...(this.cwd ? [`${this.cwd}/.pi/settings.json`] : [])]) {
+        try {
+          const raw = await herdr.readTextFile(p);
+          if (!raw) continue;
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === "object" && Object.hasOwn(parsed, "enabledModels")) {
+            enabledPatterns = parsed.enabledModels;
+          }
+        } catch {}
+      }
+      if (!Array.isArray(enabledPatterns) || enabledPatterns.length === 0) fixAllDisabled = true;
+    }
+    const urlByKey = new Map();
+    const probeUrls = new Set();
+    try {
+      const rawCatalog = await herdr.readTextFile(`${piDir}/inapse-local-models.json`);
+      if (rawCatalog) {
+        const parsed = JSON.parse(rawCatalog);
+        if (parsed?.providers && typeof parsed.providers === "object") {
+          for (const [provider, list] of Object.entries(parsed.providers)) {
+            if (!Array.isArray(list)) continue;
+            for (const item of list) {
+              if (!item || typeof item !== "object" || typeof item.id !== "string") continue;
+              if (isLoopbackUrl(item.baseUrl)) {
+                const probeUrl = loopbackModelsUrl(item.baseUrl);
+                urlByKey.set(`${provider}/${item.id}`, probeUrl);
+                probeUrls.add(probeUrl);
+              }
+            }
+          }
+        }
+        if (Array.isArray(parsed?.localModels)) {
+          for (const row of parsed.localModels) {
+            if (!Array.isArray(row) || row.length < 3) continue;
+            const [provider, id, url] = row;
+            if (typeof provider === "string" && typeof id === "string" && isLoopbackUrl(url)) {
+              const key = `${provider}/${id}`;
+              if (!urlByKey.has(key)) {
+                const probeUrl = loopbackModelsUrl(url);
+                urlByKey.set(key, probeUrl);
+                probeUrls.add(probeUrl);
+              }
+            }
+          }
+        }
+      }
+    } catch {}
+    const loadedByUrl = new Map();
+    if (probeUrls.size > 0 && typeof exec === "function") {
+      await Promise.all([...probeUrls].map(async (url) => {
+        try {
+          const r = await exec("curl", ["-fsS", "--max-time", "0.5", url], { timeout: 900 });
+          loadedByUrl.set(url, r?.code === 0 ? parseOpenAiModelsPayload(r.stdout ?? "") : new Set());
+        } catch {
+          loadedByUrl.set(url, new Set());
+        }
+      }));
+    }
+    if (!fixAllDisabled && loadedByUrl.size === 0) return models;
+    return models.map((m) => {
+      const probeUrl = urlByKey.get(`${m.provider}/${m.id}`);
+      const avail = probeUrl ? Boolean(loadedByUrl.get(probeUrl)?.has(m.id)) : undefined;
+      return {
+        ...m,
+        ...(fixAllDisabled ? { enabled: true } : {}),
+        ...(avail !== undefined ? { available: avail } : {}),
+      };
+    });
+  }
+
   openModelPicker(cx) {
     cx.spawn(async (cx) => {
       try {
         const d = await this.req("models", {}, cx);
         const cur = this.store.state.model;
-        const models = [...(d?.models ?? [])].sort((a, b) => Number(Boolean(b.enabled)) - Number(Boolean(a.enabled)));
+        const rawModels = [...(d?.models ?? [])];
         // The terminal view of a TUI whose models the host can't list (Claude Code): its own picker, in the terminal.
-        if (this.view && !models.length) return this.viewCommand("model", cx);
-        const rows = (provider) => models.filter((m) => !provider || m.provider === provider)
-          .map((m) => ({ value: `${m.provider}/${m.id}`, label: m.name || m.id, ...(m.persistent ? { meta: "∞ Persistent" } : {}), detail: `${m.provider}/${m.id}${m.enabled ? "" : " · not enabled"}`, current: cur && cur.provider === m.provider && cur.id === m.id, m }));
-        // One tab per provider, after All, so a model is picked from one account at a
-        // time. In id order: the agent lists its models in no order the tabs can keep.
-        const providers = [...new Set(models.map((m) => m.provider))].sort();
-        const tabs = [{ label: "All", provider: null }, ...providers.map((p) => ({ label: modelTab(p), provider: p }))];
+        if (this.view && !rawModels.length) return this.viewCommand("model", cx);
+        const models = await this.enrichPiModelsIfNeeded(rawModels);
+        const isJarvis = this.isJarvisChat();
+        const { providers, tabs, rows } = prepareModelPicker(models, { current: cur, isJarvis, modelTab });
         const picker = new Picker("model", "Model", rows(null), (it, cx) => {
           this.closePicker(cx);
           this.fire("set_model", { provider: it.m.provider, modelId: it.m.id }, cx);

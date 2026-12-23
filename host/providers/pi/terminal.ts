@@ -30,12 +30,12 @@ import type { PiBindIO, PiBinding } from "./bind.ts";
 import { activeBranchEntries, PiSessionFollower } from "./items.ts";
 import { contentText, countImages } from "./content.ts";
 import { userText } from "./skill.ts";
-import { newLines, parseListModelsOutput, piCommandAnswer, piStartingState } from "./models.ts";
+import { newLines, parseListModelsOutput, piCommandAnswer, piStartingState, probeLocalModelAvailability } from "./models.ts";
 import type { PiCatalogModel } from "./models.ts";
 import { piAtPrompt, piEditorText, piMovesTo, piPromptKey, readPiFooter, readPiPrompt } from "./screen.ts";
 import type { PiFooterInfo, PiPrompt } from "./screen.ts";
 import { PI_THINKING_LEVELS, modelEnabled } from "./adapter.ts";
-import { readSettings } from "./sessions.ts";
+import { agentDir, readSettings } from "./sessions.ts";
 import { PI_TOOLS } from "./tools.ts";
 import { imageLines, pruneImages, saveImages } from "../sent-images.ts";
 import { waitForPrompt } from "../prompt-wait.ts";
@@ -959,13 +959,23 @@ export class PiTerminalAdapter implements ProviderAdapter {
       enabledPatterns = readSettings(this.opts.cwd).enabledModels;
     }
     const hasScoped = Array.isArray(enabledPatterns) && enabledPatterns.length > 0;
-    return list.map((m) => ({
-      provider: m.provider,
-      id: m.id,
-      name: m.name,
-      reasoning: m.reasoning,
-      enabled: hasScoped ? modelEnabled(enabledPatterns, m.provider, m.id) : true,
-    }));
+    const { availability, catalog } = await probeLocalModelAvailability(
+      list.map((m) => ({ provider: m.provider, id: m.id })),
+      { agentDirPath: this.agentDir ?? agentDir() },
+    );
+    return list.map((m) => {
+      const key = `${m.provider}/${m.id}`;
+      const avail = availability.get(key);
+      const catalogName = catalog.get(key)?.name;
+      return {
+        provider: m.provider,
+        id: m.id,
+        name: m.name && m.name !== m.id ? m.name : (catalogName ?? m.name),
+        reasoning: m.reasoning,
+        enabled: hasScoped ? modelEnabled(enabledPatterns, m.provider, m.id) : true,
+        ...(avail !== undefined ? { available: avail } : {}),
+      };
+    });
   }
 
   private async typeInlineCommand(line: string, opts: { maxPendingMs?: number } = {}): Promise<void> {

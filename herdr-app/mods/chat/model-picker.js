@@ -1,0 +1,178 @@
+// Model picker ordering, availability classification, and display formatting.
+// Pure JS (no GPUI or Herdr imports) so Node tests import it directly.
+
+const defaultModelTab = (p) => String(p).replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+
+/** True for Inapse local and trusted shared-gateway Pi providers (`inapse-local`, `inapse-local-*`). */
+export function isLocalOrSharedProvider(provider) {
+  return typeof provider === "string" && (provider === "inapse-local" || provider.startsWith("inapse-local-"));
+}
+
+/** True only for plain loopback HTTP URLs (`127.0.0.1`, `localhost`, `::1`) without embedded credentials. */
+export function isLoopbackUrl(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return false;
+  let parsed;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" || parsed.username || parsed.password || parsed.search || parsed.hash) return false;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return host === "127.0.0.1" || host === "localhost" || host === "::1";
+}
+
+/** Builds the `/models` probe URL for a validated loopback OpenAI-compatible base URL. */
+export function loopbackModelsUrl(baseUrl) {
+  const clean = String(baseUrl).trim().replace(/\/+$/, "");
+  if (clean.endsWith("/models")) return clean;
+  try {
+    const parsed = new URL(clean);
+    if (!parsed.pathname || parsed.pathname === "/") return `${clean}/v1/models`;
+  } catch {}
+  return `${clean}/models`;
+}
+
+/** Parses an OpenAI `/v1/models` or Ollama `/api/tags` JSON string into a Set of loaded model IDs. */
+export function parseOpenAiModelsPayload(raw) {
+  const ids = new Set();
+  if (typeof raw !== "string" || !raw.trim()) return ids;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return ids;
+  }
+  if (!parsed || typeof parsed !== "object") return ids;
+  if (Array.isArray(parsed.data)) {
+    for (const item of parsed.data) {
+      if (item && typeof item === "object" && typeof item.id === "string" && item.id.trim()) {
+        ids.add(item.id.trim());
+      }
+    }
+  }
+  if (Array.isArray(parsed.models)) {
+    for (const item of parsed.models) {
+      if (!item || typeof item !== "object") continue;
+      for (const field of [item.id, item.name, item.model]) {
+        if (typeof field === "string" && field.trim()) ids.add(field.trim());
+      }
+    }
+  }
+  return ids;
+}
+
+/**
+ * Classifies one model row for sorting, status wording, and visual emphasis.
+ *
+ * Sort ranks (ascending):
+ *   0 — Available / ready right now (loaded local model, or active shared model in Jarvis)
+ *   1 — Usable enabled model (non-Jarvis), OR unloaded local model in Jarvis (kept grouped under live local)
+ *   2 — Unloaded local model (non-Jarvis), OR cloud/external provider in Jarvis (not usable with F10 dictation)
+ *   3 — Explicitly disabled (`enabled === false`)
+ */
+export function classifyModel(m, { isJarvis = false, hasUnavailable = false } = {}) {
+  const enabled = m?.enabled !== false;
+  const isLocal = isLocalOrSharedProvider(m?.provider);
+  if (!enabled) {
+    return { state: "disabled", rank: 3, tone: "muted", badge: null, statusText: "not enabled" };
+  }
+  if (isJarvis) {
+    if (isLocal) {
+      if (m.available === false) {
+        return { state: "unloaded", rank: 1, tone: "muted", badge: null, statusText: "not loaded" };
+      }
+      return {
+        state: "available",
+        rank: 0,
+        tone: "available",
+        badge: "Available",
+        statusText: null,
+      };
+    }
+    return {
+      state: "unavailable",
+      rank: 2,
+      tone: "muted",
+      badge: null,
+      statusText: "cloud · not for Jarvis",
+    };
+  }
+  if (m.available === true) {
+    return { state: "available", rank: 0, tone: "available", badge: "Available", statusText: null };
+  }
+  if (m.available === false) {
+    return { state: "unloaded", rank: 2, tone: "muted", badge: null, statusText: "not loaded" };
+  }
+  return {
+    state: "enabled",
+    rank: 1,
+    tone: hasUnavailable ? "available" : "normal",
+    badge: hasUnavailable ? "Available" : null,
+    statusText: null,
+  };
+}
+
+/**
+ * Sorts models with usable/available models at the top, builds provider scope tabs with
+ * available providers first, and produces full-name two-line picker items.
+ */
+export function prepareModelPicker(models, { current = null, isJarvis = false, modelTab = defaultModelTab } = {}) {
+  const list = Array.isArray(models) ? models : [];
+  const hasUnavailable = list.some(
+    (m) => m?.enabled === false || m?.available === false || (isJarvis && !isLocalOrSharedProvider(m?.provider)),
+  );
+  const annotated = list.map((m, index) => {
+    const info = classifyModel(m, { isJarvis, hasUnavailable });
+    const isCurrent = Boolean(current && current.provider === m.provider && current.id === m.id);
+    return { m, index, info, isCurrent };
+  });
+
+  annotated.sort((a, b) => {
+    if (a.info.rank !== b.info.rank) return a.info.rank - b.info.rank;
+    if (a.info.rank === 0) {
+      if (a.isCurrent !== b.isCurrent) return Number(b.isCurrent) - Number(a.isCurrent);
+      const aLive = a.m.available === true ? 1 : 0;
+      const bLive = b.m.available === true ? 1 : 0;
+      if (aLive !== bLive) return bLive - aLive;
+    }
+    return a.index - b.index;
+  });
+
+  const bestRankByProvider = new Map();
+  for (const entry of annotated) {
+    const prev = bestRankByProvider.get(entry.m.provider);
+    if (prev === undefined || entry.info.rank < prev) bestRankByProvider.set(entry.m.provider, entry.info.rank);
+  }
+  const providers = [...bestRankByProvider.keys()].sort((a, b) => {
+    const ra = bestRankByProvider.get(a) ?? 99;
+    const rb = bestRankByProvider.get(b) ?? 99;
+    return ra - rb || a.localeCompare(b);
+  });
+  const tabs = [{ label: "All", provider: null }, ...providers.map((p) => ({ label: modelTab(p), provider: p }))];
+
+  const rows = (provider) =>
+    annotated
+      .filter((entry) => !provider || entry.m.provider === provider)
+      .map(({ m, info, isCurrent }) => {
+        const label = m.name || m.id;
+        const baseDetail = `${m.provider}/${m.id}`;
+        const detail = info.statusText ? `${baseDetail} · ${info.statusText}` : baseDetail;
+        const tip = `${label}\n${detail}${info.badge ? ` · ${info.badge}` : ""}`;
+        return {
+          value: baseDetail,
+          label,
+          detail,
+          ...(m.persistent ? { meta: "∞ Persistent" } : {}),
+          ...(info.badge ? { badge: info.badge } : {}),
+          tone: info.tone,
+          rank: info.rank,
+          current: isCurrent,
+          twoLine: true,
+          tip,
+          m,
+        };
+      });
+
+  return { providers, tabs, rows, hasUnavailable };
+}

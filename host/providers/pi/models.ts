@@ -186,3 +186,150 @@ export function piCommandAnswer(news: string[]): PiCommandAnswer | null {
   if (pending) return { pending: true };
   return null;
 }
+
+export type LocalCatalogEntry = { baseUrl?: string; name?: string };
+
+/** True only for plain loopback HTTP URLs (127.0.0.1 / localhost / ::1) with no embedded credentials. */
+export function isLoopbackBaseUrl(raw: unknown): raw is string {
+  if (typeof raw !== "string" || !raw.trim()) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(raw.trim());
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" || parsed.username || parsed.password || parsed.search || parsed.hash) return false;
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return host === "127.0.0.1" || host === "localhost" || host === "::1";
+}
+
+/** Builds the `/models` probe URL for a validated loopback OpenAI-compatible base URL. */
+export function loopbackModelsUrl(baseUrl: string): string {
+  const clean = baseUrl.trim().replace(/\/+$/, "");
+  if (clean.endsWith("/models")) return clean;
+  try {
+    const parsed = new URL(clean);
+    if (!parsed.pathname || parsed.pathname === "/") return `${clean}/v1/models`;
+  } catch {}
+  return `${clean}/models`;
+}
+
+/** Extracts loaded model IDs from an OpenAI `/v1/models` or Ollama `/api/tags` JSON body. */
+export function parseLoadedModelIds(payload: unknown): Set<string> {
+  const ids = new Set<string>();
+  if (!payload || typeof payload !== "object") return ids;
+  const rec = payload as Record<string, unknown>;
+  if (Array.isArray(rec.data)) {
+    for (const item of rec.data) {
+      const id = item && typeof item === "object" ? (item as Record<string, unknown>).id : null;
+      if (typeof id === "string" && id.trim()) ids.add(id.trim());
+    }
+  }
+  if (Array.isArray(rec.models)) {
+    for (const item of rec.models) {
+      if (!item || typeof item !== "object") continue;
+      const obj = item as Record<string, unknown>;
+      for (const field of [obj.id, obj.name, obj.model]) {
+        if (typeof field === "string" && field.trim()) ids.add(field.trim());
+      }
+    }
+  }
+  return ids;
+}
+
+/** Reads `<agentDir>/inapse-local-models.json` into a `provider/id -> { baseUrl, name }` map (best-effort). */
+export function readLocalModelCatalog(dir: string | null | undefined): Map<string, LocalCatalogEntry> {
+  const map = new Map<string, LocalCatalogEntry>();
+  if (!dir) return map;
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(readFileSync(join(dir, "inapse-local-models.json"), "utf8")) as Record<string, unknown>;
+  } catch {
+    return map;
+  }
+  if (!parsed || typeof parsed !== "object") return map;
+  if (parsed.providers && typeof parsed.providers === "object") {
+    for (const [provider, list] of Object.entries(parsed.providers as Record<string, unknown>)) {
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        if (!item || typeof item !== "object") continue;
+        const obj = item as Record<string, unknown>;
+        const id = typeof obj.id === "string" ? obj.id.trim() : "";
+        if (!id) continue;
+        map.set(`${provider}/${id}`, {
+          ...(typeof obj.baseUrl === "string" && obj.baseUrl.trim() ? { baseUrl: obj.baseUrl.trim() } : {}),
+          ...(typeof obj.name === "string" && obj.name.trim() ? { name: obj.name.trim() } : {}),
+        });
+      }
+    }
+  }
+  if (Array.isArray(parsed.localModels)) {
+    for (const row of parsed.localModels) {
+      if (!Array.isArray(row) || row.length < 3) continue;
+      const [provider, id, url] = row;
+      if (typeof provider !== "string" || typeof id !== "string" || typeof url !== "string") continue;
+      const key = `${provider}/${id}`;
+      const prev = map.get(key) ?? {};
+      map.set(key, { ...prev, baseUrl: prev.baseUrl ?? url.trim() });
+    }
+  }
+  return map;
+}
+
+/**
+ * Probes loopback model endpoints (strictly 127.0.0.1 / localhost / ::1) to determine which
+ * local models are actually loaded and ready right now. Non-loopback models are omitted from
+ * the returned map so callers leave their `available` field unset.
+ */
+export async function probeLocalModelAvailability(
+  models: ReadonlyArray<{ provider: string; id: string; baseUrl?: unknown }>,
+  opts: { agentDirPath?: string | null; timeoutMs?: number; fetchImpl?: typeof fetch } = {},
+): Promise<{ availability: Map<string, boolean>; catalog: Map<string, LocalCatalogEntry> }> {
+  const catalog = readLocalModelCatalog(opts.agentDirPath);
+  const endpointByKey = new Map<string, string>();
+  const uniqueEndpoints = new Set<string>();
+  for (const m of models) {
+    const key = `${m.provider}/${m.id}`;
+    const rawUrl = isLoopbackBaseUrl(m.baseUrl) ? m.baseUrl : catalog.get(key)?.baseUrl;
+    if (!isLoopbackBaseUrl(rawUrl)) continue;
+    const probeUrl = loopbackModelsUrl(rawUrl);
+    endpointByKey.set(key, probeUrl);
+    uniqueEndpoints.add(probeUrl);
+  }
+  const availability = new Map<string, boolean>();
+  if (!uniqueEndpoints.size) return { availability, catalog };
+
+  const doFetch = opts.fetchImpl ?? globalThis.fetch;
+  const timeoutMs = opts.timeoutMs ?? 500;
+  const loadedByEndpoint = new Map<string, Set<string>>();
+  await Promise.all([...uniqueEndpoints].map(async (url) => {
+    if (typeof doFetch !== "function") {
+      loadedByEndpoint.set(url, new Set());
+      return;
+    }
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), timeoutMs);
+    try {
+      const res = await doFetch(url, { signal: ac.signal });
+      if (!res.ok) {
+        loadedByEndpoint.set(url, new Set());
+        return;
+      }
+      const data = await res.json();
+      loadedByEndpoint.set(url, parseLoadedModelIds(data));
+    } catch {
+      loadedByEndpoint.set(url, new Set());
+    } finally {
+      clearTimeout(timer);
+    }
+  }));
+
+  for (const m of models) {
+    const key = `${m.provider}/${m.id}`;
+    const url = endpointByKey.get(key);
+    if (!url) continue;
+    const loaded = loadedByEndpoint.get(url);
+    availability.set(key, Boolean(loaded?.has(m.id)));
+  }
+  return { availability, catalog };
+}

@@ -344,7 +344,7 @@ export type PromptMode = "auto" | "steer" | "followUp";
 export type Disposition = "started" | "handled" | "queued" | (string & {});
 
 export type AgentCommand = { name: string; description: string; source: "extension" | "prompt" | "skill" };
-export type AgentModel = { persistent?: boolean; provider: string; id: string; name: string; reasoning: boolean; enabled: boolean };
+export type AgentModel = { persistent?: boolean; provider: string; id: string; name: string; reasoning: boolean; enabled: boolean; available?: boolean };
 /**
  * A saved session. `cwd`: the folder it ran in (null when the agent doesn't say);
  * `messageCount`: null when the agent's list doesn't count them (Codex).

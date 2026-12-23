@@ -9,7 +9,8 @@ import { basename, dirname, join } from "node:path";
 import { PiProcess } from "./rpc.ts";
 import type { PiRecord, Oversized } from "./rpc.ts";
 import { contentText, echoText, countImages, imageBlocks, resultText, resultImages } from "./content.ts";
-import { describeSession, sessionDirs, readSettings } from "./sessions.ts";
+import { agentDir, describeSession, sessionDirs, readSettings } from "./sessions.ts";
+import { probeLocalModelAvailability } from "./models.ts";
 import { jsonlFiles } from "../../jsonl.ts";
 import { newId } from "../../timeline.ts";
 import type {
@@ -621,11 +622,25 @@ export class PiAdapter implements ProviderAdapter {
   async listModels(): Promise<AgentModel[]> {
     const d = (await this.require().request("get_available_models", {}, 30_000)) as Rec;
     const enabled = readSettings(this.opts.cwd).enabledModels;
+    const hasScoped = Array.isArray(enabled) && enabled.length > 0;
     const list = Array.isArray(d?.models) ? d.models : [];
-    return list.map((m: Rec) => ({
-      provider: String(m.provider), id: String(m.id), name: String(m.name ?? m.id), reasoning: m.reasoning === true,
-      enabled: modelEnabled(enabled, String(m.provider), String(m.id)),
-    }));
+    const { availability } = await probeLocalModelAvailability(
+      list.map((m: Rec) => ({ provider: String(m.provider), id: String(m.id), baseUrl: m.baseUrl })),
+      { agentDirPath: agentDir() },
+    );
+    return list.map((m: Rec) => {
+      const provider = String(m.provider);
+      const id = String(m.id);
+      const avail = availability.get(`${provider}/${id}`);
+      return {
+        provider,
+        id,
+        name: String(m.name ?? m.id),
+        reasoning: m.reasoning === true,
+        enabled: hasScoped ? modelEnabled(enabled, provider, id) : true,
+        ...(avail !== undefined ? { available: avail } : {}),
+      };
+    });
   }
 
   async commands(): Promise<AgentCommand[]> {
