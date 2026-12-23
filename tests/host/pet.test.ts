@@ -101,13 +101,24 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
       export const setExecImpl = (fn) => { execImpl = fn; };
       export let mockLayout = null;
       export const setMockLayout = (v) => { mockLayout = v; };
+      const parented = new WeakSet();
+      const claimChild = (ch) => {
+        if (!ch || typeof ch !== "object" || !Array.isArray(ch.calls)) return;
+        if (parented.has(ch)) throw new Error(\`element \\\`\${ch.kind}\\\` was already added to a parent; elements are single-use values\`);
+        parented.add(ch);
+      };
       const makeEl = (kind) => (...made) => {
         const calls = [["made", ...made]];
         const el = new Proxy({ kind, calls }, {
           get: (target, key) => key in target ? target[key]
             : key === "then" ? undefined
             : key === "when" ? (cond, fn) => (cond ? fn(el) : el)
-            : (...args) => { calls.push([String(key), ...args]); return el; },
+            : (...args) => {
+              if (key === "child" || key === "content") claimChild(args[0]);
+              else if (key === "children" && Array.isArray(args[0])) for (const ch of args[0]) claimChild(ch);
+              calls.push([String(key), ...args]);
+              return el;
+            },
         });
         return el;
       };
@@ -366,7 +377,14 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     narrowRight({}, cx);
     assert.equal(findById(cpNarrow.render(narrowOpts).el, "chat-pet-bar"), null);
 
-    // 7. Swarm party aligns to top (items_start) with mainSprite when bubbleSide !== "above"
+    // 7. Swarm party renders without double-parenting single-use GPUI elements across all bubble layouts
+    //    (side-left, side-right, above-end, above-start, and idle/no-bubble).
+    const twoWorkers = {
+      members: [
+        { name: "lifecycle", status: "waiting", activity: "" },
+        { name: "interaction", status: "waiting", activity: "" },
+      ],
+    };
     cpNarrow.parkedPos = { x: 320, y: -700 };
     const rPartyTop = cpNarrow.render({
       ...narrowOpts,
@@ -374,7 +392,34 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     });
     assert.ok(rPartyTop);
     assert.equal(rPartyTop.partyCount, 1);
+    assert.equal(rPartyTop.bubbleSide, "left");
     assert.ok(rPartyTop.el.calls.some((c: any) => c[0] === "items_start"));
+
+    cpNarrow.parkedPos = { x: 10, y: -700 };
+    const rPartyRight = cpNarrow.render({ ...narrowOpts, swarm: twoWorkers });
+    assert.ok(rPartyRight);
+    assert.equal(rPartyRight.partyCount, 2);
+    assert.equal(rPartyRight.bubbleSide, "right");
+
+    cpNarrow.parkedPos = { x: 260, y: 0 };
+    const rPartyAboveEnd = cpNarrow.render({ ...narrowOpts, swarm: twoWorkers });
+    assert.ok(rPartyAboveEnd);
+    assert.equal(rPartyAboveEnd.partyCount, 2);
+    assert.equal(rPartyAboveEnd.bubbleSide, "above");
+
+    const cpPartyIdle = new petMod.ChatPet();
+    const rPartyAboveStart = cpPartyIdle.render({ ...baseOpts, chatKey: "chat-party-above", working: true, swarm: twoWorkers });
+    assert.ok(rPartyAboveStart);
+    assert.equal(rPartyAboveStart.partyCount, 2);
+    assert.equal(rPartyAboveStart.bubbleSide, "above");
+
+    // Idle session with waiting swarm workers (no bubble -> `else` branch) must render cleanly
+    const cpPartyNoBubble = new petMod.ChatPet();
+    const rPartyIdle = cpPartyNoBubble.render({ ...baseOpts, chatKey: "chat-party-idle", working: false, swarm: twoWorkers });
+    assert.ok(rPartyIdle);
+    assert.equal(rPartyIdle.partyCount, 2);
+    assert.equal(findById(rPartyIdle.el, "chat-pet-party-0") !== null, true);
+    assert.equal(findById(rPartyIdle.el, "chat-pet-party-1") !== null, true);
 
     // 8. Empty-state pane (`isEmpty: true`) allows dragging both above and below the vertically centered composer
     const cpEmpty = new petMod.ChatPet();

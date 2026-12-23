@@ -2960,9 +2960,9 @@ export class ChatPet {
       cx.notify();
     };
 
-    const partyWrap = partyEls.length > 0
+    const makePartyWrap = () => (partyEls.length > 0
       ? h_flex().items_end().gap(4).h(height).children(partyEls)
-      : null;
+      : null);
 
     let coreGroup;
     let anchorTopOffset;
@@ -2978,7 +2978,7 @@ export class ChatPet {
           ? div().pb(Math.max(2, Math.round(height * 0.12))).child(bubbleInfo.el)
           : div().pt(Math.max(0, Math.round(height * 0.04))).child(bubbleInfo.el))
         .child(mainSprite.el)
-        .when(Boolean(partyWrap), (n) => n.child(partyWrap));
+        .when(partyEls.length > 0, (n) => n.child(makePartyWrap()));
       anchorTopOffset = (tuckBubbleLow ? Math.max(height, bubbleInfo.height) : height) - 6;
       groupLeft = spriteLeft - (bubbleInfo.width + sideGap);
       totalH = Math.max(height, bubbleInfo.height);
@@ -2988,7 +2988,7 @@ export class ChatPet {
         .when(!tuckBubbleLow, (n) => n.items_start())
         .gap(sideGap)
         .child(mainSprite.el)
-        .when(Boolean(partyWrap), (n) => n.child(partyWrap))
+        .when(partyEls.length > 0, (n) => n.child(makePartyWrap()))
         .child(tuckBubbleLow
           ? div().pb(Math.max(2, Math.round(height * 0.12))).child(bubbleInfo.el)
           : div().pt(Math.max(0, Math.round(height * 0.04))).child(bubbleInfo.el));
