@@ -89,6 +89,7 @@ const SHOWS = "herdr-chat.panes";
 const VIEW_PANES = "herdr-chat.views";
 // Agent terminal address → live chat id (ids only, never message text), so sibling mods (inapse-spaces) can enqueue follow-ups directly into this chat's host.
 const CHATS = "herdr-chat.chats";
+import os from "os";
 import { randomBytes } from "crypto";
 import * as fs from "fs/promises";
 import { Buffer } from "buffer";
@@ -106,7 +107,7 @@ import { copyButton, selectablePlain } from "./rich.js";
 import { nextPlanOpen, samePlan } from "./plan-logic.js";
 import { fileLink, resolveFilePath } from "./paths.js";
 import { buildChatSessionIndex, extractSessionTokens, linkSessions, resolveSessionTarget, sessionLink } from "./session-links.js";
-import { findAutoRan, localFolderCandidates, oneLine as bangLine, pickLocalSpace, runLink, runMarkKey, tabScript } from "./bang.js";
+import { findAutoRan, hasTabBlock, localFolderCandidates, oneLine as bangLine, pickLocalSpace, pickSpawnTerminalCommand, runLink, runMarkKey, shouldSpawnTerminalWindow, tabScript, terminalScript } from "./bang.js";
 import { Find, searchLoaded } from "./find.js";
 import { buildRows, cardLive, defaultOpen, groupCards, plainProgress } from "./rows.js";
 import { space } from "./space.js";
@@ -5217,6 +5218,22 @@ export default class HerdrChat extends View {
     return this.store.working() || this.viewStatus === "working";
   }
 
+  /** Returns `{ external: true, mainHome, ... }` when running inside a standalone companion pop-out OS window. */
+  externalHost() {
+    try {
+      const raw = shared("inapse-spaces.ext-host");
+      if (raw && typeof raw === "object" && raw.external === true && typeof raw.mainHome === "string" && raw.mainHome) {
+        return raw;
+      }
+    } catch {}
+    return null;
+  }
+
+  /** Whether `!` commands should spawn a standalone OS terminal window instead of `tab.new` (e.g. Jarvis F10 pop-out). */
+  usesTerminalWindow() {
+    return shouldSpawnTerminalWindow(layout(), this.externalHost(), this.popoutMode);
+  }
+
   // What the answers' run bars and links do: where a `!` command can run.
   // `here`: the agent's name when it can run there (the terminal view: the
   // TUI's shell command, Claude Code's bash mode), else null (a chat's own agent has no bash mode: a new tab only).
@@ -5225,6 +5242,7 @@ export default class HerdrChat extends View {
       here: this.view ? this.providerName() : null,
       remote: this.remoteMachine() ?? (this.view ? machineOf(this.view) : null),
       working: this.isWorking(),
+      terminalWindow: this.usesTerminalWindow(),
       stateOf: (/** @type {string[]} */ cmds, /** @type {string | null} */ barKey, /** @type {string | null} */ messageId) =>
         this.bangState(cmds, barKey, messageId),
       run: (/** @type {string[]} */ cmds, /** @type {string} */ where, /** @type {any} */ cx, /** @type {{ queue?: boolean, barKey?: string, clicks?: number | null } | undefined} */ opts) =>
@@ -5285,18 +5303,87 @@ export default class HerdrChat extends View {
     this.notifyChat(cx, nested);
   }
 
-  /** Opens a new terminal tab in `space`/`folder` (defaulting to this chat's) to run `commands`. */
+  /** Forwards a `tab.new` / `space.new` command to Main Herdr and raises it so interactive prompts (sudo) are visible. */
+  forwardRunTabToMain(mainHome, cmdName, cmdArgs, cx) {
+    const argv = [`HERDR_APP_HOME=${mainHome}`, "herdr-app", "do", cmdName, JSON.stringify(cmdArgs)];
+    const runForward = async (cx2) => {
+      try {
+        const r = await exec("env", argv, { timeout: 10000 });
+        if (r.code !== 0) {
+          this.flash(`Could not open run tab: ${(r.stderr || r.stdout || "").trim() || `exit ${r.code}`}`, cx2);
+          return;
+        }
+        try {
+          const cfgText = await fs.readFile(`${mainHome}/mods/inapse-spaces/config.json`, "utf8").catch(() => null);
+          const cfg = cfgText ? JSON.parse(cfgText) : null;
+          const checkout = typeof cfg?.checkout === "string" && cfg.checkout.startsWith("/")
+            ? cfg.checkout
+            : `${home()}/.local/share/omarelay/current`;
+          const python3 = typeof cfg?.python3 === "string" && cfg.python3.startsWith("/") ? cfg.python3 : "python3";
+          await exec(python3, [`${checkout}/scripts/popout_window.py`, "focus-main", "--main-home", mainHome], { timeout: 8000 });
+        } catch {}
+      } catch (e) {
+        this.flash(`Could not open run tab: ${message(e)}`, cx2);
+      }
+    };
+    if (cx?.spawn) cx.spawn(runForward);
+    else void runForward(cx);
+  }
+
+  /** Spawns a visible interactive OS terminal window running `commands` in `folder` (used in pop-out chats like Jarvis). */
+  spawnRunTerminal(commands, folder, cx, { onFallback = null } = {}) {
+    const cmd = pickSpawnTerminalCommand({
+      script: terminalScript(commands),
+      cwd: folder ?? home(),
+      platform: os.platform(),
+    });
+    const launch = async (cx2) => {
+      try {
+        const r = await exec(cmd.program, cmd.args, { timeout: 15000 });
+        if (r.code === 0) return;
+        if (onFallback && onFallback(cx2) !== false) return;
+        const why = String(r.stderr || r.stdout || "").trim().split("\n").pop() || `exit ${r.code}`;
+        this.flash(`Could not open terminal: ${why}`, cx2);
+      } catch (e) {
+        if (onFallback && onFallback(cx2) !== false) return;
+        this.flash(`Could not open terminal: ${message(e)}`, cx2);
+      }
+    };
+    if (cx?.spawn) cx.spawn(launch);
+    else void launch(cx);
+  }
+
+  /** Opens a new terminal tab (or spawns a standalone terminal window from pop-outs) to run `commands`. */
   openRunTab(commands, space, folder, cx, opts = {}) {
     const me = this.myPane();
     const sp = space ?? (me ? spaces().find((x) => x.tabs.some((tb) => tb.id === me.tab))?.id ?? null : null);
     const dir = folder ?? this.cwd ?? this.store.state.cwd ?? null;
+    const remote = this.remoteMachine() ?? (this.view ? machineOf(this.view) : null);
+    const extHost = this.externalHost();
+    const tabArgs = { name: "run", ...(sp ? { space: sp } : {}), ...(dir ? { folder: dir } : {}), argv: ["bash", "-c", tabScript(commands)] };
     this.lastRun = { where: "tab", commands, at: Date.now() };
     this.markBangRan(commands, "tab", { barKey: opts?.barKey ?? null, queued: false });
-    run("tab.new", { name: "run", ...(sp ? { space: sp } : {}), ...(dir ? { folder: dir } : {}), argv: ["bash", "-c", tabScript(commands)] });
+    if (this.usesTerminalWindow()) {
+      if (!remote) {
+        this.spawnRunTerminal(commands, dir, cx, {
+          onFallback: (cx2) => {
+            if (extHost?.mainHome) { this.forwardRunTabToMain(extHost.mainHome, "tab.new", tabArgs, cx2); return true; }
+            if (hasTabBlock(layout())) { run("tab.new", tabArgs); return true; }
+            return false;
+          },
+        });
+      } else if (extHost?.mainHome) {
+        this.forwardRunTabToMain(extHost.mainHome, "tab.new", tabArgs, cx);
+      } else {
+        run("tab.new", tabArgs);
+      }
+    } else {
+      run("tab.new", tabArgs);
+    }
     cx?.notify?.();
   }
 
-  /** Opens a new terminal tab on this computer (for a remote session's command), in the last-visited local space (or a new local space). */
+  /** Opens a new terminal tab (or spawned terminal window from pop-outs) on this computer for a remote session's command. */
   openLocalRunTab(commands, cx, opts = {}) {
     this.lastRun = { where: "local", commands, at: Date.now() };
     this.markBangRan(commands, "local", { barKey: opts?.barKey ?? null, queued: false });
@@ -5304,23 +5391,39 @@ export default class HerdrChat extends View {
     const localHome = home();
     const candidates = localFolderCandidates(remoteCwd, localHome);
     const argv = ["bash", "-c", tabScript(commands)];
+    const extHost = this.externalHost();
+    const spawnWindow = this.usesTerminalWindow();
     cx?.notify?.();
-    const launch = (folder) => {
+    const launchInTab = (folder, cx2) => {
       const space = pickLocalSpace(spaces(), shared("inapse-spaces.history"));
+      if (extHost?.mainHome) {
+        if (space) this.forwardRunTabToMain(extHost.mainHome, "tab.new", { name: "run", space, ...(folder ? { folder } : {}), argv }, cx2);
+        else this.forwardRunTabToMain(extHost.mainHome, "space.new", { machine: "", tab: "run", ...(folder ? { folder } : {}), argv }, cx2);
+        return true;
+      }
+      if (!hasTabBlock(layout())) return false;
       if (space) run("tab.new", { name: "run", space, ...(folder ? { folder } : {}), argv });
       else run("space.new", { machine: "", tab: "run", ...(folder ? { folder } : {}), argv });
+      return true;
+    };
+    const launch = (folder, cx2) => {
+      if (spawnWindow) {
+        this.spawnRunTerminal(commands, folder, cx2, { onFallback: (cx3) => launchInTab(folder, cx3) });
+      } else {
+        launchInTab(folder, cx2);
+      }
     };
     if (!cx?.spawn || candidates.length <= 1) {
-      launch(candidates[0] ?? localHome ?? null);
+      launch(candidates[0] ?? localHome ?? null, cx);
       return;
     }
-    cx.spawn(async () => {
+    cx.spawn(async (cx2) => {
       let folder = localHome || null;
       try {
         const r = await exec("/bin/sh", ["-c", 'for d in "$@"; do [ -d "$d" ] && { printf %s "$d"; exit 0; }; done; exit 1', "sh", ...candidates], { timeout: 5000 });
         if (r.code === 0 && r.stdout.trim()) folder = r.stdout.trim();
       } catch {}
-      launch(folder);
+      launch(folder, cx2);
     });
   }
 
@@ -5378,6 +5481,7 @@ export default class HerdrChat extends View {
     const here = this.view ? this.providerName() : null;
     const remote = this.remoteMachine() ?? (this.view ? machineOf(this.view) : null);
     const working = this.isWorking();
+    const terminalWindow = this.usesTerminalWindow();
     const line = bangLine(ask.commands);
     const st = this.bangState(ask.commands);
     const ranHere = Boolean(st?.ran && st.where === "agent");
@@ -5407,17 +5511,17 @@ export default class HerdrChat extends View {
           (cx) => this.runBang(ask.commands, "agent", cx, { queue: working }),
           ranHere,
         )))
-        // a new tab opens at once, so it never waits for the turn: only the run in the agent queues
+        // a new tab/terminal opens at once, so it never waits for the turn: only the run in the agent queues
         .child(btn(
           "run-ask-tab",
-          "Run in a new tab",
+          terminalWindow && !remote ? "Run in a new terminal" : "Run in a new tab",
           !here,
           (cx) => this.runBang(ask.commands, "tab", cx, { queue: false }),
           ranTab,
         ))
         .when(Boolean(remote), (e) => e.child(btn(
           "run-ask-local",
-          "Run locally in new tab",
+          terminalWindow ? "Run locally in terminal" : "Run locally in new tab",
           false,
           (cx) => this.runBang(ask.commands, "local", cx, { queue: false }),
           ranLocal,

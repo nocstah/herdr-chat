@@ -347,6 +347,8 @@ function runBar(key, run, named, c, messageId) {
   const here = c.runBang.here;
   const remote = c.runBang.remote ?? null;
   const working = Boolean(c.runBang.working);
+  const terminalWindow = Boolean(c.runBang.terminalWindow);
+  const spawnTerm = terminalWindow && !remote;
   const line = oneLine(run);
   const st = c.runBang.stateOf?.(run, key, messageId) ?? null;
   const ranHere = Boolean(st?.ran && st.where === "agent");
@@ -386,26 +388,30 @@ function runBar(key, run, named, c, messageId) {
       (e, cx) => c.runBang.run(run, "agent", cx, { queue: working, barKey: key, clicks: e?.click_count ?? null }),
       { done: ranHere, queued: queuedHere },
     )))
-    // a new tab opens at once, so it never waits for the turn: only the run in the agent queues
+    // a new tab/terminal opens at once, so it never waits for the turn: only the run in the agent queues
     .child(btn(
       `run-tab-${key}`,
       queuedTab ? "clock" : "terminal",
-      queuedTab ? "Queued in new tab" : "Run in a new tab",
+      queuedTab ? (spawnTerm ? "Queued in new terminal" : "Queued in new tab") : (spawnTerm ? "Run in a new terminal" : "Run in a new tab"),
       ranTab
-        ? "Executed in a new tab · Click to run again"
-        : remote
-          ? `In a terminal of its own, in this space (on ${remote}): for a command that asks something`
-          : "In a terminal of its own, in this space: for a command that asks something",
+        ? (spawnTerm ? "Executed in a new terminal · Click to run again" : "Executed in a new tab · Click to run again")
+        : spawnTerm
+          ? "Spawns a new terminal window in this folder: for sudo or interactive commands"
+          : remote
+            ? `In a terminal of its own, in this space (on ${remote}): for a command that asks something`
+            : "In a terminal of its own, in this space: for a command that asks something",
       (e, cx) => c.runBang.run(run, "tab", cx, { queue: false, barKey: key, clicks: e?.click_count ?? null }),
       { done: ranTab, queued: queuedTab },
     ))
     .when(Boolean(remote), (e) => e.child(btn(
       `run-local-${key}`,
       "square-terminal",
-      "Run locally in new tab",
+      terminalWindow ? "Run locally in terminal" : "Run locally in new tab",
       ranLocal
-        ? "Executed locally in a new tab · Click to run again"
-        : `On this computer instead of ${remote}, in a local space's new tab`,
+        ? (terminalWindow ? "Executed locally in a terminal · Click to run again" : "Executed locally in a new tab · Click to run again")
+        : terminalWindow
+          ? `Spawns a local terminal window on this computer instead of ${remote}`
+          : `On this computer instead of ${remote}, in a local space's new tab`,
       (e, cx) => c.runBang.run(run, "local", cx, { queue: false, barKey: key, clicks: e?.click_count ?? null }),
       { done: ranLocal },
     )))

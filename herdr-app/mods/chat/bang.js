@@ -102,6 +102,153 @@ fi`;
   return `${RUN_MARK}\nstatus=0\n${steps.join("\n")}\n${end}`;
 }
 
+/**
+ * The script a standalone spawned OS terminal window runs (for pop-out chats such as
+ * Jarvis F10 where `tab.new` cannot display a tab). Restores color/pager if inherited
+ * from an agent environment, sets an OSC 2 title, runs each command stopping at the
+ * first failure, drains typeahead, and waits for Enter before the window closes.
+ * Never calls `hc kill` so it cannot touch any Herdr terminal.
+ * @param {string[]} commands
+ * @param {{ title?: string }} [opts]
+ */
+export function terminalScript(commands, { title = "Run command" } = {}) {
+  const cleanTitle = String(title || "Run command").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 80) || "Run command";
+  const head = `${RUN_MARK}
+if [ "\${NO_COLOR:-}" = "1" ] && [ "\${PAGER:-}" = "cat" ]; then
+  unset NO_COLOR PAGER
+  [ "\${GIT_PAGER:-}" = "cat" ] && unset GIT_PAGER
+fi
+printf '\\033]2;%s\\007' ${quoted(cleanTitle)}
+status=0`;
+  const end = `set +eu 2>/dev/null || true
+printf '\\n[exit %s] Enter closes this window.' "$status"
+if [ -t 0 ]; then while read -r -t 0.2 _; do :; done; fi 2>/dev/null
+read -r _ || true`;
+  const steps = commands.map((c, i) => `${i ? '[ "$status" -ne 0 ] || ' : ""}{ printf '${i ? "\\n" : ""}$ %s\\n' ${quoted(c)}; {\n${c}\n}; status=$?; }`);
+  return `${head}\n${steps.join("\n")}\n${end}`;
+}
+
+/** Whether a Herdr layout tree has a tab container (`content.tab`) that can display `tab.new`. @param {any} root */
+export function hasTabBlock(root) {
+  let found = false;
+  const walk = (/** @type {any} */ node) => {
+    if (found || !node || typeof node !== "object") return;
+    if (typeof node.content?.tab === "string" && node.content.tab) { found = true; return; }
+    if (Array.isArray(node.children)) for (const c of node.children) walk(c);
+    if (Array.isArray(node.floating)) for (const f of node.floating) walk(f);
+  };
+  walk(root);
+  return found;
+}
+
+/**
+ * Whether `!` commands from this chat view should spawn a standalone OS terminal window
+ * instead of `tab.new`: true in popped-out chats (standalone OS windows like Jarvis F10
+ * or in-window floating chat overlays) and in any layout without a tab block.
+ * @param {any} layoutRoot
+ * @param {{ external?: boolean } | null | undefined} [extHost]
+ * @param {boolean} [popoutMode]
+ */
+export function shouldSpawnTerminalWindow(layoutRoot, extHost = null, popoutMode = false) {
+  if (popoutMode) return true;
+  if (extHost && typeof extHost === "object" && extHost.external === true) return true;
+  if (layoutRoot && typeof layoutRoot === "object" && !hasTabBlock(layoutRoot)) return true;
+  return false;
+}
+
+const SPAWN_TERMINAL_LINUX_SH = `dir=$1; title=$2; script=$3
+[ -d "$dir" ] || dir="$HOME"
+cd "$dir" 2>/dev/null || true
+if [ "\${NO_COLOR:-}" = "1" ] && [ "\${PAGER:-}" = "cat" ]; then
+  unset NO_COLOR PAGER
+  [ "\${GIT_PAGER:-}" = "cat" ] && unset GIT_PAGER
+fi
+unset HC_TERMINAL_ID HC_TERMINAL_SOCKET
+base="\${XDG_RUNTIME_DIR:-/tmp}"
+[ -d "$base" ] && [ -w "$base" ] || base="/tmp"
+tmp=$(mktemp "$base/herdr-chat-run.XXXXXX") || { echo 'Could not create temporary script.' >&2; exit 1; }
+chmod 700 "$tmp" || { rm -f -- "$tmp"; exit 1; }
+{
+  printf '%s\\n' '#!/usr/bin/env bash'
+  printf '%s\\n' "trap 'rm -f -- \\"\\$0\\" 2>/dev/null || true' EXIT"
+  printf '%s\\n' "$script"
+} > "$tmp" || { rm -f -- "$tmp"; exit 1; }
+if command -v omarchy-launch-terminal >/dev/null 2>&1; then
+  omarchy-launch-terminal --dir="$dir" --app-id=org.omarchy.bash -e bash "$tmp" && exit 0
+fi
+if command -v xdg-terminal-exec >/dev/null 2>&1; then
+  setsid -f xdg-terminal-exec --dir="$dir" --app-id=org.omarchy.bash -- bash "$tmp" >/dev/null 2>&1 && exit 0
+fi
+if command -v ghostty >/dev/null 2>&1; then
+  setsid -f ghostty --working-directory="$dir" --title="$title" -e bash "$tmp" >/dev/null 2>&1 && exit 0
+fi
+if command -v foot >/dev/null 2>&1; then
+  setsid -f foot --working-directory="$dir" --app-id=org.omarchy.bash --title="$title" -- bash "$tmp" >/dev/null 2>&1 && exit 0
+fi
+if command -v kitty >/dev/null 2>&1; then
+  setsid -f kitty --directory "$dir" --title="$title" bash "$tmp" >/dev/null 2>&1 && exit 0
+fi
+if command -v alacritty >/dev/null 2>&1; then
+  setsid -f alacritty --working-directory="$dir" --title="$title" -e bash "$tmp" >/dev/null 2>&1 && exit 0
+fi
+if command -v wezterm >/dev/null 2>&1; then
+  setsid -f wezterm start --cwd "$dir" -- bash "$tmp" >/dev/null 2>&1 && exit 0
+fi
+if command -v gnome-terminal >/dev/null 2>&1; then
+  setsid -f gnome-terminal --working-directory="$dir" -- bash "$tmp" >/dev/null 2>&1 && exit 0
+fi
+if command -v konsole >/dev/null 2>&1; then
+  setsid -f konsole --workdir "$dir" -e bash "$tmp" >/dev/null 2>&1 && exit 0
+fi
+if command -v x-terminal-emulator >/dev/null 2>&1; then
+  setsid -f x-terminal-emulator -e bash "$tmp" >/dev/null 2>&1 && exit 0
+fi
+rm -f -- "$tmp"
+echo 'No terminal emulator found on PATH.' >&2
+exit 1`;
+
+const SPAWN_TERMINAL_MACOS_SH = `dir=$1; script=$2
+[ -d "$dir" ] || dir="$HOME"
+base="\${TMPDIR:-/tmp}"
+base="\${base%/}"
+[ -d "$base" ] && [ -w "$base" ] || base="/tmp"
+raw=$(mktemp "$base/herdr-chat-run.XXXXXX") || { echo 'Could not create temporary script.' >&2; exit 1; }
+tmp="\${raw}.command"
+mv -- "$raw" "$tmp" || { rm -f -- "$raw"; exit 1; }
+chmod 700 "$tmp" || { rm -f -- "$tmp"; exit 1; }
+{
+  printf '%s\\n' '#!/usr/bin/env bash'
+  printf '%s\\n' "trap 'rm -f -- \\"\\$0\\" 2>/dev/null || true' EXIT"
+  printf 'cd -- %s 2>/dev/null || cd "$HOME"\\n' "$(printf "'%s'" "$(printf '%s' "$dir" | sed "s/'/'\\\\''/g")")"
+  printf '%s\\n' "$script"
+} > "$tmp" || { rm -f -- "$tmp"; exit 1; }
+open -a Terminal "$tmp" || open "$tmp" || { rm -f -- "$tmp"; exit 1; }`;
+
+/**
+ * Builds the platform command to spawn a visible interactive OS terminal window
+ * running `script` (via a private 0700 self-cleaning script file so multiline
+ * commands and quotes never break terminal launchers or leak into argv/WM titles).
+ * @param {{ script: string, cwd?: string | null, platform: string, title?: string }} opts
+ * @returns {{ program: string, args: string[] }}
+ */
+export function pickSpawnTerminalCommand({ script, cwd = null, platform, title = "Run command" }) {
+  const dir = typeof cwd === "string" && cwd.trim() ? cwd.trim() : "";
+  const cleanTitle = String(title || "Run command").replace(/[\u0000-\u001f\u007f]/g, " ").trim().slice(0, 80) || "Run command";
+  if (platform === "darwin" || platform === "macos") {
+    return { program: "/bin/sh", args: ["-c", SPAWN_TERMINAL_MACOS_SH, "spawn-terminal", dir, script] };
+  }
+  if (platform === "win32" || platform === "windows") {
+    const psQuote = (/** @type {string} */ s) => "'" + String(s).replace(/'/g, "''") + "'";
+    const ps = `$d=${psQuote(dir)}; if (-not $d -or -not (Test-Path -LiteralPath $d)) { $d=$HOME }; `
+      + `$f=[IO.Path]::Combine([IO.Path]::GetTempPath(),"herdr-chat-run-$([Guid]::NewGuid().ToString('N')).sh"); `
+      + `[IO.File]::WriteAllText($f, ${psQuote(`trap 'rm -f -- "$0" 2>/dev/null || true' EXIT\n${script}\n`)}); `
+      + `if (Get-Command wt.exe -ErrorAction SilentlyContinue) { Start-Process wt.exe -ArgumentList @('-d',$d,'bash',$f) } `
+      + `else { Start-Process bash -WorkingDirectory $d -ArgumentList @($f) }`;
+    return { program: "powershell.exe", args: ["-NoProfile", "-NoLogo", "-Command", ps] };
+  }
+  return { program: "/bin/sh", args: ["-c", SPAWN_TERMINAL_LINUX_SH, "spawn-terminal", dir, cleanTitle, script] };
+}
+
 /** An inline `! command` in prose is a link to this (paths.js linkPaths); the chat asks where to run it. */
 export const RUN_LINK = "herdr-chat-run:";
 /** @param {string} command */

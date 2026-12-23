@@ -842,7 +842,7 @@ export class BtwPane {
           try {
             await openFile({
               path: resolved,
-              line: fl.line ?? 1,
+              line: fl.line ?? null,
               anchor: fl.anchor ?? null,
               cwd: this.cwd ?? home(),
               tab: this.place?.tab ?? null,

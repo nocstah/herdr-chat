@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 // @ts-expect-error a plain JS module of the mod's
-import { RUN_MARK, bangHash, bangKey, bangOf, findAutoRan, localFolderCandidates, oneLine, pickLocalSpace, runHref, runLink, runMarkKey, runsInCode, tabScript } from "../../herdr-app/mods/chat/bang.js";
+import { RUN_MARK, bangHash, bangKey, bangOf, findAutoRan, hasTabBlock, localFolderCandidates, oneLine, pickLocalSpace, pickSpawnTerminalCommand, runHref, runLink, runMarkKey, runsInCode, shouldSpawnTerminalWindow, tabScript, terminalScript } from "../../herdr-app/mods/chat/bang.js";
 // @ts-expect-error a plain JS module of the mod's
 import { linkPaths } from "../../herdr-app/mods/chat/paths.js";
 import { TranscriptFollower } from "../../host/providers/claude/follow.ts";
@@ -13,7 +13,7 @@ import { bashOf, promptText } from "../../host/providers/claude/sessions.ts";
 import { Timeline } from "../../host/timeline.ts";
 import { CLAUDE_TOOLS } from "../../host/providers/claude/tools.ts";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -256,4 +256,129 @@ test("pickLocalSpace and localFolderCandidates target this computer for a remote
     "/home/noc",
   ]);
   assert.deepEqual(localFolderCandidates(null, "/Users/noc"), ["/Users/noc"]);
+});
+
+test("hasTabBlock and shouldSpawnTerminalWindow distinguish main Herdr from pop-out windows (Jarvis F10)", () => {
+  const mainLayout = { id: "root", children: [{ id: "main", content: { tab: "active" } }] };
+  const popoutLayout = {
+    id: "popout-root",
+    children: [
+      { id: "chat-popout-bar", content: { mod: "inapse-spaces" } },
+      { id: "chat-popout-body", content: { mod: "chat" } },
+    ],
+  };
+  assert.equal(hasTabBlock(mainLayout), true);
+  assert.equal(hasTabBlock(popoutLayout), false);
+  assert.equal(shouldSpawnTerminalWindow(mainLayout, null, false), false);
+  assert.equal(shouldSpawnTerminalWindow(popoutLayout, null, false), true);
+  assert.equal(shouldSpawnTerminalWindow(mainLayout, { external: true }, false), true);
+  assert.equal(shouldSpawnTerminalWindow(mainLayout, null, true), true);
+});
+
+test("terminalScript runs commands in order, restores color/pager, prompts to close window, and never calls hc kill", () => {
+  const dir = mkdtempSync(join(tmpdir(), "herdr-chat-term-script-"));
+  try {
+    const hcLog = join(dir, "hc.log");
+    writeFileSync(hcLog, "");
+    writeFileSync(join(dir, "hc"), `#!/bin/sh\necho "$*" >> ${JSON.stringify(hcLog)}\nexit 0\n`, { mode: 0o755 });
+    const env = {
+      ...process.env,
+      PATH: `${dir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+      NO_COLOR: "1",
+      PAGER: "cat",
+      GIT_PAGER: "cat",
+      HC_TERMINAL_ID: "t99",
+      HC_TERMINAL_SOCKET: "/tmp/unused.sock",
+    };
+    const res = spawnSync(
+      "bash",
+      ["-c", terminalScript(['printf "NC=%s P=%s GP=%s\\n" "${NO_COLOR-}" "${PAGER-}" "${GIT_PAGER-}"', "false", "echo never"])],
+      { input: "\n", encoding: "utf8", env },
+    );
+    assert.equal(res.status, 0);
+    assert.match(res.stdout, /NC= P= GP=/);
+    assert.match(res.stdout, /\$ false\n/);
+    assert.doesNotMatch(res.stdout, /never/);
+    assert.match(res.stdout, /\[exit 1\] Enter closes this window\./);
+    assert.equal(readFileSync(hcLog, "utf8"), "", "spawned terminal script must never invoke hc");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pickSpawnTerminalCommand launches a private self-cleaning script via omarchy-launch-terminal and cleans up on failure", () => {
+  const dir = mkdtempSync(join(tmpdir(), "herdr-chat-spawn-term-"));
+  const runtimeDir = join(dir, "run");
+  const workDir = join(dir, "work");
+  const fakeBin = join(dir, "bin");
+  spawnSync("mkdir", ["-p", runtimeDir, workDir, fakeBin]);
+  try {
+    // 1. Fake omarchy-launch-terminal records argv, verifies script permissions & env stripping, then runs the script
+    const argLog = join(dir, "args.txt");
+    const outLog = join(dir, "out.txt");
+    writeFileSync(join(fakeBin, "omarchy-launch-terminal"), `#!/bin/sh
+printf 'HC=%s\\n' "\${HC_TERMINAL_ID-}" > ${JSON.stringify(argLog)}
+for a in "$@"; do printf '%s\\n' "$a" >> ${JSON.stringify(argLog)}; done
+# Find the temp script (last arg) and execute it as bash would in the spawned terminal
+for last in "$@"; do :; done
+stat -c '%a' "$last" >> ${JSON.stringify(argLog)}
+printf '\\n' | bash "$last" > ${JSON.stringify(outLog)}
+`, { mode: 0o755 });
+
+    const cmd = pickSpawnTerminalCommand({
+      script: terminalScript(["echo hello-from-jarvis"]),
+      cwd: workDir,
+      platform: "linux",
+    });
+    const res = spawnSync(cmd.program, cmd.args, {
+      encoding: "utf8",
+      env: {
+        PATH: `${fakeBin}:/usr/bin:/bin`,
+        HOME: dir,
+        XDG_RUNTIME_DIR: runtimeDir,
+        HC_TERMINAL_ID: "t3bv",
+        HC_TERMINAL_SOCKET: "/tmp/hc.sock",
+      },
+    });
+    assert.equal(res.status, 0, res.stderr);
+    const lines = readFileSync(argLog, "utf8").trim().split("\n");
+    assert.equal(lines[0], "HC=", "HC_TERMINAL_ID stripped before launching external terminal");
+    assert.equal(lines[1], `--dir=${workDir}`);
+    assert.equal(lines[2], "--app-id=org.omarchy.bash");
+    assert.equal(lines[3], "-e");
+    assert.equal(lines[4], "bash");
+    const tmpPath = lines[5]!;
+    assert.ok(tmpPath.startsWith(`${runtimeDir}/herdr-chat-run.`), tmpPath);
+    assert.equal(lines[6], "700", "temp script is owner-only 0700");
+    assert.equal(existsSync(tmpPath), false, "temp script self-deleted on exit");
+    const termOut = readFileSync(outLog, "utf8");
+    assert.match(termOut, /\$ echo hello-from-jarvis\nhello-from-jarvis\n/);
+    assert.match(termOut, /\[exit 0\] Enter closes this window\./);
+
+    // 2. When no terminal emulator exists on PATH, exits non-zero and leaves no temp scripts behind
+    const emptyBin = join(dir, "empty-bin");
+    spawnSync("mkdir", ["-p", emptyBin]);
+    // Symlink only core POSIX utilities needed by the wrapper (mktemp, chmod, rm)
+    for (const tool of ["mktemp", "chmod", "rm"]) {
+      const p = spawnSync("which", [tool], { encoding: "utf8" }).stdout.trim();
+      if (p) spawnSync("ln", ["-s", p, join(emptyBin, tool)]);
+    }
+    const miss = spawnSync(cmd.program, cmd.args, {
+      encoding: "utf8",
+      env: { PATH: emptyBin, HOME: dir, XDG_RUNTIME_DIR: runtimeDir },
+    });
+    assert.notEqual(miss.status, 0);
+    assert.match(miss.stderr, /No terminal emulator found on PATH/);
+    assert.deepEqual(readdirSync(runtimeDir), [], "failed launch cleans up temp script");
+
+    // 3. macOS and Windows command shapes
+    const mac = pickSpawnTerminalCommand({ script: "echo hi", cwd: "/Users/noc", platform: "darwin" });
+    assert.equal(mac.program, "/bin/sh");
+    assert.equal(mac.args[3], "/Users/noc");
+    const win = pickSpawnTerminalCommand({ script: "echo hi", cwd: "C:\\proj", platform: "win32" });
+    assert.equal(win.program, "powershell.exe");
+    assert.match(win.args[3]!, /wt\.exe/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
