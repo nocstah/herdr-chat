@@ -7485,7 +7485,9 @@ export default class HerdrChat extends View {
   petHeight() {
     const cfg = shared("herdr.pet");
     const jarvis = Boolean(this.lastPetInput?.isJarvis);
-    const asset = resolveChatPetAsset(cfg, { providerId: this.providerId(), chatKey: this.view || this.viewAttach || this.chat });
+    const asset = resolveChatPetAsset(cfg, {
+      providerId: this.providerId(), chatKey: this.view || this.viewAttach || this.chat, jarvis: this.isJarvisChat(),
+    });
     return resolveChatPetHeight(cfg, asset, jarvis);
   }
 
@@ -8030,16 +8032,9 @@ export default class HerdrChat extends View {
     c.petBox = petBoxesOn ? (el, id, label) => this.petBoxes.box(el, id, label) : null;
     if (c.petBox && c.recapFooterEl) c.recapFooterEl = c.petBox(div().w_full().min_w(0).child(c.recapFooterEl), "recap", "Recap");
     const petRow = petActiveCfg && this.petView && !empty ? this.chatPet?.perchRow ?? null : null;
-    const mainPi = petActiveCfg ? shared("inapse-spaces.main-pi") : null;
-    const isJarvisChat = Boolean(
-      petActiveCfg && (
-        (mainPi && typeof mainPi === "object" && (
-          (mainPi.chat && this.chat && mainPi.chat === this.chat)
-          || (mainPi.pane && this.place?.pane && mainPi.pane === this.place.pane)
-        ))
-        || petCfg?.active?.id === "jarvis-echo"
-      ),
-    );
+    // Jarvis's own chat always has his pet; how it behaves (`isJarvisChat`) goes for any chat with that pet.
+    const jarvisChat = petActiveCfg && this.isJarvisChat();
+    const isJarvisChat = jarvisChat || Boolean(petActiveCfg && petCfg?.active?.id === "jarvis-echo");
     const buildBottomWithPet = (activeTimelineRows = null) => {
       let chatPet = null;
       // Its row is only there to stand in once it's drawn: else it's over the composer.
@@ -8074,7 +8069,7 @@ export default class HerdrChat extends View {
         const petChatKey = this.view || this.viewAttach || this.chat;
         let userBubblePerch = null;
         if (isJarvisChat && !empty && Array.isArray(activeTimelineRows) && activeTimelineRows.length > 0 && this.timeline.viewH > 0) {
-          const petAsset = resolveChatPetAsset(petCfg, { providerId: petProviderId, chatKey: petChatKey });
+          const petAsset = resolveChatPetAsset(petCfg, { providerId: petProviderId, chatKey: petChatKey, jarvis: jarvisChat });
           const petH = resolveChatPetHeight(petCfg, petAsset, true);
           userBubblePerch = resolveDoneUserBubblePerch({
             rows: activeTimelineRows,
@@ -8099,6 +8094,7 @@ export default class HerdrChat extends View {
           provider: this.providerName(),
           chatKey: petChatKey,
           isJarvis: isJarvisChat,
+          jarvisChat,
           userBubblePerch,
           perchRow: petInRow ? petRow : null,
           // In steps: it only tells whether its bubble still fits above it.
@@ -8150,7 +8146,7 @@ export default class HerdrChat extends View {
           lastAssistantStop ?? "",
           petInput.providerId ?? "",
           petInput.chatKey ?? "",
-          isJarvisChat ? 1 : 0,
+          jarvisChat ? 2 : isJarvisChat ? 1 : 0,
           perchSig,
           petInput.perchRow ?? "",
           petInput.perchRoom,

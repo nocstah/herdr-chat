@@ -514,9 +514,11 @@ function durMs(rowKey, frameIdx, speed) {
   return Math.max(35, Math.round(row.durations[idx] / clamp(speed, 0.25, 4, 1)));
 }
 
-/** Resolves the crew pet for this chat tab (or a distinct companion pet for a swarm/sub-agent worker). */
-export function resolveChatPetAsset(cfg, { providerId = null, chatKey = null, slotIndex = 0, excludeId = null } = {}) {
+/** Resolves the crew pet for this chat tab (or a distinct companion pet for a swarm/sub-agent worker). `jarvis`: the
+ *  pinned Jarvis chat, which always has his own pet, over the crew and over random pets. */
+export function resolveChatPetAsset(cfg, { providerId = null, chatKey = null, slotIndex = 0, excludeId = null, jarvis = false } = {}) {
   if (!cfg || typeof cfg !== "object") return null;
+  if (jarvis && !(slotIndex > 0) && cfg.jarvisPet?.ready && cfg.jarvisPet.cacheBase) return cfg.jarvisPet;
   const map = cfg.pets && typeof cfg.pets === "object" ? cfg.pets : {};
   const ready = Object.values(map).filter((p) => p && p.ready && p.cacheBase);
   const fallback = cfg.active?.ready && cfg.active?.cacheBase ? cfg.active : (ready[0] ?? null);
@@ -2366,6 +2368,7 @@ export class ChatPet {
     provider = null,
     chatKey = null,
     isJarvis = false,
+    jarvisChat = false,
     userBubblePerch = null,
     perchRow = null,
     perchRoom = 0,
@@ -2416,7 +2419,7 @@ export class ChatPet {
       return null;
     }
 
-    const asset = resolveChatPetAsset(cfg, { providerId: providerId || provider, chatKey });
+    const asset = resolveChatPetAsset(cfg, { providerId: providerId || provider, chatKey, jarvis: jarvisChat });
     if (!asset?.ready || !asset?.cacheBase) {
       this._clearTransientState(now);
       this._reportVisibility(paneId, false, now, null, { focusedPane });

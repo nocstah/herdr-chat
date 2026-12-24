@@ -85,6 +85,11 @@ test("herdr-chat main.js wires ChatPet with provider, pane bounds, swarm, activi
   assert.match(mainSrc, /this\.chatPet = new ChatPet\(\)/);
   assert.match(mainSrc, /providerId: this\.providerId\(\)/);
   assert.match(mainSrc, /isJarvis: isJarvisChat/);
+  // Every pet this chat picks (drawn, measured, perched) knows whether it's Jarvis's.
+  assert.match(mainSrc, /const jarvisChat = petActiveCfg && this\.isJarvisChat\(\)/);
+  assert.match(mainSrc, /isJarvis: isJarvisChat,\n\s+jarvisChat,/);
+  assert.match(mainSrc, /resolveChatPetAsset\(cfg, \{[^}]*jarvis: this\.isJarvisChat\(\),?\s*\}\)/);
+  assert.match(mainSrc, /resolveChatPetAsset\(petCfg, \{[^}]*jarvis: jarvisChat \}\)/);
   assert.match(mainSrc, /userBubblePerch/);
   assert.match(mainSrc, /paneW: petPaneW/);
   assert.match(mainSrc, /paneH: petPaneH/);
@@ -1253,6 +1258,23 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     const echo = { id: "jarvis-echo", label: "Echo", cacheBase: "data/inapse-spaces/pets/jarvis-echo", cellW: 192, cellH: 208, hasGaze: true, ready: true };
     assert.equal(petMod.resolveChatPetHeight({ size: 148, jarvisSize: 300 }, echo, true), 216);
     assert.equal(petMod.resolveChatPetHeight({ size: 120, jarvisSize: 300 }, fox, false), 86);
+
+    // The pinned Jarvis chat has his own pet inside Herdr too, over the crew and over random pets; no other chat does.
+    {
+      const pi = { ...echo, id: "pagoda-pi", label: "Ink Pagoda Pi", cacheBase: "data/inapse-spaces/pets/pagoda-pi" };
+      const crewCfg = { enabled: true, chatView: "always", active: fox, crew: { pi: "pagoda-pi" }, pets: { [fox.id]: fox, "pagoda-pi": pi }, jarvisPet: echo };
+      const pick = (cfg: any, opts: any = {}) => petMod.resolveChatPetAsset(cfg, { providerId: "pi", chatKey: "c-1", ...opts })?.id;
+      assert.equal(pick(crewCfg), "pagoda-pi");
+      assert.equal(pick(crewCfg, { jarvis: true }), "jarvis-echo");
+      assert.equal(pick({ ...crewCfg, randomPerTab: true }, { jarvis: true }), "jarvis-echo");
+      assert.notEqual(pick(crewCfg, { jarvis: true, slotIndex: 1 }), "jarvis-echo", "his helpers are other pets");
+      assert.equal(pick({ ...crewCfg, jarvisPet: undefined }, { jarvis: true }), "pagoda-pi", "without his pet: the crew's");
+      mockMod.store.set(petMod.PET_SHARED, crewCfg);
+      const drawn = (opts: any) => JSON.stringify(new petMod.ChatPet().render({ ...baseOpts, providerId: "pi", provider: "Pi", ...opts })?.el?.calls);
+      assert.match(drawn({ jarvisChat: true, isJarvis: true }), /pets\/jarvis-echo\//);
+      assert.doesNotMatch(drawn({ jarvisChat: true, isJarvis: true }), /pets\/pagoda-pi\//);
+      assert.match(drawn({}), /pets\/pagoda-pi\//);
+    }
 
     const makeRows = (specs: Array<{ id: string; kind: string; itemKind?: string; gap?: number; h: number; report?: boolean }>) =>
       specs.map((sp) => (sp.kind === "item"
