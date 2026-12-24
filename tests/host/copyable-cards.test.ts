@@ -10,6 +10,7 @@ test("cards.js renders assistant errors, notices, short tool outputs, and plans 
       const node = {
         _tag: tag, _id: null, _children: [], _mouseDown: new Map(), _clicks: [],
         _selectable: false, _rawHtml: null, _onSelect: null, _text: init.text ?? null,
+        _styles: {},
       };
       const proxy = new Proxy(node, {
         get(target, prop) {
@@ -24,6 +25,9 @@ test("cards.js renders assistant errors, notices, short tool outputs, and plans 
           if (prop === "children") return (chs) => { if (Array.isArray(chs)) for (const ch of chs) if (ch != null) target._children.push(ch); return proxy; };
           if (prop === "when") return (cond, fn) => (cond ? fn(proxy) : proxy);
           if (prop === "hover") return (fn) => { fn(makeNode("hover")); return proxy; };
+          if (prop === "w" || prop === "h" || prop === "min_h" || prop === "pt" || prop === "py") {
+            return (v) => { target._styles[prop] = v; return proxy; };
+          }
           return () => proxy;
         },
       });
@@ -139,6 +143,39 @@ test("cards.js renders assistant errors, notices, short tool outputs, and plans 
     assert.deepEqual(copied.at(-1), { id: "notice:n-1", text: noticeMsg });
     noticeTree._mouseDown.get("right")({}, cx);
     assert.deepEqual(menus.at(-1), { id: "n-1", text: noticeMsg });
+
+    // 2b. Info compaction notice reserves its copy-button slot at rest so hover causes zero layout jump
+    const compactNotice = { id: "n-compact", kind: "notice", level: "info", source: "compaction", text: "Compacting the conversation…" };
+    const idleNoticeTree = item(compactNotice, { ...c, hover: null });
+    const hoverNoticeTree = item(compactNotice, { ...c, hover: "n-compact" });
+    assert.equal(idleNoticeTree._styles.min_h, 22);
+    assert.equal(hoverNoticeTree._styles.min_h, 22);
+    assert.equal(idleNoticeTree._children.length, 3, "unhovered info notice keeps reserved right copy slot");
+    assert.equal(hoverNoticeTree._children.length, 3, "hovered info notice keeps the same 3-slot layout");
+    assert.equal(idleNoticeTree._children[0]._styles.pt, 5);
+    assert.equal(hoverNoticeTree._children[0]._styles.pt, 5);
+    assert.equal(idleNoticeTree._children[1]._styles.py, 2);
+    assert.equal(hoverNoticeTree._children[1]._styles.py, 2);
+    assert.deepEqual(idleNoticeTree._children[2]._styles, { w: 24, h: 22 });
+    assert.deepEqual(hoverNoticeTree._children[2]._styles, { w: 24, h: 22 });
+    assert.equal(walkAll(idleNoticeTree, (n) => n._id === "copy-notice:n-compact").length, 0);
+    const compactCopyBtn = walkAll(hoverNoticeTree, (n) => n._id === "copy-notice:n-compact")[0];
+    assert.ok(compactCopyBtn, "hovered info notice should render Copy button inside the reserved slot");
+    compactCopyBtn._clicks[0]({}, cx);
+    assert.deepEqual(copied.at(-1), { id: "notice:n-compact", text: "Compacting the conversation…" });
+
+    // 2c. Thinking row reserves its right copy-button slot at rest so hover never re-truncates preview text
+    const thinkItem = { id: "th-1", kind: "thinking", text: "Checking layout stability", streaming: false, durationMs: 2000 };
+    const idleThinkHead = item(thinkItem, { ...c, hover: null })._children[0];
+    const hoverThinkHead = item(thinkItem, { ...c, hover: "th-1" })._children[0];
+    assert.equal(idleThinkHead._children.length, hoverThinkHead._children.length);
+    assert.deepEqual(idleThinkHead._children.at(-1)._styles, { w: 24, h: 22 });
+    assert.deepEqual(hoverThinkHead._children.at(-1)._styles, { w: 24, h: 22 });
+    assert.equal(walkAll(idleThinkHead, (n) => n._id === "copy-think:th-1").length, 0);
+    const thinkCopyBtn = walkAll(hoverThinkHead, (n) => n._id === "copy-think:th-1")[0];
+    assert.ok(thinkCopyBtn, "hovered thinking row should render Copy button inside the reserved slot");
+    thinkCopyBtn._clicks[0]({}, cx);
+    assert.deepEqual(copied.at(-1), { id: "think:th-1", text: "Checking layout stability" });
 
     // 3. Short bash tool error (<= 20 lines) renders command & short output selectable + Copy buttons + right-click
     const toolTree = item({

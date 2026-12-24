@@ -523,6 +523,7 @@ export function thinking(it, c) {
   const label = it.streaming ? "Thinking…" : it.durationMs != null ? `Thought for ${duration(Math.max(1000, it.durationMs)).replace(/\.\d+s$/, "s")}` : "Thought";
   const preview = !open && !it.streaming ? thinkingPreview(it.text) : null;
   const on = c.hover === it.id;
+  const canCopy = Boolean(it.text && c.copy && c.copied);
   return hoverable(v_flex(), it, c, it.text ?? "")
     .child(h_flex().id(`think-${it.id}`).w_full().min_w(0).h(28).gap(6).items_center().rounded(6).px(4).cursor_pointer().text_size(12.5).text_color(f.thinkingDone)
       .hover((s) => s.bg(t.hover).text_color(f.thinking)).on_click((_e, cx) => c.toggle(it.id, cx))
@@ -533,9 +534,11 @@ export function thinking(it, c) {
       .when(secs != null, (e) => e.child(div().flex_none().text_color(t.dim).child(`${secs}s`)))
       .when(Boolean(preview), (e) => e.child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(preview)))
       .when(!preview, (e) => e.child(div().flex_1()))
-      .when(on && Boolean(it.text) && Boolean(c.copy && c.copied), (e) => e.child(div().flex_none()
-        .on_click((ev) => ev?.stop_propagation?.())
-        .child(copyButton(`think:${it.id}`, it.text ?? "", c, { size: 11.5, tip: "Copy thinking" })))))
+      .when(canCopy, (e) => e.child(
+        h_flex().flex_none().w(24).h(22).items_center().justify_center()
+          .when(on, (x) => x.on_click((ev) => ev?.stop_propagation?.())
+            .child(copyButton(`think:${it.id}`, it.text ?? "", c, { size: 11.5, tip: "Copy thinking" }))),
+      )))
     .when(open, (e) => e.child(div().ml(9).mt(2).mb(6).pl(14).border_l_2().border_color(f.thinkingRail).text_size(13).line_height("20px")
       .text_color(t.dim).italic().child(prose(`th-${it.id}`, it.text || " ", undefined, {
         onSelect: c.onSelect ? (vid, sel, src, cx) => c.onSelect(vid, sel, { itemId: it.id, source: src }, cx) : null,
@@ -950,22 +953,26 @@ function notice(it, c) {
   const color = isErr ? t.ansi1 : isWarn ? t.blocked : t.dim;
   const text = noticeText(it);
   const on = c.hover === it.id;
-  const showCopy = Boolean(text && c.copy && c.copied) && (isErr || isWarn || on);
+  const canCopy = Boolean(text && c.copy && c.copied);
+  const showCopy = canCopy && (isErr || isWarn || on);
   return hoverable(
-    h_flex().w_full().min_w(0).gap(8).items_start().text_size(12).line_height("18px")
+    h_flex().w_full().min_w(0).min_h(22).gap(8).items_start().text_size(12).line_height("18px")
       .when(isErr || isWarn, (e) => e.px(10).py(7).rounded(8).bg(alpha(color, 0.09)).border_1().border_color(alpha(color, 0.32))),
     it,
     c,
     text,
   )
-    .child(div().flex_none().pt(3).child(icon(it.source === "plan" ? "list-checks" : it.level === "info" ? "info" : "alert", 12).text_color(color)))
-    .child(div().flex_1().min_w(0).cursor_text().child(selectablePlain(`nt-${it.id}`, text, {
+    .child(div().flex_none().pt(5).child(icon(it.source === "plan" ? "list-checks" : it.level === "info" ? "info" : "alert", 12).text_color(color)))
+    .child(div().flex_1().min_w(0).py(2).cursor_text().child(selectablePlain(`nt-${it.id}`, text, {
       onSelect: c.onSelect,
       itemId: it.id,
       findQuery: c.findQuery,
       findColor: c.findColor,
     })))
-    .when(showCopy, (e) => e.child(div().flex_none().child(copyButton(`notice:${it.id}`, text, c, { size: 11.5, tip: isErr ? "Copy error" : "Copy" }))));
+    .when(canCopy, (e) => e.child(
+      h_flex().flex_none().w(24).h(22).items_center().justify_center()
+        .when(showCopy, (x) => x.child(copyButton(`notice:${it.id}`, text, c, { size: 11.5, tip: isErr ? "Copy error" : "Copy" }))),
+    ));
 }
 
 function custom(it, c) {
