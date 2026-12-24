@@ -757,6 +757,9 @@ test("the model's name both ways, Claude Code's banner, and /model's answer in t
   assert.equal(modelSet("<local-command-stdout>Set model to `Opus 5.5` and saved as your default for new sessions</local-command-stdout>"), "claude-opus-5-5");
   assert.equal(modelSet("Set model to Sonnet 5.5 and saved as your default for new sessions"), "claude-sonnet-5-5");
   assert.equal(modelSet("Set model to Default (Opus 5.5)"), "claude-opus-5-5");
+  // 2.1.357 marks the default model after its name.
+  assert.equal(modelSet("<local-command-stdout>Set model to `Opus 5.6 (default)` and saved as your default for new sessions</local-command-stdout>"), "claude-opus-5-6");
+  assert.equal(modelSet("Kept model as `Sonnet 5.5 (1M context) (default)`"), "claude-sonnet-5-5[1m]");
   assert.equal(modelSet("Model 'gpt' not found"), null);
 });
 

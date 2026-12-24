@@ -187,8 +187,9 @@ export function modelIdOf(name: string): string | null {
   return m ? `claude-${m[1]!.toLowerCase()}-${m[2]}${m[3] ? `-${m[3]}` : ""}${m[4] ? "[1m]" : ""}` : null;
 }
 
-/** A name as Claude Code writes it, "Opus 5.5" or "Default (Opus 5.5)": its model id, else null. */
-function idOfShown(name: string): string | null {
+/** A name as Claude Code writes it, "Opus 5.5", "Default (Opus 5.5)" or "Opus 5.6 (default)" (2.1.357): its model id, else null. */
+function idOfShown(shown: string): string | null {
+  const name = shown.replace(/\s*\(default\)\s*$/i, "");
   const inner = /\(([^()]+)\)\s*$/.exec(name)?.[1];
   return modelIdOf(name) ?? (inner ? modelIdOf(inner) : null);
 }
