@@ -4,7 +4,8 @@
 // its own, in a session of its own, writing to `<tmp>/claude-<uid>/<project>/<session>/tasks/<task id>.output` (the
 // `taskId` a backgrounded call's result names). So the children of its process whose stdout is such a file are its
 // running commands: their task ids, commands, starts and output files. Linux only (/proc); elsewhere, none.
-import { closeSync, fstatSync, openSync, readFileSync, readSync, readdirSync, readlinkSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readFileSync, readSync, readlinkSync } from "node:fs";
+import { childrenOf, startOf } from "../tui.ts";
 
 export type ShellProc = {
   /** The shell's process (its own session and process group: a stop signals the group). */
@@ -20,54 +21,6 @@ export type ShellProc = {
 };
 
 const TASK_FILE = /\/tasks\/([A-Za-z0-9_-]+)\.output$/;
-
-/** The children of `pid`, from every thread's list (a spawn can come from any). */
-export function childrenOf(pid: number, proc = "/proc"): number[] {
-  const out = new Set<number>();
-  let threads: string[];
-  try {
-    threads = readdirSync(`${proc}/${pid}/task`);
-  } catch {
-    return [];
-  }
-  for (const t of threads) {
-    let s = "";
-    try {
-      s = readFileSync(`${proc}/${pid}/task/${t}/children`, "utf8");
-    } catch {
-      continue;
-    }
-    for (const w of s.split(/\s+/)) if (/^\d+$/.test(w)) out.add(Number(w));
-  }
-  return [...out];
-}
-
-let boot: number | null | undefined;
-/** The boot time (ms), for process start times. */
-function bootTime(proc: string): number | null {
-  if (boot !== undefined && proc === "/proc") return boot;
-  let b: number | null = null;
-  try {
-    const m = /^btime (\d+)$/m.exec(readFileSync(`${proc}/stat`, "utf8"));
-    b = m ? Number(m[1]) * 1000 : null;
-  } catch {}
-  if (proc === "/proc") boot = b;
-  return b;
-}
-
-/** A process's start (ms): /proc/<pid>/stat's starttime, in clock ticks (100 a second on Linux) after boot. */
-export function startOf(pid: number, proc = "/proc"): number | null {
-  try {
-    const s = readFileSync(`${proc}/${pid}/stat`, "utf8");
-    // The name is in parentheses and may hold spaces: the fields after its closing one.
-    const rest = s.slice(s.lastIndexOf(")") + 2).split(" ");
-    const ticks = Number(rest[19]); // field 22 overall
-    const b = bootTime(proc);
-    return Number.isFinite(ticks) && b !== null ? b + ticks * 10 : null;
-  } catch {
-    return null;
-  }
-}
 
 /**
  * The command a Claude Code shell runs: the word after `eval` in `bash -c '…'`'s script, unquoted as the shell
