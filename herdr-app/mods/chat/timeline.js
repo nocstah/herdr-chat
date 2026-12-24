@@ -59,6 +59,7 @@ export class Timeline {
     this.viewH = 0;
     this.viewW = 0;
     this.total = 0;
+    this.pinnedTop = false; // a short conversation, laid out from the top
     this.shown = [];
     this.scale = appZoom(); // px on_size_change reports per layout px: settings().zoom
     this.viewRaw = 0; // the viewport's height as reported (zoomed)
@@ -83,6 +84,13 @@ export class Timeline {
     this.top -= dy;
     if (this.top < 0) this.top = 0;
     if (this.top >= this.total - this.viewH - 2) this.sticky = true;
+  }
+
+  /** Where a row's top is in the viewport, as the last view() laid it out (layout px); null when it isn't drawn. */
+  rowY(id) {
+    const at = this.offsets.get(id);
+    if (at === undefined) return null;
+    return this.pinnedTop ? at : at - (this.total > this.viewH ? this.top : this.total - this.viewH);
   }
 
   trace(debug) {
@@ -241,7 +249,9 @@ export class Timeline {
       // Pin to the top only for a genuinely short conversation (no older history above).
       // While older history exists above items[0], keep the newest rows anchored to the
       // bottom so paging older items fills the space above without jumping visible text.
-      place = (e) => (total <= this.viewH && !hasOlder ? e.top(0) : e.bottom(0));
+      const short = total <= this.viewH && !hasOlder;
+      this.pinnedTop = short;
+      place = (e) => (short ? e.top(0) : e.bottom(0));
     } else {
       this.top = Math.max(0, Math.min(this.top, total - this.viewH));
       const target = this.top - OVERSCAN;
@@ -255,6 +265,7 @@ export class Timeline {
       const first = i < items.length ? offs[i] : 0;
       const bottomEdge = this.top + this.viewH + OVERSCAN;
       while (i < items.length && offs[i] < bottomEdge) rows.push(i++);
+      this.pinnedTop = false;
       place = (e) => e.top(first - this.top);
     }
     this.offsets = new Map(rows.map((i) => [items[i].id, offs[i]]));

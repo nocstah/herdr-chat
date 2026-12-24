@@ -75,10 +75,12 @@ class ChatPetView extends View {
     if (!owner || owner.closed || !owner.lastPetInput) return div().size(0);
     const chatPet = owner.chatPet?.render({ ...owner.lastPetInput, cx }) ?? null;
     if (!chatPet) return div().size(0);
-    const petOffsetTop = chatPet.top ?? -(chatPet.height - 6);
-    const placed = chatPet.left !== null && chatPet.left !== undefined
-      ? div().absolute().top(petOffsetTop).left(chatPet.left).child(chatPet.el)
-      : div().absolute().top(petOffsetTop).right(10).child(chatPet.el);
+    // On its own box it's drawn in that box's row (`rowLeft`, `rowTop`), else over the composer.
+    const top = chatPet.rowTop ?? chatPet.top ?? -(chatPet.height - 6);
+    const left = chatPet.rowLeft ?? chatPet.left;
+    const placed = left !== null && left !== undefined
+      ? div().absolute().top(top).left(left).transition("left", { duration: chatPet.glide ? 95 : 1, easing: "linear" }).child(chatPet.el)
+      : div().absolute().top(top).right(10).child(chatPet.el);
     return div().relative().w_full().h(0).child(placed);
   }
 }
@@ -183,6 +185,7 @@ import { failedSendSummary, mergeDraftIntoComposer, removeFailedSend, retainFail
 import { beginEditingQueued, discardEditingQueued, resolveComposerUp, resolveEmptyComposerEnter } from "./queue-logic.js";
 import { GLASS_SHARED, glassColumnPalette, glassTint, resolveChatGlass } from "./glass.js";
 import { ChatPet, resolveChatPetAsset, resolveChatPetHeight, resolveDoneUserBubblePerch } from "./pet.js";
+import { ChatBoxes, carriedPet } from "./pet-boxes.js";
 import { validReplySpace } from "./plain-policy.js";
 import { DEFAULT_REPLY_STYLE, REPLY_STYLE_SHARED, REPLY_STYLES, normalizeReplyStyle, plainDisplayOf, usesRewrite, styleLabel, styleOptions, displayedText } from "./plain-prune.js";
 import { COVER_SHARED, READY_SHARED, instantLaunch, startupStatus, matchesStartupDraft, isChatPreparing, isCoveredByLauncher, preparingProgress } from "./preparing.js";
@@ -7562,6 +7565,40 @@ export default class HerdrChat extends View {
   // The widths the chat was laid out at, newest last (the E2E counts a split's reflows).
   // ---- what the agent's mods draw (modui.js)
 
+  /** How tall this chat draws its pet (pet.js). */
+  petHeight() {
+    const cfg = shared("herdr.pet");
+    const jarvis = Boolean(this.lastPetInput?.isJarvis);
+    const asset = resolveChatPetAsset(cfg, { providerId: this.providerId(), chatKey: this.view || this.viewAttach || this.chat });
+    return resolveChatPetHeight(cfg, asset, jarvis);
+  }
+
+  /** Its pet's own view draws again, with what the chat just gave it. The app takes that from a task only, never from
+   *  a render (it threw, and the pet was then drawn by the chat: the whole of it, for every frame of the pet). */
+  redrawPet(cx) {
+    if (this.petRedraw || typeof cx?.timer?.after !== "function") return;
+    this.petRedraw = true;
+    cx.timer.after(0, (cx) => {
+      this.petRedraw = false;
+      if (this.closed || !this.petView) return;
+      try { this.petView.set_props({ ownerId: this.uid, rev: ++this.petRev }); }
+      catch {
+        this.petView = null; // released: the chat draws it itself
+        cx.notify();
+      }
+    });
+  }
+
+  /** One more draw of the chat: its pet's box went out of sight, or came back. */
+  lookAtPetAgain(cx, ms) {
+    if (this.petLook || typeof cx?.timer?.after !== "function") return;
+    this.petLook = true;
+    cx.timer.after(Math.max(16, ms + 20), (cx) => {
+      this.petLook = false;
+      if (!this.closed) cx.notify();
+    });
+  }
+
   /** A mod's pane sits beside the timeline when the chat is wide enough, else above the composer. */
   modDocked() {
     if (!this.modUi?.ui?.panes?.length) return (this.modDock = false);
@@ -8058,6 +8095,32 @@ export default class HerdrChat extends View {
 
     const petCfg = shared("herdr.pet");
     const petActiveCfg = Boolean(petCfg && typeof petCfg === "object" && petCfg.enabled !== false && petCfg.chatView !== "off");
+    // The boxes a pet can be let go on (pet-boxes.js), and the row it stands in when it was let go on one of them.
+    const petZoomNow = appZoom();
+    const petBoxesOn = Boolean(petCfg && typeof petCfg === "object" && petActiveCfg && petCfg.areas === true);
+    this.petBoxes ??= new ChatBoxes({
+      petH: () => this.petHeight(),
+      onInset: (inset, cx) => { if (this.chatPet?.perchMoved(inset)) cx?.notify?.(); },
+    });
+    const petBoxesNew = this.petBoxes.begin({
+      pane: this.place?.pane ?? null, zoom: petZoomNow, pad: this.pad(), on: petBoxesOn, perch: petBoxesOn ? this.chatPet?.perchBox : null,
+    });
+    if (petBoxesNew) {
+      // The answers' own views (codeview.js) don't redraw with the chat: the ones with a table have boxes too. A view
+      // can't be redrawn from inside a render, so right after it.
+      const tables = [...this.codeViews.values()].filter((v) => v.props?.markdown?.includes("|"));
+      if (tables.length && typeof cx?.timer?.after === "function") {
+        cx.timer.after(0, (cx) => { for (const { entity } of tables) try { cx.notify(entity); } catch {} });
+      }
+    }
+    const petLanded = petBoxesOn ? this.petBoxes.takeArrival() : null;
+    if (petLanded) {
+      this.chatPet?.land(petLanded, this.view || this.viewAttach || this.chat || this.place?.pane || "");
+      this.petBoxes.perch = this.chatPet?.perchBox ?? null;
+    }
+    c.petBox = petBoxesOn ? (el, id, label) => this.petBoxes.box(el, id, label) : null;
+    if (c.petBox && c.recapFooterEl) c.recapFooterEl = c.petBox(div().w_full().min_w(0).child(c.recapFooterEl), "recap", "Recap");
+    const petRow = petActiveCfg && this.petView && !empty ? this.chatPet?.perchRow ?? null : null;
     const mainPi = petActiveCfg ? shared("inapse-spaces.main-pi") : null;
     const isJarvisChat = Boolean(
       petActiveCfg && (
@@ -8070,6 +8133,9 @@ export default class HerdrChat extends View {
     );
     const buildBottomWithPet = (activeTimelineRows = null) => {
       let chatPet = null;
+      // Its row is only there to stand in once it's drawn: else it's over the composer.
+      const petRowY = petRow && activeTimelineRows ? this.timeline.rowY(petRow) : null;
+      const petInRow = petRowY !== null;
       if (!petActiveCfg) {
         this.lastPetInput = null;
         this.lastPetSig = "";
@@ -8125,6 +8191,9 @@ export default class HerdrChat extends View {
           chatKey: petChatKey,
           isJarvis: isJarvisChat,
           userBubblePerch,
+          perchRow: petInRow ? petRow : null,
+          // In steps: it only tells whether its bubble still fits above it.
+          perchRoom: petInRow ? Math.round((petRowY + (this.chatPet?.perch?.iy ?? 0)) / 8) * 8 : 0,
           colW: this.colW(),
           colOuterW: petColOuterW,
           colPad: this.pad(),
@@ -8174,6 +8243,11 @@ export default class HerdrChat extends View {
           petInput.chatKey ?? "",
           isJarvisChat ? 1 : 0,
           perchSig,
+          petInput.perchRow ?? "",
+          petInput.perchRoom,
+          this.chatPet?.perch ? JSON.stringify(this.chatPet.perch) : "",
+          carriedPet(),
+          petCfg?.home ?? "",
           Math.round(petInput.colW),
           Math.round(petPaneW),
           Math.round(petOuterPaneW),
@@ -8194,15 +8268,11 @@ export default class HerdrChat extends View {
         ].join("|");
         let petOverlayEl = null;
         if (this.petView) {
-          try {
-            if (petSig !== this.lastPetSig) {
-              this.lastPetSig = petSig;
-              this.petView.set_props({ ownerId: this.uid, rev: ++this.petRev });
-            }
-            petOverlayEl = div().absolute().top(0).left(0).right(0).h(0).child(this.petView);
-          } catch {
-            this.petView = null;
+          if (petSig !== this.lastPetSig) {
+            this.lastPetSig = petSig;
+            this.redrawPet(cx);
           }
+          petOverlayEl = petInRow ? div().size(0) : div().absolute().top(0).left(0).right(0).h(0).child(this.petView);
         }
         // Pass per-frame host snapshots ONLY to the inline fallback (never into lastPetInput, so ChatPetView stays independently reactive).
         chatPet = petOverlayEl
@@ -8223,7 +8293,7 @@ export default class HerdrChat extends View {
               ? div().absolute().top(petOffsetTop).left(chatPet.left).child(chatPet.el)
               : div().absolute().top(petOffsetTop).right(10).child(chatPet.el)))
         : bottom;
-      return bottomWithPet;
+      return this.petBoxes.frame(bottomWithPet, "bottom");
     };
 
     if (empty) {
@@ -8253,7 +8323,12 @@ export default class HerdrChat extends View {
         this._timelineRowsCache = { rows, rowId: recapRowId, estH: recapEstH, out: timelineRows };
       }
     }
-    const timeline = this.timeline.view(timelineRows, (r) => this.column(r.id === mark ? findMark(row(r, c), t) : row(r, c)), {
+    const petSlot = (el) => div().relative().w_full().child(el)
+      .child(div().absolute().top(0).left(0).right(0).h(0).child(this.petView));
+    const timeline = this.timeline.view(timelineRows, (r) => {
+      const el = this.petBoxes.row(this.column(r.id === mark ? findMark(row(r, c), t) : row(r, c)), r.id);
+      return r.id === petRow ? petSlot(el) : el;
+    }, {
       onNearTop: (opts) => this.wantOlder(opts),
       hasOlder: this.store.hasOlder,
       autoOlder: !this.autoOlderPaused && this.store.items.length < MAX_VIEW_ITEMS,
@@ -8262,6 +8337,12 @@ export default class HerdrChat extends View {
     });
     if (this.autoOlderPaused && this.timeline.viewH > 0 && this.timeline.total >= this.timeline.viewH + OVERSCAN) {
       this.autoOlderPaused = false;
+    }
+    if (petBoxesOn && this.chatPet?.perch?.row) {
+      const y = this.timeline.rowY(this.chatPet.perch.row);
+      const wait = this.chatPet.trackPerch(y === null ? null : y + this.chatPet.perch.iy, this.timeline.viewH);
+      const isHere = this.chatPet.perchRow;
+      if (wait !== null || isHere !== petRow) this.lookAtPetAgain(cx, wait ?? 0);
     }
     const bottomWithPet = buildBottomWithPet(timelineRows);
     const recordTimelineBounds = (e, cx) => {
@@ -8329,7 +8410,7 @@ export default class HerdrChat extends View {
       // Find's bar: a strip above the timeline (never over a message), at the column's right.
       .when(Boolean(this.find), (e) => e.child(div().flex_none().pt(8).pb(4)
         .child(this.column(h_flex().justify_end().child(this.find?.view(t, (a, cx) => this.findAction(a, cx)))))))
-      .child(div().id("chat-timeline-wrap").relative().flex_1().min_h(0).flex().flex_col()
+      .child(this.petBoxes.frame(div().id("chat-timeline-wrap"), "timeline").relative().flex_1().min_h(0).flex().flex_col()
         .on_mouse_down("left", recordTimelineBounds)
         .on_window_mouse_up("left", recordTimelineBounds)
         .child(timeline)

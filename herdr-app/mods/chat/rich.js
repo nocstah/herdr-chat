@@ -193,7 +193,8 @@ function renderTable(id, chunk, onLink, t, f, opts) {
     .when(ri > 0, (e) => e.border_t_1().border_color(alpha(t?.border, 0.55)))
     .when(ri % 2 === 1, (e) => e.bg(f.tableStripe))
     .children(r.map((val, ci) => cell(`${id}-td-${ri}-${ci}`, val, chunk.aligns[ci], { ...opts, t }))));
-  return v_flex().w_full().rounded(8).overflow_hidden().border_1().border_color(t?.border).child(head).children(body);
+  const table = v_flex().w_full().rounded(8).overflow_hidden().border_1().border_color(t?.border).child(head).children(body);
+  return opts?.petBox ? opts.petBox(table, id, "Table") : table;
 }
 
 function renderChunk(id, p, onLink, t, f, opts) {
@@ -237,7 +238,7 @@ function renderChunk(id, p, onLink, t, f, opts) {
  * @param {string} text
  * @param {OnLink} [onLink]
  * @param {any} [t]
- * @param {{ onSelect?: OnSelect | null, findQuery?: string | null, findColor?: string | null, linkSession?: LinkSession | null }} [opts]
+ * @param {{ onSelect?: OnSelect | null, findQuery?: string | null, findColor?: string | null, linkSession?: LinkSession | null, petBox?: ((el: any, id: string, label: string) => any) | null }} [opts]
  */
 export function markdown(id, text, onLink, t, opts) {
   const parts = mdChunks(picturesAsLinks(text || " "));
@@ -261,12 +262,13 @@ function renderOneBlock(b, key, prefix, it, c, gap) {
   if (b.type === "code") {
     // Its `!` commands (bang.js): a bar under it for each run.
     const runs = c.runBang && !b.open ? runsInCode(b.code ?? "") : [];
+    const boxed = (x) => (c.petBox ? c.petBox(div().w_full().min_w(0).child(x), key, "Code") : x);
     const withRuns = (x) => (runs.length ? v_flex().min_w(0).gap(6).child(x).children(runs.map((r, j) => runBar(`${key}:${j}`, r, runs.length > 1, c, it.id))) : x);
-    const live = !b.open && mounted(withRuns);
+    const live = !b.open && mounted((view) => withRuns(boxed(view)));
     if (live) return live;
-    el = withRuns(codeCard(key, b.lang, b.code ?? "", b.lines, b.open, c));
+    el = withRuns(boxed(codeCard(key, b.lang, b.code ?? "", b.lines, b.open, c)));
   }
-  else if (b.type === "mermaid") el = mermaid(key, b, c);
+  else if (b.type === "mermaid") el = c.petBox ? c.petBox(mermaid(key, b, c), key, "Diagram") : mermaid(key, b, c);
   else if (b.type === "image") el = picture(key, b, c);
   else {
     const live = mounted((view) => view);
@@ -276,6 +278,7 @@ function renderOneBlock(b, key, prefix, it, c, gap) {
       findQuery: c.findQuery ?? null,
       findColor: c.findColor ?? null,
       linkSession: c.linkSession ?? null,
+      petBox: c.petBox ?? null,
     });
   }
   return div().pt(gap).child(el);
@@ -539,6 +542,7 @@ function picture(key, b, c) {
     .on_click((_e, cx) => c.enlarge(b.path, size, cx))
     .child(image(rel).w(w).h(h));
   if (b.alt) el = el.tooltip(b.alt);
+  if (c.petBox) el = c.petBox(el, key, "Picture");
   return h_flex().child(el);
 }
 

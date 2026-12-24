@@ -8,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const petSrcPath = resolve(here, "../../herdr-app/mods/chat/pet.js");
+const petBoxesSrcPath = resolve(here, "../../herdr-app/mods/chat/pet-boxes.js");
 const iconsDir = resolve(here, "../../herdr-app/mods/chat/icons");
 
 function findById(node: any, id: string): any {
@@ -131,6 +132,7 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
       export const svg = makeEl("svg");
       export const h_flex = makeEl("h_flex");
       export const v_flex = makeEl("v_flex");
+      export const Popup = { new: makeEl("Popup") };
       export const shared = (k) => store.get(k);
       export const setShared = (k, v) => { store.set(k, v); return null; };
       export const focused = () => ({ pane: "p-chat" });
@@ -155,6 +157,7 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
       .replace('from "./flavor.js"', 'from "./mock.mjs"');
     const modPath = join(tmp, "pet.mjs");
     writeFileSync(modPath, rawSrc);
+    writeFileSync(join(tmp, "pet-boxes.js"), readFileSync(petBoxesSrcPath, "utf8").replace('from "herdr"', 'from "./mock.mjs"'));
 
     const mockMod = await import(pathToFileURL(join(tmp, "mock.mjs")).href);
     const petMod = await import(pathToFileURL(modPath).href);
@@ -233,7 +236,13 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     assert.equal(rRestored.offsetY, cp.parkedPos.y);
 
     // Hover does NOT open #chat-pet-bar; tooltip points to right-click for preferences
-    assert.equal(rMid.el.calls.find((c: any) => c[0] === "on_hover"), undefined);
+    rMid.el.calls.find((c: any) => c[0] === "on_hover")[1](true, cx);
+    const rHovered = cp.render(baseOpts);
+    assert.equal(findById(rHovered.el, "chat-pet-bar"), null);
+    // Under the pointer it covers the text behind it, so carrying it off doesn't select that
+    assert.ok(findById(rHovered.el, "chat-pet-companion"));
+    assert.equal(cp.hovered, true);
+    cp.hovered = false;
     assert.equal(findById(rMid.el, "chat-pet-bar"), null);
     const closedTip = findById(rMid.el, "chat-pet-companion")?.calls.find((c: any) => c[0] === "tooltip")?.[1];
     assert.match(String(closedTip), /Right-click for preferences/);

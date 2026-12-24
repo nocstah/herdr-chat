@@ -3,14 +3,17 @@
 //   - Per-harness Crew pets (Claude Code, Antigravity, Codex, Pi) + Random-per-tab mode
 //   - Direct 1:1 2D drag-and-park anywhere inside the Chat pane (including wide side margins & top corners),
 //     with walk-direction animation, per-chat spot memory, double-click reset, and right-click quick-controls
+//   - Living on a box: carried by the floating layer (pet-boxes.js) and let go on a card of this chat, it stands on that
+//     card, inside its row, and walks along it; let go on a box anywhere else in Herdr, it lives there and no chat draws it
 //   - Autonomous composer roaming when unparked (walks left/right along the composer edge, sprints to wave when blocked)
 //   - Tool-aware micro speech & thought bubbles with automatic edge-aware flipping (above / left / right / right-aligned)
 //   - Swarm & sub-agent Companion Party (up to 4 smaller crew pets working alongside the main pet)
 // Completely inert and zero-overhead when no pet is enabled.
 import { div, image, svg } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { Popup, h_flex, v_flex } from "gpui-base";
 import * as herdr from "herdr";
 import { toolVerb } from "./flavor.js";
+import { COMPOSER_BOX, LEFT_MARGIN_BOX, RIGHT_MARGIN_BOX, carriedPet, offerPet } from "./pet-boxes.js";
 
 export const PET_SHARED = "herdr.pet";
 export const PET_CHAT_VISIBLE_SHARED = "herdr.pet.chatVisible";
@@ -55,6 +58,11 @@ export const TEAM_ALERT_DURATION_MS = 20_000;
 export const TEAM_PREVIEW_STALE_AGE_MS = 15 * 60_000;
 const MAX_TEAM_SEEN_ENTRIES = 24;
 const DRAG_THRESHOLD_PX = 4;
+const HOVER_STILL_MS = 8_000;
+/** Its box scrolled out of sight for this long: it waits on the composer. */
+const PERCH_OUT_MS = 1_200;
+/** The floating layer takes a pet it's offered in its next frame; after this long there's no such layer. */
+const OFFER_MS = 450;
 const DOUBLE_TAP_MS = 380;
 const DOUBLE_TAP_PX = 12;
 const GRAVITY_PX_S2 = 2400;
@@ -422,7 +430,23 @@ function readSavedChatSpot(rawKey) {
   const x = Number(raw.x);
   const y = Number(raw.y);
   if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
-  return { x: Math.round(clamp(x, -4000, 8000, 0)), y: Math.round(clamp(y, -4000, 4000, 0)) };
+  const perch = savedPerch(raw.on);
+  return { x: Math.round(clamp(x, -4000, 8000, 0)), y: Math.round(clamp(y, -4000, 4000, 0)), ...(perch ? { on: perch } : {}) };
+}
+
+const shortText = (v, max) => (typeof v === "string" && v && v.length <= max ? v : null);
+
+/** The box a chat's pet was given, as it's saved: a row's own box with its place in the row, the composer or a margin. */
+function savedPerch(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const x = Math.round(clamp(raw.x, -4000, 8000, 0));
+  if (raw.box === LEFT_MARGIN_BOX || raw.box === RIGHT_MARGIN_BOX || raw.box === COMPOSER_BOX) return { box: raw.box, x };
+  const row = shortText(raw.row, 200), box = shortText(raw.box, 240);
+  if (!row || !box || !(Number(raw.iw) >= 8)) return null;
+  return {
+    row, box, x, label: shortText(raw.label, 60) ?? "",
+    ix: clamp(raw.ix, -2000, 8000, 0), iy: clamp(raw.iy, -2000, 20_000, 0), iw: clamp(raw.iw, 8, 8000, 60),
+  };
 }
 
 function writeSavedChatSpot(rawKey, pos) {
@@ -449,6 +473,7 @@ function writeSavedChatSpot(rawKey, pos) {
         x: Math.round(clamp(v.x, -4000, 8000, 0)),
         y: Math.round(clamp(v.y, -4000, 4000, 0)),
         at: Number.isFinite(Number(v.at)) ? Number(v.at) : 0,
+        ...(savedPerch(v.on) ? { on: savedPerch(v.on) } : {}),
       };
     }
     if (adding) {
@@ -456,6 +481,7 @@ function writeSavedChatSpot(rawKey, pos) {
         x: Math.round(clamp(pos.x, -4000, 8000, 0)),
         y: Math.round(clamp(pos.y, -4000, 4000, 0)),
         at: Date.now(),
+        ...(savedPerch(pos.on) ? { on: savedPerch(pos.on) } : {}),
       };
     }
     herdr.setShared(PET_CHAT_SPOTS_SHARED, next);
@@ -1334,7 +1360,8 @@ class ChatRoamer {
     this.lastStepAt = now;
   }
 
-  step({ state, busyTool, now }) {
+  /** `pace`: how much faster a big pet walks, so its feet don't slide. */
+  step({ state, busyTool, now, pace = 1 }) {
     const span = this.maxX - this.minX;
     if (span < 40) {
       this.walking = false;
@@ -1362,7 +1389,7 @@ class ChatRoamer {
     if (this.walking) {
       const dt = Math.min(0.25, Math.max(0, (now - this.lastStepAt) / 1000));
       this.lastStepAt = now;
-      const speedPx = state === "blocked" ? 135 : state === "working" ? 56 : 38;
+      const speedPx = (state === "blocked" ? 135 : state === "working" ? 56 : 38) * pace;
       const diff = this.targetX - this.x;
       const stepPx = speedPx * dt;
       if (Math.abs(diff) <= stepPx + 1.5) {
@@ -2038,11 +2065,79 @@ export class ChatPet {
     this.lastTeamKey = null;
     this.teamPreviewUntil = 0;
     this.hasRenderedTeam = false;
+
+    // The box it was let go on, and the floating layer that carries it there (pet-boxes.js)
+    this.perch = null; // { row, box, label, ix, iy, iw, x } on a row's box; { box, x } on the composer or in a margin
+    this.perchRoamer = new ChatRoamer(Date.now(), Math.floor(Math.random() * 100_000) + 7);
+    this.perchPlaced = null;
+    this.perchOutAt = 0;
+    this.perchAway = false;
+    this.offer = null; // { id, at, taken }: the pet was offered to the floating layer
+    this.noLayerUntil = 0; // no layer answered: it's dragged inside the chat for a while
+    this.lastHeight = 62;
+    this.lastShift = 0;
+    this.hovered = false; // the pointer is over it: it covers what's behind it, for the press
+    this.hoveredAt = 0;
+  }
+
+  /** The row its box is in, while it can be seen there: main.js draws the pet in that row. */
+  get perchRow() { return this.perch?.row && !this.perchAway ? this.perch.row : null; }
+
+  /** The box it stands on: only that one keeps listening for where it is (pet-boxes.js). */
+  get perchBox() { return this.perch?.row ? { row: this.perch.row, box: this.perch.box } : null; }
+
+  /** Let go on one of this chat's boxes: that's where it lives now, also while the agent rests. */
+  land(at, spotKey, now = Date.now()) {
+    this._clearTransientState(now, null);
+    this.offer = null;
+    this.parkedPos = null;
+    this.perchAway = false;
+    this.perchOutAt = 0;
+    this.perchPlaced = null;
+    this.tuckedForTurn = false;
+    this.loadedSpotKey = sanitizeSpotKey(spotKey);
+    this.perch = { ...at };
+    this.perchRoamer.walking = false;
+    this.perchRoamer.nextWalkAt = now + 2_500;
+    this._savePerch(spotKey);
+  }
+
+  _savePerch(spotKey = this.lastSpotKey) {
+    if (this.perch) writeSavedChatSpot(spotKey, { x: 0, y: 0, on: this.perch });
+  }
+
+  /** Its box moved in its row (a wider window, a longer message). True when that's news. */
+  perchMoved(inset) {
+    const p = this.perch;
+    if (!p?.row || !inset || ["ix", "iy", "iw"].every((k) => Math.abs((p[k] ?? 0) - inset[k]) < 1)) return false;
+    this.perch = { ...p, ...inset };
+    return true;
+  }
+
+  /**
+   * Where its box's top edge is in the timeline (`edgeY`, null: its row isn't there), once per render of the chat. Out of
+   * sight for a while it waits on the composer, and it's back on its box as soon as that shows again. Returns how long
+   * until the chat has to look again, or null.
+   */
+  trackPerch(edgeY, viewH, now = Date.now()) {
+    if (!this.perch?.row) return null;
+    const seen = edgeY !== null && edgeY >= this.lastHeight * 0.4 && edgeY <= viewH + 2;
+    if (seen) {
+      this.perchOutAt = 0;
+      this.perchAway = false;
+      return null;
+    }
+    if (this.perchAway) return null;
+    this.perchOutAt ||= now;
+    const left = PERCH_OUT_MS - (now - this.perchOutAt);
+    if (left > 0) return left;
+    this.perchAway = true;
+    return null;
   }
 
   get state() { return this.anim.state; }
   get doneAt() { return this.anim.doneAt; }
-  get isParked() { return this.parkedPos !== null; }
+  get isParked() { return this.parkedPos !== null || this.perch !== null; }
   get isFalling() { return Boolean(this.fall && !this.fall.settled); }
 
   _clearTransientState(now = Date.now(), spotKey = this.lastSpotKey) {
@@ -2089,6 +2184,9 @@ export class ChatPet {
   }
 
   resetSpot(spotKey = null, now = Date.now()) {
+    this.perch = null;
+    this.perchAway = false;
+    this.perchPlaced = null;
     this.parkedPos = null;
     this.donePark = null;
     this.fall = null;
@@ -2113,7 +2211,8 @@ export class ChatPet {
     if (!spotKey || this.loadedSpotKey === spotKey) return;
     this.loadedSpotKey = spotKey;
     const saved = readSavedChatSpot(spotKey);
-    if (saved) this.parkedPos = saved;
+    if (saved?.on) this.perch = saved.on;
+    else if (saved) this.parkedPos = { x: saved.x, y: saved.y };
   }
 
   _schedule(cx, delayMs, isClosed) {
@@ -2141,6 +2240,34 @@ export class ChatPet {
       }
       cx.notify();
     });
+  }
+
+  /**
+   * Whether the floating layer carries this chat's pet: 0 = no, else > 0, ms until this chat looks again. A layer that
+   * never answered (there's none in this window) leaves it here.
+   */
+  _carriedAway(now) {
+    const o = this.offer;
+    if (!o) return 0;
+    if (carriedPet() === o.id) {
+      if (!o.taken) {
+        // Out of this chat's hands: whatever place it had here is given up.
+        o.taken = true;
+        this.resetSpot(this.lastSpotKey, now);
+        this.roamer.walking = false;
+        this.menuOpen = false;
+        this.hovered = false;
+      }
+      return 1_000;
+    }
+    if (o.taken) {
+      this.offer = null; // let go: it landed here (land()), or on a box outside this chat
+      return 0;
+    }
+    if (now - o.at < OFFER_MS) return 0;
+    this.offer = null;
+    this.noLayerUntil = now + 10_000;
+    return 0;
   }
 
   _reportVisibility(paneId, visible, now, anchor = null, { trackAnchor = false, focusedPane: focusedPaneOverride = undefined } = {}) {
@@ -2175,7 +2302,7 @@ export class ChatPet {
     // every `setShared` refreshes every mod in the window, so only sync once the pet has settled.
     const petSettled = !this.dragging
       && !this.fall
-      && !this.roamer.walking
+      && !(this.perch ? this.perchRoamer : this.roamer).walking
       && !(this.donePark && !this.donePark.settled);
     const anchorMoved = hasAnchor
       && trackAnchor
@@ -2240,6 +2367,8 @@ export class ChatPet {
     chatKey = null,
     isJarvis = false,
     userBubblePerch = null,
+    perchRow = null,
+    perchRoom = 0,
     colW = 760,
     colOuterW = null,
     colPad = 24,
@@ -2297,6 +2426,19 @@ export class ChatPet {
     const spotKey = sanitizeSpotKey(chatKey || paneId || "");
     this.lastSpotKey = spotKey;
     this._ensureSavedSpotLoaded(spotKey);
+    if (cfg.areas === false) this.perch = null;
+
+    // The floating layer has it: carried, or living on a box outside the chat.
+    const carried = this._carriedAway(now);
+    if (carried) {
+      if (carried > 0) this._schedule(cx, carried, isClosed);
+      return null;
+    }
+    if (cfg.home === "herdr" && cfg.areas !== false && cfg.floating !== false && cfg.avoidDuplicateInChat !== false) {
+      this._clearTransientState(now, null);
+      this._reportVisibility(paneId, false, now, null, { focusedPane });
+      return null;
+    }
 
     const transitions = cfg.transitions !== false;
     const speed = clamp(cfg.speed, 0.25, 4, 1);
@@ -2352,7 +2494,8 @@ export class ChatPet {
 
     const partyWorkers = cfg.swarmParty !== false ? collectPartyWorkers(swarm, items) : [];
     const lingeringDone = this.anim.state === "done" && this.anim.doneAt !== null && now - this.anim.doneAt < DONE_LINGER_MS;
-    const baseActive = this.dragging || Boolean(this.fall) || this.anim.state === "working" || this.anim.state === "blocked" || this.anim.state === "failed" || lingeringDone || partyWorkers.length > 0 || Boolean(paneComm);
+    // One that was given a box stays on it between turns: it was put there.
+    const baseActive = this.perch !== null || this.dragging || Boolean(this.fall) || this.anim.state === "working" || this.anim.state === "blocked" || this.anim.state === "failed" || lingeringDone || partyWorkers.length > 0 || Boolean(paneComm);
     const willRenderForTeam = !this.tuckedForTurn && (mode !== "working" || baseActive || (cfg.floating === false && rawTeamPreviewActive));
 
     const teamWindow = resolveChatTeamPreviewWindow(
@@ -2448,12 +2591,28 @@ export class ChatPet {
     const fallBounds = { minX: minPaneX, maxX: maxPaneX, minY: minPaneY, maxY: maxPaneY, resolveFloorY };
     this.lastFallBounds = fallBounds;
 
+    this.lastHeight = height;
+    const pace = clamp(height / 62, 0.7, 2.6, 1);
     const bubbleScale = clamp(cfg.bubbleScale, 0.8, 3.5, 1.0);
+    // Its own box, when it stands on one: a card's top edge (drawn in that card's row), the composer's, or a margin's floor.
+    const inRow = Boolean(this.perch?.row && perchRow === this.perch.row);
+    const side = !inRow && this.perch && !isEmpty
+      ? (this.perch.box === LEFT_MARGIN_BOX ? marginLeft : this.perch.box === RIGHT_MARGIN_BOX ? marginRight : 0) : 0;
+    const inSide = side >= width + 8;
+    const sink = Math.max(2, Math.round(height * 0.055));
+    const lean = Math.round(width * 0.2);
+    const ledge = inRow
+      ? { x0: this.perch.ix - marginLeft - lean, w: this.perch.iw + 2 * lean, y: Math.round(perchRoom - (effPaneH - effBottomH) + sink - 6) }
+      : this.perch?.box === COMPOSER_BOX ? { x0: colPad - lean, w: effColOuterW - 2 * colPad + 2 * lean, y: 0 }
+      : inSide ? { x0: this.perch.box === LEFT_MARGIN_BOX ? minPaneX : effColOuterW + 2, w: side - 8, y: floorY } : null;
+    let glide = false;
     let spriteLeft;
     let offsetY = 0;
     let nextDelay = null;
     let airborneNow = Boolean(this.dragging && this.dragMoved);
     const roamOn = cfg.roam !== false;
+    // Under the pointer it stands still, to be picked up; not for ever, as the app may never say that the pointer left.
+    const held = this.hovered && now - this.hoveredAt < HOVER_STILL_MS;
 
     if (!this.dragging && this.fall) {
       const winNow = winOverride !== undefined ? winOverride : herdr.window?.();
@@ -2486,7 +2645,34 @@ export class ChatPet {
       || (this.anim.state === "idle" && (this.donePark !== null || jarvisIdlePerch))
     );
 
-    if (this.parkedPos !== null) {
+    if (ledge) {
+      this.donePark = null;
+      const room = Math.max(0, ledge.w - width - partyReserve);
+      const r = this.perchRoamer;
+      r.setBounds(0, room);
+      if (this.perchPlaced !== this.perch.box) {
+        // `x` is where its feet were let go, from the box's left edge (the column's, for the composer).
+        this.perchPlaced = this.perch.box;
+        r.x = clamp(this.perch.x - width / 2 + (inRow ? lean : this.perch.box === COMPOSER_BOX ? lean - colPad : 0), 0, room, room / 2);
+        r.targetX = r.x;
+        r.walking = false;
+      }
+      let at = clamp(r.x, 0, room, 0);
+      if (ledge.w < width + partyReserve) at = (ledge.w - width - partyReserve) / 2;
+      else if (roamOn && room >= 40 && !this.menuOpen && !paneComm && !held) {
+        const step = r.step({ state: this.anim.state, busyTool: Boolean(liveTool) && now - this.lastToolAt < 6_000, now, pace });
+        at = step.x;
+        glide = step.walking;
+        this.anim.setWalk(step.walking && now >= this.pokedUntil ? step.dir : null, now);
+        if (step.nextMoveMs) nextDelay = step.nextMoveMs;
+      } else {
+        r.walking = false;
+        this.anim.setWalk(null, now);
+      }
+      this.anim.setFalling(false, now);
+      spriteLeft = Math.round(ledge.x0 + at);
+      offsetY = ledge.y;
+    } else if (this.parkedPos !== null) {
       this.donePark = null;
       spriteLeft = Math.round(clamp(this.parkedPos.x, minPaneX, maxPaneX, 14));
       offsetY = Math.round(clamp(this.parkedPos.y, minPaneY, maxPaneY, 0));
@@ -2671,15 +2857,16 @@ export class ChatPet {
         this.roamer.x = clamp(this.donePark.x, this.roamer.minX, this.roamer.maxX, this.roamer.maxX);
         this.donePark = null;
       }
-      if (this.menuOpen || paneComm) {
-        // Pause autonomous composer pacing while menu is open or actively tethered to a peer pet via HC.
+      if (this.menuOpen || paneComm || held) {
+        // Pause autonomous composer pacing while menu is open, the pointer is on it, or actively tethered to a peer pet via HC.
         this.roamer.walking = false;
         this.anim.setWalk(null, now);
         spriteLeft = Math.round(clamp(this.roamer.x, this.roamer.minX, this.roamer.maxX, 14));
       } else {
         const busyTool = Boolean(liveTool) && now - this.lastToolAt < 6_000;
-        const step = this.roamer.step({ state: this.anim.state, busyTool, now });
+        const step = this.roamer.step({ state: this.anim.state, busyTool, now, pace });
         spriteLeft = step.x;
+        glide = step.walking;
         if (step.walking && now >= this.pokedUntil) {
           this.anim.setWalk(step.dir, now);
         } else {
@@ -2782,14 +2969,14 @@ export class ChatPet {
     if (
       asset.hasGaze
       && !this.dragging
-      && !this.roamer.walking
+      && !glide
       && now >= this.pokedUntil
       && paneComm
       && (frame.row === "idle" || frame.row === "review")
       && Number.isInteger(paneComm.gazeIndex)
     ) {
       idleGaze = paneComm.gazeIndex;
-    } else if (asset.hasGaze && !this.dragging && frame.row === "idle" && !this.roamer.walking && now >= this.pokedUntil) {
+    } else if (asset.hasGaze && !this.dragging && frame.row === "idle" && !glide && now >= this.pokedUntil) {
       if (now < this.gazeUntil && this.gazeDir !== null) {
         idleGaze = this.gazeDir;
       } else if (now >= this.nextGazeAt) {
@@ -2836,7 +3023,8 @@ export class ChatPet {
 
     if (bubble) {
       const aboveFull = estimateBubbleDims(bubble, bubbleScale, { tail: "bottom" });
-      const nearTop = spriteTopInPane < aboveFull.height + 8;
+      // In a row, the timeline's own top edge cuts off what's above it.
+      const nearTop = (inRow ? perchRoom + sink - height : spriteTopInPane) < aboveFull.height + 8;
       if (nearTop) {
         const availLeftW = Math.max(40, spriteLeftInPane - sideGap - 8);
         const availRightW = Math.max(40, effPaneW - (spriteLeftInPane + width + partyFootprint) - sideGap - 8);
@@ -2846,7 +3034,7 @@ export class ChatPet {
         if (sideFull.width > availSideW) {
           effBubbleScale = clamp(bubbleScale * (availSideW / sideFull.width), 0.8, bubbleScale, bubbleScale);
         }
-      } else if (this.anim.state === "done" && overTextColumn && !pokedNow) {
+      } else if (this.anim.state === "done" && overTextColumn && !pokedNow && !inRow) {
         // Narrow pane (or pet perched over the text column) while `done`: tuck the "done!" bubble beside the pet
         // at composer-top level instead of stacking it vertically over the summary lines above.
         const availLeftW = Math.max(40, spriteLeftInPane - sideGap - 8);
@@ -2967,7 +3155,7 @@ export class ChatPet {
           if (!e?.button || e.button === "right") this.menuClosedAt = Date.now();
           cx.notify();
         })
-        .child(miniPillBtn("chat-pet-nudge", "⇄", "Move pet to the other side", (_e, cx) => {
+        .when(this.perch === null, (bar) => bar.child(miniPillBtn("chat-pet-nudge", "⇄", "Move pet to the other side", (_e, cx) => {
           cx.stop_propagation();
           this.menuOpen = false;
           this.menuClosedAt = Date.now();
@@ -2978,8 +3166,8 @@ export class ChatPet {
           this.parkedPos = { x: targetX, y: targetY };
           writeSavedChatSpot(spotKey, this.parkedPos);
           cx.notify();
-        }))
-        .when(this.parkedPos !== null, (bar) => bar.child(miniPillBtn("chat-pet-reset", "↺", "Return to composer perch (or double-click pet)", (_e, cx) => {
+        })))
+        .when(this.isParked, (bar) => bar.child(miniPillBtn("chat-pet-reset", "↺", "Back to the message box (or double-click the pet)", (_e, cx) => {
           cx.stop_propagation();
           this.menuOpen = false;
           this.menuClosedAt = Date.now();
@@ -3003,16 +3191,31 @@ export class ChatPet {
         }))
       : null;
 
-    const resetHint = this.parkedPos !== null ? " · Double-click to reset spot" : "";
+    const boxes = cfg.areas === true && now >= this.noLayerUntil;
+    const resetHint = this.isParked ? " · Double-click to send it back to the message box" : "";
     const clickHint = teamPreviewActive ? "Click to open Team Chat" : "Click to play";
     const tip = this.menuOpen
       ? null
-      : `${asset.label || asset.id}${provider ? ` · ${provider}` : ""} · ${frame.label}\nDrag anywhere in chat${resetHint} · ${clickHint} · Right-click for preferences`;
+      : `${asset.label || asset.id}${provider ? ` · ${provider}` : ""} · ${frame.label}\n${boxes ? "Drag it onto any box, here or anywhere in Herdr: it lives there" : "Drag anywhere in chat"}${resetHint} · ${clickHint} · Right-click for preferences`;
+    // The app selects text from any press on, whatever is over it, unless something covers the text: under the pointer
+    // the pet does. (Only then: a popup is over the app's dialogs too. It opens under what it hangs from: one pixel.)
+    const cover = this.hovered && !this.menuOpen && !this.dragging
+      ? div().absolute().top(-1).left(0).w(1).h(1).child(Popup.new("chat-pet-cover", div().w(1).h(1)).anchor("top_left")
+        .content(div().id("chat-pet-cover-box").w(width).h(height).cursor_grab().when(Boolean(tip), (n) => n.tooltip(tip))
+          .on_mouse_down("left", (e, cx) => onDown(e, cx, true))
+          .on_mouse_down("right", (e, cx) => onRightDown(e, cx))
+          .on_window_mouse_move((e, cx) => {
+            const p = e?.position, b = e?.bounds;
+            const over = p && b && p.x >= b.x && p.x <= b.x + b.width && p.y >= b.y && p.y <= b.y + b.height;
+            if (!over && this.hovered) { this.hovered = false; cx.notify(); }
+          })
+          .on_hover((on, cx) => { if (!on && this.hovered) { this.hovered = false; cx.notify(); } })))
+      : null;
     const mainSprite = spriteBox("chat-pet-companion", asset, frame.row, frame.frame, height, {
       preload: true,
       gazeIndex: idleGaze,
       tip,
-      overlayChild: menuBar,
+      overlayChild: menuBar ?? cover,
       airborne: airborneNow,
     });
 
@@ -3030,6 +3233,7 @@ export class ChatPet {
       this.pressedPartyId = null;
       this.partyPressAt = 0;
       const ts = Date.now();
+      if (wasDrag && this.offer && !this.offer.taken) offer(e, { up: true });
       if (wasDrag) {
         this.lastTapAt = 0;
         this.anim.setWalk(null, ts);
@@ -3068,7 +3272,7 @@ export class ChatPet {
         const rapidDoubleTap = this.lastTapAt > 0
           && ts - this.lastTapAt <= DOUBLE_TAP_MS
           && Math.hypot(tapX - this.lastTapX, tapY - this.lastTapY) <= DOUBLE_TAP_PX;
-        if ((clickCount >= 2 || rapidDoubleTap) && this.parkedPos !== null) {
+        if ((clickCount >= 2 || rapidDoubleTap) && this.isParked) {
           this.lastTapAt = 0;
           this.resetSpot(spotKey, ts);
         } else {
@@ -3091,7 +3295,7 @@ export class ChatPet {
       cx.notify();
     };
 
-    const onDown = (e, cx) => {
+    const onDown = (e, cx, onSprite = false) => {
       cx.stop_propagation();
       const ts = Date.now();
       if (this.fall) {
@@ -3114,7 +3318,25 @@ export class ChatPet {
       this.vel.reset(this.dragStartWinX, this.dragStartWinY, ts);
       this.dragOriginX = spriteLeft;
       this.dragOriginY = offsetY;
+      // Where on the pet it was taken: it hangs from that point while it's carried.
+      const b = e?.bounds;
+      const inX = (this.dragStartWinX - (Number(b?.x) || 0)) / effZoom - (onSprite ? 0 : spriteLeft - groupLeft);
+      const inY = (this.dragStartWinY - (Number(b?.y) || 0)) / effZoom - (onSprite ? 0 : spriteInGroupY);
+      this.grip = b && Number.isFinite(Number(b.x))
+        ? { fx: clamp(inX / width, 0, 1, 0.5), fy: clamp(inY / height, 0, 1, 0.5) } : { fx: 0.5, fy: 0.5 };
       cx.notify();
+    };
+
+    /** Offers the pet to the floating layer, which carries it anywhere in the window. */
+    const offer = (e, { up = false } = {}) => {
+      const id = offerPet({
+        id: this.offer?.id ?? 0,
+        px: (Number(e?.position?.x) || 0) / effZoom,
+        py: (Number(e?.position?.y) || 0) / effZoom,
+        fx: this.grip?.fx ?? 0.5, fy: this.grip?.fy ?? 0.5,
+        w: width, h: height, petId: asset.id ?? null, up,
+      });
+      if (id) this.offer = { id, at: Date.now(), taken: false };
     };
 
     const onMove = (e, cx) => {
@@ -3132,6 +3354,9 @@ export class ChatPet {
       const stepDx = winX - this.dragLastWinX;
       this.dragLastWinX = winX;
       if (!this.dragMoved && Math.hypot(rawDx, rawDy) < DRAG_THRESHOLD_PX) return;
+      if (boxes && !this.offer) offer(e);
+      // On its box it waits there to be taken; one from the composer comes along at once.
+      if (this.perch) { this.dragMoved = true; cx.notify(); return; }
       this.dragMoved = true;
       this.donePark = null;
       if (stepDx < -1) this.dragDir = "left";
@@ -3220,14 +3445,22 @@ export class ChatPet {
       totalH = height + (bubbleInfo ? 2 + bubbleInfo.height : 0);
     }
 
+    // A step glides into the next one, unless the bubble moved it aside: that is no step.
+    const shift = groupLeft - spriteLeft;
+    const gliding = glide && shift === this.lastShift;
+    this.lastShift = shift;
+    const spriteInGroupY = bubbleInfo && bubbleSide !== "above"
+      ? (tuckBubbleLow ? Math.max(0, bubbleInfo.height - height) : 0) : (bubbleInfo ? bubbleInfo.height + 2 : 0);
+
     const groupEl = h_flex()
       .id("chat-pet-group")
       .when(bubbleSide === "above" || tuckBubbleLow, (n) => n.items_end())
       .when(bubbleSide !== "above" && !tuckBubbleLow, (n) => n.items_start())
       .when(this.dragging, (n) => n.cursor_grabbing())
       .when(!this.dragging, (n) => n.cursor_grab())
-      .on_mouse_down("left", onDown)
+      .on_mouse_down("left", (e, cx) => onDown(e, cx))
       .on_mouse_down("right", onRightDown)
+      .on_hover((on, cx) => { if (on && !this.hovered) { this.hovered = true; this.hoveredAt = Date.now(); cx.notify(); } })
       .when(this.dragging, (n) => n.on_window_mouse_move(onMove))
       .on_window_mouse_up("left", finishDrag)
       .child(coreGroup);
@@ -3235,13 +3468,17 @@ export class ChatPet {
     const topPx = -anchorTopOffset + offsetY;
     return {
       el: groupEl,
+      // Where it goes in its box's row (main.js draws it there), instead of over the composer.
+      ...(inRow ? { rowLeft: groupLeft + marginLeft, rowTop: -anchorTopOffset + this.perch.iy + sink - 6 } : {}),
+      glide: gliding,
       width,
       height: totalH,
       spriteHeight: height,
       left: groupLeft,
       top: topPx,
       offsetY,
-      parked: this.parkedPos !== null,
+      parked: this.isParked,
+      box: this.perch && ledge ? this.perch.box : null,
       doneZone: this.donePark?.zone ?? null,
       falling: Boolean(this.fall && !this.fall.settled),
       bubbleSide,

@@ -477,6 +477,7 @@ export class CodeView extends View {
           findQuery: p.findQuery || null,
           findColor: p.findQuery ? alpha(t.ansi3 ?? t.accent, 0.35) : null,
           linkSession: owner ? (s) => owner.linkSessionText(s) : null,
+          petBox: owner?.petBoxes?.on ? (el, id, label) => owner.petBoxes.box(el, id, label) : null,
         },
       );
     }

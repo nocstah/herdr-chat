@@ -7,7 +7,8 @@
 // UI state (`expanded`, `full`), the column width `colW`, and the actions
 // (toggle, more, copy, copied, enlarge, svgSize, openFile, editResend,
 // hover, setHover, svgHover, setSvgHover, groupOpen, modelName, now), and
-// traceThumb, debug only: the box each thumbnail is drawn at (the dump's thumbsSeen).
+// traceThumb, debug only: the box each thumbnail is drawn at (the dump's thumbsSeen), and
+// petBox(el, id, label), set while desk pets can stand on this chat's boxes: every card is given to it (pet-boxes.js).
 
 import { div } from "gpui-kit";
 import { v_flex, h_flex, TextView } from "gpui-base";
@@ -214,6 +215,7 @@ function user(it, c) {
     const copyText = formatCodexRepliesText(codexReplies);
     return hoverable(v_flex().items_end(), it, c, copyText, it.text)
       .child(v_flex().relative().max_w(Math.round(c.colW * 0.85)).gap(8).px(b.x).py(b.y).rounded(b.r).bg(t.raised).border_1().border_color(f.userBorder)
+        .when(Boolean(c.petBox), (e) => c.petBox(e, it.id, "Your message"))
         .child(div().absolute().right_full().bottom(2).pr(6).child(actions(it, null, c, { align: "end", text: copyText, editable: false })))
         .when(tags.length > 0, (e) => e.child(h_flex().gap(8).text_size(11).text_color(t.dim).children(tags)))
         .children(codexReplies.map((pair, idx) => {
@@ -274,6 +276,7 @@ function user(it, c) {
   else content = [h_flex().child(skillPill(it, c)), ...skillBody, body("-s")];
   return hoverable(v_flex().items_end(), it, c, typedText(it, text))
     .child(v_flex().relative().max_w(Math.round(c.colW * 0.85)).gap(6).px(b.x).py(b.y).rounded(b.r).bg(t.raised).border_1().border_color(teammate ? alpha(t.accent, 0.42) : f.userBorder)
+      .when(Boolean(c.petBox), (e) => c.petBox(e, it.id, teammate ? "Teammate's message" : "Your message"))
       .child(div().absolute().right_full().bottom(2).pr(6).child(actions(it, null, c, { align: "end", text: typedText(it, text) })))
       .when(tags.length > 0, (e) => e.child(h_flex().gap(8).text_size(11).text_color(t.dim).children(tags)))
       .children(content)
@@ -333,6 +336,7 @@ function report(it, from, text, c) {
     : div().min_w(0).truncate().font_medium().text_color(fromSession && !fromSession.alive ? t.muted : t.foreground).child(fromDisplay);
   return hoverable(v_flex(), it, c)
     .child(v_flex().id(`report-${it.id}`).w_full().rounded(10).border_1().border_color(t.border).bg(t.surface).overflow_hidden()
+      .when(Boolean(c.petBox), (e) => c.petBox(e, it.id, "Report"))
       .child(h_flex().id(`report-head-${it.id}`).h(30).px(10).gap(7).items_center().text_size(12).text_color(t.muted)
         .when(long, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => c.toggle(`report:${it.id}`, cx)))
         .child(icon("corner-up-right", 12).text_color(t.ansi6 ?? t.dim))
@@ -460,6 +464,7 @@ function systemCard(it, ev, c) {
 
   return hoverable(v_flex(), it, c, ev.copyText, it.text)
     .child(v_flex().id(`env-${it.id}`).w_full().rounded(9).border_1().border_color(borderColor).bg(t.surface).overflow_hidden()
+      .when(Boolean(c.petBox), (e) => c.petBox(e, it.id, "Notice"))
       .child(head)
       .children(drawer ? [drawer] : []));
 }
@@ -501,6 +506,7 @@ function assistant(it, c, footer, slot) {
     .when(it.stopReason === "length", (e) => e.child(div().text_size(11.5).text_color(t.blocked).child("Stopped at the length limit")))
     .when(Boolean(errText), (e) => e.child(h_flex().id(`err-box-${it.id}`).w_full().min_w(0).px(10).py(8).gap(8).items_start().rounded(8)
       .bg(alpha(t.ansi1, 0.1)).border_1().border_color(alpha(t.ansi1, 0.35)).text_size(12.5).line_height("18px")
+      .when(Boolean(c.petBox), (e) => c.petBox(e, `err-${it.id}`, "Error"))
       .child(div().flex_none().pt(3).child(icon("alert", 13).text_color(t.ansi1)))
       .child(div().flex_1().min_w(0).whitespace_normal().cursor_text().child(selectablePlain(`err-${it.id}`, errText, {
         onSelect: c.onSelect,
@@ -668,6 +674,7 @@ export function tool(it, c, { flat = false } = {}) {
       .when(under.length > 0, (e) => e.child(v_flex().ml(9).mt(2).mb(6).pl(14).border_l_1().border_color(t.border).gap(6).children(under)));
   }
   return v_flex().rounded(10).overflow_hidden().border_1()
+    .when(Boolean(c.petBox), (e) => c.petBox(e, it.id, "Command"))
     .border_color(it.status === "error" ? alpha(t.ansi1, 0.45) : it.status === "declined" ? alpha(t.blocked, 0.45) : t.border).bg(t.surface)
     .on_mouse_down("right", rightCopy)
     .child(head).children(body ? [body] : [])
@@ -957,7 +964,8 @@ function notice(it, c) {
   const showCopy = canCopy && (isErr || isWarn || on);
   return hoverable(
     h_flex().w_full().min_w(0).min_h(22).gap(8).items_start().text_size(12).line_height("18px")
-      .when(isErr || isWarn, (e) => e.px(10).py(7).rounded(8).bg(alpha(color, 0.09)).border_1().border_color(alpha(color, 0.32))),
+      .when(isErr || isWarn, (e) => e.px(10).py(7).rounded(8).bg(alpha(color, 0.09)).border_1().border_color(alpha(color, 0.32))
+        .when(Boolean(c.petBox), (e) => c.petBox(e, it.id, "Notice"))),
     it,
     c,
     text,
@@ -989,6 +997,7 @@ function custom(it, c) {
   }
   return hoverable(v_flex(), it, c, it.text ?? "")
     .child(v_flex().gap(4).px(12).py(8).rounded(10).border_1().border_color(t.border)
+      .when(Boolean(c.petBox), (e) => c.petBox(e, it.id, "Message"))
       .child(h_flex().gap(6).items_center()
         .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).child(it.customType ?? "message"))
         .when(Boolean(it.text && c.copy && c.copied), (e) => e.child(copyButton(`cu:${it.id}`, it.text ?? "", c, { size: 11.5, tip: "Copy" }))))
@@ -1023,6 +1032,7 @@ function agentCard(it, d, c) {
     body = v_flex().border_t_1().border_color(c.line).px(10).py(6).gap(4).children(live.map((k) => liveRow(k, c)));
   }
   return v_flex().rounded(10).overflow_hidden().border_1().border_color(it.status === "error" ? alpha(t.ansi1, 0.45) : t.border).bg(t.surface)
+    .when(Boolean(c.petBox), (e) => c.petBox(e, it.id, "Sub-agent"))
     .child(head).children(body ? [body] : []);
 }
 
@@ -1039,7 +1049,8 @@ function plan(it, c) {
   const t = c.t;
   const { done, total } = planProgress(it);
   const copyText = planCopyText(it);
-  return hoverable(v_flex().rounded(10).border_1().border_color(t.border).bg(t.surface).px(12).py(10).gap(6), it, c, copyText)
+  return hoverable(v_flex().rounded(10).border_1().border_color(t.border).bg(t.surface).px(12).py(10).gap(6)
+    .when(Boolean(c.petBox), (e) => c.petBox(e, it.id, "Plan")), it, c, copyText)
     .child(h_flex().gap(8).items_center()
       .child(icon("list-checks", 13).text_color(t.dim))
       .child(div().flex_1().text_size(12.5).font_medium().text_color(t.foreground).child("Plan"))
