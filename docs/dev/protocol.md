@@ -308,7 +308,10 @@ commands, prompt templates and `skill:` commands.
 - **Title (stdout):** OSC 0 with the chat's title. That is the session name, else the extension `setTitle`, else the first user message trimmed to 60 chars, else "Pi". Herdr names notifications after it.
 - **Screen:** an append-only plain transcript for `hc read`:
   `> user text`, the final assistant text, one line per tool
-  (`· $ ls -la ✓`), notices. No full-screen redraw.
+  (`· $ ls -la ✓`), notices. No full-screen redraw. An open dialog prints
+  `? <title>`, what it asks and `Waiting for you: answer in the chat`, before the
+  `blocked` status; `· no longer waiting: <title>` once none is open. Text sent to
+  the terminal never answers one. (Not in the terminal view: its terminal shows them.)
 
 ## Limits
 
@@ -592,6 +595,9 @@ and `healHost` never restarts, a host that has a `parent`; hand-offs (`/tui`,
 no Restart; the header bar shows name, status, "from <parent>" (and in the
 dialog ↗ Open as tab, ✕). In the dialog Esc stops a run, cancels a dialog or
 closes a menu as in a tab, and closes the dialog when there's nothing to stop.
+The flip key (or `new-chat.flip:<address>`) on the sub-agent's own terminal opens the
+dialog too, never a chat view of the terminal, which would show no question
+(new-chat's hosted.js); in the dialog the key closes it.
 The dialog's debug dump is `debug/<chat>.peek.json`. Commands:
 `chat.click:peek:tab|peek:close`, `chat-agents.peek:<address>` (a row's
 click), `chat-agents.menu:<address>` (the right-click menu for a terminal),

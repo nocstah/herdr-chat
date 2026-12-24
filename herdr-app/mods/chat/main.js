@@ -3698,6 +3698,7 @@ export default class HerdrChat extends View {
         return this.startHandoff("session", "tui", cx);
       case "flip":
         if (this.view) return this.showFace("terminal", cx);
+        if (this.peekMode) return this.closePeek(); // back to the terminal the key opened it from
         return this.flash(`${keyHint("flip") ?? "Ctrl+Shift+J"} flips a Claude Code or Codex terminal and its chat view. This chat runs its own agent: ${keyHint("tui") ?? "/tui"} opens it in a terminal`, cx);
       case "resume": return this.view ? this.viewCommand("resume", cx) : toggle("sessions", () => this.openSessionsPicker(cx));
       case "pageUp":

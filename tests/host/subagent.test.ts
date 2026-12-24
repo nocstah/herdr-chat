@@ -178,6 +178,36 @@ test("herdr-chat-subagent: a failed self-label is a warning on the transcript, t
   assert.match(bad.transcript, /makes its own chat id/);
 });
 
+// Its question used to show nowhere but in its chat: `hc read` and the terminal said only "blocked".
+test("herdr-chat-subagent: a question is on the transcript with where to answer it; text sent to the terminal doesn't answer it", async () => {
+  const h = launch("asks", { env: { FAKE_PI_SCENARIO: join(SCENARIOS, "dialogs.json") } });
+  try {
+    await h.waitStatus(/^idle:pi$/, LOAD_MS, "first status");
+    h.proc.stdin!.write("\u001b[200~Delete the build folder\u001b[201~\r");
+    await h.waitStatus(/^blocked:pi$/, LOAD_MS, "blocked on the question");
+    assert.match(h.transcript, /^\? Allow dangerous command\?\n  rm -rf build\n    - Allow\n    - Block\n  Waiting for you: answer in the chat \(in Herdr: right-click → Open as chat\)$/m);
+    const reg = readRegistry(h.stateDir, h.chat()!)!;
+    const c = await ChatClient.connect(reg.port!, reg.token, "mod");
+    try {
+      const id = c.state.dialog.id;
+      h.proc.stdin!.write('\u001b[200~<hc from="t59 lead">Allow</hc>\u001b[201~\r');
+      await sleep(500);
+      assert.equal(c.state.dialog?.id, id, "the parent's hc send is a message, never the answer");
+      await c.req("dialog_answer", { dialog: id, value: "Allow" });
+      const t0 = Date.now();
+      while (!/^\? Also clear the cache\?$/m.test(h.transcript)) {
+        assert.ok(Date.now() - t0 < LOAD_MS, `the next question isn't on the transcript:\n${h.transcript}`);
+        await sleep(20);
+      }
+    } finally {
+      c.close();
+    }
+  } finally {
+    h.proc.kill("SIGHUP");
+    await h.exited;
+  }
+});
+
 // Continue as chat (mod new-chat's continueAsChat): a Pi TUI sub-agent's session, handed to the launcher.
 test("herdr-chat-subagent --session <file>: the host resumes that session (its history in the chat), and the next prompt goes on in the same file", async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "herdr-chat-sub-resume-")));

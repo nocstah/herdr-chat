@@ -57,6 +57,8 @@ https://github.com/user-attachments/assets/cefe4c53-19f6-4c3b-8188-f8480f4c2816
   terminal → **Continue as chat**: the chat takes over its session.
 - **Sub-agent chats** - your agents start their helpers as chats. Click a
   helper's row in the agents list to read along or type to it.
+  When one asks something, its terminal prints the question, and ⌘⇧J
+  (Ctrl+Shift+J) there opens its chat to answer.
 - **A normal Herdr agent** - each chat has a status in the agents list and
   tab bar, `hc send` reaches it and `hc read` prints its transcript.
 

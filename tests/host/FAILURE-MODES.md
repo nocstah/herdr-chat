@@ -164,6 +164,8 @@ releases a mod's `net` socket once its build reloads or its view closes.
 |---|---|
 | `hc send` text arrives in pieces or the `<hc from>` envelope leaks into the prompt | `terminal.test.ts` "hc send": chunked bracketed paste → one user item with `from` |
 | ESC alone vs an escape sequence; ESC ESC and Ctrl-C | `terminal.test.ts` "hc send": an arrow key doesn't abort; a lone ESC, ESC ESC and Ctrl-C each abort once; Ctrl-C drops the typed draft |
+| A sub-agent waits on a question its terminal doesn't show | `subagent.test.ts` "a question is on the transcript"; `claude-asks.test.ts` "permission card" |
+| The flip key on a sub-agent chat's terminal shows a chat view that never has its question | `hosted.test.ts`: which terminals open their chat instead; not covered: the key itself in the app |
 | OSC status wrong (no `blocked` for dialogs, no `done`) | `dialogs.test.ts`, `stream.test.ts` assert the OSC sequence |
 
 ## Rich content (v2)

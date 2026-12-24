@@ -17,7 +17,8 @@
 //   TUI handed over to a chat on its session, see continueAsChat);
 //   `new-chat.continue`: the same on the focused terminal (the "continue" key);
 // - `new-chat.flip`: a Claude Code terminal ⇄ its chat view, in place (the "flip" key,
-//   Ctrl+Shift+J as in Ovis; faces.js); `new-chat.flip:<terminal>`: that terminal's;
+//   Ctrl+Shift+J as in Ovis; faces.js); `new-chat.flip:<terminal>`: that terminal's.
+//   A sub-agent chat's own terminal (hosted.js): its chat, in the dialog Open as chat opens;
 // - `new-chat.first-face:chat|terminal`, `new-chat.first-face:codex:chat|terminal`: the face a
 //   terminal shows when Claude Code (or Codex) starts in it (settings.json `claude.face`,
 //   `codex.face`; first-face.js): with chat, its chat view, flipped
@@ -37,6 +38,7 @@ import { UpdateDialog, checkHosts, checkRelease, checkRunning } from "./update.j
 import { appHas, bare, flip, viewProps, viewTerminal } from "./faces.js";
 import { ATTACHMENTS_POLICY_SHARED, IMAGE_GALLERY_MODES, IMAGE_GALLERY_SHARED, RECAP_FOOTER_MODES, RECAP_FOOTER_SHARED, RECAP_REPLIES_SHARED, REMOTE_CHECK, REPLY_STYLE_SHARED, REPLY_STYLES, VIEW_AGENTS, attachmentsPolicyOf, faceOf, flipsThere, freshLaunch, imageGalleryOf, recapFooterOf, recapRepliesOf, remoteAnswer, replyStyleOf, started, withAttachmentsPolicy, withFace, withImageGallery, withRecapFooter, withRecapReplies, withReplyStyle } from "./first-face.js";
 import { cwdFor } from "./cwd.js";
+import { hostedChat, hostedDialog } from "./hosted.js";
 
 const CHOICES = [
   { id: "pi", label: "Pi", icon: "pi", tint: true, letter: "p" },
@@ -247,6 +249,8 @@ export async function continueInPlace(t, agent, pid, cwd, found, cx, on = null) 
 }
 
 // The floating block: commands only, nothing drawn.
+let hostedShown = null; // the sub-agent chat's dialog the flip opened last
+
 /**
  * The flip key on a terminal (faces.js): a Claude Code or Codex terminal shows its chat
  * view in its place (made the first time; the view's host reads the session
@@ -262,6 +266,14 @@ async function flipFace(addr, cx) {
   if (!terminal) throw new Error("Ctrl+Shift+J flips a Claude Code, Codex, Antigravity or Pi terminal to its chat view: focus one first.");
   const t = term(terminal);
   if (!t || t.state !== "live") throw new Error(`Terminal ${terminal} isn't running.`);
+  const hosted = hostedChat(t);
+  if (hosted) {
+    // The dialog reads this computer's hosts only.
+    if (machineOf(terminal)) throw new Error(`This is a sub-agent's chat on ${machineOf(terminal)}: open it in the Herdr app there.`);
+    if (hostedShown) closeOverlay(hostedShown);
+    hostedShown = openOverlay(hostedDialog(hosted, terminal));
+    return;
+  }
   const agent = agentOf(t);
   const viewable = VIEW_AGENTS.includes(agent);
   const props = viewable ? viewProps(bare(terminal), t.foreground?.cwd ?? t.cwd ?? null, agent) : null;

@@ -1,7 +1,9 @@
 // The host's own terminal: OSC 7501 status, `hc send` input (bracketed paste
 // on stdin), and an append-only plain transcript for `hc read`.
 import type { Readable, Writable } from "node:stream";
+import type { Dialog } from "./chat.ts";
 import type { WireItem } from "./timeline.ts";
+import { stripAnsi } from "./ansi.ts";
 import { typedText } from "./skill.ts";
 import { isSystemEnvelope } from "./envelopes.ts";
 
@@ -15,6 +17,29 @@ export function osc0(title: string): string {
 export function osc7501(state: TermState, app: string, msg?: string): string {
   const m = msg ? `:msg=${Buffer.from(msg.split("\n")[0]!.slice(0, 200), "utf8").toString("base64")}` : "";
   return `\u001b]7501;state=${state}:app=${app}${m}\u001b\\`;
+}
+
+/**
+ * An open question as the transcript shows it: what is asked, and that it's answered in the
+ * chat (`where`). Never answerable here: `hc send` types into this terminal too, and an agent
+ * must not approve its sub-agent's commands by it.
+ */
+export function askText(d: Dialog, where: string): string {
+  const lines: string[] = [];
+  const add = (s: string | undefined, indent = "  ") => { if (s?.trim()) lines.push(...s.trim().split("\n").map((l) => indent + l)); };
+  if (d.method === "permission") {
+    add(d.tool?.title);
+    add(d.message);
+  } else if (d.method === "questions") {
+    for (const q of d.questions) {
+      if (d.questions.length > 1 || q.question !== d.title) add(q.question);
+      for (const o of q.options) add(`- ${o.label}`, "    ");
+    }
+  } else if (d.method !== "artifact") {
+    add(d.message);
+    for (const o of d.options ?? []) add(`- ${o}`, "    ");
+  }
+  return stripAnsi([`? ${d.title}`, ...lines, `  Waiting for you: ${where}`].join("\n"));
 }
 
 /** `<hc from="t7 review" reach="…">body</hc>` → {text: body, from}. */
@@ -145,6 +170,7 @@ export class Terminal {
   private lastStatus = "";
   private lastTitle = "";
   private printed = new Map<string, string>();
+  private asked: Dialog | null = null;
   private parser = new InputParser();
   private isTty: boolean;
   /** The provider, reported as `app=` in OSC 7501 so Herdr shows its icon. */
@@ -221,8 +247,18 @@ export class Terminal {
     }
   }
 
+  /** Prints the open question once, and that it's over when none follows it. A question the agent goes on without isn't waited for. */
+  ask(dialog: Dialog | null, where: string): void {
+    const d = dialog?.method === "questions" && dialog.nonBlocking ? null : dialog;
+    if (d?.id === this.asked?.id) return;
+    if (d) this.line(askText(d, where));
+    else this.line(`· no longer waiting: ${stripAnsi(this.asked!.title)}`);
+    this.asked = d;
+  }
+
   reset(): void {
     this.printed.clear();
+    this.asked = null;
     this.line("── new timeline ──");
   }
 

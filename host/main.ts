@@ -5,6 +5,7 @@ import { appendFileSync, lstatSync, mkdirSync, realpathSync, rmSync } from "node
 import { dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
 import { Chat } from "./chat.ts";
+import type { Dialog } from "./chat.ts";
 import { Attachments } from "./attachments.ts";
 import { ChatServer } from "./server.ts";
 import { Terminal } from "./terminal.ts";
@@ -177,14 +178,19 @@ async function serve(a: Args, extra: { hint?: string; warning?: string | null } 
   const server = new ChatServer(chat, token, log);
   // The terminal view's host reports no status: the agent's own terminal does (one agent, listed once).
   if (!view) chat.onTerminalState = (s, m) => term.status(s, m);
+  // Nor its questions: they're on that terminal's screen.
+  const where = extra.hint ? "answer in the chat (in Herdr: right-click → Open as chat)" : "answer in the chat";
+  const ask = (d: Dialog | null) => { if (!view) term.ask(d, where); };
   chat.sinks.push({
     patch: (p) => {
       term.observe(p.upsert);
+      if (p.state.dialog !== undefined) ask(p.state.dialog);
       term.title(chat.chatTitle());
     },
     snapshot: () => {
       term.reset();
       term.observe(chat.timeline.items);
+      ask(chat.state.dialog);
       term.title(chat.chatTitle());
     },
     toast: (level, text) => term.line(`${level === "info" ? "·" : "!"} ${text}`),

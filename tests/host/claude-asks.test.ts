@@ -34,8 +34,12 @@ test("claude: permission card shows the tool; allow once, always (no second ask)
     assert.deepEqual(d.choices.map((x: any) => [x.id, x.kind]), [["allow", "allow"], ["always", "allow_always"], ["deny", "deny"]]);
     assert.equal(d.choices[1].description, "Bash(touch a.txt)");
     await h.waitStatus(/^blocked\(Allow Bash\?\)$/);
+    // The transcript has the question by the time the status says blocked, and says when it's over.
+    assert.match(h.transcript, /^\? Allow Bash\?\n  \$ touch a\.txt\n  Run touch a\.txt\n  Waiting for you: answer in the chat\n$/m);
     await c.req("dialog_answer", { dialog: d.id, choice: "allow" });
     await c.waitFor((x) => idle(x) && x.items.some((i) => i.text === "Made a.txt."), 5000);
+    await h.waitTranscript(/^· no longer waiting: Allow Bash\?$/m);
+    assert.equal(h.transcript.match(/^\? /gm)?.length, 1, "asked once");
     assert.equal(c.items.find((i) => i.kind === "tool").status, "done");
 
     await c.req("send", { text: "Run the tests, always" });
@@ -97,6 +101,7 @@ test("claude: questions (AskUserQuestion), plan approval (ExitPlanMode), and an 
     ]);
     assert.equal(q.questions[0].options[0].description, "Hot leaves");
     assert.deepEqual(q.questions.map((x: any) => x.options.map((o: any) => o.recommended === true)), [[false, true], [false, false, false]], "Claude's \"(Recommended)\" suffix, any case, is the recommended flag");
+    await h.waitTranscript(/^\? Claude Code has some questions\n  Tea or coffee\?\n    - Tea\n    - Coffee \(recommended\)\n  Which snacks\?\n    - Biscuits\n    - Fruit\n    - Nuts\n  Waiting for you: /m);
     await assert.rejects(c.req("dialog_answer", { dialog: q.id, answers: { q0: 3 } }), /must be a string/);
     await c.req("dialog_answer", { dialog: q.id, answers: { q0: "Tea", q1: ["Biscuits", "Nuts"] } });
     await c.waitFor((x) => idle(x) && x.items.some((i) => i.text === "Noted."), 5000);
