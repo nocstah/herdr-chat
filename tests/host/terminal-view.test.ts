@@ -970,6 +970,31 @@ test("the effort picked in the chat is for this session only (/effort's slider, 
   }
 });
 
+test("a model on its own default effort: the banner doesn't name it, the line beside the prompt does", async () => {
+  process.env.HERDR_CHAT_BANNER_MS = "50";
+  const r = rig();
+  const levels = () => r.events.filter((e) => e.type === "thinking").map((e: any) => e.level);
+  const models = () => r.events.filter((e) => e.type === "model").map((e: any) => e.model.id);
+  const screen = (line: string) => writeFileSync(join(r.d, "screen.txt"),
+    [" ▐▛███▛█   Claude Code v2.1.357", "▝▜██████▀  Opus 5.6 · Claude Ultra", " ▝▝   ▝▝   ~/proj", "", line, "────", "❯ "].join("\n"));
+  try {
+    r.register("11111111-1111-4111-8111-111111111111");
+    r.event({ terminals: [{ address: "t9", state: "live", foreground: { pid: r.pid, name: "claude", argv: ["claude"] }, status: { app: "claude", state: "idle" } }] });
+    await r.adapter.start(null, r.host);
+    screen("                 /buddy"); // a tip in the effort's place
+    await until("the banner's model", () => models().length === 1);
+    assert.deepEqual(models(), ["claude-opus-5-6"]);
+    assert.deepEqual(levels(), [], "no effort is guessed");
+    screen("            ◐ medium · /effort");
+    await until("the effort beside the prompt", () => levels().length === 1);
+    assert.deepEqual(levels(), ["medium"]);
+    assert.deepEqual(models(), ["claude-opus-5-6"]);
+  } finally {
+    delete process.env.HERDR_CHAT_BANNER_MS;
+    r.done();
+  }
+});
+
 test("the model from the first moment: the banner names it before any reply, and the chat's pick is for this session only (/model's picker, its `s`)", async () => {
   process.env.HERDR_CHAT_BANNER_MS = "50";
   const r = rig();

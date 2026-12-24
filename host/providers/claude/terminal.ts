@@ -980,17 +980,22 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
   /**
    * Before any reply names the model, the welcome banner does: read off the screen a few times while the TUI
    * draws it (a chat that opens with its terminal comes before the banner). A model from the transcript wins.
+   * The banner names only an effort the person set (2.1.357): a model on its own default has it beside the
+   * prompt alone ("◐ medium · /effort"), which can be drawn after the banner or hold a tip for a while.
    */
   private async readBanner(): Promise<void> {
-    for (let i = 0; i < BANNER_TRIES && !this.disposed && !this.model; i++) {
+    let named = false;
+    for (let i = 0; i < BANNER_TRIES && !this.disposed && !(named ? this.effort : this.model); i++) {
       const screen = await this.screenText();
-      const b = screen === null ? null : bannerModel(screen);
+      const b = screen === null || named ? null : bannerModel(screen);
       if (b && !this.model) {
         this.log(`model ${b.id} from the banner`);
         this.showModel(b.id);
-        if (b.effort && !this.effort) this.showEffort(b.effort);
-        return;
+        named = true;
       }
+      const effort = named && screen !== null ? b?.effort ?? effortShown(screen) : null;
+      if (effort && !this.effort) this.showEffort(effort);
+      if (named && this.effort) return;
       await new Promise((r) => setTimeout(r, BANNER_MS()));
     }
   }
