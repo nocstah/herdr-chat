@@ -376,7 +376,7 @@ test("HerdrChat renders the floating Ctrl+L pill for agent output, quotes on Ctr
     styles.placeFrom = "doc";
     assert.equal(styles.findPlace().space, "s1", "same tab moved into another space");
     const oldReply = { ...reply, plain: { ...reply.plain, space: "old" } };
-    assert.equal(styles.displayFor(oldReply).keyPrefix, "pruned:", "hide stale summary until the new space answers");
+    assert.equal(styles.displayFor(oldReply).text, reply.text, "hide stale summary until the new space answers");
     styles.syncPlainHost(cx);
     assert.equal(modes.at(-1), true);
     styles.place.space = "other-machine/s1";

@@ -4,13 +4,13 @@
 //   among them; a lone one stays a row of its own;
 // - assistant messages that only carried tool calls (no text) are hidden,
 //   and so are info notifies (the toast says it);
-// - in Plain mode, play-by-play before more tool calls folds into the work group
-//   too (isIntermediateAssistant), but an answer never does;
+// - in Plain mode (every reply style but Full), play-by-play before more tool calls
+//   folds into the work group too (isIntermediateAssistant), but an answer never does;
 // - the last assistant row of a finished run carries the run's footer
 //   (model · time · tokens · cost), or a footer row follows the run;
 // - while Pi works (or waits on a dialog), an activity row comes last;
 // - an extension's notify repeated word for word (after a resume) shows once.
-// Pure: the view calls it on every render (O(items)).
+// Pure: the view calls it on every render (O(items)). The host uses isIntermediateAssistant too (host/plain.ts).
 
 import { isDecision } from "./plain-policy.js";
 
@@ -170,12 +170,10 @@ const DOING = {
   web: "Looking things up online", agent: "Working with a helper agent", script: "Running a script",
 };
 
-/** The first sentence of play-by-play, without Markdown marks, code or paths, at most `max` characters. */
+/** The first sentence of play-by-play as the agent wrote it, without Markdown marks, at most `max` characters. */
 export function narrationLine(text, max = 120) {
-  let s = String(text ?? "").replace(/```[\s\S]*?(```|$)/g, " ").split(/\n\s*\n/)[0] ?? "";
-  s = s.replace(/`[^`\n]*`/g, "").replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[*_#>]+/g, "")
-    .replace(/(?<![\w/.:~@-])(?:~\/|\.{1,2}\/|\/)?(?:[\w.@+-]+\/)+[\w.@+-]+(?![\w/])/g, "")
-    .replace(/\s+/g, " ").replace(/\s+([,.;:!?])/g, "$1").trim();
+  const s = (String(text ?? "").replace(/```[\s\S]*?(```|$)/g, " ").split(/\n\s*\n/)[0] ?? "")
+    .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/\*\*|`|^\s*[#>]+\s*/gm, "").replace(/\s+/g, " ").trim();
   const first = /^(.+?[.!?…])(\s|$)/.exec(s)?.[1] ?? s;
   if (first.replace(/[^\p{L}\p{N}]/gu, "").length < 3) return "";
   return first.length > max ? first.slice(0, max - 1).trimEnd() + "…" : first;
@@ -184,8 +182,8 @@ export function narrationLine(text, max = 120) {
 /**
  * Plain mode's progress line while the agent works: its newest play-by-play of this turn, folded
  * into the work group ("Let me check the header styles first."); "Writing" while words it shows
- * stream; else the kind of step at work ("Running a command"); else null. Never a command, a
- * path or a tool's name.
+ * stream; else the kind of step at work ("Running a command"); else null. Never a step's own
+ * command, path or tool name.
  */
 export function plainProgress(items) {
   let doing = null;

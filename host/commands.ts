@@ -59,7 +59,7 @@ export function builtins(ctx: BuiltinContext): Command[] {
   out.push(B("reload", `Restart ${n} on this session (re-reads its login, settings and extensions)`, "host"));
   out.push(B("copy", "Copy the last answer", "client"));
   out.push(B("btw", "Ask a quick side question in a split pane", "client", "[question]"));
-  out.push(B("clean", "Fold technical clutter without rewriting replies", "client"));
+  out.push(B("clean", "Keep replies as written, with the work steps tucked away", "client"));
   out.push(B("plain", "Explain replies in everyday language", "client"));
   out.push(B("simple", "Show the main outcome and what needs you", "client"));
   out.push(B("full", "Show full technical replies and details for this chat", "client"));

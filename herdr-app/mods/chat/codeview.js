@@ -363,7 +363,7 @@ export class CodeView extends View {
     const owner = owners.get(this.p.owner);
     if (!owner?.onCodeSelection) return;
     const text = this.selectedText();
-    const itemId = this.p.itemId ?? String(this.p.key ?? "").replace(/^(?:plain|pruned):/, "").split(":")[0] ?? null;
+    const itemId = this.p.itemId ?? String(this.p.key ?? "").replace(/^(?:plain|simple):/, "").split(":")[0] ?? null;
     owner.onCodeSelection(
       this.p.key,
       text && text.trim()

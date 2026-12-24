@@ -1,4 +1,4 @@
-// Plain mode (Tier 1 deterministic pruning, timeline folding, first-face replyStyle,
+// Plain mode (what a reply shows in it, timeline folding, first-face replyStyle,
 // host PlainSimplifier LIFO queue, Renderer plain blocks, and /plain /full builtins).
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -6,7 +6,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PlainSimplifier, needsPlainRewrite, resolveAgentctl, isIntermediateAssistant as hostIntermediate, substantive as hostSubstantive } from "../../host/plain.ts";
+import { PlainSimplifier, needsPlainRewrite, resolveAgentctl } from "../../host/plain.ts";
 import { Renderer } from "../../host/render.ts";
 import { builtins, parseBuiltin } from "../../host/commands.ts";
 import { Timeline, type AssistantItem, type Item, type PlainSummary } from "../../host/timeline.ts";
@@ -16,77 +16,13 @@ import { ClaudeMapper } from "../../host/providers/claude/mapper.ts";
 import { CLAUDE_TOOLS } from "../../host/providers/claude/tools.ts";
 import type { NormalizedEvent } from "../../host/providers/types.ts";
 // @ts-expect-error plain JS mod files (no .d.ts)
-import { normalizeReplyStyle, pruneMarkdown, plainDisplayOf, scrubInlineTech } from "../../herdr-app/mods/chat/plain-prune.js";
+import { normalizeReplyStyle, plainDisplayOf } from "../../herdr-app/mods/chat/plain-prune.js";
 // @ts-expect-error plain JS mod files (no .d.ts)
 import { buildRows, groupCards, isIntermediateAssistant, narrationLine, plainProgress, substantive } from "../../herdr-app/mods/chat/rows.js";
 // @ts-expect-error plain JS mod files (no .d.ts)
 import { DEFAULT_REPLY_STYLE, REPLY_STYLE_SHARED, replyStyleOf, withReplyStyle } from "../../herdr-app/mods/new-chat/first-face.js";
 
-test("scrubInlineTech strips file:// links and relative file paths while keeping web links and prose", () => {
-  assert.equal(
-    scrubInlineTech("Updated the theme switcher ([cards.js](file:///home/me/code/cards.js#L10-L20)) to stay calm."),
-    "Updated the theme switcher to stay calm.",
-  );
-  assert.equal(
-    scrubInlineTech("Added validation in src/auth/login.ts:42 and kept https://example.com/docs intact."),
-    "Added validation and kept https://example.com/docs intact.",
-  );
-  assert.equal(
-    scrubInlineTech("See [the guide](https://example.com/guide) for details."),
-    "See [the guide](https://example.com/guide) for details.",
-  );
-});
-
-test("pruneMarkdown folds Verification/Files changed, preserves ! commands, mermaid SVGs, images, and catches failures", () => {
-  const hostMermaid = { type: "mermaid", source: "graph LR\n  A --> B", open: false, svg: "/app/cache/m1.svg" };
-  const hostImage = { type: "image", alt: "Preview", src: "/tmp/shot.png", path: "/app/cache/img1.png", size: { w: 400, h: 300 } };
-  const raw = [
-    "## What changed",
-    "- Added a Plain mode toggle ([chrome.js](file:///code/chrome.js#L100)).",
-    "- Kept sidebar navigation working.",
-    "",
-    "```ts",
-    "const x = 1;",
-    "```",
-    "",
-    "```mermaid",
-    "graph LR",
-    "  A --> B",
-    "```",
-    "",
-    "![Preview](/tmp/shot.png)",
-    "",
-    "## Files changed",
-    "- `src/a.ts`",
-    "- `src/b.ts`",
-    "",
-    "## Verification",
-    "- `bun test` — 42 passed, 0 failed.",
-    "```bash",
-    "! pnpm build",
-    "```",
-  ].join("\n");
-
-  const res = pruneMarkdown(raw, [hostMermaid, hostImage]);
-  assert.equal(res.changed, true);
-  assert.equal(res.hasIssues, false);
-  assert.equal(res.verified, "42 passed.");
-  assert.ok(!res.text.includes("file:///code/chrome.js"));
-  assert.ok(!res.text.includes("Files changed"));
-  assert.ok(!res.text.includes("const x = 1;"));
-  assert.ok(res.text.includes("Added a Plain mode toggle"));
-  // Preserved host-rendered Mermaid SVG, host-rendered image, and runnable ! command from inside Verification
-  assert.ok(res.blocks.some((b: any) => b.type === "mermaid" && b.svg === "/app/cache/m1.svg"));
-  assert.ok(res.blocks.some((b: any) => b.type === "image" && b.path === "/app/cache/img1.png"));
-  assert.ok(res.blocks.some((b: any) => b.type === "code" && b.code === "! pnpm build"));
-
-  // Failure detection in Verification section
-  const failing = pruneMarkdown("Updated the build.\n\n## Verification\n- 2 tests failed (exit code 1).");
-  assert.equal(failing.hasIssues, true);
-  assert.match(failing.verified ?? "", /failed/i);
-});
-
-test("plainDisplayOf chooses full, ready plain, or instant Tier 1 pruned display", () => {
+test("plainDisplayOf shows the reply as written until the rewrite is ready", () => {
   const item = {
     id: "a1",
     kind: "assistant",
@@ -119,13 +55,15 @@ test("plainDisplayOf chooses full, ready plain, or instant Tier 1 pruned display
   assert.equal(raw.canToggle, true);
   assert.equal(raw.text, item.text);
 
-  // Pending falls back to instant Tier 1 pruning
+  // Nothing stands in for the rewrite: the reply itself, drawn as in Full.
   const pending = plainDisplayOf({ ...item, plain: { state: "pending" } }, { plainMode: true });
   assert.equal(pending.mode, "plain");
   assert.equal(pending.status, "pending");
-  assert.equal(pending.keyPrefix, "pruned:");
-  assert.equal(pending.verified, "10 passed.");
-  assert.ok(!pending.text.includes("src/login.ts"));
+  assert.equal(pending.text, item.text);
+  assert.equal(pending.blocks, item.blocks);
+  assert.equal(pending.keyPrefix, "");
+  assert.equal(pending.verified, null);
+  assert.equal(pending.canToggle, false);
 });
 
 test("rows.js in Plain mode folds intermediate narration, hides settled thinking, wraps lone tools, and hides peeks", () => {
@@ -455,6 +393,13 @@ test("Plain view colored verification boxes, pending pill, and error rows constr
     const errText = findParent(errorTree, errTextView);
     assert.ok(hasCall(errText, "whitespace_normal"), "error text wraps");
     assert.ok(hasCall(errText, "flex_1") && hasCall(errText, "min_w", 0), "error text shrinks inside flex row");
+
+    // A step that failed on the way: the work line says so, in red only in Full.
+    const work = { id: "g-w", kind: "group", gap: 0, items: [{ id: "w", kind: "tool", ts: 1, name: "Bash", title: "grep x", status: "error", detail: { type: "bash", command: "grep x" } }] };
+    for (const [plainMode, words, color] of [[true, "· 1 step failed", t.dim], [false, "· 1 failed", t.ansi1]] as const) {
+      const said = findNode(row(work, { ...ctx, plainMode, groupOpen: () => false, groupAnim: () => null }), (n) => (n.kids ?? []).includes(words));
+      assert.ok(said && hasCall(said, "text_color", color), words);
+    }
   } finally {
     hooks.deregister();
   }
@@ -543,15 +488,6 @@ const rowIds = (items: Item[], phase = "idle") =>
 const answerRows = (items: Item[], phase = "idle") => (buildRows(items, { phase }, { plainMode: true }) as any[])
   .filter((r) => r.kind === "item" && r.item.kind === "assistant").map((r) => r.item.text);
 
-/** The host's rule (plain.ts, which picks the replies the Recap engine rewrites) and the mod's (rows.js) agree everywhere. */
-function assertSameRule(items: Item[]) {
-  for (const working of [false, true]) {
-    for (let i = 0; i < items.length; i++) {
-      assert.equal(hostIntermediate(items, i, { working }), isIntermediateAssistant(items, i, { working }), `item ${i} (${items[i]!.kind}) working=${working}`);
-    }
-  }
-}
-
 test("Plain mode: a finished answer stays when another session wakes Claude with no prompt (history and terminal view)", () => {
   const recs = peerWakeSession();
   const hist = new Timeline("/tmp/demo", null, CLAUDE_TOOLS);
@@ -560,7 +496,6 @@ test("Plain mode: a finished answer stays when another session wakes Claude with
   assert.deepEqual(rowIds(hist.items), [
     "user:Fix the header overflow", "group", `assistant:${ANSWER_1}`, "group", `assistant:${ANSWER_2}`,
   ]);
-  assertSameRule(hist.items);
 
   // The terminal view follows the same records as Claude Code writes them: the first answer, once it lands, is never
   // folded away again, whatever comes after it.
@@ -572,7 +507,6 @@ test("Plain mode: a finished answer stays when another session wakes Claude with
     for (const ev of f.feed(r)) live.apply(ev);
     landed ||= live.items.some((i) => i.kind === "assistant" && i.text === ANSWER_1);
     if (landed) assert.ok(answerRows(live.items, "working").includes(ANSWER_1), `after ${r.uuid}`);
-    assertSameRule(live.items);
   }
   for (const ev of f.close()) live.apply(ev);
   assert.deepEqual(answerRows(live.items), [ANSWER_1, ANSWER_2]);
@@ -587,13 +521,11 @@ test("Plain mode: Code Mode's narration folds with its REPL and Poll; a script s
   hist.load(historyOf(recs, FILE));
   const want = ["The made-up suite passed; the slow build is still running and I'll report when it ends.", "The slow build finished too, with no warnings."];
   assert.deepEqual(answerRows(hist.items), want);
-  assertSameRule(hist.items);
   const live = new Timeline("/tmp/demo", null, CLAUDE_TOOLS);
   const f = new TranscriptFollower(FILE);
   for (const r of recs) for (const ev of f.feed(r)) live.apply(ev);
   for (const ev of f.close()) live.apply(ev);
   assert.deepEqual(answerRows(live.items), want);
-  assertSameRule(live.items);
   // Narration (thinking with a narration signature) is the agent's text, folded as play-by-play.
   const rows = buildRows(live.items, { phase: "idle" }, { plainMode: true }) as any[];
   assert.ok(rows.find((r) => r.kind === "group").items.some((x: any) => x.kind === "assistant" && x.text === "Starting the suite and the slow build."));
@@ -637,7 +569,6 @@ test("Plain mode: the live stream (claude -p): an autonomous turn with no replay
   feed({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_2", content: "ok" }] } });
   message("m4", [{ type: "text", text: ANSWER_2 }], "end_turn");
   assert.deepEqual(answerRows(tl.items), [ANSWER_1, ANSWER_2]);
-  assertSameRule(tl.items);
 });
 
 test("Plain mode keeps words for the person mid-turn: before a question or a plan, a command to run, a heading or a list", () => {
@@ -656,11 +587,10 @@ test("Plain mode keeps words for the person mid-turn: before a question or a pla
   assert.deepEqual(answerRows(bang as any), [run, "The logs are clean."]);
   assert.equal(substantive("## What changed\nThe title wraps."), true);
   assert.equal(substantive("- one\n- two\n- three"), true);
+  assert.equal(substantive("Should I release it?"), true);
   assert.equal(substantive("Let me check the files first."), false);
   assert.equal(substantive("x".repeat(600)), true);
-  for (const t of ["Let me check the files first.", "## What changed\nThe title wraps.", run, "- one\n- two\n- three", "![shot](/tmp/a.png)"]) {
-    assert.equal(hostSubstantive(t), substantive(t), t);
-  }
+  assert.equal(substantive("![shot](/tmp/a.png)"), true);
 });
 
 test("Plain mode: an interrupted run's last words show once it stops; while it works they are the progress line", () => {
@@ -670,15 +600,15 @@ test("Plain mode: an interrupted run's last words show once it stops; while it w
     { id: "t1", kind: "tool", ts: 3, toolCallId: "tc1", name: "Bash", title: "rm old", status: "running", detail: { type: "bash", command: "rm old" } },
   ] as any[];
   assert.deepEqual(rowIds(items, "working"), ["user:Tidy the logs", "group", "activity"]);
-  assert.equal(plainProgress(items), "Now I'll trim the old entries in before archiving.");
+  assert.equal(plainProgress(items), "Now I'll trim the old entries in logs/app.log before archiving.");
   items[2] = { ...items[2], status: "error" };
   items.push({ id: "a2", kind: "assistant", ts: 4, text: "", streaming: false, stopReason: "aborted", error: "Interrupted" });
   assert.deepEqual(answerRows(items), ["Now I'll trim the **old** entries in `logs/app.log` before archiving.", ""]);
-  assertSameRule(items);
 });
 
-test("plainProgress and narrationLine: plain words, never a command, a path or a tool's name", () => {
-  assert.equal(narrationLine("Let me check `src/header.css` and [the guide](https://example.com) first. Then more."), "Let me check and the guide first.");
+test("plainProgress and narrationLine: the agent's own sentence whole, else a step's kind, never its command or tool name", () => {
+  assert.equal(narrationLine("Let me check `src/header.css` and [the guide](https://example.com) first. Then more."), "Let me check src/header.css and the guide first.");
+  assert.equal(narrationLine("I'll set **MAX_TRIES** in `net/retry.ts:40` to 3."), "I'll set MAX_TRIES in net/retry.ts:40 to 3.");
   assert.equal(narrationLine("```bash\nls\n```"), "");
   assert.equal(narrationLine("a".repeat(300)).length, 120);
   const base = [{ id: "u", kind: "user", ts: 1, text: "Go" }];
@@ -693,64 +623,22 @@ test("plainProgress and narrationLine: plain words, never a command, a path or a
   assert.equal(plainProgress([]), null);
 });
 
-test("pruneMarkdown: a technical heading folds its section only, never the rest of the reply", () => {
-  // A bare "Implementation" is the answer to "how would you build it": kept.
-  const impl = pruneMarkdown("Here's the approach.\n\n## Implementation\nThe login screen retries twice, then asks you to sign in again.");
-  assert.match(impl.text, /retries twice/);
-  // Heading titles must match whole: these are for the person.
-  for (const h of ["Testing the new flow yourself", "Check this before you merge", "Implementation plan", "Tests you can run"]) {
-    assert.match(pruneMarkdown(`Done.\n\n## ${h}\nOpen the app and sign in twice.`).text, /sign in twice/, h);
-  }
-  // A numbered or emoji heading still folds; a closing colon too.
-  for (const h of ["3. Verification", "✅ Verification", "Verification:", "Files changed"]) {
-    assert.doesNotMatch(pruneMarkdown(`Done.\n\n## ${h}\n- \`npm test\` passed`).text, /npm test/, h);
-  }
-  // The last section folds to its end, but words for the person after its list come back.
-  const closing = pruneMarkdown("Fixed the header.\n\n## Verification\n- `npm test`: 42 passed\n\nLet me know if you want the docs updated too.");
-  assert.equal(closing.verified, "42 passed.");
-  assert.match(closing.text, /Let me know if you want the docs updated too\./);
-  assert.doesNotMatch(closing.text, /npm test/);
-  // A bold "Next steps" line, a deeper "Next steps" heading, or a rule ends the section too.
-  const bold = pruneMarkdown("Fixed it.\n\n## Technical details\nThe cache key now includes the locale.\n\n**Next steps:**\nRestart the app once.");
-  assert.match(bold.text, /Restart the app once\./);
-  assert.doesNotMatch(bold.text, /cache key/);
-  assert.match(pruneMarkdown("Fixed it.\n\n## Files changed\n- `a.ts`\n### Next steps\nRestart the app.").text, /Restart the app\./);
-  assert.match(pruneMarkdown("Fixed it.\n\n## Verification\nAll green.\n\n---\n\nRestart the app.").text, /Restart the app\./);
-  // Lines inside a folded code block are code, not a heading or prose that ends the section.
-  const fenced = pruneMarkdown("Fixed it.\n\n## Verification\n- ran the suite\n\n```sh\n# all good\nEverything passed fine\n```\nmore check output");
-  assert.equal(fenced.verified, null, "quoted logs cannot establish a pass");
-  assert.match(fenced.text, /Everything passed fine/);
-  // A subsection of a technical section stays in it.
-  assert.match(pruneMarkdown("Fixed it.\n\n## Verification\n### Unit\n- 10 passed\n### Manual\n- clicked through").text, /clicked through/);
-});
-
-test("pruneMarkdown: a reply that is all technical sections keeps its words (paths and code still pruned)", () => {
-  const only = pruneMarkdown("## Technical details\nThe retry now waits a second between tries, see src/net/retry.ts:40.\n\n```ts\nawait sleep(1000)\n```\n\n## Verification\n- 12 passed");
-  assert.match(only.text, /waits a second between tries/);
-  assert.doesNotMatch(only.text, /retry\.ts|sleep\(1000\)/);
-  assert.equal(only.verified, "12 passed.");
-  // Checks alone still read as a calm status line.
-  const checks = pruneMarkdown("## Verification\n- 12 passed");
-  assert.equal(checks.text, "## Verification\n- 12 passed");
-  assert.equal(checks.verified, "12 passed.");
-});
-
 test("plainDisplayOf while a Claude reply streams, waits for the Recap model, and is ready", () => {
   const text = "Fixed the header in src/header.css.\n\n## Verification\n- 3 passed";
   const streaming = plainDisplayOf({ id: "a", kind: "assistant", text: text.slice(0, 50), streaming: true }, { plainMode: true });
   assert.equal(streaming.mode, "plain");
   assert.equal(streaming.status, null, "no Recap status while it streams");
-  assert.match(streaming.text, /^Fixed the header\.?/);
+  assert.equal(streaming.text, text.slice(0, 50));
   const pending = plainDisplayOf({ id: "a", kind: "assistant", text, streaming: false, plain: { state: "pending" } }, { plainMode: true });
   assert.equal(pending.status, "pending");
-  assert.equal(pending.canToggle, true);
-  assert.match(pending.text, /Fixed the header/);
+  assert.equal(pending.canToggle, false, "the reply as written: nothing to switch to");
+  assert.equal(pending.text, text);
   const fallback = plainDisplayOf({ id: "a", kind: "assistant", text, streaming: false, plain: { state: "fallback", reason: "off" } }, { plainMode: true });
   assert.equal(fallback.status, "fallback");
-  assert.equal(fallback.keyPrefix, "pruned:");
+  assert.equal(fallback.text, text);
   const ready = plainDisplayOf({ id: "a", kind: "assistant", text, streaming: false, plain: { state: "ready", text: "The header no longer overflows." } }, { plainMode: true });
   assert.equal(ready.text, "The header no longer overflows.");
-  // A picture with no words: shown as it is, not pruned to nothing.
+  // A picture with no words: shown as it is.
   const pic = { type: "image", alt: "", src: "/tmp/a.png", path: "/c/a.png", size: null };
   const image = plainDisplayOf({ id: "a", kind: "assistant", text: "", blocks: [pic], streaming: false }, { plainMode: true });
   assert.deepEqual(image.blocks, [pic]);

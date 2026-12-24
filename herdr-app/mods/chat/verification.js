@@ -99,8 +99,8 @@ function blockText(b) {
  * >}
  */
 export function groupVerificationBlocks(list, simplified = false) {
-  // Clean and the two summaries already classify checks. Never hide a retained
-  // question, command or unknown result behind a second verification fold.
+  // The two summaries already classify checks. Never hide a retained question,
+  // command or unknown result behind a second verification fold.
   if (!Array.isArray(list) || !list.length) return [];
   if (simplified) return list.map((block, i) => ({ kind: "block", block, keySuffix: String(i), origIndex: i }));
   const lastIdx = list.length - 1;

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { idle, startHost } from "./harness.ts";
 import { Chat } from "../../host/chat.ts";
 import { Timeline, type PlainSummary } from "../../host/timeline.ts";
-import { PlainSimplifier, substantive, type SimplifyRunner } from "../../host/plain.ts";
+import { PlainSimplifier, type SimplifyRunner } from "../../host/plain.ts";
 // @ts-expect-error standalone JavaScript mod
 import { plainDisplayOf, displayedText, styleOptions, usesRewrite } from "../../herdr-app/mods/chat/plain-prune.js";
 // @ts-expect-error standalone JavaScript mod
@@ -15,7 +15,7 @@ const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 const raw = "Improved sync in src/sync.ts.\n\n## Verification\n- 12 passed.";
 const summary = { state: "ready", text: "The app saves faster because only your edits are sent.", simpleText: "Saving is faster." };
 
-test("style settings, local cleanup, shared summary and per-message original", () => {
+test("style settings, shared summary and per-message original", () => {
   const item = { text: raw, plain: summary };
   const choices = styleOptions(null, "plain");
   assert.deepEqual(choices.map((x: any) => x.value), ["full", "clean", "plain", "simple", "default"]);
@@ -26,14 +26,14 @@ test("style settings, local cleanup, shared summary and per-message original", (
     assert.equal(plainDisplayOf(item, { style, showRaw: true }).text, raw);
   }
   assert.equal(plainDisplayOf(item, { style: "full" }).text, raw);
-  assert.equal(plainDisplayOf(item, { style: "clean" }).text, "Improved sync.");
+  assert.equal(plainDisplayOf(item, { style: "clean" }).text, raw);
   assert.equal(plainDisplayOf(item, { style: "plain" }).text, summary.text);
   assert.equal(plainDisplayOf(item, { style: "simple" }).text, summary.simpleText);
   assert.equal(plainDisplayOf({ text: raw, plain: { state: "pending" } }, { style: "clean" }).status, null);
   assert.equal(plainDisplayOf({ text: raw, plain: { state: "ready", literal: true } }, { style: "simple" }).text, raw);
 });
 
-test("100 synthetic replies preserve decisions through cleanup and never infer success from missing evidence", () => {
+test("100 synthetic replies keep decisions and never infer success from missing evidence", () => {
   const results = [
     "Tests were skipped.", "Tests not run.", "No tests were run.", "3 skipped.", "1 fail, 24 pass.",
     "Browser tests timed out.", "Build failed.", "2 tests failed.", "Unable to run tests.", "Not verified.",
@@ -63,7 +63,7 @@ test("100 synthetic replies preserve decisions through cleanup and never infer s
 });
 
 test("guarded copy includes the source failure even when a model incorrectly claimed success", () => {
-  for (const style of ["clean", "plain", "simple"]) {
+  for (const style of ["plain", "simple"]) {
     const d = plainDisplayOf({ text: "Done.\n## Tests\n1 failed.", plain: { ...summary, verified: "All tests passed." } }, { style });
     assert.ok(d.hasIssues);
     assert.match(displayedText(d), /failed/);
@@ -71,25 +71,21 @@ test("guarded copy includes the source failure even when a model incorrectly cla
   }
 });
 
-test("files, inline commands, mixed blocks and previews survive offline cleanup", () => {
-  const text = "Report [download](file:///tmp/report.pdf)\nRun `! cat src/report.txt` here.\n## Tests\n- 2 passed\n\nOpen http://localhost:4040/\n```sh\n# laptop only\n! echo ok\n```";
-  const d = plainDisplayOf({ text }, { style: "clean" });
-  for (const s of ["file:///tmp/report.pdf", "`! cat src/report.txt`", "http://localhost:4040/", "# laptop only\n! echo ok"]) assert.ok(d.text.includes(s));
-});
-
-test("Clean preserves a requested script, downloadable paths and choices before a decision", () => {
-  for (const line of [
-    "Here's your script.\n```py\nprint('hello')\n```",
-    "Download the report at out/report.pdf",
-    "Run ! cat src/log.ts",
-    "Read https://example.com/help/src/app.js",
-    "## Technical details\n- Wait a day\n- Release now\nWhich do you prefer?",
-    "## Build output\nBuild failed.",
+test("Clean shows every reply exactly as written, drawn as in Full", () => {
+  for (const text of [
+    raw,
+    "Changed `src/sync.ts:40` and [the report](file:///tmp/report.pdf).\n\n## Files changed\n- src/sync.ts\n\n## Technical details\n- Wait a day\n- Release now\nWhich do you prefer?",
+    "Here's your script.\n```py\nprint('hello')\n```\nRun `! cat src/report.txt`, then open http://localhost:4040/",
+    "Done.\n## Tests\n1 failed.",
   ]) {
-    const d = plainDisplayOf({ text: "Summary.\n" + line }, { style: "clean" });
-    assert.ok(d.text.replace(/\n\n/g, "\n").includes(line.replace(/^## .+\n/, "")), d.text);
+    const item = { text, blocks: [{ type: "markdown", text }], plain: summary };
+    const full = plainDisplayOf(item, { style: "full" });
+    assert.deepEqual(plainDisplayOf(item, { style: "clean" }), full);
+    assert.equal(full.text, text);
+    assert.equal(full.blocks, item.blocks);
+    assert.equal(displayedText(full), text);
+    assert.deepEqual([full.keyPrefix, full.verified, full.status, full.canToggle], ["", null, null, false]);
   }
-  assert.ok(substantive("Should I release it?"));
 });
 
 function host(runner: SimplifyRunner) {
@@ -164,9 +160,7 @@ test("partial results, qualifications and quoted successes are never green", () 
     "Tests passed, except the manual checks.", "> All tests passed.", "Tests passed. CI pending.",
   ]) {
     const text = "Updated.\n## Verification\n" + result;
-    const clean = plainDisplayOf({ text }, { style: "clean" });
     assert.notEqual(checkEvidence(text).status, "passed", result);
-    assert.ok(clean.text.includes(result), result);
   }
   assert.equal(checkEvidence("8/8 tests passed.").label, "8 passed.");
   assert.equal(checkEvidence("8 passed out of 8.").label, "8 passed.");

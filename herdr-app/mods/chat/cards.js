@@ -862,11 +862,12 @@ function group(r, c) {
     .on_click((_e, cx) => c.toggle(r.id, cx))
     .child(icon(open ? "chevron-down" : "chevron-right", 12).text_color(s.running ? f.bullet : t.dim))
     .child(div().flex_none().max_w_full().truncate().child(headText))
-    .when(s.failed > 0, (e) => e.child(div().flex_none().text_color(t.ansi1).child(`· ${s.failed} failed`)))
+    // A step that failed on the way is the agent's business in Plain mode, and most turns have one: said, not in red.
+    .when(s.failed > 0, (e) => e.child(div().flex_none().text_color(plain ? t.dim : t.ansi1).child(plain ? `· ${plural(s.failed, "step")} failed` : `· ${s.failed} failed`)))
     .when(s.declined > 0, (e) => e.child(div().flex_none().text_color(t.blocked).child(`· ${s.declined} declined`)))
     .when(Boolean(imgPill), (e) => e.child(imgPill))
     .when(!plain && s.ms != null && s.ms >= 1000 && !s.running, (e) => e.child(div().flex_none().text_size(11.5).text_color(t.dim).child(duration(s.ms))))
-    .child(statusIcon(s.failed ? "error" : s.declined ? "declined" : s.running ? "running" : "done", t, 12));
+    .child(statusIcon(s.failed && !plain ? "error" : s.declined ? "declined" : s.running ? "running" : "done", t, 12));
   // Show a compact inline thumbnail strip directly beneath collapsed work groups (including Plain mode)
   // whenever inlineImages is "always" (default) or the right-side gallery is closed.
   const showCollapsedStrip = !open && gImgs.length > 0 && (c.inlineImages !== "when-closed" || !c.galleryOpen);
