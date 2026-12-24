@@ -288,10 +288,10 @@ test("HerdrChat renders the floating Ctrl+L pill for agent output, quotes on Ctr
     assert.ok(collectText(findById(expanded, "bg-strip")?.node).includes("2 background terminals"));
     assert.deepEqual(chat.visibleStatuses().map((entry: any) => entry.key), ["codex-tier", "codex-limits"]);
     assert.equal(chat.footerStatuses.shown.length + chat.footerStatuses.extra, 2);
-    chat.replyStyleOverride = "plain";
-    const plainView = chat.renderChat(cx);
-    assert.equal(findById(plainView, "activity-drawer"), null);
-    assert.ok(collectText(findById(plainView, "chip-reply-style")?.node).includes("Plain"));
+    chat.replyStyleOverride = "clean";
+    const cleanView = chat.renderChat(cx);
+    assert.equal(findById(cleanView, "activity-drawer"), null);
+    assert.ok(collectText(findById(cleanView, "chip-reply-style")?.node).includes("Clean"));
     chat.replyStyleOverride = null;
     chat.renderChat(cx);
     chat.onTextSelection("act-md-1000-0", { text: "pytest failed" }, { itemId: "activity" }, cx);
@@ -339,53 +339,27 @@ test("HerdrChat renders the floating Ctrl+L pill for agent output, quotes on Ctr
     assert.ok(findById(review, "artifact-strip-review"));
     assert.equal(findById(review, "artifact-strip-approve"), null);
 
-    const modes: boolean[] = [];
+    // The reply style's picker: Full, Clean, and following the default again.
+    let cleared = 0;
     const styles = Object.assign(Object.create(HerdrChat.prototype), {
-      placeFrom: "doc", place: { pane: "p1", tab: "tb1", space: "s1" },
-      replyStyleFile: "full", replyStyleOverride: null, picker: null, expanded: new Set(), _expandedVer: 0,
-      conn: { status: "connected", connects: 1 }, syncCode() {}, clearSelections() {}, flash() {},
-      req: async (name: string, params: any) => { assert.equal(name, "set_plain_mode"); modes.push(params.enabled); },
+      replyStyleFile: "full", replyStyleOverride: null, picker: null, clearSelections() { cleared++; }, flash() {},
       openPicker(picker: any) { this.picker = picker; }, closePicker() { this.picker = null; },
     });
-    const reply = { id: "a", text: "Updated in src/user.ts.", plain: { state: "ready", text: "Updated the name.", simpleText: "Name saved." } };
-    for (const [i, style] of ["full", "clean", "plain", "simple", "full"].entries()) {
+    for (const [i, style, plainMode] of [[0, "full", false], [1, "clean", true], [2, "full", false]] as const) {
       styles.openReplyStylePicker(cx);
-      assert.equal(styles.picker.items().length, 5);
+      assert.deepEqual(styles.picker.items().map((x: any) => x.value), ["full", "clean", "default"]);
       styles.picker.choose(i, cx);
       assert.equal(styles.replyStyle(), style);
+      assert.equal(styles.isPlainMode(), plainMode);
       assert.equal(styles.picker, null);
-      assert.equal(styles.expanded.size, 0);
-      if (style === "simple") {
-        assert.equal(styles.displayFor(reply).text, reply.plain.simpleText);
-        styles.expanded.add("detail:a");
-        assert.equal(styles.displayFor(reply).text, reply.plain.text);
-        styles.expanded.add("raw:a");
-        assert.equal(styles.displayFor(reply).text, reply.text);
-      }
     }
-    assert.deepEqual(modes, [false, true, false]);
+    assert.equal(cleared, 3, "a selection made in the other style is dropped");
     assert.equal(styles.replyStyleOverride, null);
     styles.replyStyleFile = "clean";
     assert.equal(styles.replyStyle(), "clean");
-    styles.place = null;
-    styles.setReplyStyle("plain", cx);
-    assert.equal(modes.at(-1), false);
-    styles.place = { pane: "p1", tab: "tb1", space: "old" };
-    styles.placeFrom = "guess";
-    assert.equal(styles.replySpace(), null);
-    styles.placeFrom = "doc";
-    assert.equal(styles.findPlace().space, "s1", "same tab moved into another space");
-    const oldReply = { ...reply, plain: { ...reply.plain, space: "old" } };
-    assert.equal(styles.displayFor(oldReply).text, reply.text, "hide stale summary until the new space answers");
-    styles.syncPlainHost(cx);
-    assert.equal(modes.at(-1), true);
-    styles.place.space = "other-machine/s1";
-    styles.syncPlainHost(cx);
-    assert.equal(modes.at(-1), false);
-    styles.place = { pane: "other-machine/p1", tab: "other-machine/tb1", space: "other-machine/s1" };
-    assert.equal(styles.replySpace(), "s1");
-    styles.sharedChat = {};
-    assert.equal(styles.replySpace(), null);
+
+    const placed = Object.assign(Object.create(HerdrChat.prototype), { place: { pane: "p1", tab: "tb1", space: "old" }, placeFrom: "doc" });
+    assert.equal(placed.findPlace().space, "s1", "same tab moved into another space");
   } finally {
     hooks.deregister();
   }

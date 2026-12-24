@@ -35,9 +35,9 @@ export function freshLaunch(r, address, now = Date.now()) {
  *  (OmaRelay's Settings window, to show the face a file without one gives): keep it one line. */
 export const DEFAULT_FACE = "chat";
 
-/** Default chat reply style ("full" or "plain"). Other mods read this line as it is: keep it one line. */
+/** Default chat reply style. Other mods read this line and the next as they are: keep each on one line. */
 export const DEFAULT_REPLY_STYLE = "full";
-export const REPLY_STYLES = ["full", "clean", "plain", "simple"];
+export const REPLY_STYLES = ["full", "clean"];
 
 /** Shared state key broadcasting the live global reply style across open chat panes. */
 export const REPLY_STYLE_SHARED = "herdr-chat.reply-style";
@@ -82,13 +82,14 @@ export const ATTACHMENTS_PDF_MODES = ["auto", "raw", "markdown", "ocr"];
 export const ATTACHMENTS_OFFICE_MODES = ["markdown", "raw"];
 export const ATTACHMENTS_PAUSED_MODES = ["tesseract", "ask", "off"];
 
-/** @param {any} settings data/herdr-chat/settings.json, null when it can't be read @returns {"full" | "clean" | "plain" | "simple"} */
+/** Plain and Simple, which rewrote replies until December 2026, read as Clean (the chat mod's reply-style.js too).
+ *  @param {any} settings data/herdr-chat/settings.json, null when it can't be read @returns {"full" | "clean"} */
 export function replyStyleOf(settings) {
   const style = settings?.display?.replyStyle;
-  return REPLY_STYLES.includes(style) ? style : DEFAULT_REPLY_STYLE;
+  return style === "clean" || style === "plain" || style === "simple" ? "clean" : DEFAULT_REPLY_STYLE;
 }
 
-/** settings.json with `display.replyStyle` set, the rest as it was. @param {any} settings @param {"full" | "clean" | "plain" | "simple"} style */
+/** settings.json with `display.replyStyle` set, the rest as it was. @param {any} settings @param {"full" | "clean"} style */
 export function withReplyStyle(settings, style) {
   const s = settings && typeof settings === "object" && !Array.isArray(settings) ? settings : {};
   const display = s.display && typeof s.display === "object" && !Array.isArray(s.display) ? s.display : {};

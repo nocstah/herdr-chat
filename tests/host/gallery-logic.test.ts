@@ -13,8 +13,8 @@ test("imageGalleryOf / withImageGallery settings round-trip cleanly", () => {
   assert.equal(imageGalleryOf({ display: { imageGallery: "manual" } }), "manual");
   assert.equal(imageGalleryOf({ display: { imageGallery: "off" } }), "off");
   assert.equal(imageGalleryOf({ display: { imageGallery: "bogus" } }), "auto");
-  const next = withImageGallery({ display: { replyStyle: "plain" }, claude: { face: "chat" } }, "manual");
-  assert.deepEqual(next, { display: { replyStyle: "plain", imageGallery: "manual" }, claude: { face: "chat" } });
+  const next = withImageGallery({ display: { replyStyle: "clean" }, claude: { face: "chat" } }, "manual");
+  assert.deepEqual(next, { display: { replyStyle: "clean", imageGallery: "manual" }, claude: { face: "chat" } });
   assert.equal(normalizeImageGalleryMode("off"), "off");
   assert.equal(normalizeImageGalleryMode("weird"), "auto");
 });

@@ -124,9 +124,9 @@ test("shouldFetchRecapReplies defaults on, tracks inapse-spaces.recap-heads stam
   assert.equal(recapRepliesOf({ display: { recapReplies: false } }), false);
   assert.equal(recapRepliesOf({ display: { recapReplies: true } }), true);
   assert.equal(recapRepliesOf({ display: { recapReplies: "yes" } }), true);
-  assert.deepEqual(withRecapReplies({ updates: { check: false }, display: { replyStyle: "plain" } }, false), {
+  assert.deepEqual(withRecapReplies({ updates: { check: false }, display: { replyStyle: "clean" } }, false), {
     updates: { check: false },
-    display: { replyStyle: "plain", recapReplies: false },
+    display: { replyStyle: "clean", recapReplies: false },
   });
 
   // Enabled by default when omitted; never fetches when explicitly false
@@ -571,10 +571,10 @@ test("seenSnapshotOf, computeRecapDelta, and resolveRecapFooterState implement S
   assert.equal(resolveRecapFooterState({ ...base, openedIdle: true }).layout, "expanded");
   assert.equal(resolveRecapFooterState({ ...base, newCount: 2 }).layout, "expanded");
 
-  // Smart mode: Plain mode or narrow/short split pane compacts to 1 line (sticky bar handles replies)
-  const plain = resolveRecapFooterState({ ...base, awayDuringTurn: true, plainMode: true });
-  assert.equal(plain.layout, "compact");
-  assert.equal(plain.embedsReplies, false);
+  // Smart mode: Clean replies or a narrow/short split pane compacts to 1 line (sticky bar handles replies)
+  const clean = resolveRecapFooterState({ ...base, awayDuringTurn: true, plainMode: true });
+  assert.equal(clean.layout, "compact");
+  assert.equal(clean.embedsReplies, false);
   assert.equal(resolveRecapFooterState({ ...base, awayDuringTurn: true, colW: 360 }).layout, "compact");
   assert.equal(resolveRecapFooterState({ ...base, awayDuringTurn: true, viewH: 300 }).layout, "compact");
 

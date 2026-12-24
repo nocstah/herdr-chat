@@ -38,9 +38,7 @@ import type { QuickMessage, QuickReply } from "./quick-reply.ts";
 import type { BtwRunner } from "./btw-types.ts";
 import { parseSwarmAction, writeSwarmGraphSvg } from "./providers/antigravity/swarm.ts";
 import { parseArtifactReviewRequest } from "./providers/antigravity/artifacts.ts";
-import { PlainSimplifier, isIntermediateAssistant, validReplySpace, type SimplifyRunner } from "./plain.ts";
 import { DocPrepError, DocPrepManager, type DocMode, type DocPausedPolicy, type DocPrepRunner, type DocProgress } from "./doc-prep.ts";
-import type { PlainSummary } from "./timeline.ts";
 import { isSystemEnvelope, parseTaskNotificationMeta } from "./envelopes.ts";
 import { OriginStore, cleanVia } from "./origins.ts";
 import { MediaTracker, type MediaItem } from "./media.ts";
@@ -495,10 +493,8 @@ export type ChatOptions = {
   attachments: Attachments;
   /** The state dir: other chats' registries (take_over) and the hand-off file (<stateDir>/handoff/<chat>.json). */
   stateDir?: string | null;
-  /** The Herdr app home: used to discover OmaRelay's `agentctl` for Plain mode simplification. */
+  /** The Herdr app home: used to discover OmaRelay's `agentctl`, which prepares attached documents. */
   appHome?: string | null;
-  /** Optional simplifier runner override for tests. */
-  plainRunner?: SimplifyRunner;
   /** Optional `/btw` subprocess runner override for tests. */
   btwRunner?: BtwRunner;
   /** Whether a message sent while Claude Code works gets a short answer at once (settings.json `quickReplies`); off without it. */
@@ -614,9 +610,6 @@ export class Chat {
   private git: GitWatch;
   private catalog: SessionCatalog;
   private generation = 0;
-  private plain: PlainSimplifier;
-  private plainEnabled = false;
-  private plainSpace: string | null = null;
   private btw: BtwManager;
   private quick: QuickReplies;
   private quickStore: QuickReplyStore;
@@ -653,17 +646,6 @@ export class Chat {
     });
     this.files = new FileIndex(opts.cwd);
     this.catalog = new SessionCatalog(opts.adapter.sessions, opts.cwd, () => this.state.sessionFile);
-    this.plain = new PlainSimplifier({
-      appHome: opts.appHome ?? null,
-      ...(opts.plainRunner ? { runner: opts.plainRunner } : {}),
-      onUpdate: (itemId, summary) => this.applyPlainSummary(itemId, summary),
-      isCurrent: (job) => {
-        const it = this.timeline.get(job.itemId);
-        return this.plainEnabled && job.space === this.plainSpace && it?.kind === "assistant" &&
-          !it.streaming && !it.error && !["aborted", "error", "length"].includes(it.stopReason ?? "") && it.text.trim() === job.text;
-      },
-      log: opts.log,
-    });
     this.docPrep = new DocPrepManager({
       attachments: opts.attachments,
       appHome: opts.appHome ?? null,
@@ -719,7 +701,7 @@ export class Chat {
       tuiInput: (n) => a.tuiInput?.(n) ?? null,
       forkTask: Boolean(a.agentForkTask),
     });
-    const kept = new Set(["copy", "plain", "full", "clean", "simple", "gallery", "fork", "btw"]);
+    const kept = new Set(["copy", "full", "clean", "gallery", "fork", "btw"]);
     if (a.id === "codex") {
       kept.add("persistent");
       kept.add("goal");
@@ -1106,7 +1088,6 @@ export class Chat {
 
   /** Replace the whole timeline (new session, switch, resume). */
   private replaceTimeline(t: Timeline): void {
-    this.plain.reset();
     this.resolvedLazy.clear();
     this.flush();
     const old = this.timeline;
@@ -1138,99 +1119,6 @@ export class Chat {
         this.ownedImages.delete(p);
       }
     }
-    if (this.plainEnabled) this.backfillPlain();
-  }
-
-  // ---------------------------------------------------------------- Plain-mode simplification
-
-  private applyPlainSummary(itemId: string, summary: PlainSummary): void {
-    const it = this.timeline.get(itemId);
-    if (!it || it.kind !== "assistant") return;
-    it.plain = this.plainSpace ? { ...summary, space: this.plainSpace } : summary;
-    this.timeline.touch(it.id);
-    this.schedule();
-  }
-
-  /** Preceding top-level user prompt text for context when simplifying an assistant reply. */
-  private precedingUserPrompt(index: number): string | undefined {
-    for (let i = index - 1; i >= 0; i--) {
-      const it = this.timeline.items[i]!;
-      if (it.parent) continue;
-      if (it.kind === "user") {
-        // Never borrow an earlier turn for a picture-only message or send
-        // injected system notes, extension output or expanded skill content.
-        if (it.skill || it.source === "extension" || it.source === "system" || it.source === "teammate") return;
-        return it.text.trim() || undefined;
-      }
-    }
-    return undefined;
-  }
-
-  /** True when an assistant item is play-by-play before more tool calls in its turn (plain.ts; the mod's rows.js folds the same ones). */
-  private isIntermediateAssistant(index: number): boolean {
-    return isIntermediateAssistant(this.timeline.items, index, { working: this.state.phase === "working" || this.state.phase === "compacting" });
-  }
-
-  /** At a run's end: its last words, when no answer came after them (an interrupted run), are its answer now. */
-  private enqueueRunAnswer(): void {
-    for (let i = this.timeline.items.length - 1; i >= 0; i--) {
-      const it = this.timeline.items[i]!;
-      if (it.parent) continue;
-      if (it.kind === "user") return;
-      if (it.kind === "assistant" && !it.streaming && it.text.trim()) { this.enqueuePlainAt(i, false); return; }
-    }
-  }
-
-  private enqueuePlainAt(index: number, force = false, history = false): boolean {
-    const it = this.timeline.items[index];
-    if (!it || it.kind !== "assistant" || it.parent || it.streaming) return false;
-    if (!it.text.trim() || it.error || ["aborted", "error", "length"].includes(it.stopReason ?? "")) return false;
-    if (this.isIntermediateAssistant(index)) return false;
-    return this.plain.enqueue({
-      itemId: it.id,
-      text: it.text,
-      userPrompt: this.precedingUserPrompt(index),
-      agent: this.adapter.id,
-      space: this.plainSpace,
-      force, history,
-    });
-  }
-
-  /** Enqueues the newest settled final assistant replies when Plain mode turns on or history loads. */
-  private backfillPlain(limit = 8): void {
-    let queued = 0;
-    for (let i = this.timeline.items.length - 1; i >= 0 && queued < limit; i--) {
-      const it = this.timeline.items[i]!;
-      if (it.kind !== "assistant" || it.parent || it.streaming || !it.text.trim()) continue;
-      if (this.isIntermediateAssistant(i)) continue;
-      queued++;
-      this.enqueuePlainAt(i, false, true);
-    }
-  }
-
-  setPlainMode(enabled: boolean, space?: string | null): { enabled: boolean } {
-    const target = typeof space === "string" && validReplySpace(space) ? space : null;
-    enabled = enabled && target !== null;
-    const moved = this.plainSpace !== target;
-    if (moved || (this.plainEnabled && !enabled)) {
-      this.plain.reset();
-      for (const it of this.timeline.items) {
-        if (it.kind !== "assistant" || !it.plain) continue;
-        delete it.plain;
-        this.timeline.touch(it.id);
-      }
-      this.schedule();
-    }
-    this.plainSpace = target;
-    this.plainEnabled = enabled;
-    if (enabled) this.backfillPlain();
-    return { enabled };
-  }
-
-  simplifyItem(itemId: string, space?: string | null, force = false): { queued: boolean } {
-    if (!this.plainEnabled || !space || space !== this.plainSpace) return { queued: false };
-    const idx = this.timeline.items.findIndex((x) => x.id === itemId);
-    return { queued: idx >= 0 && this.enqueuePlainAt(idx, force, !force) };
   }
 
   private toast(level: "info" | "warning" | "error", text: string): void {
@@ -1735,16 +1623,6 @@ export class Chat {
     }
     if (this.timeline.apply(ev)) {
       if (ev.type === "assistant_end" && ev.stopReason === "error") this.lastRunError = ev.error ?? "error";
-      if (ev.type === "assistant_end" && this.plainEnabled && ev.stopReason !== "toolUse") {
-        for (let i = this.timeline.items.length - 1; i >= 0; i--) {
-          const it = this.timeline.items[i]!;
-          if (it.kind === "assistant" && !it.parent && !it.streaming) {
-            this.enqueuePlainAt(i, false);
-            break;
-          }
-          if (it.kind === "user" && !it.parent) break;
-        }
-      }
       if (ev.type === "assistant_block_end" && ev.kind === "thinking" && !ev.parent) {
         let thought = typeof ev.text === "string" ? ev.text : "";
         if (!thought.trim()) {
@@ -2126,7 +2004,6 @@ export class Chat {
     } else if (this.state.activityText !== null || logChanged) {
       this.set({ activityText: null, ...(logChanged ? { activityLog: settledLog } : {}) });
     }
-    if (this.plainEnabled && wasRun) this.enqueueRunAnswer();
     this.clearCommandHint();
     this.refreshStats();
     this.git.refresh(); // a repo the run made, or a switch the watcher missed
@@ -3167,7 +3044,6 @@ export class Chat {
   async shutdown(): Promise<void> {
     this.media.dispose();
     this.imageCache?.dispose();
-    this.plain.reset();
     this.docPrep.cancelAll();
     this.quick.settle();
     void this.btw.dispose();
@@ -3501,10 +3377,6 @@ export class Chat {
       case "set_theme":
         this.setTheme(a.colors, a.dark);
         return {};
-      case "set_plain_mode":
-        return this.setPlainMode(a.enabled === true, typeof a.space === "string" ? a.space : a.space === null ? null : undefined);
-      case "simplify_item":
-        return this.simplifyItem(String(a.item ?? ""), typeof a.space === "string" ? a.space : null, a.force === true);
     }
     throw new Error(`Unknown op: ${name}`);
   }

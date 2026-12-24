@@ -20,7 +20,6 @@ import { keepBreaks } from "./lines.js";
 import { verbatimUserMarkdown } from "./paste.js";
 import { flavorPalette, findMatchRanges, toolVerb } from "./flavor.js";
 import { quickReplyView } from "./quick-reply.js";
-import { plainDisplayOf, displayedText, styleLabel } from "./plain-prune.js";
 import { formatForChat } from "./chat-copy.js";
 import { assistantCopyText, assistantErrorText, noticeText, planCopyText, toolCopyText } from "./selcopy.js";
 import { formatCodexRepliesText, parseCodexQuestionReply, parseSystemEnvelope, provenanceLabel } from "./envelopes.js";
@@ -114,8 +113,8 @@ function images(paths, sizes, owner, c, thumbs = null) {
 }
 
 // Under a message: when it was, copy (Markdown + chat-ready plain text for agent replies), and (user) edit and resend. Fades in
-// on hover; the run's footer, when given, stays (replaced in Plain mode by a quiet Show full toggle).
-function actions(it, footer, c, { align = "start", text, display = null, chatCopy = false, editable = true } = {}) {
+// on hover; the run's footer, when given, stays (Clean leaves it out).
+function actions(it, footer, c, { align = "start", text, chatCopy = false, editable = true } = {}) {
   const t = c.t;
   const on = it && c.hover === it.id;
   const rawText = text ?? it?.text ?? "";
@@ -134,29 +133,7 @@ function actions(it, footer, c, { align = "start", text, display = null, chatCop
         (/** @type {any} */ _e, /** @type {import("gpui-kit").Context} */ cx) => c.quote(it, cx, rawText)))))
     : null;
   let foot = null;
-  if (c.plainMode && it?.kind === "assistant" && display?.canToggle) {
-    const showingRaw = display.mode === "full";
-    const style = c.replyStyle ?? "plain";
-    const back = c.expanded.has(`detail:${it.id}`) && (style === "simple" || style === "plain")
-      ? (style === "simple" ? "plain" : "simple") : style;
-    const toggle = h_flex().id(`plain-toggle-${it.id}`).h(20).px(7).gap(4).items_center().rounded(6).cursor_pointer()
-      .text_size(11).text_color(showingRaw ? t.accent : t.dim)
-      .when(showingRaw, (e) => e.bg(alpha(t.accent, 0.12)))
-      .hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .tooltip(showingRaw ? "Return to " + styleLabel(back) + " for this reply" : "Inspect the full technical output for this reply")
-      .on_click((_e, cx) => c.toggle(`raw:${it.id}`, cx))
-      .child(icon(showingRaw ? "sparkles" : "code", 11))
-      .child(showingRaw ? "Show " + styleLabel(back).toLowerCase() : "Show full");
-    const brief = display.keyPrefix === "simple:";
-    const switchDetail = !showingRaw && display.status === "ready" && it.plain?.simpleText && it.plain.simpleText !== it.plain.text;
-    foot = h_flex().gap(2).items_center().child(toggle)
-      .when(Boolean(switchDetail), (e) => e.child(h_flex().id(`plain-detail-${it.id}`).h(20).px(6).items_center().rounded(6)
-        .cursor_pointer().text_size(11).text_color(t.muted).hover((s) => s.bg(t.hover))
-        .tooltip(brief ? "Show more detail for this reply" : "Explain this reply more simply")
-        .on_click((_e, cx) => c.toggle(`detail:${it.id}`, cx))
-        .child(brief ? "More detail" : "Simpler")));
-
-  } else if (footer && !c.plainMode) {
+  if (footer && !c.plainMode) {
     const parts = [];
     if (footer.model) parts.push(c.modelName(footer.model));
     if (footer.ms) parts.push(duration(footer.ms));
@@ -170,7 +147,7 @@ function actions(it, footer, c, { align = "start", text, display = null, chatCop
     .children(foot ? [foot] : []).children(acts ? [acts] : []);
 }
 
-// A message's row: its hover actions, and its right-click menu (Copy for the text selected, Copy message: `text`, Copy original when simplified, plus pane actions).
+// A message's row: its hover actions, and its right-click menu (Copy for the text selected, Copy message: `text`, Copy original when it isn't what the card shows, plus pane actions).
 function hoverable(el, it, c, text = it.text, original = null) {
   return el.id(`msg-${it.id}`).on_hover((h, cx) => c.setHover(it.id, h, cx))
     .on_mouse_down("right", (_e, cx) => {
@@ -473,35 +450,13 @@ function systemCard(it, ev, c) {
 // the row sits inside the turn gap); else, on hover, over its last line's end.
 function assistant(it, c, footer, slot) {
   const t = c.t;
-  const display = c.displayFor?.(it) ?? plainDisplayOf(it, { style: c.replyStyle, plainMode: Boolean(c.plainMode), showRaw: c.expanded.has(`raw:${it.id}`) });
-  const showSlot = (slot || (c.plainMode && display.canToggle)) && !it.streaming;
+  const showSlot = slot && !it.streaming;
   const over = !showSlot && !it.streaming && c.hover === it.id;
-  const statusPill = display.mode === "plain" && !it.streaming && (display.status === "pending" || display.status === "fallback" || display.verified)
-    ? h_flex().w_full().min_w(0).gap(6).items_center().flex_wrap()
-      .when(Boolean(display.verified), (e) => {
-        const col = display.hasIssues ? t.blocked : t.ansi2;
-        return e.child(h_flex().id(`plain-verif-${it.id}`).flex_none().max_w_full().min_w(0).overflow_hidden().px(8).py(3).gap(6).items_start().rounded(7)
-          .bg(alpha(col, 0.11)).border_1().border_color(alpha(col, 0.28)).text_size(12).line_height("18px").text_color(col)
-          .child(div().flex_none().pt(3).child(icon(display.hasIssues ? "alert" : "check", 12).text_color(col)))
-          .child(div().flex_shrink_1().min_w(0).whitespace_normal().cursor_text().child(selectablePlain(`pv-${it.id}`, display.verified, { onSelect: c.onSelect, itemId: it.id, findQuery: c.findQuery, findColor: c.findColor }))));
-      })
-      .when(display.status === "fallback", (e) => e.child(h_flex().max_w_full().min_w(0).items_center().gap(5).text_size(12).text_color(t.muted)
-        .child("Showing Clean")
-        .when(Boolean(c.retryPlain), (x) => x.child(h_flex().id(`plain-retry-${it.id}`).px(6).py(3).rounded(5)
-          .cursor_pointer().text_color(t.accent).hover((s) => s.bg(t.hover))
-          .tooltip("Retry with the current Recap settings").on_click((_e, cx) => c.retryPlain(it, cx)).child("Retry")))))
-      .when(display.status === "pending", (e) => e.child(h_flex().id(`plain-pending-${it.id}`).flex_none().max_w_full().min_w(0).px(7).py(2).gap(5).items_center().rounded(6)
-        .bg(alpha(t.accent, 0.1)).text_size(11.5).text_color(t.muted)
-        .child(spinner(10, t.accent))
-        .child(div().flex_shrink_1().min_w(0).whitespace_normal().child("Simplifying…"))))
-    : null;
   const errText = assistantErrorText(it);
-  const copyText = assistantCopyText(it, displayedText(display));
-  const original = display.mode === "plain" && displayedText(display) !== (it.text ?? "") ? assistantCopyText(it, it.text) : null;
-  return hoverable(v_flex().relative().w_full().min_w(0).gap(SPACE.slotGap), it, c, copyText, original)
+  const copyText = assistantCopyText(it);
+  return hoverable(v_flex().relative().w_full().min_w(0).gap(SPACE.slotGap), it, c, copyText)
     .when(Boolean(it.autonomous), (e) => e.child(h_flex().gap(5).items_center().text_size(11).text_color(t.dim).child(icon("rotate", 11)).child("on its own")))
-    .when(Boolean(it.text), (e) => e.child(div().w_full().min_w(0).text_size(14).line_height(`${SPACE.lineH}px`).child(blocks(it, c, { list: display.blocks, keyPrefix: display.keyPrefix }))))
-    .when(Boolean(statusPill), (e) => e.child(statusPill))
+    .when(Boolean(it.text), (e) => e.child(div().w_full().min_w(0).text_size(14).line_height(`${SPACE.lineH}px`).child(blocks(it, c))))
     .when(it.stopReason === "aborted", (e) => e.child(div().text_size(11.5).text_color(t.dim).child("Stopped")))
     .when(it.stopReason === "length", (e) => e.child(div().text_size(11.5).text_color(t.blocked).child("Stopped at the length limit")))
     .when(Boolean(errText), (e) => e.child(h_flex().id(`err-box-${it.id}`).w_full().min_w(0).px(10).py(8).gap(8).items_start().rounded(8)
@@ -515,8 +470,8 @@ function assistant(it, c, footer, slot) {
         findColor: c.findColor,
       })))
       .when(Boolean(c.copy && c.copied), (x) => x.child(div().flex_none().child(copyButton(`err:${it.id}`, errText, c, { size: 12, tip: "Copy error" }))))))
-    .when(showSlot, (e) => e.child(actions(it, footer, c, { text: copyText, display, chatCopy: true })))
-    .when(over, (e) => e.child(h_flex().absolute().right(0).bottom(0).pl(4).rounded(8).bg(t.background).child(actions(it, null, c, { text: copyText, display, chatCopy: true }))));
+    .when(showSlot, (e) => e.child(actions(it, footer, c, { text: copyText, chatCopy: true })))
+    .when(over, (e) => e.child(h_flex().absolute().right(0).bottom(0).pl(4).rounded(8).bg(t.background).child(actions(it, null, c, { text: copyText, chatCopy: true }))));
 }
 
 // "Thinking… 4s" (pulsing) while it streams; "Thought for 6s" after,
@@ -817,7 +772,7 @@ export function findMark(el, t) {
 
 // A work group: one summary row ("· 1 failed" in red when a step failed); open,
 // its steps as rows under it. The running group shows its live step; a finished
-// one is closed until opened. In Plain mode, technical tool counts and live peek
+// one is closed until opened. In Clean, technical tool counts and live peek
 // rows stay tucked away behind a calm label ("Working…" / "Worked for 18s").
 function groupImagesOf(items) {
   const out = [];
@@ -862,13 +817,13 @@ function group(r, c) {
     .on_click((_e, cx) => c.toggle(r.id, cx))
     .child(icon(open ? "chevron-down" : "chevron-right", 12).text_color(s.running ? f.bullet : t.dim))
     .child(div().flex_none().max_w_full().truncate().child(headText))
-    // A step that failed on the way is the agent's business in Plain mode, and most turns have one: said, not in red.
+    // A step that failed on the way is the agent's business in Clean, and most turns have one: said, not in red.
     .when(s.failed > 0, (e) => e.child(div().flex_none().text_color(plain ? t.dim : t.ansi1).child(plain ? `· ${plural(s.failed, "step")} failed` : `· ${s.failed} failed`)))
     .when(s.declined > 0, (e) => e.child(div().flex_none().text_color(t.blocked).child(`· ${s.declined} declined`)))
     .when(Boolean(imgPill), (e) => e.child(imgPill))
     .when(!plain && s.ms != null && s.ms >= 1000 && !s.running, (e) => e.child(div().flex_none().text_size(11.5).text_color(t.dim).child(duration(s.ms))))
     .child(statusIcon(s.failed && !plain ? "error" : s.declined ? "declined" : s.running ? "running" : "done", t, 12));
-  // Show a compact inline thumbnail strip directly beneath collapsed work groups (including Plain mode)
+  // Show a compact inline thumbnail strip directly beneath collapsed work groups (in Clean too)
   // whenever inlineImages is "always" (default) or the right-side gallery is closed.
   const showCollapsedStrip = !open && gImgs.length > 0 && (c.inlineImages !== "when-closed" || !c.galleryOpen);
   let collapsedStrip = null;

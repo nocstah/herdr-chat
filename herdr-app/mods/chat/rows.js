@@ -4,15 +4,15 @@
 //   among them; a lone one stays a row of its own;
 // - assistant messages that only carried tool calls (no text) are hidden,
 //   and so are info notifies (the toast says it);
-// - in Plain mode (every reply style but Full), play-by-play before more tool calls
+// - in the Clean reply style (`plainMode`), play-by-play before more tool calls
 //   folds into the work group too (isIntermediateAssistant), but an answer never does;
 // - the last assistant row of a finished run carries the run's footer
 //   (model · time · tokens · cost), or a footer row follows the run;
 // - while Pi works (or waits on a dialog), an activity row comes last;
 // - an extension's notify repeated word for word (after a resume) shows once.
-// Pure: the view calls it on every render (O(items)). The host uses isIntermediateAssistant too (host/plain.ts).
+// Pure: the view calls it on every render (O(items)).
 
-import { isDecision } from "./plain-policy.js";
+import { isDecision } from "./evidence.js";
 
 export function visible(it) {
   if (it.kind === "assistant") {
@@ -75,7 +75,7 @@ export function liveSteps(it, children) {
 }
 
 // The cards a work group shows: all of them while open; closed, the ones at work
-// (or none in Plain mode, so raw tool commands never peek beneath folded groups).
+// (or none in Clean, so raw tool commands never peek beneath folded groups).
 export function groupCards(r, open, children, plainMode = false) {
   if (open) return r.items;
   if (plainMode) return [];
@@ -120,7 +120,7 @@ export function substantive(text) {
 
 /**
  * True when a top-level assistant item is play-by-play commentary before more tool calls in
- * the same turn, which Plain mode folds into the turn's work group. Never an answer: not a
+ * the same turn, which Clean folds into the turn's work group. Never an answer: not a
  * message that ended its turn (see TURN_END), not one that streams with no tool after it yet,
  * not words for the person (substantive, or before a question or plan), and, once the run is
  * over (`working` false), not the run's last words when no answer came after them (an
@@ -180,7 +180,7 @@ export function narrationLine(text, max = 120) {
 }
 
 /**
- * Plain mode's progress line while the agent works: its newest play-by-play of this turn, folded
+ * Clean's progress line while the agent works: its newest play-by-play of this turn, folded
  * into the work group ("Let me check the header styles first."); "Writing" while words it shows
  * stream; else the kind of step at work ("Running a command"); else null. Never a step's own
  * command, path or tool name.
@@ -229,7 +229,7 @@ export function buildRows(items, state, opts = {}) {
   const flush = () => {
     if (!group) return;
     if (plainMode) {
-      // Omit settled thinking-only groups in Plain mode; fold single tools into a quiet group row too.
+      // Omit settled thinking-only groups in Clean; fold single tools into a quiet group row too.
       const hasWorkOrLive = group.some((x) => x.kind !== "thinking" || x.streaming);
       if (hasWorkOrLive) rows.push({ id: `g-${group[0].id}`, kind: "group", items: group });
       group = null;

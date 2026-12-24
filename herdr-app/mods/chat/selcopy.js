@@ -247,12 +247,11 @@ export function assistantErrorText(it) {
   return null;
 }
 
-/** Full copyable text for an assistant item: shown answer prose plus any turn error message.
+/** Full copyable text for an assistant item: its answer plus any turn error message.
  *  @param {{ text?: string | null, stopReason?: string | null, error?: string | null } | null | undefined} it
- *  @param {string | null | undefined} [displayText]
  *  @returns {string} */
-export function assistantCopyText(it, displayText = undefined) {
-  const body = typeof displayText === "string" ? displayText : String(it?.text ?? "");
+export function assistantCopyText(it) {
+  const body = String(it?.text ?? "");
   const err = assistantErrorText(it);
   return [body, err].filter((s) => typeof s === "string" && s.trim().length > 0).join("\n\n");
 }
@@ -334,7 +333,7 @@ export function toolCopyText(it, fullText = null) {
   return parts.join("\n\n");
 }
 
-/** A message's right-click menu: Copy for the active selection (its start in the label), Copy message, Copy for chat, and Copy original when simplified.
+/** A message's right-click menu: Copy for the active selection (its start in the label), Copy message, Copy for chat, and Copy original when its card shows another text.
  *  @param {string | null} selection @param {string | null | undefined} message @param {string | null | undefined} [original] */
 export function messageMenuItems(selection, message, original = null) {
   /** @type {{ id: string, label: string, text: string, icon?: string }[]} */
@@ -344,7 +343,7 @@ export function messageMenuItems(selection, message, original = null) {
     items.push({ id: "copy", label: `Copy “${flat.length > 28 ? flat.slice(0, 27) + "…" : flat}”`, text: selection });
   }
   if (message) {
-    items.push({ id: "copy-message", label: original && original !== message ? "Copy plain message" : "Copy message", text: message });
+    items.push({ id: "copy-message", label: "Copy message", text: message });
     const chatText = formatForChat(message);
     if (chatText) {
       items.push({ id: "copy-chat", label: "Copy for chat", text: chatText, icon: "message-circle" });

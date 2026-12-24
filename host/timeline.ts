@@ -53,22 +53,9 @@ export type Block =
   | { type: "mermaid"; source: string; open: boolean; svg?: string; ascii?: Span[][]; error?: string }
   | { type: "image"; alt: string; src: string; path: string; size: ImageSize | null };
 export type Usage = { input: number; output: number; cacheRead: number; cacheWrite: number; cost: number | null };
-export type PlainSummary = {
-  state: "pending" | "ready" | "fallback";
-  text?: string;
-  blocks?: Block[];
-  simpleText?: string;
-  space?: string;
-  simpleBlocks?: Block[];
-  literal?: boolean;
-  verified?: string | null;
-  hasIssues?: boolean;
-  model?: string | null;
-  reason?: string;
-};
 export type AssistantItem = Nested & {
   id: string; kind: "assistant"; ts: number; text: string; streaming: boolean; stopReason?: StopReason; error?: string; autonomous?: true;
-  blocks?: Block[]; plain?: PlainSummary; model?: string; durationMs?: number; usage?: Usage;
+  blocks?: Block[]; model?: string; durationMs?: number; usage?: Usage;
 };
 export type ThinkingItem = Nested & { id: string; kind: "thinking"; ts: number; text: string; streaming: boolean; durationMs?: number };
 export type ToolItem = Nested & {
@@ -623,7 +610,6 @@ export class Timeline {
       case "assistant_delta": {
         const it = this.blockItem(ev.index, ev.kind, now);
         if (typeof ev.delta === "string" && it.text.length < LIMITS.text) {
-          if (it.kind === "assistant") delete it.plain;
           it.text = bounded(it.text + ev.delta);
           this.dirty.add(it.id);
         }
@@ -631,11 +617,7 @@ export class Timeline {
       }
       case "assistant_block_end": {
         const it = this.blockItem(ev.index, ev.kind, now);
-        if (typeof ev.text === "string") {
-          const text = bounded(ev.text);
-          if (it.kind === "assistant" && it.text !== text) delete it.plain;
-          it.text = text;
-        }
+        if (typeof ev.text === "string") it.text = bounded(ev.text);
         if (it.kind === "thinking") {
           it.streaming = false;
           const t0 = this.msgs.get(this.msgKey)?.thinkingStart.get(ev.index);
@@ -732,9 +714,7 @@ export class Timeline {
         const known = c.blocks.get(index);
         if (!known && !b.text) return;
         const it = this.blockItem(index, "text", now) as AssistantItem;
-        const text = bounded(b.text);
-        if (it.text !== text) delete it.plain;
-        it.text = text;
+        it.text = bounded(b.text);
         it.streaming = false;
         this.dirty.add(it.id);
         lastText = it;

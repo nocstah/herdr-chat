@@ -3,10 +3,10 @@
 // Markdown files inside the chat's own Attachments folder (0600, auto-cleaned on detach/sweep)
 // and streaming per-page progress to connected clients.
 import { spawn } from "node:child_process";
-import { rmSync } from "node:fs";
-import { basename } from "node:path";
+import { existsSync, readFileSync, rmSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, join } from "node:path";
 import type { Attachments } from "./attachments.ts";
-import { resolveAgentctl } from "./plain.ts";
 
 export type DocMode = "auto" | "markitdown" | "ocr" | "tesseract";
 export type DocPausedPolicy = "tesseract" | "ask" | "off";
@@ -285,6 +285,22 @@ function defaultRunner(agentctl: string): DocPrepRunner {
       });
     },
   };
+}
+
+/** Resolves OmaRelay's `agentctl` binary from env override, inapse-spaces config.json, ~/.local/bin, or PATH. */
+export function resolveAgentctl(appHome: string | null, env: NodeJS.ProcessEnv = process.env): string {
+  const fromEnv = env.HERDR_CHAT_AGENTCTL?.trim();
+  if (fromEnv) return fromEnv;
+  if (appHome) {
+    try {
+      const raw = readFileSync(join(appHome, "mods", "inapse-spaces", "config.json"), "utf8");
+      const parsed = JSON.parse(raw) as { agentctl?: unknown };
+      if (typeof parsed?.agentctl === "string" && parsed.agentctl.trim()) return parsed.agentctl.trim();
+    } catch {}
+  }
+  const localBin = join(env.HOME || homedir(), ".local", "bin", "agentctl");
+  if (existsSync(localBin)) return localBin;
+  return "agentctl";
 }
 
 export class DocPrepManager {

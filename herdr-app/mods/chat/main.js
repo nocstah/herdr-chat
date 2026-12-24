@@ -105,7 +105,7 @@ import { Connection, hostSide, hostTerminal, readConfig, readSharedStatus, runsH
 import { KEEP_ITEMS, MAX_VIEW_ITEMS, Store, TRIM_AT } from "./store.js";
 import { OVERSCAN, Timeline, appZoom } from "./timeline.js";
 import { TOOL_PREVIEW, asLines, findMark, lineOf, planProgress, row, toolOutputSpec } from "./cards.js";
-import { copyButton, selectablePlain } from "./rich.js";
+import { copyButton, replyBlocks, selectablePlain } from "./rich.js";
 import { nextPlanOpen, samePlan } from "./plan-logic.js";
 import { fileLink, resolveFilePath } from "./paths.js";
 import { buildChatSessionIndex, extractSessionTokens, linkSessions, resolveSessionTarget, sessionLink } from "./session-links.js";
@@ -186,8 +186,7 @@ import { beginEditingQueued, discardEditingQueued, resolveComposerUp, resolveEmp
 import { GLASS_SHARED, glassColumnPalette, glassTint, resolveChatGlass } from "./glass.js";
 import { ChatPet, resolveChatPetAsset, resolveChatPetHeight, resolveDoneUserBubblePerch } from "./pet.js";
 import { ChatBoxes, carriedPet } from "./pet-boxes.js";
-import { validReplySpace } from "./plain-policy.js";
-import { DEFAULT_REPLY_STYLE, REPLY_STYLE_SHARED, REPLY_STYLES, normalizeReplyStyle, plainDisplayOf, usesRewrite, styleLabel, styleOptions, displayedText } from "./plain-prune.js";
+import { DEFAULT_REPLY_STYLE, REPLY_STYLE_SHARED, REPLY_STYLES, normalizeReplyStyle, styleLabel, styleOptions } from "./reply-style.js";
 import { COVER_SHARED, READY_SHARED, instantLaunch, startupStatus, matchesStartupDraft, isChatPreparing, isCoveredByLauncher, preparingProgress } from "./preparing.js";
 import { SHARED_PANES, buildSharedPaneEntry, formatSharedDiagnostics, mergeSharedPaneMap, nextSharedStatus, removeSharedPaneEntry, resolveSharedConnState } from "./teammate.js";
 
@@ -399,7 +398,6 @@ export default class HerdrChat extends View {
     this._galleryPubSig = null;
     this.attachmentsPolicyFile = DEFAULT_ATTACHMENTS_POLICY;
     this._timelineRowsCache = null;
-    this.plainSent = null;
     this.seenReplyStyle = this.replyStyle();
     if (shared(REPLY_STYLE_SHARED) === undefined || shared(RECAP_REPLIES_SHARED) === undefined || shared(RECAP_FOOTER_SHARED) === undefined || shared(IMAGE_GALLERY_SHARED) === undefined || shared(ATTACHMENTS_POLICY_SHARED) === undefined) {
       cx.spawn(async (cx) => {
@@ -411,8 +409,6 @@ export default class HerdrChat extends View {
           if (style !== this.replyStyleFile) {
             this.replyStyleFile = style;
             this.seenReplyStyle = this.replyStyle();
-            this.syncPlainHost(cx);
-            this.syncCode(cx);
             dirty = true;
           }
           const recapOn = typeof parsed?.display?.recapReplies === "boolean" ? parsed.display.recapReplies : DEFAULT_RECAP_REPLIES;
@@ -656,9 +652,7 @@ export default class HerdrChat extends View {
   // document may lag a new tab by a moment: tick() asks again until it knows.
   lookupPlace(cx) {
     if (this.placeLooking || Date.now() - (this.placeTried ?? 0) < 600) return;
-    // A temporary layout lookup failure must not strand a guessed pane
-    // in Clean forever. Retry slowly while a rewrite style is selected.
-    if (this.place && this.findPlace() && (this.placeFrom !== "guess" || Date.now() - this.placeTried < 15000)) return;
+    if (this.place && this.findPlace()) return;
     this.placeLooking = true;
     this.placeTried = Date.now();
     cx.spawn(async (cx) => {
@@ -674,7 +668,6 @@ export default class HerdrChat extends View {
           this.log(`place: pane ${live.pane} in tab ${live.tab} (layout document${live.machine ? ` of ${live.machine}` : ""})`);
           if (this.store.loaded) this.publishReady();
           if (this.sharedChat) this.publishShared();
-          if (this.isPlainMode() && this.findPlace()) this.syncPlainHost(cx);
           // Its host's install is that machine's: the update check compares with it, and its files
           // (images, diagrams) are under that machine's app home (imageRel).
           if (live.machine) cx.spawn(async (cx) => {
@@ -827,15 +820,8 @@ export default class HerdrChat extends View {
       && !this.store.state.dialog
       && !this.bgOpenId
       && !bgTicking(this.store.state.background);
-    const rewriting = !this.peekMode && !this.sharedChat && this.store.loaded && usesRewrite(this.replyStyle());
-    if (rewriting) {
-      if (this.place) this.findPlace();
-      this.syncPlainHost(cx);
-    }
     if (idleBg && (++this.bgTickSkip % 5) !== 0) return;
-    if (!this.peekMode && !rewriting && this.place) this.findPlace();
-    if (!rewriting && this.store.loaded && this.plainFailed) this.syncPlainHost(cx);
-    if (!this.peekMode && (!this.place || (rewriting && this.placeFrom === "guess"))) this.lookupPlace(cx);
+    if (!this.peekMode && !this.findPlace()) this.lookupPlace(cx);
     this.applyZoom();
     if (this.store.loaded && !this.sub && !this.view && !this.sharedChat) this.renameTab();
     let changed = false;
@@ -1298,7 +1284,7 @@ export default class HerdrChat extends View {
   /** Global default reply style from shared state or settings.json. */
   defaultReplyStyle() {
     const live = shared(REPLY_STYLE_SHARED);
-    return REPLY_STYLES.some(r => r.value === live) ? live : this.replyStyleFile;
+    return typeof live === "string" ? normalizeReplyStyle(live) : this.replyStyleFile;
   }
 
   /** Whether Recap predefined-answer buttons show above the Chat composer. */
@@ -1624,16 +1610,8 @@ export default class HerdrChat extends View {
     return style;
   }
 
+  /** The Clean reply style: each reply as written, the work behind it in one line (rows.js). */
   isPlainMode() { return this.replyStyle() !== "full"; }
-
-  displayFor(it) {
-    const chosen = this.replyStyle();
-    const space = usesRewrite(chosen) ? this.replySpace() : null;
-    const selected = usesRewrite(chosen) && (!space || (it.plain?.space && it.plain.space !== space)) ? "clean" : chosen;
-    const style = usesRewrite(selected) && this.expanded.has(`detail:${it.id}`)
-      ? (selected === "simple" ? "plain" : "simple") : selected;
-    return plainDisplayOf(it, { style, showRaw: this.expanded.has(`raw:${it.id}`) });
-  }
 
   openReplyStylePicker(cx) {
     const rows = styleOptions(this.replyStyleOverride, this.defaultReplyStyle());
@@ -1641,11 +1619,6 @@ export default class HerdrChat extends View {
       this.closePicker(cx);
       this.setReplyStyle(it.value, cx);
     }), cx);
-  }
-
-  clearReplyOverrides() {
-    for (const k of this.expanded) if (/^(?:raw|detail):/.test(k)) this.expanded.delete(k);
-    this._expandedVer++;
   }
 
   /** Active plain-English plan step title (from Antigravity's update_steps / plan), or null. */
@@ -1658,46 +1631,8 @@ export default class HerdrChat extends View {
     this.replyStyleOverride = style === "default" ? null : normalizeReplyStyle(style);
     this._frameReplyStyle = undefined;
     this.seenReplyStyle = this.replyStyle();
-    this.clearReplyOverrides();
     this.clearSelections(cx);
-    this.syncPlainHost(cx);
-    this.syncCode(cx);
     this.flash(styleLabel(this.replyStyle()) + (this.replyStyleOverride ? " for this chat" : " · following default"), cx);
-  }
-
-  // A guessed pane can be used to position the UI, never to authorize Recap.
-  replySpace() {
-    const p = this.place;
-    if (this.sharedChat || this.peekMode || this.placeFrom !== "doc" || !p?.space) return null;
-    if (machineOf(p.space) !== machineOf(p.pane)) return null;
-    const space = bare(p.space);
-    return validReplySpace(space) ? space : null;
-  }
-
-  retryPlain(it, cx) {
-    const space = this.replySpace();
-    if (!space || !usesRewrite(this.replyStyle())) return;
-    this.req("simplify_item", { item: it.id, force: true, space }, cx).then((r) => {
-      if (!r?.queued) this.flash("This reply can’t be simplified right now", cx);
-    }).catch(() => this.flash("Couldn’t retry · showing Clean", cx));
-  }
-
-  /** Notifies the host whether Plain mode is active for this chat so it runs Recap-engine rewrites. */
-  syncPlainHost(cx) {
-    if (this.conn?.status !== "connected" || this.sharedChat || this.peekMode) return;
-    const space = this.replySpace();
-    const enabled = usesRewrite(this.replyStyle()) && space !== null;
-    const key = `${this.conn.connects}:${enabled ? 1 : 0}:${space ?? ""}`;
-    if (key === this.plainSent || (key === this.plainFailed && Date.now() < this.plainRetryAt)) return;
-    this.plainSent = key;
-    this.plainFailed = null;
-    this.req("set_plain_mode", { enabled, space }, cx).catch(() => {
-      if (this.plainSent === key) {
-        this.plainSent = null;
-        this.plainFailed = key;
-        this.plainRetryAt = Date.now() + 5000;
-      }
-    });
   }
 
   /**
@@ -1852,7 +1787,7 @@ export default class HerdrChat extends View {
       }
       this._prioIds = ids;
     }
-    const clean = String(key).replace(/^(?:simple:|plain:|pruned:|out:|script:|diff:)/, "");
+    const clean = String(key).replace(/^(?:out:|script:|diff:)/, "");
     const colon = clean.indexOf(":");
     const itemId = colon >= 0 ? clean.slice(0, colon) : clean;
     return this._prioIds.has(itemId);
@@ -1863,7 +1798,6 @@ export default class HerdrChat extends View {
   syncCode(cx) {
     const seen = new Set();
     const items = this.store.items;
-    const style = this.replyStyle();
     const themeKey = themeSig(theme());
     const findQuery = this.find?.query?.trim() || "";
     const expandedVer = this._expandedVer;
@@ -1883,14 +1817,12 @@ export default class HerdrChat extends View {
         const hit = this._syncItemCache.get(it);
         if (
           hit &&
-          hit.style === style &&
           hit.findQuery === findQuery &&
           hit.themeKey === themeKey &&
           hit.expandedVer === expandedVer &&
           hit.copiedVer === copiedVer &&
           hit.text === it.text &&
           hit.blocks === it.blocks &&
-          hit.plain === it.plain &&
           (!hit.hasSession || hit.sessionGen === getSessionGen())
         ) {
           let ok = true;
@@ -1907,24 +1839,12 @@ export default class HerdrChat extends View {
           }
         }
       }
-      const display = this.displayFor(it);
-      const list = display.blocks;
-      if (!list?.length) {
-        if (!it.streaming) {
-          this._syncItemCache.set(it, {
-            style, findQuery, themeKey, expandedVer, copiedVer,
-            text: it.text, blocks: it.blocks, plain: it.plain,
-            hasSession: false, sessionGen: -1, keys: [],
-          });
-        }
-        continue;
-      }
-      const entries = groupVerificationBlocks(list, Boolean(display.keyPrefix));
+      const entries = groupVerificationBlocks(replyBlocks(it));
       /** @type {Array<{ block: any, keySuffix: string }>} */
       const visible = [];
       for (const entry of entries) {
         if (entry.kind === "verification") {
-          const toggleKey = `verif:${display.keyPrefix}${it.id}:${entry.index}`;
+          const toggleKey = `verif:${it.id}:${entry.index}`;
           if (verificationOpen(entry, this.expanded, toggleKey, findQuery)) {
             visible.push(...entry.blocks);
           }
@@ -1939,7 +1859,7 @@ export default class HerdrChat extends View {
         const { block: b, keySuffix } = visible[k];
         // Markdown: once the stream moved past it. Code: once its fence closed.
         if (b.type === "markdown" ? it.streaming && k === last : b.type !== "code" || b.open) continue;
-        const key = `${display.keyPrefix}${it.id}:${keySuffix}`;
+        const key = `${it.id}:${keySuffix}`;
         seen.add(key);
         itemKeys.push(key);
         if (!this.sharedChat && b.type === "markdown" && b.text && extractSessionTokens(b.text).length) {
@@ -1949,8 +1869,8 @@ export default class HerdrChat extends View {
       }
       if (!it.streaming) {
         this._syncItemCache.set(it, {
-          style, findQuery, themeKey, expandedVer, copiedVer,
-          text: it.text, blocks: it.blocks, plain: it.plain,
+          findQuery, themeKey, expandedVer, copiedVer,
+          text: it.text, blocks: it.blocks,
           hasSession, sessionGen: hasSession ? getSessionGen() : -1, keys: itemKeys,
         });
       }
@@ -2017,7 +1937,7 @@ export default class HerdrChat extends View {
     const block = b ?? this.code.block(key);
     if (!block) return;
     const cur = this.codeViews.get(key);
-    const resolvedItemId = itemId ?? cur?.props?.itemId ?? this.code.wanted.get(key)?.props?.itemId ?? String(key).replace(/^(?:simple|plain|pruned):/, "").split(":")[0];
+    const resolvedItemId = itemId ?? cur?.props?.itemId ?? this.code.wanted.get(key)?.props?.itemId ?? String(key).split(":")[0];
     let props;
     if (block.type === "markdown") {
       const md = block.text ?? "";
@@ -2087,7 +2007,6 @@ export default class HerdrChat extends View {
       this.scheduleLazyFlush(cx);
       if (!this.sharedChat && !this.sessionIdx) this.sessionIndex();
       this.syncCode(cx);
-      this.syncPlainHost(cx);
       this.publishReady();
       if (this.sharedChat) this.publishShared();
       if (!wasLoaded && !this.isSharedReadOnly()) {
@@ -2122,7 +2041,7 @@ export default class HerdrChat extends View {
         this.full.delete(it.id);
         this.forgetLazyForItem(it);
       }
-      if (dropped.length || rec.upsert?.some((it) => (it.kind === "assistant" && (it.blocks || it.plain)) || (it.kind === "tool" && this.expanded.has(it.id)))) this.syncCode(cx);
+      if (dropped.length || rec.upsert?.some((it) => (it.kind === "assistant" && it.blocks) || (it.kind === "tool" && this.expanded.has(it.id)))) this.syncCode(cx);
     } else if (rec.t === "toast") {
       notify({ title: this.providerName(), body: rec.text, level: rec.level === "warning" ? "warning" : rec.level === "error" ? "error" : "info" });
       this.log(`toast ${rec.level}: ${rec.text}`);
@@ -2799,9 +2718,7 @@ export default class HerdrChat extends View {
     if (REPLY_STYLES.some(r => r.value === name)) return this.setReplyStyle(name, cx);
     if (name === "copy") {
       const last = [...this.store.items].reverse().find((it) => it.kind === "assistant" && it.text?.trim());
-      const text = last
-        ? assistantCopyText(last, displayedText(this.displayFor(last)))
-        : this.store.lastAssistantText();
+      const text = last ? assistantCopyText(last) : this.store.lastAssistantText();
       if (text) {
         cx.write_to_clipboard(text);
         this.copied = text.length;
@@ -4461,7 +4378,6 @@ export default class HerdrChat extends View {
 
   toggle(id, cx) {
     this.timeline.clearOsc();
-    if (/^(?:raw|detail):/.test(id)) this.clearSelections(cx);
     const hadOut = this.expanded.has(`out:${id}`) || this.expanded.has(`script:${id}`);
     if (id.startsWith("g-")) {
       const r = buildRows(this.store.items, this.store.state).find((x) => x.id === id);
@@ -6571,7 +6487,7 @@ export default class HerdrChat extends View {
               : it.kind === "user"
                 ? typedText(it)
                 : it.kind === "assistant"
-                  ? assistantCopyText(it, displayedText(this.displayFor(it)))
+                  ? assistantCopyText(it)
                   : it.kind === "notice"
                     ? noticeText(it)
                     : it.kind === "plan"
@@ -6592,7 +6508,7 @@ export default class HerdrChat extends View {
               : it.kind === "user"
                 ? typedText(it)
                 : it.kind === "assistant"
-                  ? assistantCopyText(it, displayedText(this.displayFor(it)))
+                  ? assistantCopyText(it)
                   : it.kind === "notice"
                     ? noticeText(it)
                     : it.kind === "plan"
@@ -7522,7 +7438,7 @@ export default class HerdrChat extends View {
     if (s.provider === "codex" && s.activityText === "∞ Sleeping") {
       return { text: "∞ Sleeping · send a message to steer", since: null };
     }
-    // Plain mode: what the agent last said it was doing, else the kind of step at work, in plain words
+    // Clean: what the agent last said it was doing, else the kind of step at work, in plain words
     // (the work group above it stays folded, so no raw command or path shows).
     if (this.isPlainMode()) return { text: plainProgress(this.store.items) ?? this.plainStep() ?? "Working", since: null };
     const live = typeof s.activityText === "string" && s.activityText.trim() ? s.activityText.trim() : null;
@@ -7795,8 +7711,7 @@ export default class HerdrChat extends View {
       imageRel: (p, opts) => this.imageRel(p, opts), imagePending: (p) => this.imagePending(p), imageThumb: (p) => this.imageThumb(p),
       quote: (/** @type {any} */ it, /** @type {import("gpui-kit").Context} */ cx, /** @type {string | null} */ shownText = null) => this.quote(it, cx, shownText),
       messageMenu: (/** @type {any} */ it, /** @type {string} */ text, /** @type {string | null} */ original = null) => this.openMessageMenu({ it, text, original }),
-      plainMode, replyStyle: this.replyStyle(), displayFor: (it) => this.displayFor(it),
-      retryPlain: this.sharedChat ? null : (it, cx) => this.retryPlain(it, cx),
+      plainMode,
       plainStep: plainMode ? this.plainStep() : null,
       onSelect: (/** @type {string} */ vid, /** @type {any} */ sel, /** @type {any} */ meta, /** @type {import("gpui-kit").Context} */ cx) => this.onTextSelection(vid, sel, meta, cx),
       findQuery,
@@ -7875,12 +7790,6 @@ export default class HerdrChat extends View {
     if (this.replyStyle() !== this.seenReplyStyle) {
       if (this.seenReplyStyle !== undefined) this.clearSelections(cx);
       this.seenReplyStyle = this.replyStyle();
-      this.clearReplyOverrides();
-      cx.timer.after(0, (cx) => {
-        this.syncPlainHost(cx);
-        this.syncCode(cx);
-        cx.notify();
-      });
     }
     this._frameCtx = null;
     const rows = (this.rows = this.cachedRows(plainMode));
@@ -8463,17 +8372,6 @@ export default class HerdrChat extends View {
         this.store.prepend(older, d?.hasOlder);
         this.syncCode(cx);
         this.scheduleLazyFlush(cx);
-        const space = this.replySpace();
-        if (usesRewrite(this.replyStyle()) && space) {
-          let asked = 0;
-          for (let i = older.length - 1; i >= 0 && asked < 6; i--) {
-            const it = older[i];
-            if (it?.kind === "assistant" && !it.parent && !it.streaming && it.stopReason !== "toolUse" && it.text?.trim() && it.plain?.state !== "ready") {
-              asked++;
-              this.req("simplify_item", { item: it.id, space }, cx).catch(() => {});
-            }
-          }
-        }
       } catch (e) {
         this.flash(`history: ${message(e)}`, cx);
       } finally {

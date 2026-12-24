@@ -5,7 +5,6 @@ import { WebSocketServer, WebSocket } from "ws";
 import { LineFramer, MAX_RECORD_BYTES } from "./framing.ts";
 import type { Chat, Patch, Sink } from "./chat.ts";
 import { hostBuild } from "./build.ts";
-import { validReplySpace } from "./plain.ts";
 
 export const PROTOCOL_VERSION = 1;
 const HELLO_TIMEOUT_MS = 5000;
@@ -101,7 +100,6 @@ class Client {
   ready = false;
   kind = "unknown";
   lazyImages = false;
-  replySpace: string | null = null;
   constructor(peer: Peer) {
     this.peer = peer;
   }
@@ -242,27 +240,8 @@ export class ChatServer implements Sink {
     const closed = (): void => {
       clearTimeout(timer);
       this.clients.delete(client);
-      if (client.replySpace && !this.hasRewriteClient()) this.chat.setPlainMode(false, null);
     };
     return { receive, closed };
-  }
-
-  private hasRewriteClient(): boolean {
-    return Array.from(this.clients).some(c => c.replySpace !== null);
-  }
-
-  /** A second window reading Full must not stop the first window's rewrite.
-   * A move invalidates any remaining requests tied to the previous space. */
-  private setReplyScope(client: Client, rec: Record<string, unknown>) {
-    const space = typeof rec.space === "string" && validReplySpace(rec.space) ? rec.space : null;
-    if (space && rec.enabled === true) {
-      for (const c of this.clients) if (c.replySpace !== space) c.replySpace = null;
-      client.replySpace = space;
-      return this.chat.setPlainMode(true, space);
-    }
-    client.replySpace = null;
-    if (!this.hasRewriteClient()) this.chat.setPlainMode(false, null);
-    return { enabled: false };
   }
 
   private async request(client: Client, rec: Record<string, unknown>): Promise<void> {
@@ -271,9 +250,7 @@ export class ChatServer implements Sink {
     try {
       let payload = op === "queue_tab" && client.kind === "mod" ? { ...rec, ownerCid: client.cid } : rec;
       if (op === "history" && client.lazyImages) payload = { ...payload, lazyImages: true };
-      const data = op === "set_plain_mode" ? this.setReplyScope(client, rec)
-        : op === "simplify_item" && (!client.replySpace || client.replySpace !== rec.space) ? { queued: false }
-        : await this.chat.op(op, payload);
+      const data = await this.chat.op(op, payload);
       // An op's effects reach every client before its result.
       this.chat.flush();
       client.send({ t: "res", id, ok: true, data: data ?? {} });

@@ -254,7 +254,7 @@ function edges(b) {
   return { first: HEADING.test(lines[0] ?? ""), last: HEADING.test(lines[lines.length - 1] ?? "") };
 }
 
-function renderOneBlock(b, key, prefix, it, c, gap) {
+function renderOneBlock(b, key, it, c, gap) {
   // A finished block's retained view (main.js, retained.js) goes into the element it would be in; one that
   // was released comes back null, and the block draws inline as a streaming one does.
   const mounted = (wrap) => c.mountView?.(key, (view) => div().pt(gap).child(wrap(view))) ?? null;
@@ -286,9 +286,9 @@ function renderOneBlock(b, key, prefix, it, c, gap) {
 
 // Collapsible Verification section (`### Verification`, `## Tests`, etc.): starts collapsed behind a
 // clickable arrow when checks pass, and auto-expands when any check failed, errored, was skipped, or couldn't run.
-function verificationSection(entry, prefix, it, c, gap) {
+function verificationSection(entry, it, c, gap) {
   const t = c.t;
-  const toggleKey = `verif:${prefix}${it.id}:${entry.index}`;
+  const toggleKey = `verif:${it.id}:${entry.index}`;
   const open = verificationOpen(entry, c.expanded, toggleKey, c.findQuery);
   const meta = entry.hasIssues ? "Check issues" : entry.itemCount > 0 ? plural(entry.itemCount, "check") : null;
   const head = h_flex()
@@ -311,31 +311,34 @@ function verificationSection(entry, prefix, it, c, gap) {
     const e = edges(item.block);
     const innerGap = above(e.first, innerPrev && { heading: innerPrev.last });
     innerPrev = e;
-    return renderOneBlock(item.block, `${prefix}${it.id}:${item.keySuffix}`, prefix, it, c, innerGap);
+    return renderOneBlock(item.block, `${it.id}:${item.keySuffix}`, it, c, innerGap);
   });
   return v_flex().w_full().min_w(0).pt(gap).gap(4)
     .child(h_flex().child(head))
     .child(v_flex().w_full().min_w(0).ml(6).pl(10).border_l_2().border_color(entry.hasIssues ? alpha(t.blocked, 0.45) : t.border).children(inner));
 }
 
-// An assistant message's body (`opts.list` / `opts.keyPrefix` allow Plain mode to swap in simplified blocks).
-export function blocks(it, c, opts = {}) {
-  const list = opts.list?.length ? opts.list : (it.blocks?.length ? it.blocks : [{ type: "markdown", text: it.text ?? "" }]);
-  const prefix = opts.keyPrefix ?? "";
-  const entries = groupVerificationBlocks(list, Boolean(prefix));
+/** An assistant message's rich blocks (render.ts), its text as one while it has none. @param {any} it @returns {any[]} */
+export function replyBlocks(it) {
+  return it.blocks?.length ? it.blocks : [{ type: "markdown", text: it.text ?? "" }];
+}
+
+// An assistant message's body.
+export function blocks(it, c) {
+  const entries = groupVerificationBlocks(replyBlocks(it));
   let prev = null;
   return v_flex().min_w(0).children(entries.map((entry) => {
     if (entry.kind === "verification") {
       const gap = above(true, prev && { heading: prev.last });
       prev = { first: true, last: false };
-      return verificationSection(entry, prefix, it, c, gap);
+      return verificationSection(entry, it, c, gap);
     }
     const b = entry.block;
-    const key = `${prefix}${it.id}:${entry.keySuffix}`;
+    const key = `${it.id}:${entry.keySuffix}`;
     const e = edges(b);
     const gap = above(e.first, prev && { heading: prev.last });
     prev = e;
-    return renderOneBlock(b, key, prefix, it, c, gap);
+    return renderOneBlock(b, key, it, c, gap);
   }));
 }
 

@@ -60,6 +60,8 @@ test("messageMenuItems: Copy for the selection (its start in the label), then Co
   assert.equal(items[2].text, "The whole answer.");
   assert.deepEqual(messageMenuItems(null, "x").map((i: { id: string }) => i.id), ["copy-message", "copy-chat"]);
   assert.deepEqual(messageMenuItems(null, ""), []);
+  // A card with a readable version of a raw text (another agent's event, answers to Codex) offers the raw text as well.
+  assert.deepEqual(messageMenuItems(null, "Done", "<event>Done</event>").map((i: { label: string }) => i.label), ["Copy message", "Copy for chat", "Copy original"]);
 });
 
 test("activityMenuItems, formatActivityLog, and activityRowIds support Activity drawer selection and copy", () => {
@@ -406,9 +408,9 @@ test("copy helpers cover assistant errors, notices, plans, quota warnings, and t
   assert.equal(assistantErrorText({ stopReason: "aborted", error: "cancelled" }), null);
   assert.equal(assistantErrorText({ stopReason: "stop" }), null);
 
-  assert.equal(assistantCopyText({ text: "", stopReason: "error", error: err404 }, ""), err404);
-  assert.equal(assistantCopyText({ text: "Partial reply", stopReason: "error", error: err404 }, "Partial reply"), `Partial reply\n\n${err404}`);
-  assert.equal(assistantCopyText({ text: "All good", stopReason: "stop" }, "All good"), "All good");
+  assert.equal(assistantCopyText({ text: "", stopReason: "error", error: err404 }), err404);
+  assert.equal(assistantCopyText({ text: "Partial reply", stopReason: "error", error: err404 }), `Partial reply\n\n${err404}`);
+  assert.equal(assistantCopyText({ text: "All good", stopReason: "stop" }), "All good");
 
   assert.equal(noticeText({ text: "Model switch failed" }), "Model switch failed");
   assert.equal(noticeText({ spans: [{ text: "Pi: " }, { text: "No matching models", fg: "ansi1" }] }), "Pi: No matching models");

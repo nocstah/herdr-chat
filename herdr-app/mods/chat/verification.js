@@ -6,7 +6,7 @@
 // clickable arrow: collapsed by default when checks pass, auto-expanded when any check
 // failed, errored, was skipped, or could not run.
 
-import { checkEvidence, isDecision } from "./plain-policy.js";
+import { checkEvidence, isDecision } from "./evidence.js";
 
 const FENCE_OPEN_RE = /^([ \t]*)(`{3,}|~{3,})([^\n]*)$/;
 const HEADING_RE = /^ {0,3}(#{1,6})\s+(.*?)\s*$/;
@@ -98,11 +98,8 @@ function blockText(b) {
  *   | { kind: "verification", index: number, title: string, level: number, blocks: Array<{ block: any, keySuffix: string, origIndex: number }>, hasIssues: boolean, itemCount: number, searchText: string }
  * >}
  */
-export function groupVerificationBlocks(list, simplified = false) {
-  // The two summaries already classify checks. Never hide a retained question,
-  // command or unknown result behind a second verification fold.
+export function groupVerificationBlocks(list) {
   if (!Array.isArray(list) || !list.length) return [];
-  if (simplified) return list.map((block, i) => ({ kind: "block", block, keySuffix: String(i), origIndex: i }));
   const lastIdx = list.length - 1;
   const firstB = list[0];
   const lastB = list[lastIdx];
@@ -142,7 +139,7 @@ export function groupVerificationBlocks(list, simplified = false) {
       blocks: active.blocks,
       hasIssues: verificationHasIssues(combined) || status.hasIssues,
       confirmed: status.status === "passed",
-      keepOpen: !status.label || active.blocks.some(x => x.block.type === "image" || /^\s*!\s/m.test(blockText(x.block))),
+      keepOpen: status.status === "unknown" || active.blocks.some(x => x.block.type === "image" || /^\s*!\s/m.test(blockText(x.block))),
       itemCount,
       searchText: `${active.title}\n${combined}`,
     });

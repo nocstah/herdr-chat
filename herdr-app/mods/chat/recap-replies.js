@@ -4,7 +4,7 @@
 // - When idle/settled, renders a calm End-of-Turn Recap row at the bottom of the chat timeline:
 //   * Smart density (`display.recapFooter`: "smart" | "expanded" | "compact" | "off"):
 //     - Normal panes (live turn end or cold return) -> expanded Briefing Card (Ctrl+O Activity & plan steps auto-collapse).
-//     - Plain mode or narrow/short split pane -> 1-line compact bar (click to expand; × to dismiss).
+//     - Clean replies or narrow/short split pane -> 1-line compact bar (click to expand; × to dismiss).
 //   * When the expanded card is visible at the bottom of the timeline (`sticky`), embeds the `1`–`4` NEEDS YOU
 //     Quick Replies directly inside the card so there is zero duplicate bar above the composer; when scrolled up
 //     or collapsed to 1-line compact, falls back to the sticky `#recap-reply-bar` above the composer.

@@ -306,9 +306,9 @@ async function setFirstFace(arg) {
   await fs.writeFile(SETTINGS(), JSON.stringify(withFace(settings, face, agent), null, 2) + "\n");
 }
 
-/** `new-chat.reply-style:<full|clean|plain|simple>`: persists settings.json's display.replyStyle and broadcasts live to open chats. */
+/** `new-chat.reply-style:<full|clean>`: persists settings.json's display.replyStyle and broadcasts live to open chats. */
 async function setReplyStyle(arg) {
-  if (!REPLY_STYLES.includes(arg)) throw new Error("Choose Full, Clean, Plain or Simple.");
+  if (!REPLY_STYLES.includes(arg)) throw new Error(`reply-style takes full or clean, not "${arg}".`);
   const settings = await readSettings();
   if (settings?.display?.replyStyle !== arg) {
     await fs.mkdir(`${appHome()}/data/herdr-chat`, { recursive: true });

@@ -561,7 +561,7 @@ export function computeRecapDelta(brief, seen) {
  * Smart density defaults:
  * - Normal panes -> expanded Briefing Card (Ctrl+O Activity and plan steps auto-collapse to give it room).
  * - Narrow/short split panes (`colW < 420` or `viewH < 340`) -> compact 1-line bar (click to expand).
- * - Plain mode -> compact 1-line bar (avoids repeating the plain-English reply directly above).
+ * - Clean replies (`plainMode`) -> compact 1-line bar (Clean keeps everything around the reply small).
  * @param {{
  *   mode?: string,
  *   brief: ReturnType<typeof extractRecapBrief>,
@@ -617,7 +617,7 @@ export function resolveRecapFooterState(opts) {
     layout = "compact";
   } else {
     // Smart adaptive density: stay expanded on normal panes (Ctrl+O & plan steps auto-collapse for room);
-    // only auto-compact in tight split panes or Plain mode (where the message above is already summarized).
+    // only auto-compact in tight split panes or the Clean reply style (which keeps everything around the reply small).
     const tightPane = (opts.colW > 0 && opts.colW < 420) || (opts.viewH > 0 && opts.viewH < 340);
     if (tightPane || opts.plainMode) layout = "compact";
     else layout = "expanded";

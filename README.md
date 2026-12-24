@@ -25,13 +25,10 @@ https://github.com/user-attachments/assets/cefe4c53-19f6-4c3b-8188-f8480f4c2816
   Claude Code and Codex. Each control shows only where the agent supports it.
 - **Readable answers** - streaming markdown, highlighted code, Mermaid
   diagrams you can zoom, and tool cards with diffs and exit codes.
-- **Reply styles** - choose Full, Clean, Plain or Simple in the chat footer
-  or use `/full`, `/clean`, `/plain` or `/simple`. Full is the original view.
-  Clean shows each reply exactly as written and tucks the work steps into one
-  line, without AI. Plain explains the result, and Simple gives a short
-  takeaway. Both use the same OmaRelay Recap request when enabled, with Clean
-  as the fallback. Choose **Show full** on an individual reply or
-  **Use default** to follow the global setting again.
+- **Reply styles** - choose Full or Clean in the chat footer, or use `/full`
+  or `/clean`. Full is the original view. Clean shows each reply exactly as
+  written and tucks the work steps into one line. **Use default** follows the
+  global setting again.
 - **Approvals** - allow once, always, or deny with a reason, by key.
 - **Steer or queue** - while the agent works, Enter steers it and ⌥Enter
   queues a follow-up. Queued messages can be edited, moved or removed.

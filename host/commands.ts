@@ -60,8 +60,6 @@ export function builtins(ctx: BuiltinContext): Command[] {
   out.push(B("copy", "Copy the last answer", "client"));
   out.push(B("btw", "Ask a quick side question in a split pane", "client", "[question]"));
   out.push(B("clean", "Keep replies as written, with the work steps tucked away", "client"));
-  out.push(B("plain", "Explain replies in everyday language", "client"));
-  out.push(B("simple", "Show the main outcome and what needs you", "client"));
   out.push(B("full", "Show full technical replies and details for this chat", "client"));
   out.push(B("transcript", "Show the plain transcript", "client"));
   out.push(B("gallery", "Toggle the right-side image gallery", "client", "[on|off|auto|manual]"));
@@ -88,7 +86,7 @@ export function builtins(ctx: BuiltinContext): Command[] {
 }
 
 /** Every core built-in name, offered or not: an agent command with one of these names is never listed. */
-const ALL_BUILTIN_NAMES = new Set(["model", "thinking", "compact", "new", "clear", "name", "resume", "reload", "copy", "btw", "clean", "plain", "simple", "full", "transcript", "gallery", "tui", "login", "settings", "scoped-models", "fork"]);
+const ALL_BUILTIN_NAMES = new Set(["model", "thinking", "compact", "new", "clear", "name", "resume", "reload", "copy", "btw", "clean", "full", "transcript", "gallery", "tui", "login", "settings", "scoped-models", "fork"]);
 
 export function mergeCommands(
   builtin: Command[],

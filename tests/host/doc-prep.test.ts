@@ -1,10 +1,10 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Attachments } from "../../host/attachments.ts";
-import { DocPrepError, DocPrepManager, type DocPrepRunner } from "../../host/doc-prep.ts";
+import { DocPrepError, DocPrepManager, resolveAgentctl, type DocPrepRunner } from "../../host/doc-prep.ts";
 // @ts-expect-error: a mod's plain JavaScript, with no declarations (it loads as is in the app)
 import { chipSendPath, docChipBadge, docChipTooltip, hasConvertingDocs, isConvertibleDocPath, nextToggleMode, recommendFileMode } from "../../herdr-app/mods/chat/doc-logic.js";
 // @ts-expect-error: a mod's plain JavaScript, with no declarations (it loads as is in the app)
@@ -154,4 +154,17 @@ describe("Attachments preview & DocPrepManager", () => {
       setTimeout(() => mgr.cancel("j2"), 30);
       await assert.rejects(slow, (err: any) => err instanceof DocPrepError && err.code === "cancelled");
     }));
+});
+
+describe("resolveAgentctl", () => {
+  it("takes the environment's agentctl, else the one Inapse Spaces was installed with, else ~/.local/bin or PATH", () => withTemp((dir) => {
+    assert.equal(resolveAgentctl(dir, { HOME: dir }), "agentctl");
+    mkdirSync(join(dir, ".local", "bin"), { recursive: true });
+    writeFileSync(join(dir, ".local", "bin", "agentctl"), "");
+    assert.equal(resolveAgentctl(null, { HOME: dir }), join(dir, ".local", "bin", "agentctl"));
+    mkdirSync(join(dir, "mods", "inapse-spaces"), { recursive: true });
+    writeFileSync(join(dir, "mods", "inapse-spaces", "config.json"), JSON.stringify({ agentctl: "/custom/agentctl" }));
+    assert.equal(resolveAgentctl(dir, { HOME: dir }), "/custom/agentctl");
+    assert.equal(resolveAgentctl(dir, { HOME: dir, HERDR_CHAT_AGENTCTL: "/env/agentctl" }), "/env/agentctl");
+  }));
 });

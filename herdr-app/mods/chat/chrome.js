@@ -4,7 +4,7 @@
 // lanes, the plan strip, and the empty state's title.
 // Extension-agnostic: statuses and widgets are shown by key, as sent.
 
-import { styleLabel } from "./plain-prune.js";
+import { styleLabel } from "./reply-style.js";
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Popover, Scrollbar, TextView } from "gpui-base";
 import { MOD, alpha, count, icon, money, monoFont, plural, providerIcon, spans, spansText, spinner, unwrapHc } from "./util.js";
@@ -154,7 +154,7 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
   const branch = tiny ? null : branchChip(v, t, { width: Math.round(width * 0.6) });
   if (branch) left.push(branch);
 
-  // Right: Image Gallery chip, Plain/Full reply style toggle (this chat), context, model + effort, permission mode.
+  // Right: Image Gallery chip, the reply style (this chat), context, model + effort, permission mode.
   const right = [];
   if (typeof v.sessionMedia === "function" && !v.hasPaneGalleryHeader?.()) {
     const media = v.sessionMedia();
@@ -166,10 +166,10 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
   const isShared = Boolean(v.sharedChat);
   if (!tiny && !isShared && typeof v.isPlainMode === "function") {
     const plain = v.isPlainMode();
-    const label = styleLabel(v.replyStyle?.() ?? (plain ? "plain" : "full"));
+    const label = styleLabel(plain ? "clean" : "full");
     const chip = underChip("chip-reply-style", t, {
       color: plain ? t.accent : t.dim,
-      tip: `Reply style · ${label} for this chat · choose Full, Clean, Plain or Simple`,
+      tip: `Reply style · ${label} for this chat · choose Full or Clean`,
       onClick: (_e, cx) => v.control("chip:reply-style", cx),
     })
       .when(plain, (e) => e.bg(alpha(t.accent, 0.14)))
