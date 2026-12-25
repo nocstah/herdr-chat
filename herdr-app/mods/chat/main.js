@@ -1507,8 +1507,12 @@ export default class HerdrChat extends View {
   jumpToItem(itemId, cx, expectedTime = null) {
     if (!itemId) return;
     const seq = ++this.jumpSeq;
+    const session = this.store.state.sessionFile;
     cx.spawn(async (cx) => {
-      const session = this.store.state.sessionFile;
+      // Shared jumps arrive during render. spawn begins synchronously, so even
+      // an already-loaded row must wait for the frame before calling notify.
+      await cx.sleep(0);
+      if (seq !== this.jumpSeq || this.closed || session !== this.store.state.sessionFile) return;
       while (!this.store.get(itemId) && this.store.hasOlder && this.store.items.length) {
         try {
           const before = this.store.items[0].id;
@@ -1530,7 +1534,7 @@ export default class HerdrChat extends View {
       const rows = buildRows(this.store.items, this.store.state, { plainMode: this.isPlainMode() });
       const r = rows.find((x) => x.id === itemId || (x.kind === "group" && x.items.some((it) => it.id === itemId)));
       if (!r) {
-        this.flash("That command is no longer in the loaded timeline", cx);
+        this.flash("That message is no longer in the loaded timeline", cx);
         return;
       }
       if (r.kind === "group" && !(this.groups.get(r.id) ?? defaultOpen(r))) this.groups.set(r.id, true);
@@ -4687,7 +4691,7 @@ export default class HerdrChat extends View {
     this.pointerIn = hovered;
     if (!hovered || !this.keysElsewhere) return;
     const at = (this.pointerInAt = Date.now());
-    cx.timer.after(HOVER_CLAIM_MS, () => {
+    cx.timer.after(HOVER_CLAIM_MS, (cx) => {
       if (!this.pointerIn || this.pointerInAt !== at) return;
       const me = this.myPane();
       if (!mayClaim({ composerFocused: this.composer.focused, busy: this.keysBusy(), keysElsewhere: Boolean(this.keysElsewhere), focused: focused(), pane: me?.pane ?? null, tab: me?.tab ?? null })) return;

@@ -335,6 +335,42 @@ test("HerdrChat shows Editing queued bar with Delete, detaches edit chips, prese
     assert.equal(abortCalls, 0, "Esc on emptied queued edit must delete edit, not abort the working agent");
     assert.equal(flashes.at(-1), "Deleted queued steer");
 
+    // The host starts spawn synchronously, including during render. A jump to an
+    // already-loaded reply must yield before notifying and cancel on a session swap.
+    const nav = Object.create(chat);
+    const row = { id: "a7", kind: "assistant", text: "Example", ts: 123 };
+    const revealed: string[] = [];
+    nav.jumpSeq = 0;
+    nav.store = { state: { sessionFile: "first", phase: "idle" }, items: [row], get: () => row };
+    nav.timeline = { reveal: (id: string) => revealed.push(id) };
+    nav.debug = { mark() {} };
+    nav.groups = new Map();
+    nav.isPlainMode = () => false;
+    let frames = 0;
+    const frame: any = {
+      spawn(fn: (c: any) => Promise<unknown>) { spawned.push(fn(frame)); },
+      sleep: async () => {}, timer: { after() {} }, notify() { frames++; },
+    };
+    nav.jumpToItem(row.id, frame, row.ts);
+    assert.deepEqual(revealed, []);
+    assert.equal(frames, 0);
+    await Promise.all(spawned.splice(0));
+    assert.deepEqual(revealed, ["a7"]);
+    assert.equal(frames, 1);
+    nav.jumpToItem(row.id, frame, row.ts);
+    nav.store.state.sessionFile = "second";
+    await Promise.all(spawned.splice(0));
+    assert.equal(frames, 1);
+    nav.myPane = () => ({ pane: "p1", tab: "tb1" });
+    nav.keysBusy = () => false;
+    nav.keysElsewhere = true;
+    nav.composer = { focused: false };
+    nav.hoverClaim(true, {
+      notify() { assert.fail("hover must use the timer's live context"); },
+      timer: { after(_ms: number, fn: (c: any) => void) { fn(frame); } },
+    });
+    assert.equal(frames, 2);
+
     // The cards share the composer with the queue. Navigate without changing its contents.
     chat._hasInapseSpaces = true;
     chat.memory.resourceCount = 2;
