@@ -286,6 +286,9 @@ export class ChatServer implements Sink {
   toast(level: "info" | "warning" | "error", text: string): void {
     for (const c of this.clients) c.send({ t: "toast", level, text });
   }
+  sendSettled(clientSendId: string, disposition: string): void {
+    for (const c of this.clients) if (c.kind === "mod") c.send({ t: "send_settled", clientSendId, disposition });
+  }
   sendRejected(info: { clientSendId?: string; text: string; images: string[]; reason: string }): void {
     for (const c of this.clients) c.send({ t: "send_rejected", ...info });
   }

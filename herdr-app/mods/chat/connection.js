@@ -193,7 +193,7 @@ export class Connection {
       for (const [id, p] of this.pending) {
         if (now > p.deadline) {
           this.pending.delete(id);
-          p.reject(new Error(`${p.op}: no reply from the host`));
+          p.reject(Object.assign(new Error(`${p.op}: no reply from the host`), { uncertain: p.op === "send" }));
         }
       }
     });
@@ -336,13 +336,13 @@ export class Connection {
       this.pending.set(id, { resolve, reject, op, deadline: Date.now() + timeout });
       link.send({ t: "req", id, op, ...args }).catch((e) => {
         this.pending.delete(id);
-        reject(e);
+        reject(op === "send" ? Object.assign(new Error("Send interrupted"), { uncertain: true }) : e);
       });
     });
   }
 
   failPending(why) {
-    for (const [, p] of this.pending) p.reject(new Error(why));
+    for (const [, p] of this.pending) p.reject(Object.assign(new Error(why), { uncertain: p.op === "send" }));
     this.pending.clear();
   }
 

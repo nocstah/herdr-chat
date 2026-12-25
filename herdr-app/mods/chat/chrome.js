@@ -131,7 +131,9 @@ function underChip(id, t, { tip, onClick, color } = {}) {
 export function underRow(v, t, { width, lead = [], hint = null, hintColor = null }) {
   const s = v.store.state;
   const caps = s.capabilities ?? null; // what this agent can do (null until the host says)
-  const tier = footerTier(width);
+  const resources = !v.sharedChat && !v.sub && !v.peekMode && v._hasInapseSpaces === true && v.memory;
+  const resourcesWidth = resources ? (width >= 700 ? 94 : 36) : 0;
+  const tier = footerTier(width - resourcesWidth);
   v.footerTier = tier;
   const tiny = tier === "xs", small = tiny || tier === "sm";
   const drawn = []; // what it draws, by name (the dump: footerChips)
@@ -139,6 +141,19 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
   // Left: the + (a reply), the folder (a click copies its path), its branch, the statuses.
   const left = [];
   const leadEls = lead.filter(Boolean);
+  const leadWidth = leadEls.length * 26 + resourcesWidth;
+  if (resources) {
+    const n = v.memory.resourceCount;
+    leadEls.push(underChip("chip-resources", t, {
+      tip: n ? `${n} new replies with possible links or files` : "Find links and files in this conversation",
+      color: n ? t.accent : t.muted,
+      onClick: (_e, cx) => { cx.stop_propagation(); v.control("chip:resources", cx); },
+    }).accessibility_label("Chat resources").on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(icon("file-text", 13))
+      .when(width >= 700, el => el.child("Resources"))
+      .when(Boolean(n), el => el.child(n > 99 ? "99+" : String(n))));
+    drawn.push("resources");
+  }
   if (leadEls.length) {
     left.push(h_flex().id("under-lead").flex_none().gap(0).items_center().mr(2).children(leadEls));
     drawn.push("lead");
@@ -239,7 +254,7 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
     const priority = (key) => key === "codex-tip" ? 2 : key === "codex-limits" ? 1 : 0;
     list.sort((a, b) => priority(a.key) - priority(b.key));
   }
-  const available = Math.max(0, width - rightW - 120 - (branch ? 100 : 0) - leadEls.length * 26);
+  const available = Math.max(0, width - rightW - 120 - (branch ? 100 : 0) - leadWidth);
   let room = small ? 0 : !hint ? available : codex && !v.flashText ? Math.min(100, Math.max(0, available - 80)) : 0;
   const shown = [];
   for (const x of list) {
@@ -306,6 +321,8 @@ export function plusButton(v, t, { side = 30 } = {}) {
       .child(item("upload", "file-plus", "Upload files…", ""))
       .child(item("upload-md", "file-text", "Upload & convert (MD)…", "OCR"))
       .child(item("file", "at-sign", "Mention a file", "@"))
+      .when(Boolean(v.memory && !v.peekMode && !v.sub && !v.sharedChat && !v.remoteMachine?.()), el => el.child(item("drafts", "file-text",
+        v.memory.enabled() ? "Stop and clear saved drafts" : "Save drafts on this PC", "")))
       .child(item("command", "square-slash", "Commands", "/"))
       .child(item("image", "image", "Paste an image", MAC ? "⌘V" : "Ctrl+V"))));
 }

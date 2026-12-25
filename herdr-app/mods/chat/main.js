@@ -29,6 +29,8 @@ import { View, div } from "gpui-kit";
 import { fps_monitor } from "gpui-fps";
 import { v_flex, h_flex, Popup, ScrollHandle } from "gpui-base";
 import * as herdr from "herdr";
+import { ConversationMemory } from "./continuity.js";
+import { conversationRows } from "./continuity-view.js";
 import { RetainedViews } from "./retained.js";
 import { agents, appHome, closeOverlay, focused, hc, home, keys, layout, nextCommand, notify, openOverlay, panes, props, run, settings, setShared, shared, spaces, terminals, theme, updates, window as appWindow } from "herdr";
 import { faceOf, facesOf, flip, sharedFace } from "./faces.js";
@@ -484,8 +486,10 @@ export default class HerdrChat extends View {
     this.docPreviewBody = null;
     this.docPreviewLoading = false;
     this.sendSeq = 0;
+    this.sendOrigin = Math.random().toString(36).slice(2);
     this.failedSends = [];
     this.inflightSends = new Map();
+    this.memory = new ConversationMemory(this, herdr);
     this.retryingSendId = null;
     this.queueForkingId = null;
     const initPrompt = p.initialPrompt;
@@ -805,6 +809,8 @@ export default class HerdrChat extends View {
     // Layout moves only while this tab is the shown one: a chat in a
     // background tab must never pull the person over to it.
     const shown = Boolean(me) && focused()?.tab === me.tab;
+    this.memory.observe(cx, shown && appWindow()?.active !== false && appWindow()?.visible !== false &&
+      (!this.view || this.face === "chat") && (focused()?.pane === me.pane || !panes().some(p => p.tab === me.tab && p.zoomed && p.pane !== me.pane)));
     const idleBg = !shown
       && Boolean(this.place)
       && !this.handoff
@@ -1498,13 +1504,17 @@ export default class HerdrChat extends View {
   }
 
   /** Scroll the timeline to the command/message that produced a gallery image and briefly highlight it. */
-  jumpToItem(itemId, cx) {
+  jumpToItem(itemId, cx, expectedTime = null) {
     if (!itemId) return;
     const seq = ++this.jumpSeq;
     cx.spawn(async (cx) => {
+      const session = this.store.state.sessionFile;
       while (!this.store.get(itemId) && this.store.hasOlder && this.store.items.length) {
         try {
-          const d = await this.req("history", { before: this.store.items[0].id, limit: 500 }, cx);
+          const before = this.store.items[0].id;
+          const d = await this.req("history", { before, limit: 500, lazyImages: true }, cx);
+          if (seq !== this.jumpSeq || this.closed || session !== this.store.state.sessionFile) return;
+          if (!d?.items?.length || d.items[0]?.id === before) break;
           this.timeline.prepended();
           this.store.prepend(d?.items ?? [], d?.hasOlder);
         } catch (e) {
@@ -1512,6 +1522,10 @@ export default class HerdrChat extends View {
           break;
         }
         if (this.jumpSeq !== seq) return;
+      }
+      if (expectedTime && this.store.get(itemId)?.ts !== expectedTime) {
+        this.flash("This reply is no longer available. Refresh Resources.", cx);
+        return;
       }
       const rows = buildRows(this.store.items, this.store.state, { plainMode: this.isPlainMode() });
       const r = rows.find((x) => x.id === itemId || (x.kind === "group" && x.items.some((it) => it.id === itemId)));
@@ -1536,11 +1550,12 @@ export default class HerdrChat extends View {
   }
 
   consumeGalleryJump(cx) {
-    const j = /** @type {{ chat?: string, itemId?: string, at?: number } | null} */ (shared(GALLERY_JUMP_SHARED));
+    const j = /** @type {{ chat?: string, pane?: string, itemId?: string, at?: number, ts?: number } | null} */ (shared(GALLERY_JUMP_SHARED));
     if (!j || j.chat !== this.chat || !j.itemId || !j.at || j.at === this.lastGalleryJumpAt) return false;
+    if (j.pane && (j.pane !== this.place?.pane || Date.now() - j.at > 10000)) return false;
     this.lastGalleryJumpAt = j.at;
     setShared(GALLERY_JUMP_SHARED, null);
-    this.jumpToItem(j.itemId, cx);
+    this.jumpToItem(j.itemId, cx, j.ts);
     return true;
   }
 
@@ -2045,8 +2060,11 @@ export default class HerdrChat extends View {
     } else if (rec.t === "toast") {
       notify({ title: this.providerName(), body: rec.text, level: rec.level === "warning" ? "warning" : rec.level === "error" ? "error" : "info" });
       this.log(`toast ${rec.level}: ${rec.text}`);
+    } else if (rec.t === "send_settled") {
+      this.memory.settled(rec.clientSendId, rec.disposition, cx);
     } else if (rec.t === "send_rejected") {
-      const saved = rec.clientSendId ? this.inflightSends.get(rec.clientSendId) : null;
+      const saved = rec.clientSendId ? this.inflightSends.get(rec.clientSendId) ??
+        this.failedSends.find(x => x.uncertain && x.id === rec.clientSendId) : null;
       if (rec.clientSendId) this.inflightSends.delete(rec.clientSendId);
       const draft = saved ?? (typeof rec.text === "string" && rec.text.trim()
         ? {
@@ -2066,7 +2084,7 @@ export default class HerdrChat extends View {
         }
         : null);
       if (draft) {
-        this.failedSends = retainFailedSend(this.failedSends, draft, rec.reason);
+        this.failedSends = retainFailedSend(this.failedSends, { ...draft, uncertain: false }, rec.reason);
         this.flash("Message not sent — saved above the composer to retry", cx);
         this.debug.mark();
         cx.notify();
@@ -2103,6 +2121,7 @@ export default class HerdrChat extends View {
   }
 
   afterState(cx) {
+    this.memory.syncSession(cx);
     const s = this.store.state;
     this.modUi.sync(cx);
     this.reportModRoom(cx);
@@ -2369,7 +2388,7 @@ export default class HerdrChat extends View {
     const bang = this.supportsBang() && !hasAttachments && !/[\r\n]/.test(trimmedRaw) && trimmedRaw.length <= 4000 && bangRe.test(trimmedRaw);
     const noBang = pastes.length > 0;
     const draft = {
-      id: `s-${Date.now()}-${++this.sendSeq}`,
+      id: `s-${this.sendOrigin}-${Date.now()}-${++this.sendSeq}`,
       rawText,
       text,
       chips: snapshotChips,
@@ -2388,6 +2407,7 @@ export default class HerdrChat extends View {
     this.docPreviewId = null;
     this.docPreviewBody = null;
     this.composer.clear();
+    if (!this.memory.active?.saved) this.memory.remove(cx);
     this.timeline.toBottom();
     this.dispatchSend(draft, cx);
   }
@@ -2407,7 +2427,7 @@ export default class HerdrChat extends View {
     const clean = String(text ?? "").trim();
     if (!clean || this.isSharedReadOnly()) return;
     const draft = {
-      id: `s-${Date.now()}-${++this.sendSeq}`,
+      id: `s-${this.sendOrigin}-${Date.now()}-${++this.sendSeq}`,
       rawText: clean,
       text: clean,
       chips: [],
@@ -2437,9 +2457,8 @@ export default class HerdrChat extends View {
 
   dispatchSend(draft, cx, { retrying = false } = {}) {
     const now = Date.now();
-    for (const [k, v] of this.inflightSends) {
-      if (now - (v.at ?? 0) > 5 * 60_000) this.inflightSends.delete(k);
-    }
+    const generation = this.memory.generation;
+    this.memory.returned = null;
     this.inflightSends.set(draft.id, { ...draft, at: now });
     if (retrying) this.retryingSendId = draft.id;
     cx.spawn(async (cx) => {
@@ -2453,7 +2472,8 @@ export default class HerdrChat extends View {
           ...(draft.bang ? { echo: false } : {}),
           ...(draft.noBang ? { noBang: true } : {}),
         }, cx);
-        if (d?.disposition !== "pending") this.inflightSends.delete(draft.id);
+        if (generation !== this.memory.generation || this.closed) return;
+        this.memory.settled(draft.id, d?.disposition, cx);
         // Detach any leftover .txt file from paste chips sent inline only after send succeeds.
         for (const ch of draft.pastes ?? []) {
           if (ch.mode === "inline" && ch.path) this.req("detach_file", { path: ch.path }).catch(() => {});
@@ -2465,7 +2485,9 @@ export default class HerdrChat extends View {
         // `/model <name>`, `/effort <level>`, `/thinking <level>`, and `/name <name>` apply in place in the TUI (no picker opens there).
         if (this.view && m && !draft.hasAttachments && !VIEW_IN_PLACE.has(m[1]) && !((m[1] === "model" || m[1] === "effort" || m[1] === "thinking" || m[1] === "name") && m[2].trim())) this.visitTerminal(cx);
       } catch (e) {
+        if (generation !== this.memory.generation || this.closed) return;
         this.inflightSends.delete(draft.id);
+        if (e?.uncertain) { this.retainUnconfirmed(draft); return; }
         this.failedSends = retainFailedSend(this.failedSends, draft, message(e));
         this.flash("Message not sent — saved above the composer to retry", cx);
       } finally {
@@ -2476,9 +2498,14 @@ export default class HerdrChat extends View {
     });
   }
 
+  retainUnconfirmed(draft) {
+    this.failedSends = retainFailedSend(this.failedSends, { ...draft, uncertain: true },
+      "Check the chat and its queue before resending. The agent may already have received this message.");
+  }
+
   retryFailedSend(id, cx) {
     const item = this.failedSends.find((x) => x.id === id);
-    if (!item || this.retryingSendId === id) return;
+    if (!item || item.uncertain || this.retryingSendId === id) return;
     this.failedSends = removeFailedSend(this.failedSends, id);
     this.timeline.toBottom();
     this.dispatchSend(item, cx, { retrying: true });
@@ -2508,7 +2535,8 @@ export default class HerdrChat extends View {
       ...this.composer.chips.map((c) => c.path).filter(Boolean),
       ...this.failedSends.flatMap((x) => x.chips.map((c) => c.path).filter(Boolean)),
     ]);
-    for (const ch of item.chips ?? []) {
+    // An unconfirmed message may still be queued on the host and need these files.
+    for (const ch of item.uncertain ? [] : item.chips ?? []) {
       if (!ch.path || stillUsed.has(ch.path)) continue;
       if (ch.kind === "file" || ch.kind === "paste") this.req("detach_file", { path: ch.path }).catch(() => {});
       else this.req("detach_image", { path: ch.path }).catch(() => {});
@@ -6055,7 +6083,8 @@ export default class HerdrChat extends View {
     if (!this.failedSends?.length) return null;
     const dialogOpen = Boolean(this.store.state.dialog);
     const tone = dialogOpen ? (t.ansi3 ?? t.blocked) : t.ansi1;
-    const countLabel = this.failedSends.length === 1 ? "Message not sent" : `${this.failedSends.length} messages not sent`;
+    const countLabel = this.failedSends.some(x => x.uncertain) ? "Check message delivery" :
+      this.failedSends.length === 1 ? "Message not sent" : `${this.failedSends.length} messages not sent`;
     const selectCb = (vid, sel, meta, cx) => this.onTextSelection(vid, sel, meta, cx);
     const copyCtx = { t, copy: (id, txt, cx) => this.copy(id, txt, cx), copied: (id) => this.copiedAt.has(id) };
     const btn = (id, label, { primary = false, disabled = false, ic = null, what }) => {
@@ -6091,12 +6120,12 @@ export default class HerdrChat extends View {
             )),
         ))
         .child(h_flex().gap(6).items_center().flex_wrap()
-          .child(btn(`unsent-retry-${idx}`, retrying ? "Sending…" : "Try again", {
+          .when(!item.uncertain, el => el.child(btn(`unsent-retry-${idx}`, retrying ? "Sending…" : "Try again", {
             primary: !dialogOpen,
             disabled: retrying,
             ic: retrying ? spinner(11, !dialogOpen ? t.solid_foreground : t.foreground) : icon("rotate", 11.5),
             what: `unsent:retry:${item.id}`,
-          }))
+          })))
           .child(btn(`unsent-edit-${idx}`, "Edit", {
             disabled: retrying,
             ic: icon("pencil", 11),
@@ -6300,6 +6329,18 @@ export default class HerdrChat extends View {
         return this.flash(`Copied ${path.replace(this.homeDir, "~")}`, cx);
       }
       // The + menu: native file picker, "@" or "/" menus, or the clipboard's image.
+      case "chip:resources": {
+        const me = this.myPane();
+        if (!me || !this.hasInapseSpaces()) return;
+        this.publishShows(me);
+        run("pane.focus", { pane: me.pane });
+        run("inapse-spaces.links");
+        break;
+      }
+      case "plus:drafts":
+        this.plusOpen = false;
+        this.memory.toggle(cx);
+        break;
       case "plus:upload":
         this.plusOpen = false;
         this.uploadFiles(cx);
@@ -6808,6 +6849,10 @@ export default class HerdrChat extends View {
     if (this.btwView) { this.btwView.close(); return; }
     if (this.viewer || this.termbar) return;
     this.closed = true;
+    if (this.memory?.active && !this.memory.active.saved) {
+      this.memory.active.at = 0;
+      this.memory.observeDraft({ spawn: f => { void f({}); } }, Date.now());
+    }
     const sharedPane = this._sharedPaneId ?? this.place?.pane ?? null;
     if (sharedPane && this.sharedChat) {
       try {
@@ -7956,6 +8001,7 @@ export default class HerdrChat extends View {
       .when(Boolean(this.runAsk) && !s.dialog, (e) => e.child(this.runCard(t)))
       .when(Boolean(recapReplyCard), (e) => e.child(recapReplyCard))
       .children([modInline, galleryInline, galleryBar, widgetTray(this, above, t), btwStrip(this, s, t), artifactStrip(this, s, t), swarmDrawer(this, s, t, c), swarmStrip(this, s, t), backgroundStrip(this, s, t), activityDrawer(this, s, t, actEntries), queueChips(this, s, t), planStrip(this, s, t), this.modUi.band(t, c)].filter(Boolean))
+      .children(this.sharedChat || this.sub || this.peekMode ? [] : conversationRows(this, t))
       .when(this.failedSends.length > 0, (e) => e.child(this.unsentCard(t)))
       .child(composer)
       .children([widgetTray(this, below, t)].filter(Boolean))

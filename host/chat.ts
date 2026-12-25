@@ -475,6 +475,7 @@ export type Sink = {
   patch(p: Patch): void;
   snapshot(): void;
   toast(level: "info" | "warning" | "error", text: string): void;
+  sendSettled?(id: string, disposition: string): void;
   sendRejected?(info: { clientSendId?: string; text: string; images: string[]; reason: string }): void;
   runTab?(info: { id: string; commands: string[]; space: string | null; folder: string | null; ownerCid?: string }): void;
   docProgress?(info: DocProgress): void;
@@ -2318,12 +2319,18 @@ export class Chat {
         }
       }
     };
+    let raced = false;
     const reply = agent.prompt({ id, text: message, images, ...(audio ? { audio } : {}), mode, busy: working, ...(args.noBang ? { noBang: true } : {}) }).then((d) => {
       if (isCommand) this.clearCommandHint();
       if (d.disposition === "handled") {
         undo();
         // An extension command answered without a run: no settle will send the next follow-up.
         if (!this.adapter.bangActive?.()) this.drainHeld();
+      }
+      // A pending request already has a response. Resolve its outbox entry
+      // using the original client ID, including identical consecutive prompts.
+      if (raced && args.clientSendId) {
+        for (const sink of this.sinks) sink.sendSettled?.(args.clientSendId, String(d.disposition));
       }
       return { disposition: String(d.disposition) };
     });
@@ -2332,7 +2339,6 @@ export class Chat {
       this.quick.ask({ id, text, images: imagePaths.length });
     }
     const exited = (e: unknown) => e instanceof AgentError && e.agentExited;
-    let raced = false;
     reply.catch((e) => {
       if (isCommand) this.clearCommandHint();
       undo();

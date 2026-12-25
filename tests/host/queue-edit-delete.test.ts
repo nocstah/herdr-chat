@@ -180,6 +180,8 @@ test("HerdrChat shows Editing queued bar with Delete, detaches edit chips, prese
     chat.failedSends = [];
     chat.inflightSends = new Map();
     chat.sendSeq = 0;
+    const { ConversationMemory } = await import(new URL("../../herdr-app/mods/chat/continuity.js", import.meta.url).href);
+    chat.memory = new ConversationMemory(chat, { appHome: () => "/fixture", shared: () => undefined });
     chat.groups = new Map();
     chat.expanded = new Set();
     chat.full = new Map();
@@ -332,6 +334,32 @@ test("HerdrChat shows Editing queued bar with Delete, detaches edit chips, prese
     assert.equal(chat.editingQueued, null);
     assert.equal(abortCalls, 0, "Esc on emptied queued edit must delete edit, not abort the working agent");
     assert.equal(flashes.at(-1), "Deleted queued steer");
+
+    // The cards share the composer with the queue. Navigate without changing its contents.
+    chat._hasInapseSpaces = true;
+    chat.memory.resourceCount = 2;
+    chat.memory.returned = { minutes: 6, count: 2, words: 15, first: "a3", prompt: "u1" };
+    let jumped = "";
+    chat.jumpToItem = (id: string) => { jumped = id; };
+    const back = chat.renderChat(cx);
+    assert.ok(findById(back, "chip-resources"));
+    assert.ok(collectText(back).some(s => s.includes("Since you left")));
+    findById(back, "conversation-first")._clicks[0]({}, { ...cx, stop_propagation() {} });
+    assert.equal(jumped, "a3");
+    assert.equal(chat.memory.returned, null);
+    const draft = { id: "s-test", rawText: "fixture", text: "fixture", chips: [], images: [], files: [], pastes: [] };
+    chat.inflightSends.set(draft.id, draft);
+    chat.memory.settled(draft.id, "pending", cx);
+    assert.ok(collectText(chat.renderChat(cx)).some(s => s.includes("Awaiting confirmation")));
+    chat.inflightSends.clear();
+    chat.retainUnconfirmed(draft);
+    const uncertain = chat.renderChat(cx);
+    assert.ok(findById(uncertain, "unsent-edit-0"));
+    assert.equal(findById(uncertain, "unsent-retry-0"), null);
+    chat.onRecord({ t: "send_settled", clientSendId: draft.id, disposition: "queued" }, cx);
+    const accepted = chat.renderChat(cx);
+    assert.equal(findById(accepted, "unsent-card"), null);
+    assert.ok(collectText(findById(accepted, "conversation-delivery")).includes("Queued"));
   } finally {
     hooks.deregister();
   }
