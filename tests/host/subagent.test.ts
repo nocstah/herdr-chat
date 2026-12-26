@@ -178,6 +178,45 @@ test("herdr-chat-subagent: a failed self-label is a warning on the transcript, t
   assert.match(bad.transcript, /makes its own chat id/);
 });
 
+test("herdr-chat-subagent --help / -h prints usage and exits 0 without starting an agent or touching labels", async () => {
+  for (const flag of ["--help", "-h"]) {
+    const h = launch(`help-${flag.replace(/^-+/, "")}`, { args: [flag] });
+    try {
+      assert.equal(await h.exited, 0, `${flag} exits 0`);
+      assert.match(h.transcript, /herdr-chat-subagent/);
+      assert.match(h.transcript, /hc run --bg/);
+      assert.deepEqual(h.labelCalls(), [], `${flag} must not touch terminal labels`);
+      assert.equal(h.chat(), null, `${flag} must not register a chat`);
+      assert.equal(existsSync(h.piLog), false, `${flag} must not spawn an agent`);
+    } finally {
+      h.stop();
+    }
+  }
+});
+
+test("herdr-chat-subagent refuses to start inline inside a terminal already labeled as a herdr-chat host or subagent", async () => {
+  for (const role of ["host", "subagent"]) {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), `herdr-chat-sub-guard-${role}-`)));
+    mkdirSync(join(dir, "hc"), { recursive: true });
+    writeFileSync(join(dir, "hc", "t99.json"), JSON.stringify({
+      state: "live",
+      labels: { "herdr-chat.chat": "c-existing1", "herdr-chat.role": role },
+    }));
+    const h = launch(`guard-${role}`, { dir, args: ["--provider", "pi"] });
+    try {
+      assert.equal(await h.exited, 2, `refuses inline launch inside ${role} terminal`);
+      assert.match(h.transcript, /refusing to start inside terminal t99/);
+      assert.match(h.transcript, /c-existing1/);
+      assert.match(h.transcript, /hc run --bg/);
+      assert.deepEqual(h.labelCalls(), [], `must not overwrite ${role} labels`);
+      assert.equal(h.chat(), null, "must not create a chat registration");
+      assert.equal(existsSync(h.piLog), false, "must not spawn an agent");
+    } finally {
+      h.stop();
+    }
+  }
+});
+
 // Its question used to show nowhere but in its chat: `hc read` and the terminal said only "blocked".
 test("herdr-chat-subagent: a question is on the transcript with where to answer it; text sent to the terminal doesn't answer it", async () => {
   const h = launch("asks", { env: { FAKE_PI_SCENARIO: join(SCENARIOS, "dialogs.json") } });

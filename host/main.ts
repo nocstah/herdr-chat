@@ -20,7 +20,7 @@ import { PiTerminalAdapter } from "./providers/pi/terminal.ts";
 import { OmpTerminalAdapter } from "./providers/omp/terminal.ts";
 import { parseArgs } from "./args.ts";
 import type { Args } from "./args.ts";
-import { appHomeOf, labelSelf, newChatId, planSubagent } from "./subagent.ts";
+import { appHomeOf, assertNotInsideChat, labelSelf, newChatId, planSubagent } from "./subagent.ts";
 import { readChatConfig } from "./settings.ts";
 import { PaneWatch } from "./panewatch.ts";
 import { hostBuild } from "./build.ts";
@@ -44,6 +44,9 @@ herdr-chat-host build
 herdr-chat-host clipboard-image --out <file>
   (this computer's clipboard image saved as a PNG, {path} as JSON, path null when it holds none: a chat whose host
    runs on another machine sends it there)`;
+
+const SUBAGENT_USAGE = `herdr-chat-subagent [--provider pi|claude|codex] [--session <file>] [--cwd <dir>] [-- <agent args>]
+  (runs as \`herdr-chat-host run\`; launch in its own terminal via \`hc run --bg --name <name> herdr-chat-subagent ...\`)`;
 
 /** How long the host's exit waits for the /btw side questions to end and their copies to be deleted. */
 const BTW_EXIT_WAIT_MS = 4_000;
@@ -300,11 +303,16 @@ async function main(): Promise<void> {
       process.stdout.write(JSON.stringify(hostBuild()) + "\n");
       return;
     case "run": {
+      if (a.flags.has("help") || a.rest.includes("-h") || a.rest.includes("help")) {
+        process.stdout.write(SUBAGENT_USAGE + "\n");
+        return;
+      }
       // A sub-agent chat (bin/herdr-chat-subagent): a fresh chat, the app's state dir, the mod's config, self-labels.
       let plan;
       try {
         const appHome = appHomeOf(process.env, homedir());
         plan = planSubagent({ args: a, env: process.env, cwd: process.cwd(), home: homedir(), config: readChatConfig(appHome), chat: newChatId() });
+        assertNotInsideChat(plan);
       } catch (e) {
         die(e instanceof Error ? e.message : String(e));
       }
@@ -372,7 +380,7 @@ async function main(): Promise<void> {
       });
     default:
       process.stdout.write(USAGE + "\n");
-      process.exit(a.cmd === "help" || a.cmd === "--help" ? 0 : 2);
+      process.exit(a.cmd === "help" || a.cmd === "--help" || a.cmd === "-h" ? 0 : 2);
   }
 }
 

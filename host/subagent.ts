@@ -73,6 +73,45 @@ export function planSubagent(o: { args: Args; env: NodeJS.ProcessEnv; cwd: strin
   };
 }
 
+/**
+ * Refuse to start inline inside a terminal that is already a herdr-chat host
+ * or sub-agent (e.g. an agent invoking `herdr-chat-subagent` in its own shell
+ * instead of `hc run --bg`). Runs before `labelSelf` so it never overwrites
+ * an active chat's `herdr-chat.*` labels.
+ */
+export function assertNotInsideChat(plan: SubagentPlan): void {
+  if (!plan.terminal) return;
+  let raw: string;
+  try {
+    raw = execFileSync(plan.hc, ["get", plan.terminal, "--json"], {
+      timeout: 5000,
+      stdio: ["ignore", "pipe", "ignore"],
+      encoding: "utf8",
+      env: { ...process.env, ...plan.env },
+    });
+  } catch {
+    return;
+  }
+  let info: { state?: string; labels?: Record<string, unknown> } | null = null;
+  try {
+    info = JSON.parse(raw);
+  } catch {
+    return;
+  }
+  if (info?.state && info.state !== "live") return;
+  const labels = info?.labels;
+  if (!labels || typeof labels !== "object") return;
+  const role = typeof labels["herdr-chat.role"] === "string" ? labels["herdr-chat.role"] : "";
+  const existingChat = typeof labels["herdr-chat.chat"] === "string" ? labels["herdr-chat.chat"] : "";
+  if (role === "host" || role === "subagent" || existingChat) {
+    const desc = [existingChat && `chat ${existingChat}`, role && `role=${role}`].filter(Boolean).join(", ");
+    throw new Error(
+      `refusing to start inside terminal ${plan.terminal} (already running herdr-chat: ${desc}); ` +
+      `launch in a new terminal with: hc run --bg --name <name> herdr-chat-subagent --provider ${plan.provider}`,
+    );
+  }
+}
+
 /** Label the launcher's own terminal. A failure is a warning: the host still serves its parent. */
 export function labelSelf(plan: SubagentPlan): string | null {
   if (!plan.terminal) return "not in a herdr-core terminal (no HC_TERMINAL_ID): no labels, the agents list shows its TUI peek";
