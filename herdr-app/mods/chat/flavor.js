@@ -111,13 +111,35 @@ export function flavorPalette(t) {
     branch: withAlpha(magenta, dark ? 0.88 : 0.9),
     lineRange: withAlpha(dark ? cyan : blue, 0.85),
     callout(kind) {
+      const make = (color, label, icon, bgA, borderA) => ({
+        color,
+        bg: withAlpha(color, bgA),
+        border: withAlpha(color, borderA),
+        badgeBg: withAlpha(color, dark ? 0.16 : 0.12),
+        label,
+        icon,
+      });
       switch (kind) {
-        case "tip": return { color: green, bg: withAlpha(green, dark ? 0.09 : 0.07), label: "Tip", icon: "sparkles" };
-        case "important": return { color: magenta, bg: withAlpha(magenta, dark ? 0.09 : 0.07), label: "Important", icon: "alert" };
-        case "warning": return { color: yellow, bg: withAlpha(yellow, dark ? 0.10 : 0.08), label: "Warning", icon: "alert" };
-        case "caution": return { color: red, bg: withAlpha(red, dark ? 0.10 : 0.08), label: "Caution", icon: "alert" };
-        default: return { color: blue, bg: withAlpha(blue, dark ? 0.09 : 0.07), label: "Note", icon: "info" };
+        case "tip": return make(green, "Tip", "sparkles", dark ? 0.085 : 0.065, dark ? 0.28 : 0.22);
+        case "important": return make(magenta, "Important", "shield", dark ? 0.09 : 0.07, dark ? 0.30 : 0.24);
+        case "warning": return make(yellow, "Warning", "alert", dark ? 0.095 : 0.075, dark ? 0.30 : 0.25);
+        case "caution": return make(red, "Caution", "ban", dark ? 0.095 : 0.075, dark ? 0.32 : 0.25);
+        case "insight": return make(dark ? cyan : blue, "Insight", "eye", dark ? 0.09 : 0.07, dark ? 0.28 : 0.22);
+        default: return make(blue, "Note", "info", dark ? 0.085 : 0.065, dark ? 0.28 : 0.22);
       }
+    },
+    steps: {
+      done: green,
+      doneBg: withAlpha(green, dark ? 0.16 : 0.12),
+      doneBorder: withAlpha(green, dark ? 0.38 : 0.30),
+      fail: red,
+      failBg: withAlpha(red, dark ? 0.16 : 0.12),
+      failBorder: withAlpha(red, dark ? 0.40 : 0.32),
+      pending: th.dim ?? th.muted ?? "#888888",
+      pendingBg: withAlpha(th.muted ?? "#888888", dark ? 0.12 : 0.09),
+      pendingBorder: withAlpha(th.muted ?? "#888888", dark ? 0.28 : 0.22),
+      rail: withAlpha(th.foreground ?? "#888888", dark ? 0.16 : 0.14),
+      headerBg: withAlpha(th.foreground ?? "#888888", dark ? 0.04 : 0.03),
     },
     tool(type) {
       switch (type) {
@@ -278,11 +300,97 @@ export function findMatchRanges(text, query, limit = 80) {
 const HEADING_RE = /^ {0,3}(#{1,6})(?:\s+(.*?)|$)/;
 const HR_RE = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
 const QUOTE_RE = /^ {0,3}> ?(.*)$/;
-const CALLOUT_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*$/i;
+const CALLOUT_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION|INSIGHT)\]\s*$/i;
+const COLON_OPEN_RE = /^ {0,3}(:{3,})[ \t]*(note|tip|important|warning|caution|insight|steps)(?:[ \t]+(.*?))?[ \t]*$/i;
+const COLON_ANY_OPEN_RE = /^ {0,3}(:{3,})[ \t]*[a-z][a-z0-9_-]*(?:[ \t]+.*)?$/i;
+const COLON_CLOSE_RE = /^ {0,3}(:{3,})[ \t]*$/;
+const STEP_ITEM_RE = /^[ \t]*(?:[-*+][ \t]+)?(?:(✓|✔|✅|\[[xX]\])|(✗|✘|❌)|(○|◯|◌|\[[ \t]\]))[ \t]+(.*)$/;
 const LIST_ITEM_RE = /^( *)([-*+]|(\d{1,9})([.)]))[ \t]+(.*)$/;
 const TASK_RE = /^\[([ xX])\][ \t]+(.*)$/;
 const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$/;
 const REFDEF_RE = /^ {0,3}\[[^\]]+\]:\s/m;
+
+/** Parses `:::steps` body lines (`- ✓ ...`, `- ✗ ...`, `- ○ ...`, or bare prefixed lines) into typed steps. */
+export function parseStepsBlock(bodyLines) {
+  const items = [];
+  for (let i = 0; i < bodyLines.length; i++) {
+    const line = bodyLines[i];
+    if (!line.trim()) continue;
+    const m = STEP_ITEM_RE.exec(line);
+    if (m) {
+      const status = m[1] ? "done" : m[2] ? "fail" : "pending";
+      items.push({ status, text: m[4].trim() });
+    } else if (items.length && /^[ \t]+/.test(line)) {
+      const prev = items[items.length - 1];
+      const blankBefore = i > 0 && !bodyLines[i - 1].trim();
+      prev.text += (blankBefore ? "\n\n" : "\n") + line.trim();
+    } else {
+      return null;
+    }
+  }
+  return items;
+}
+
+/** Collects lines inside a colon-fenced block starting at `startIdx`, honoring nested `:::` and code fences. */
+function collectColonBlock(lines, startIdx, outerLen) {
+  const raw = [lines[startIdx]];
+  const body = [];
+  const stack = [outerLen];
+  let innerFence = null;
+  let i = startIdx + 1;
+
+  for (; i < lines.length; i++) {
+    const l = lines[i];
+    if (innerFence) {
+      raw.push(l);
+      body.push(l);
+      const cf = FENCE_RE.exec(l);
+      if (cf && cf[1][0] === innerFence[0] && cf[1].length >= innerFence.length && !l.trim().slice(cf[1].length).trim()) {
+        innerFence = null;
+      }
+      continue;
+    }
+    const fo = FENCE_RE.exec(l);
+    if (fo) {
+      innerFence = fo[1];
+      raw.push(l);
+      body.push(l);
+      continue;
+    }
+    const closeM = COLON_CLOSE_RE.exec(l);
+    if (closeM) {
+      const len = closeM[1].length;
+      if (stack.length > 1) {
+        if (len >= stack[0] && len > stack[stack.length - 1]) {
+          // Outer fence closed directly (e.g. `::::` closing an unclosed inner `:::`)
+          raw.push(l);
+          return { raw, body, endIdx: i, closed: true };
+        }
+        if (len >= stack[stack.length - 1]) stack.pop();
+        raw.push(l);
+        body.push(l);
+        continue;
+      }
+      if (len >= stack[0]) {
+        raw.push(l);
+        return { raw, body, endIdx: i, closed: true };
+      }
+      raw.push(l);
+      body.push(l);
+      continue;
+    }
+    const nestedOpen = COLON_ANY_OPEN_RE.exec(l);
+    if (nestedOpen) {
+      stack.push(nestedOpen[1].length);
+      raw.push(l);
+      body.push(l);
+      continue;
+    }
+    raw.push(l);
+    body.push(l);
+  }
+  return { raw, body, endIdx: lines.length - 1, closed: false };
+}
 
 /** Splits one GFM pipe table row into trimmed cells, respecting `\|` and inline backticks. */
 export function parseTableRow(line) {
@@ -425,6 +533,30 @@ export function mdChunks(text) {
       out.push({ kind: "heading", level: hm[1].length, text: line, heading: true });
       continue;
     }
+    // OMP colon-fenced callout (`:::note`, `:::tip`, `:::important`, `:::warning`, `:::caution`, `:::insight`)
+    // and stepper/checklist (`:::steps`) blocks, supporting optional titles and nested `:::` fences.
+    const cmOpen = COLON_OPEN_RE.exec(line);
+    if (cmOpen) {
+      pushProse();
+      const outerLen = cmOpen[1].length;
+      const blockKind = cmOpen[2].toLowerCase();
+      const title = (cmOpen[3] ?? "").trim() || null;
+      const { raw, body, endIdx } = collectColonBlock(lines, i, outerLen);
+      i = endIdx;
+      while (body.length && !body[0].trim()) body.shift();
+      while (body.length && !body[body.length - 1].trim()) body.pop();
+      if (blockKind === "steps") {
+        const stepItems = parseStepsBlock(body);
+        if (stepItems) {
+          out.push({ kind: "steps", title, items: stepItems, body: body.join("\n") || " ", text: raw.join("\n"), heading: false });
+        } else {
+          out.push({ kind: "steps", title, items: [], body: body.join("\n") || " ", text: raw.join("\n"), heading: false });
+        }
+      } else {
+        out.push({ kind: "callout", alert: blockKind, title, body: body.join("\n") || " ", text: raw.join("\n"), heading: false });
+      }
+      continue;
+    }
     // Horizontal rule (only at block boundary so setext `---` under a paragraph stays prose)
     if (cur.length === 0 && HR_RE.test(line)) {
       out.push({ kind: "hr", text: line, heading: false });
@@ -444,7 +576,7 @@ export function mdChunks(text) {
       if (cm) {
         const bodyLines = stripped.slice(1);
         while (bodyLines.length && !bodyLines[0].trim()) bodyLines.shift();
-        out.push({ kind: "callout", alert: cm[1].toLowerCase(), body: bodyLines.join("\n") || " ", text: raw.join("\n"), heading: false });
+        out.push({ kind: "callout", alert: cm[1].toLowerCase(), title: null, body: bodyLines.join("\n") || " ", text: raw.join("\n"), heading: false });
       } else {
         out.push({ kind: "blockquote", body: stripped.join("\n") || " ", text: raw.join("\n"), heading: false });
       }

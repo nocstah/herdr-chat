@@ -107,6 +107,42 @@ export function pictureLine(line: string): { alt: string; src: string }[] | null
 
 const OPEN_RE = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
 const LIST_RE = /^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+|$)/;
+const COLON_CONTAINER_OPEN_RE = /^ {0,3}(:{3,})[ \t]*(note|tip|important|warning|caution|insight|steps)(?:[ \t]+.*)?$/i;
+const COLON_ANY_OPEN_RE = /^ {0,3}(:{3,})[ \t]*[a-z][a-z0-9_-]*(?:[ \t]+.*)?$/i;
+const COLON_CLOSE_RE = /^ {0,3}(:{3,})[ \t]*$/;
+
+/** Scans ahead to find the matching closing `:::` index for an omp container, or -1 if unclosed. */
+function findColonContainerClose(lines: string[], startIdx: number, outerLen: number): number {
+  const stack = [outerLen];
+  let innerFence: { char: string; len: number } | null = null;
+  for (let i = startIdx + 1; i < lines.length; i++) {
+    const l = lines[i]!;
+    if (innerFence) {
+      const close = /^([ \t]*)(`+|~+)[ \t]*$/.exec(l);
+      if (close && close[2]![0] === innerFence.char && close[2]!.length >= innerFence.len) innerFence = null;
+      continue;
+    }
+    const fm = OPEN_RE.exec(l);
+    if (fm && !(fm[2]![0] === "`" && fm[3]!.includes("`"))) {
+      innerFence = { char: fm[2]![0]!, len: fm[2]!.length };
+      continue;
+    }
+    const cm = COLON_CLOSE_RE.exec(l);
+    if (cm) {
+      const len = cm[1]!.length;
+      if (stack.length > 1) {
+        if (len >= stack[0]! && len > stack[stack.length - 1]!) return i;
+        if (len >= stack[stack.length - 1]!) stack.pop();
+        continue;
+      }
+      if (len >= stack[0]!) return i;
+      continue;
+    }
+    const nested = COLON_ANY_OPEN_RE.exec(l);
+    if (nested) stack.push(nested[1]!.length);
+  }
+  return -1;
+}
 
 function width(ws: string): number {
   let n = 0;
@@ -178,6 +214,22 @@ export function splitBlocks(
       }
       fence.lines.push(dedent(line, f.indent));
       continue;
+    }
+    // Keep omp colon-fenced callouts & steps intact inside one markdown block so embedded
+    // code fences never shatter the card or leave an orphan closing `:::` underneath.
+    const cmOpen = COLON_CONTAINER_OPEN_RE.exec(line);
+    if (cmOpen) {
+      const closeIdx = findColonContainerClose(lines, n, cmOpen[1]!.length);
+      if (closeIdx >= 0) {
+        for (let j = n; j <= closeIdx; j++) md.push(lines[j]!);
+        n = closeIdx;
+        listCol = -1;
+        continue;
+      }
+      if (streaming) {
+        for (let j = n; j < lines.length; j++) md.push(lines[j]!);
+        break;
+      }
     }
     const m = OPEN_RE.exec(line);
     if (m) {

@@ -4,7 +4,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 // @ts-expect-error a plain JS module of the mod's
-import { isDarkBg, themeSig, flavorPalette, decorateInlineCode, inlineCodeRanges, findMatchRanges, mdChunks, parseTableRow, splitToolVerb, toolVerb, stripHeading, parseInlineSpans, picturesAsLinks } from "../../herdr-app/mods/chat/flavor.js";
+import { isDarkBg, themeSig, flavorPalette, decorateInlineCode, inlineCodeRanges, findMatchRanges, mdChunks, parseStepsBlock, parseTableRow, splitToolVerb, toolVerb, stripHeading, parseInlineSpans, picturesAsLinks } from "../../herdr-app/mods/chat/flavor.js";
+// @ts-expect-error a plain JS module of the mod's
+import { formatForChat } from "../../herdr-app/mods/chat/chat-copy.js";
+import { splitBlocks } from "../../host/blocks.ts";
 import { CODEX_PERMISSION_MODES } from "../../host/providers/codex/adapter.ts";
 
 const DARK = {
@@ -314,4 +317,98 @@ test("picturesAsLinks: a picture left in prose shows as a link with its words; c
   assert.equal(picturesAsLinks("![](/tmp/b.png)"), "[picture](/tmp/b.png)");
   assert.equal(picturesAsLinks("`![kept](/c.png)` but ![y](/y.png)"), "`![kept](/c.png)` but [y](/y.png)");
   assert.equal(picturesAsLinks("[a link](u) and !important"), "[a link](u) and !important");
+});
+
+test("mdChunks parses omp colon-fenced callouts (all 6 kinds, titles, nested fences, embedded code)", () => {
+  const kinds = ["note", "tip", "important", "warning", "caution", "insight"] as const;
+  const f = flavorPalette(DARK);
+  const icons = new Set(kinds.map((k) => f.callout(k).icon));
+  assert.equal(icons.size, 6, "every callout kind gets its own icon");
+  for (const k of kinds) {
+    const c = f.callout(k);
+    assert.ok(c.color && c.bg && c.border && c.badgeBg && c.label);
+  }
+
+  const doc = [
+    "Intro.",
+    ":::note Heads up",
+    "Restart `omp` once.",
+    ":::",
+    "",
+    "::::warning Outer warning",
+    "Watch out:",
+    ":::insight Inner insight",
+    "Nested detail with `code`.",
+    ":::",
+    "::::",
+    "",
+    ":::tip With fence",
+    "```md",
+    ":::",
+    "```",
+    "Still inside tip.",
+    ":::",
+  ].join("\n");
+
+  const chunks = mdChunks(doc);
+  assert.deepEqual(chunks.map((c: any) => c.kind), ["prose", "callout", "callout", "callout"]);
+  assert.equal(chunks[1].alert, "note");
+  assert.equal(chunks[1].title, "Heads up");
+  assert.equal(chunks[1].body, "Restart `omp` once.");
+
+  assert.equal(chunks[2].alert, "warning");
+  assert.equal(chunks[2].title, "Outer warning");
+  const inner = mdChunks(chunks[2].body);
+  assert.deepEqual(inner.map((c: any) => c.kind), ["prose", "callout"]);
+  assert.equal(inner[1].alert, "insight");
+  assert.equal(inner[1].title, "Inner insight");
+  assert.equal(inner[1].body, "Nested detail with `code`.");
+
+  assert.equal(chunks[3].alert, "tip");
+  assert.equal(chunks[3].title, "With fence");
+  assert.ok(chunks[3].body.includes("Still inside tip."));
+
+  // splitBlocks keeps balanced colon containers intact even with embedded backtick fences
+  const split = splitBlocks(doc, false);
+  assert.equal(split.length, 1);
+  assert.equal(split[0]?.type, "markdown");
+
+  // formatForChat strips raw ::: fences cleanly
+  const copied = formatForChat(":::note Heads up\nRestart `omp`.\n:::");
+  assert.equal(copied.includes(":::"), false);
+  assert.ok(copied.includes("Note — Heads up"));
+});
+
+test("mdChunks & parseStepsBlock parse omp :::steps blocks (titles, ✓/✗/○, continuations)", () => {
+  const doc = [
+    ":::steps Verification",
+    "- ✓ `npm run typecheck` — 0 errors",
+    "  extra detail line",
+    "- ✗ `bun test` — 1 failure",
+    "- ○ Manual live check pending",
+    ":::",
+    "",
+    ":::steps",
+    "✓ Bare checkmark item",
+    "○ Bare pending item",
+    ":::",
+  ].join("\n");
+
+  const chunks = mdChunks(doc);
+  assert.deepEqual(chunks.map((c: any) => c.kind), ["steps", "steps"]);
+  assert.equal(chunks[0].title, "Verification");
+  assert.deepEqual(chunks[0].items, [
+    { status: "done", text: "`npm run typecheck` — 0 errors\nextra detail line" },
+    { status: "fail", text: "`bun test` — 1 failure" },
+    { status: "pending", text: "Manual live check pending" },
+  ]);
+  assert.equal(chunks[1].title, null);
+  assert.deepEqual(chunks[1].items, [
+    { status: "done", text: "Bare checkmark item" },
+    { status: "pending", text: "Bare pending item" },
+  ]);
+  assert.deepEqual(parseStepsBlock(["- [x] Done", "- [ ] Todo"]), [
+    { status: "done", text: "Done" },
+    { status: "pending", text: "Todo" },
+  ]);
 });

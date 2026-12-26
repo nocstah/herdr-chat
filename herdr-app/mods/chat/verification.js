@@ -73,7 +73,7 @@ function countItems(body) {
       fence = { char: fo[2][0], len: fo[2].length };
       continue;
     }
-    if (/^[ \t]{0,3}(?:[-*+]|\d+[.)])\s+\S/.test(line)) count += 1;
+    if (/^[ \t]{0,3}(?:[-*+]|\d+[.)]|[✓✔✅✗✘❌○◯◌])\s+\S/.test(line)) count += 1;
   }
   return count;
 }

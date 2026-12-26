@@ -736,6 +736,59 @@ function formatBlocks(lines, refs) {
       continue;
     }
 
+    // OMP colon-fenced callout / steps container (`:::note Title` … `:::`)
+    const colonOpen = /^ {0,3}(:{3,})[ \t]*(note|tip|important|warning|caution|insight|steps)(?:[ \t]+(.*?))?[ \t]*$/i.exec(line);
+    if (colonOpen) {
+      flushPara();
+      const outerLen = colonOpen[1].length;
+      const kind = colonOpen[2].toLowerCase();
+      const title = (colonOpen[3] ?? "").trim();
+      const stack = [outerLen];
+      const inner = [];
+      let inFence = null;
+      i++;
+      while (i < lines.length) {
+        const l = lines[i];
+        if (inFence) {
+          inner.push(l);
+          if (isClosingFence(l, inFence.char, inFence.len)) inFence = null;
+          i++;
+          continue;
+        }
+        const fm = matchFenceOpen(l);
+        if (fm) { inFence = fm; inner.push(l); i++; continue; }
+        const cm = /^ {0,3}(:{3,})[ \t]*$/.exec(l);
+        if (cm) {
+          const len = cm[1].length;
+          if (stack.length > 1) {
+            if (len >= stack[0] && len > stack[stack.length - 1]) break;
+            if (len >= stack[stack.length - 1]) stack.pop();
+            inner.push(l);
+            i++;
+            continue;
+          }
+          if (len >= stack[0]) break;
+        } else {
+          const nm = /^ {0,3}(:{3,})[ \t]*[a-z][a-z0-9_-]*(?:[ \t]+.*)?$/i.exec(l);
+          if (nm) stack.push(nm[1].length);
+        }
+        inner.push(l);
+        i++;
+      }
+      const body = formatBlocks(inner, refs);
+      if (kind === "steps") {
+        const text = title ? (body ? `${title}\n${body}` : title) : body;
+        if (text) blocks.push({ kind: "callout", text, blankBefore });
+      } else {
+        const label = CALLOUT_LABELS[kind] ?? (kind.charAt(0).toUpperCase() + kind.slice(1));
+        const head = title ? `${label} — ${title}` : label;
+        const text = body ? `${head}: ${body}` : head;
+        blocks.push({ kind: "callout", text, blankBefore });
+      }
+      blankBefore = false;
+      continue;
+    }
+
     // Horizontal rule at block boundary
     if (para.length === 0 && HR_RE.test(line)) {
       blocks.push({ kind: "hr", text: "", blankBefore: true });

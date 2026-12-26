@@ -281,6 +281,82 @@ function renderTable(id, chunk, onLink, t, f, opts) {
   return opts?.petBox ? opts.petBox(table, id, "Table") : table;
 }
 
+function renderCallout(id, p, onLink, t, f, opts) {
+  const ca = f.callout(p.alert);
+  const title = typeof p.title === "string" && p.title.trim() ? p.title.trim() : null;
+  const header = h_flex().w_full().min_w(0).gap(7).items_center()
+    .child(h_flex().w(20).h(20).flex_none().rounded(6).items_center().justify_center().bg(ca.badgeBg)
+      .child(icon(ca.icon, 12).text_color(ca.color)))
+    .child(div().flex_none().text_size(11).font_bold().text_color(ca.color).child(ca.label.toUpperCase()))
+    .when(Boolean(title), (e) => e
+      .child(div().flex_none().text_size(11).text_color(alpha(ca.color, 0.55)).child("·"))
+      .child(div().flex_1().min_w(0)
+        .child(styledInline(`${id}-t`, title, t.foreground, onLink, t, f, { size: 13, lh: "18px", linkSession: opts?.linkSession ?? null }))));
+  // Concentric rounded(9) + border_l_3 inside rounded(10).border_1 curves the semantic accent bar cleanly around corners.
+  const inner = v_flex().w_full().min_w(0).rounded(9).border_l_3().border_color(ca.color).px(12).py(9).gap(6)
+    .child(header)
+    .when(Boolean(p.body && p.body.trim()), (e) => e
+      .child(div().w_full().min_w(0).child(markdown(`${id}-b`, p.body, onLink, t, opts))));
+  const card = v_flex().w_full().min_w(0).rounded(10).overflow_hidden().border_1().border_color(ca.border).bg(ca.bg).child(inner);
+  return opts?.petBox ? opts.petBox(card, id, ca.label) : card;
+}
+
+function renderSteps(id, p, onLink, t, f, opts) {
+  const st = f.steps;
+  const items = Array.isArray(p.items) ? p.items : [];
+  const title = typeof p.title === "string" && p.title.trim() ? p.title.trim() : null;
+  const doneCount = items.filter((x) => x.status === "done").length;
+  const failCount = items.filter((x) => x.status === "fail").length;
+  const total = items.length;
+  const allDone = total > 0 && doneCount === total && failCount === 0;
+  const headColor = failCount > 0 ? st.fail : allDone ? st.done : t.muted;
+  const badgeColor = failCount > 0 ? st.fail : allDone ? st.done : t.muted;
+  const badgeBg = failCount > 0 ? st.failBg : allDone ? st.doneBg : st.pendingBg;
+  const summaryText = failCount > 0
+    ? `${failCount} failed · ${doneCount}/${total}`
+    : total > 0
+      ? `${doneCount}/${total} done`
+      : null;
+
+  const header = (title || total > 0)
+    ? h_flex().w_full().min_w(0).px(12).py(7).gap(8).items_center()
+        .bg(st.headerBg).border_b_1().border_color(alpha(t.border, 0.7))
+        .child(icon("list-checks", 13).text_color(headColor))
+        .child(title
+          ? div().flex_1().min_w(0).child(styledInline(`${id}-t`, title, t.foreground, onLink, t, f, { size: 12.5, lh: "18px", linkSession: opts?.linkSession ?? null }))
+          : div().flex_1().min_w(0).text_size(11).font_bold().text_color(t.muted).child("STEPS"))
+        .when(Boolean(summaryText), (e) => e
+          .child(div().flex_none().px(7).py(1).rounded(9).bg(badgeBg).text_size(10.5).font_semibold().text_color(badgeColor).child(summaryText)))
+    : null;
+
+  const body = items.length > 0
+    ? v_flex().w_full().min_w(0).px(12).py(10).children(items.map((step, idx) => {
+        const isLast = idx === items.length - 1;
+        const isDone = step.status === "done";
+        const isFail = step.status === "fail";
+        const icName = isDone ? "check" : isFail ? "x" : "circle";
+        const icSize = isDone || isFail ? 11 : 9;
+        const icColor = isDone ? st.done : isFail ? st.fail : st.pending;
+        const ringBg = isDone ? st.doneBg : isFail ? st.failBg : st.pendingBg;
+        const ringBorder = isDone ? st.doneBorder : isFail ? st.failBorder : st.pendingBorder;
+        const rail = v_flex().w(20).flex_none().items_center().pt(1)
+          .child(h_flex().w(18).h(18).flex_none().rounded(9).items_center().justify_center()
+            .border_1().border_color(ringBorder).bg(ringBg)
+            .child(icon(icName, icSize).text_color(icColor)))
+          .when(!isLast, (e) => e.child(div().w(1).flex_1().min_h(8).my(3).bg(st.rail)));
+        const content = div().flex_1().min_w(0)
+          .when(!isLast, (e) => e.pb(9))
+          .child(prose(`${id}-st-${idx}`, step.text || " ", onLink, { ...opts, t }));
+        return h_flex().w_full().min_w(0).gap(10).items_stretch().child(rail).child(content);
+      }))
+    : div().w_full().min_w(0).px(12).py(9).child(markdown(`${id}-sb`, p.body || " ", onLink, t, opts));
+
+  const card = v_flex().w_full().min_w(0).rounded(10).overflow_hidden().border_1().border_color(t.border).bg(t.surface)
+    .when(Boolean(header), (e) => e.child(header))
+    .child(body);
+  return opts?.petBox ? opts.petBox(card, id, title ?? "Steps") : card;
+}
+
 function renderChunk(id, p, onLink, t, f, opts) {
   if (!t) return prose(id, p.text, onLink, opts);
   switch (p.kind) {
@@ -296,14 +372,10 @@ function renderChunk(id, p, onLink, t, f, opts) {
     }
     case "hr":
       return div().w_full().py(4).child(div().w_full().h(1).bg(f.hr));
-    case "callout": {
-      const ca = f.callout(p.alert);
-      return v_flex().w_full().min_w(0).gap(4).pl(12).pr(10).py(8).rounded(8)
-        .border_l_2().border_color(ca.color).bg(ca.bg)
-        .child(h_flex().gap(6).items_center().text_size(12.5).font_semibold().text_color(ca.color)
-          .child(icon(ca.icon, 13).text_color(ca.color)).child(ca.label))
-        .child(div().w_full().min_w(0).child(markdown(`${id}-b`, p.body, onLink, t, opts)));
-    }
+    case "callout":
+      return renderCallout(id, p, onLink, t, f, opts);
+    case "steps":
+      return renderSteps(id, p, onLink, t, f, opts);
     case "blockquote":
       return div().w_full().min_w(0).pl(12).pr(10).py(6).rounded_r(8)
         .border_l_2().border_color(f.quoteBar).bg(f.quoteBg)
