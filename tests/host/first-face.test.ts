@@ -67,23 +67,27 @@ test("faceOf and withFace: the chat view unless set to the terminal; the rest of
   assert.deepEqual(withFace([], "chat"), { claude: { face: "chat" } });
 });
 
-test("Codex, Antigravity and Pi have their own faces: codex.face, antigravity.face, pi.face, the same default, written beside Claude Code's", () => {
+test("Codex, Antigravity, Pi and omp have their own faces: codex.face, antigravity.face, pi.face, omp.face, written beside Claude Code's", () => {
   // @ts-expect-error: as above
   return import("../../herdr-app/mods/new-chat/first-face.js").then(({ VIEW_AGENTS }) => {
-    assert.deepEqual(VIEW_AGENTS, ["claude", "codex", "antigravity", "pi"]);
+    assert.deepEqual(VIEW_AGENTS, ["claude", "codex", "antigravity", "pi", "omp"]);
     assert.equal(faceOf(null, "codex"), DEFAULT_FACE);
     assert.equal(faceOf(null, "antigravity"), DEFAULT_FACE);
     assert.equal(faceOf(null, "pi"), DEFAULT_FACE);
+    assert.equal(faceOf(null, "omp"), DEFAULT_FACE);
     assert.equal(faceOf({ claude: { face: "terminal" } }, "codex"), "chat", "Claude Code's face isn't Codex's");
     assert.equal(faceOf({ claude: { face: "terminal" } }, "antigravity"), "chat", "Claude Code's face isn't Antigravity's");
     assert.equal(faceOf({ claude: { face: "terminal" } }, "pi"), "chat", "Claude Code's face isn't Pi's");
+    assert.equal(faceOf({ claude: { face: "terminal" } }, "omp"), "chat", "Claude Code's face isn't omp's");
     assert.equal(faceOf({ codex: { face: "terminal" } }, "codex"), "terminal");
     assert.equal(faceOf({ antigravity: { face: "terminal" } }, "antigravity"), "terminal");
     assert.equal(faceOf({ pi: { face: "terminal" } }, "pi"), "terminal");
+    assert.equal(faceOf({ omp: { face: "terminal" } }, "omp"), "terminal");
     assert.equal(faceOf({ codex: { face: "terminal" } }), "chat", "without an agent: Claude Code's");
     assert.deepEqual(withFace({ claude: { face: "chat" }, codex: { tui: ["x"] } }, "terminal", "codex"), { claude: { face: "chat" }, codex: { tui: ["x"], face: "terminal" } });
     assert.deepEqual(withFace({ claude: { face: "chat" } }, "terminal", "antigravity"), { claude: { face: "chat" }, antigravity: { face: "terminal" } });
     assert.deepEqual(withFace({ claude: { face: "chat" } }, "terminal", "pi"), { claude: { face: "chat" }, pi: { face: "terminal" } });
+    assert.deepEqual(withFace({ claude: { face: "chat" } }, "terminal", "omp"), { claude: { face: "chat" }, omp: { face: "terminal" } });
   });
 });
 
@@ -128,7 +132,7 @@ test("REMOTE_CHECK, run by sh: the setting's file, the app's socket (live, stale
     const own = readFileSync(new URL("../../herdr-app/mods/new-chat/first-face.js", import.meta.url), "utf8");
     writeFileSync(join(home, "mods/new-chat/first-face.js"), own);
     writeFileSync(join(home, "mods/chat/config.json"), JSON.stringify({ host: "/x/herdr-chat-host", node: process.execPath }, null, 2) + "\n");
-    assert.deepEqual(check(), { herdrChat: true, app: false, agents: ["claude", "codex", "antigravity", "pi"], faces: { claude: "chat", codex: "chat", antigravity: "chat", pi: "chat" } }, "no app socket: its app isn't running");
+    assert.deepEqual(check(), { herdrChat: true, app: false, agents: ["claude", "codex", "antigravity", "pi", "omp"], faces: { claude: "chat", codex: "chat", antigravity: "chat", pi: "chat", omp: "chat" } }, "no app socket: its app isn't running");
     // the app runs: its socket answers
     const app = spawn(process.execPath, ["-e", `require("net").createServer((c) => c.end()).listen(${JSON.stringify(sock)}, () => console.log("up"))`], { stdio: ["ignore", "pipe", "inherit"] });
     await new Promise((r) => app.stdout.once("data", r));
@@ -144,7 +148,7 @@ test("REMOTE_CHECK, run by sh: the setting's file, the app's socket (live, stale
     writeFileSync(join(home, "mods/chat/config.json"), JSON.stringify({ node: process.execPath }, null, 2) + "\n");
     assert.equal(check()?.app, false, "a stale socket");
     writeFileSync(join(home, "data/herdr-chat/settings.json"), '{"claude":{"face":"terminal"}}');
-    assert.deepEqual(check()?.faces, { claude: "terminal", codex: "chat", antigravity: "chat", pi: "chat" });
+    assert.deepEqual(check()?.faces, { claude: "terminal", codex: "chat", antigravity: "chat", pi: "chat", omp: "chat" });
     writeFileSync(join(home, "data/herdr-chat/settings.json"), "{not json");
     writeFileSync(join(home, "mods/new-chat/first-face.js"), "// a build from before DEFAULT_FACE and VIEW_AGENTS\n");
     assert.deepEqual(check()?.faces, { claude: "terminal" });

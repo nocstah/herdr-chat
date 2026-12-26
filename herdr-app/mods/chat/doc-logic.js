@@ -67,6 +67,7 @@ function normalizeAgent(agent) {
   if (a === "claude" || a === "claude-code") return "claude";
   if (a === "antigravity" || a === "agy") return "antigravity";
   if (a === "codex") return "codex";
+  if (a === "omp" || a === "oh-my-pi") return "omp";
   if (a === "pi") return "pi";
   return "other";
 }

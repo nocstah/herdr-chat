@@ -8,7 +8,7 @@
  * @returns {boolean}
  */
 export function defaultPlanOpen(provider) {
-  return provider === "antigravity" || provider === "codex";
+  return provider === "antigravity" || provider === "codex" || provider === "omp";
 }
 
 /**

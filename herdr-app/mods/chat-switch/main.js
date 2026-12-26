@@ -29,7 +29,7 @@ function findNode(node, id) {
 const VIEWS = "herdr-chat.views";
 const GLASS = "herdr.glass";
 // Herdr's names for the agents with a chat view → how the switch names them.
-const AGENTS = { claude: "Claude Code", "claude-code": "Claude Code", codex: "Codex", antigravity: "Antigravity", agy: "Antigravity", pi: "Pi" };
+const AGENTS = { claude: "Claude Code", "claude-code": "Claude Code", codex: "Codex", antigravity: "Antigravity", agy: "Antigravity", pi: "Pi", omp: "omp", "oh-my-pi": "omp" };
 const agentName = (t) => [t?.program?.key, t?.app, t?.status?.app, t?.report?.app, t?.agent].map((a) => AGENTS[a]).find(Boolean) ?? null;
 const stop = (_e, cx) => cx.stop_propagation();
 

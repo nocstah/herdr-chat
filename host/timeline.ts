@@ -34,8 +34,8 @@ export type ToolDetail =
   | { type: "web"; tool: "fetch" | "search"; url?: string; query?: string }
   | { type: "agent"; description: string; agentType?: string }
   | { type: "generic"; server?: string; tool: string }
-  /** Claude Code's Code Mode REPL call: the script it handed over (its title is its description). */
-  | { type: "script"; code: string };
+  /** Code Mode REPL / omp `eval` cell: the script it handed over (its title is its description). */
+  | { type: "script"; code: string; lang?: string };
 
 /** Every item may carry `parent`: the id of the tool item (a subagent) whose run produced it. */
 type Nested = { parent?: string };
@@ -66,8 +66,9 @@ export type ToolItem = Nested & {
 export type NoticeItem = Nested & { id: string; kind: "notice"; ts: number; level: "info" | "warning" | "error"; source: "notify" | "retry" | "compaction" | "extension_error" | "host" | "queue" | "plan"; text: string; spans?: Span[] };
 export type CustomItem = Nested & { id: string; kind: "custom"; ts: number; customType: string; text: string };
 export type PlanStep = { text: string; status: "pending" | "in_progress" | "completed" | "skipped" | "failed" };
+export type PlanPhase = { name: string; steps: PlanStep[] };
 /** A list of steps: the agent's plan (chat state, shown above the composer), or a subagent's card. */
-export type Plan = { explanation?: string; steps: PlanStep[] };
+export type Plan = { explanation?: string; steps: PlanStep[]; phases?: PlanPhase[] };
 /** A subagent's plan: a card in its group. */
 export type PlanItem = Nested & { id: string; kind: "plan"; ts: number } & Plan;
 export type Item = UserItem | AssistantItem | ThinkingItem | ToolItem | NoticeItem | CustomItem | PlanItem;
@@ -163,7 +164,14 @@ const planDone = (p: Plan): boolean => p.steps.every((s) => s.status === "comple
 const sameTexts = (a: Plan, b: Plan): boolean => a.steps.length === b.steps.length && a.steps.every((s, i) => s.text === b.steps[i]?.text);
 
 function planOf(ev: EventOf<"plan" | "subagent_plan">): Plan {
-  return { ...(ev.explanation !== undefined ? { explanation: ev.explanation } : {}), steps: ev.steps.map((s) => ({ ...s, text: bounded(s.text, 4096) })) };
+  const phases = ev.phases?.length
+    ? ev.phases.map((ph) => ({ name: bounded(ph.name, 240), steps: ph.steps.map((s) => ({ ...s, text: bounded(s.text, 4096) })) }))
+    : undefined;
+  return {
+    ...(ev.explanation !== undefined ? { explanation: ev.explanation } : {}),
+    steps: ev.steps.map((s) => ({ ...s, text: bounded(s.text, 4096) })),
+    ...(phases ? { phases } : {}),
+  };
 }
 
 /** The turn's plan marker row; `created`: the turn started a new plan. */

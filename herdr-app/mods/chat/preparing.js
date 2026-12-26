@@ -14,7 +14,7 @@ export function instantLaunch(request, attach, provider, chat, now = Date.now())
   return { tab, space, at, terminal: attach, provider, queued: null };
 }
 
-const providerKey = (key) => key === "claude-code" ? "claude" : key === "agy" ? "antigravity" : key;
+const providerKey = (key) => key === "claude-code" ? "claude" : key === "agy" ? "antigravity" : key === "oh-my-pi" ? "omp" : key;
 
 // An initial snapshot may precede the actual CLI. In particular, do not type
 // into a shell, a startup question, or a different agent in a reused terminal.
@@ -23,7 +23,7 @@ export function startupStatus(launch, { place, terminal, connection, loaded, sta
   // A stale report can disagree with the live program. Don't pick whichever
   // field happened to match the requested agent first.
   const programs = [terminal?.program?.key, terminal?.app, terminal?.status?.app, terminal?.report?.app, terminal?.agent]
-    .map(providerKey).filter((k) => ["claude", "codex", "antigravity", "pi"].includes(k));
+    .map(providerKey).filter((k) => ["claude", "codex", "antigravity", "pi", "omp"].includes(k));
   if (now < launch.at || ["failed", "stopped", "reconnecting"].includes(connection)
       || ["error", "exited", "handoff", "conflict"].includes(state.phase)
       || (loaded && state.provider && providerKey(state.provider) !== launch.provider)

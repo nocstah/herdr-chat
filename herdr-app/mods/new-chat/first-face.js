@@ -21,7 +21,7 @@
 export const RECENT_MS = 60_000;
 
 /** The agents with a chat view of their terminal (their ids in settings.json and herdr-chat's providers). */
-export const VIEW_AGENTS = ["claude", "codex", "antigravity", "pi"];
+export const VIEW_AGENTS = ["claude", "codex", "antigravity", "pi", "omp"];
 
 /** The launcher's shared map survives restarts. Ignore stale and nonlocal requests. */
 export function freshLaunch(r, address, now = Date.now()) {

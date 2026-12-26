@@ -1156,8 +1156,8 @@ export class BtwManager {
         }
       }
 
-      // Update Pi sideId from the generated session filename if present.
-      if (ctx.provider === "pi") {
+      // Update Pi/omp sideId from the generated session filename if present.
+      if (ctx.provider === "pi" || ctx.provider === "omp") {
         const curLeft = this.leftovers.get(thread.id);
         if (curLeft?.kind === "pi") {
           const f = findPiCopyFile(curLeft.dir);
@@ -1297,6 +1297,7 @@ function providerLabel(provider: string): string {
     case "claude": return "Claude Code";
     case "codex": return "Codex";
     case "pi": return "Pi";
+    case "omp": return "omp";
     case "antigravity": return "Antigravity";
     default: return provider;
   }

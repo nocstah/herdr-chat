@@ -1318,6 +1318,7 @@ export class Chat {
         const events = await this.adapter.history();
         if (gen !== this.generation) return;
         this.loadHistory(events);
+        this.refreshStats();
       } catch (e) {
         this.notice("warning", `Could not load the session history: ${errText(e)}`);
       }
@@ -2578,7 +2579,7 @@ export class Chat {
     }
   }
 
-  dialogAnswer(args: { dialog?: string; value?: unknown; confirmed?: unknown; cancelled?: unknown; choice?: unknown; message?: unknown; answers?: unknown; artifactAction?: unknown; artifact?: unknown }): Record<string, never> {
+  dialogAnswer(args: { dialog?: string; value?: unknown; confirmed?: unknown; cancelled?: unknown; choice?: unknown; message?: unknown; answers?: unknown; notes?: unknown; artifactAction?: unknown; artifact?: unknown }): Record<string, never> {
     const id = String(args.dialog ?? "");
     const d = this.dialogs.find((x) => x.id === id);
     if (!d) throw new Error("That dialog is no longer open");
@@ -2602,7 +2603,15 @@ export class Chat {
         if (typeof v === "string" || (Array.isArray(v) && v.every((x) => typeof x === "string"))) answers[k] = v;
         else throw new Error(`Answer for ${k} must be a string or a list of strings`);
       }
-      resp = { answers };
+      let notes: Record<string, string> | undefined;
+      if (args.notes && typeof args.notes === "object" && !Array.isArray(args.notes)) {
+        const clean: Record<string, string> = {};
+        for (const [k, v] of Object.entries(args.notes as Rec)) {
+          if (typeof v === "string" && v.trim()) clean[k] = v.trim();
+        }
+        if (Object.keys(clean).length) notes = clean;
+      }
+      resp = { answers, ...(notes ? { notes } : {}) };
     } else {
       if (typeof args.value !== "string") throw new Error(`${d.method} needs a string \`value\``);
       if (d.method === "select" && d.options && !d.options.includes(args.value)) throw new Error("Not one of the options");

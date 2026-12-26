@@ -239,8 +239,9 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
   // The effort: the chat's picker where the agent lists its levels (Claude Code's view sets it on the TUI's /effort
   // slider, for this session only); a view without levels opens the model picker, where such a TUI sets it.
   const pickEffort = !isShared && caps?.thinkingLevels?.length > 0;
-  const persistent = s.provider === "codex" && s.thinking === "persistent";
-  const supportsPersistent = s.provider === "codex" && caps?.thinkingLevels?.includes("persistent");
+  const supportsPersistentProvider = s.provider === "codex" || s.provider === "omp";
+  const persistent = supportsPersistentProvider && s.thinking === "persistent";
+  const supportsPersistent = supportsPersistentProvider && caps?.thinkingLevels?.includes("persistent");
   const effort = persistent ? "∞ Persistent" : effortLabel(s.thinking) ?? (pickEffort ? "Effort" : null);
   if (effort && (!small || persistent || (supportsPersistent && !tiny))) {
     right.push(underChip("chip-thinking", t, { color: persistent ? t.accent : t.dim,
@@ -267,16 +268,20 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
 
   // Statuses: as many chips as fit between the two sides, then "+N".
   const rightW = right.length * 70 + (name ? Math.min(modelLabel(name).length * 7, 160) : 40);
-  const list = v.visibleStatuses();
+  const list = v.visibleStatuses().filter((x) => !(billing && x.key === "omp:billing"));
   // The steering hint lasts the whole run. Make room for Codex's short
   // mode and speed labels beside it. Limits stay in the popover if needed.
   const codex = s.provider === "codex";
+  const omp = s.provider === "omp";
   if (codex) {
     const priority = (key) => key === "codex-tip" ? 2 : key === "codex-limits" ? 1 : 0;
     list.sort((a, b) => priority(a.key) - priority(b.key));
+  } else if (omp) {
+    const priority = (key) => key === "omp:billing" ? 0 : key === "omp:modes" ? 1 : key === "omp:tps" ? 2 : 3;
+    list.sort((a, b) => priority(a.key) - priority(b.key));
   }
   const available = Math.max(0, width - rightW - 120 - (branch ? 100 : 0) - leadWidth);
-  let room = small ? 0 : !hint ? available : codex && !v.flashText ? Math.min(100, Math.max(0, available - 80)) : 0;
+  let room = small ? 0 : !hint ? available : (codex || omp) && !v.flashText ? Math.min(180, Math.max(0, available - 80)) : 0;
   const shown = [];
   for (const x of list) {
     const w = STATUS_W(x.text);
@@ -358,7 +363,15 @@ export function micButton(v, t, { side = 30 } = {}) {
 }
 
 
-const STATUS_LABELS = { "codex-mode": "Mode", "codex-tier": "Service tier", "codex-limits": "Usage limits", "codex-tip": "Codex tip" };
+const STATUS_LABELS = {
+  "codex-mode": "Mode",
+  "codex-tier": "Service tier",
+  "codex-limits": "Usage limits",
+  "codex-tip": "Codex tip",
+  "omp:billing": "Billing",
+  "omp:modes": "Mode",
+  "omp:tps": "Speed",
+};
 function statusesPopover(v, t) {
   const all = v.store.state.statuses.filter((x) => spansText(x.spans).trim());
   const hidden = new Set(v.hiddenStatuses().map((x) => x.key));

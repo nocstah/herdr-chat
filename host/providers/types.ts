@@ -5,7 +5,7 @@
 // sees: phase and settle, items, coalescing, blocks/highlighting/mermaid,
 // images on disk, the transcript, OSC 7501, `hc send`, the registry, session
 // locks and the built-in slash commands.
-import type { ToolDetail, UserSource, StopReason, Usage, NoticeItem, PlanStep } from "../timeline.ts";
+import type { ToolDetail, UserSource, StopReason, Usage, NoticeItem, PlanPhase, PlanStep } from "../timeline.ts";
 import type { TaskNotificationMeta } from "../envelopes.ts";
 import type { ToolMap } from "../tools.ts";
 import type { SwarmSnapshot, SwarmMemberTranscript, SwarmActionRequest } from "./antigravity/swarm.ts";
@@ -15,7 +15,7 @@ import type { ModUi } from "../modui.ts";
 import type { ApiVendor, BillingInfo, BillingKind, ModelHandoffTarget } from "./billing.ts";
 
 export type {
-  ToolDetail, UserSource, StopReason, Usage, PlanStep, TaskNotificationMeta,
+  ToolDetail, UserSource, StopReason, Usage, PlanPhase, PlanStep, TaskNotificationMeta,
   SwarmSnapshot, SwarmMemberTranscript, SwarmActionRequest,
   ArtifactEntry, ArtifactReviewAction, ArtifactReviewRequest, ArtifactReviewStatus,
   BtwContext, BtwExchange, BtwState, BtwThread, BtwToolStep,
@@ -23,7 +23,7 @@ export type {
 };
 
 /** Provider ids. The core treats this as an opaque string; these are the known ones. */
-export type ProviderId = "pi" | "claude" | "codex" | "antigravity" | (string & {});
+export type ProviderId = "pi" | "claude" | "codex" | "antigravity" | "omp" | (string & {});
 
 /** Base64 image content, as it arrives from the agent. The core saves it to a file. */
 export type ImageBlock = { data: string; mimeType: string };
@@ -204,15 +204,33 @@ export type PermissionChoice = {
   /** Whether a deny choice accepts an optional follow-up reason message (defaults to true). */
   takesReason?: boolean;
 };
+export type BooldeckCard = {
+  name: string;
+  title: string;
+  context?: string;
+  mermaid?: string;
+  image?: string;
+  imageAlt?: string;
+};
+
 export type Question = {
   id: string;
   header?: string;
   question: string;
+  /** Optional rich context lines above the question (e.g. omp HTML form `<p>`, `<ul>`, `<pre>`). */
+  context?: string;
+  /** Control kind for omp HTML forms and `<booldeck>` triage cards (omitted = classic option list). */
+  inputType?: "radio" | "checkbox" | "select" | "text" | "number" | "textarea" | "booldeck";
+  placeholder?: string;
+  defaultValue?: string;
+  required?: boolean;
+  /** When `inputType === "booldeck"`, the swipe/triage card deck. */
+  booldeck?: { yesLabel: string; noLabel: string; cards: BooldeckCard[] };
   /**
    * `recommended`: the agent suggests this option (the card starts on it).
    * `preview`: what the option would do, in lines meant for a monospace box (AskUserQuestion's preview).
    */
-  options: { label: string; description?: string; recommended?: boolean; preview?: string }[];
+  options: { label: string; value?: string; description?: string; recommended?: boolean; preview?: string }[];
   multiSelect: boolean;
   allowOther: boolean;
 };
@@ -241,7 +259,7 @@ export type AskAnswer =
   | { confirmed: boolean }
   | { value: string }
   | { choice: string; message?: string }
-  | { answers: Record<string, string | string[]> }
+  | { answers: Record<string, string | string[]>; notes?: Record<string, string> }
   | { artifactAction: ArtifactReviewAction; artifact?: string; message?: string };
 
 // ---------------------------------------------------------------- events
@@ -337,9 +355,9 @@ export type NormalizedEvent = Common &
     /** Live `/btw` side-question state; null when no side questions are open. */
     | { type: "btw"; btw: BtwState | null }
     /** The agent's plan: it replaces the chat's plan. No steps: the plan is gone. */
-    | { type: "plan"; parent?: undefined; explanation?: string; steps: PlanStep[] }
+    | { type: "plan"; parent?: undefined; explanation?: string; steps: PlanStep[]; phases?: PlanPhase[] }
     /** A subagent's plan: a card in the group of its `parent`, replaced in place per `key`. */
-    | { type: "subagent_plan"; key: string; parent: string; explanation?: string; steps: PlanStep[] }
+    | { type: "subagent_plan"; key: string; parent: string; explanation?: string; steps: PlanStep[]; phases?: PlanPhase[] }
 
     // ---- asks
     | { type: "ask"; ask: Ask }

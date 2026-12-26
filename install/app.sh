@@ -67,6 +67,7 @@ if [ -f "$ROOT/host/main.js" ]; then EXT=js; else EXT=ts; fi
 INSTALL_CMD="${HERDR_CHAT_INSTALL_CMD:-./install.sh}"
 APP_HOME="${HERDR_APP_HOME:-$HOME/.config/herdr-app}"
 PI_DIR="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
+OMP_DIR="${OMP_AGENT_DIR:-$HOME/.omp/agent}"
 STATE="$APP_HOME/data/herdr-chat"
 MARK=".herdr-chat"
 
@@ -113,6 +114,8 @@ if [ "$UNINSTALL" = 1 ]; then
   done
   ext="$PI_DIR/extensions/herdr-chat-lock.ts"
   if [ -f "$ext" ] && cmp -s "$ext" "$ROOT/extension/herdr-chat-lock.ts"; then rm -f "$ext"; say "removed $ext"; fi
+  omp_ext="$OMP_DIR/extensions/herdr-chat-omp.ts"
+  if [ -f "$omp_ext" ] && cmp -s "$omp_ext" "$ROOT/extension/herdr-chat-omp.ts"; then rm -f "$omp_ext"; say "removed $omp_ext"; fi
   say "uninstalled (open chats keep running until their tabs close; chat records stay in $STATE)"
   exit 0
 fi
@@ -133,7 +136,8 @@ for p in $PROVIDERS; do
   [ -z "$path" ] || AGENTS_FOUND+=("$p")
 done
 BIN_antigravity="$(command -v agy || command -v antigravity || true)"
-[ "${#AGENTS_FOUND[@]}" -gt 0 ] || [ -n "$BIN_antigravity" ] || die "no agent on PATH: install Pi (pi), Claude Code (claude), Codex (codex) or Antigravity (agy) first"
+BIN_omp="$(command -v omp || true)"
+[ "${#AGENTS_FOUND[@]}" -gt 0 ] || [ -n "$BIN_antigravity" ] || [ -n "$BIN_omp" ] || die "no agent on PATH: install Pi (pi), Claude Code (claude), Codex (codex), Antigravity (agy) or omp first"
 APP="${HERDR_APP_BIN:-$(command -v herdr-app || true)}"
 [ -n "$APP" ] || for c in /Applications/*.app/Contents/MacOS/Herdr; do [ -x "$c" ] && APP="$c" && break; done
 [ -n "$APP" ] || die "herdr-app not found (set HERDR_APP_BIN)"
@@ -177,10 +181,10 @@ BUILD=$("$NODE" "$ROOT/host/main.$EXT" build | "$NODE" -e 'process.stdout.write(
 # clone: anything else (./install.sh in a checkout, an unpacked release run in place).
 CHANNEL=$([ -n "${HERDR_CHAT_INSTALL_CMD:-}" ] && [ "$EXT" = js ] && echo release || echo clone)
 # installedAt: a chat whose host started before it, on another build, runs older code.
-"$NODE" -e 'const [path, host, node, hc, version, build, channel, update, pi, claude, codex, antigravity] = process.argv.slice(1);
-const agents = Object.fromEntries(Object.entries({ pi, claude, codex, antigravity }).filter(([, v]) => v));
+"$NODE" -e 'const [path, host, node, hc, version, build, channel, update, pi, claude, codex, antigravity, omp] = process.argv.slice(1);
+const agents = Object.fromEntries(Object.entries({ pi, claude, codex, antigravity, omp }).filter(([, v]) => v));
 require("fs").writeFileSync(path, JSON.stringify({ host, node, hc, version, build, installedAt: Date.now(), channel, update, ...agents }, null, 2) + "\n")' \
-  "$STAGE/chat/config.json" "$LINK/bin/herdr-chat-host" "$NODE" "$HC" "$VERSION" "$BUILD" "$CHANNEL" "$INSTALL_CMD" "$BIN_pi" "$BIN_claude" "$BIN_codex" "$BIN_antigravity"
+  "$STAGE/chat/config.json" "$LINK/bin/herdr-chat-host" "$NODE" "$HC" "$VERSION" "$BUILD" "$CHANNEL" "$INSTALL_CMD" "$BIN_pi" "$BIN_claude" "$BIN_codex" "$BIN_antigravity" "$BIN_omp"
 for m in "${MODS[@]}"; do
   "$APP" check "$STAGE/$m" >/dev/null 2>&1 || { "$APP" check "$STAGE/$m" || true; die "mods/$m failed herdr-app check; nothing installed"; }
 done
@@ -249,12 +253,22 @@ TPL
   fi
 fi
 
-# --- Pi lock extension --------------------------------------------------------------
+# --- Pi & omp extensions ------------------------------------------------------------
+EXT_INSTALLED=()
 if [ -n "$BIN_pi" ] && [ -d "$PI_DIR" ]; then
   mkdir -p "$PI_DIR/extensions"
   cp "$ROOT/extension/herdr-chat-lock.ts" "$PI_DIR/extensions/herdr-chat-lock.ts"
   say "installed $PI_DIR/extensions/herdr-chat-lock.ts"
-  S_EXT="$PI_DIR/extensions/herdr-chat-lock.ts (restart running Pi TUIs to load it)"
+  EXT_INSTALLED+=("$PI_DIR/extensions/herdr-chat-lock.ts")
+fi
+if [ -n "$BIN_omp" ] && [ -d "$OMP_DIR" ]; then
+  mkdir -p "$OMP_DIR/extensions"
+  cp "$ROOT/extension/herdr-chat-omp.ts" "$OMP_DIR/extensions/herdr-chat-omp.ts"
+  say "installed $OMP_DIR/extensions/herdr-chat-omp.ts"
+  EXT_INSTALLED+=("$OMP_DIR/extensions/herdr-chat-omp.ts")
+fi
+if [ "${#EXT_INSTALLED[@]}" -gt 0 ]; then
+  S_EXT="$(IFS=', '; echo "${EXT_INSTALLED[*]}") (restart running TUIs to load)"
 fi
 
 tilde() { printf '%s' "$1" | sed "s|$HOME/|~/|g"; }

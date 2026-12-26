@@ -1,5 +1,5 @@
 // Rendered Markdown formatting guarantees for modal forms & dialogs:
-// QuestionsForm (Codex/Claude/MCP), DialogCard (select/confirm/input/editor/permission),
+// QuestionsForm (Codex/Claude/MCP/omp), DialogCard (select/confirm/input/editor/permission),
 // artifact summaries, and echoed Codex question-reply bubbles.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -295,7 +295,33 @@ test("DialogCard and QuestionsForm render Markdown across questions, options, se
     assert.ok(walkAll(permMultiTree, (n) => n._id === "dlg-message")[0], "multi-line permission plan should render inside scrollable #dlg-message");
     assert.ok(walkAll(permMultiTree, (n) => n._tag === "TextView").length >= 2, "plan list items should render through TextView.markdown");
 
-    // 5. Echoed Codex question-reply bubble in cards.js renders question Markdown too
+    // 5. Booldeck card title & context render Markdown
+    const deckDialog = {
+      id: "dlg-deck-1",
+      method: "questions",
+      title: "Review changes",
+      questions: [{
+        id: "__booldeck__",
+        header: "Yes / No",
+        question: "Review changes",
+        inputType: "booldeck",
+        booldeck: {
+          yesLabel: "Approve",
+          noLabel: "Reject",
+          cards: [{ name: "c1", title: "Enable **strict** `mode`", context: "Applies to **all** routes." }],
+        },
+        options: [],
+        multiSelect: false,
+        allowOther: false,
+      }],
+    };
+    card.sync(deckDialog);
+    const deckTree = card.view(deckDialog, 1, THEME, answer, c);
+    const deckCard = walkAll(deckTree, (n) => n._id === "dlg-deck-c1")[0];
+    assert.equal(collectText(deckCard).join("").includes("Enable **strict**"), false, "booldeck card title should format inline Markdown");
+    assert.ok(walkAll(deckCard, (n) => n._tag === "TextView").some((tv) => tv._text.includes("**all**")), "booldeck card context should render Markdown");
+
+    // 6. Echoed Codex question-reply bubble in cards.js renders question Markdown too
     const replyPayload = `<send_user_message_question_reply>\n${JSON.stringify([
       { question: "1. Press **Alt+Shift+W**\n2. Click **Projects**", answer: "Ask agents…", questionItemId: "q1" },
     ])}\n</send_user_message_question_reply>`;
@@ -303,7 +329,7 @@ test("DialogCard and QuestionsForm render Markdown across questions, options, se
     const bubbleTvs = walkAll(bubbleTree, (n) => n._tag === "TextView");
     assert.ok(bubbleTvs.some((tv) => tv._text.includes("Press **Alt+Shift+W**")), "echoed Codex question should render via TextView.markdown");
 
-    // 6. Artifact review card summary renders Markdown
+    // 7. Artifact review card summary renders Markdown
     const artTree = artifactDialogCard(
       {
         store: { state: { artifacts: [] } },

@@ -17,6 +17,7 @@ import { ClaudeTerminalAdapter } from "./providers/claude/terminal.ts";
 import { CodexTerminalAdapter } from "./providers/codex/terminal.ts";
 import { AntigravityTerminalAdapter } from "./providers/antigravity/terminal.ts";
 import { PiTerminalAdapter } from "./providers/pi/terminal.ts";
+import { OmpTerminalAdapter } from "./providers/omp/terminal.ts";
 import { parseArgs } from "./args.ts";
 import type { Args } from "./args.ts";
 import { appHomeOf, labelSelf, newChatId, planSubagent } from "./subagent.ts";
@@ -78,9 +79,9 @@ async function serve(a: Args, extra: { hint?: string; warning?: string | null } 
   const previous = readRegistry(stateDir, chatId);
   const view = a.flags.get("attach")?.[0] ?? null;
   const provider = a.flags.get("provider")?.[0] ?? previous?.provider ?? DEFAULT_PROVIDER;
-  const VIEW_PROVIDERS = new Set(["claude", "codex", "antigravity", "pi"]);
+  const VIEW_PROVIDERS = new Set(["claude", "codex", "antigravity", "pi", "omp"]);
   if (view) {
-    if (!VIEW_PROVIDERS.has(provider)) die(`--attach works with Claude Code, Codex, Antigravity and Pi (not ${provider})`);
+    if (!VIEW_PROVIDERS.has(provider)) die(`--attach works with Claude Code, Codex, Antigravity, Pi and omp (not ${provider})`);
   } else if (!providerNames().includes(provider)) {
     die(`unknown --provider ${provider} (known: ${providerNames().join(", ")})`);
   }
@@ -116,15 +117,17 @@ async function serve(a: Args, extra: { hint?: string; warning?: string | null } 
   // this host reads its session and types into it (providers/claude|codex|antigravity|pi/terminal.ts), never runs it.
   const hcBin = process.env.HERDR_CHAT_HC || "hc";
   const imageDir = join(stateDir, "images", chatId);
-  const adapter = view && provider === "pi"
-    ? new PiTerminalAdapter({ cwd, args: [], log, command: agentCommand ?? "pi", terminal: view, hc: hcBin, sentDir: join(stateDir, "sent") })
-    : view && provider === "antigravity"
-      ? new AntigravityTerminalAdapter({ cwd, args: [], log, command: agentCommand ?? "agy", terminal: view, hc: hcBin, sentDir: join(stateDir, "sent"), imageDir })
-      : view && provider === "codex"
-        ? new CodexTerminalAdapter({ cwd, args: [], log, command: "codex", terminal: view, hc: hcBin, sentDir: join(stateDir, "sent") })
-        : view
-          ? new ClaudeTerminalAdapter({ cwd, args: [], log, command: "claude", terminal: view, hc: hcBin, sentDir: join(stateDir, "sent") })
-          : createAdapter(provider, { cwd, args: a.after, log, ...(agentCommand ? { command: agentCommand } : {}), ...(!previous && forkFrom ? { forkFrom } : {}) });
+  const adapter = view && provider === "omp"
+    ? new OmpTerminalAdapter({ cwd, args: [], log, command: agentCommand ?? "omp", terminal: view, hc: hcBin, sentDir: join(stateDir, "sent") })
+    : view && provider === "pi"
+      ? new PiTerminalAdapter({ cwd, args: [], log, command: agentCommand ?? "pi", terminal: view, hc: hcBin, sentDir: join(stateDir, "sent") })
+      : view && provider === "antigravity"
+        ? new AntigravityTerminalAdapter({ cwd, args: [], log, command: agentCommand ?? "agy", terminal: view, hc: hcBin, sentDir: join(stateDir, "sent"), imageDir })
+        : view && provider === "codex"
+          ? new CodexTerminalAdapter({ cwd, args: [], log, command: "codex", terminal: view, hc: hcBin, sentDir: join(stateDir, "sent") })
+          : view
+            ? new ClaudeTerminalAdapter({ cwd, args: [], log, command: "claude", terminal: view, hc: hcBin, sentDir: join(stateDir, "sent") })
+            : createAdapter(provider, { cwd, args: a.after, log, ...(agentCommand ? { command: agentCommand } : {}), ...(!previous && forkFrom ? { forkFrom } : {}) });
   log(`serve chat=${chatId} cwd=${cwd} session=${session ?? "-"} provider=${provider} cmd=${agentCommand ?? "(default)"}${view ? ` view=${view}` : ""} pid=${process.pid}`);
 
   // Images saved by an earlier run of this chat belong to items that no longer exist.

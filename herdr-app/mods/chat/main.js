@@ -191,6 +191,7 @@ import { ChatBoxes, carriedPet } from "./pet-boxes.js";
 import { DEFAULT_REPLY_STYLE, REPLY_STYLE_SHARED, REPLY_STYLES, normalizeReplyStyle, styleLabel, styleOptions } from "./reply-style.js";
 import { COVER_SHARED, READY_SHARED, instantLaunch, startupStatus, matchesStartupDraft, isChatPreparing, isCoveredByLauncher, preparingProgress } from "./preparing.js";
 import { SHARED_PANES, buildSharedPaneEntry, formatSharedDiagnostics, mergeSharedPaneMap, nextSharedStatus, removeSharedPaneEntry, resolveSharedConnState } from "./teammate.js";
+import { shouldVisitTerminalForSlash } from "./slash-policy.js";
 
 const COL_MAX = 800;
 const APP_READ_AFTER_ECHO = 380; // ms from seeing a label echo to just before the app's next read (beforeAppRead)
@@ -199,10 +200,6 @@ const INITIAL_PROMPT_MAX_AGE_MS = 120_000;
 let VIEWS = 0;
 
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
-// The terminal view: commands whose result shows in the chat (its records have it); any other opens a screen in the TUI.
-// Not /usage or /cost (its alias): Claude Code's opens its Settings screen on the Usage tab and writes nothing to the
-// transcript, and Codex's /usage shows in the terminal only.
-const VIEW_IN_PLACE = new Set(["persistent", "compact", "clear", "context", "init", "review", "memory", "export", "new", "plan", "goal", "grill-me", "learn", "boost", "swarm", "btw", "reload", "clone"]);
 
 // A model provider's name for the model picker's scope tabs: its id with the dashes
 // out. The agent names its providers (two Claude Code logins are two providers, so an
@@ -2388,7 +2385,7 @@ export default class HerdrChat extends View {
     }
     const snapshotChips = this.composer.chips.map((ch) => ({ ...ch }));
     const trimmedRaw = rawText.trim();
-    const bangRe = this.providerId() === "pi" ? /^!!?\s*[^\s=!]/ : /^!\s*[^\s=!]/;
+    const bangRe = this.providerId() === "pi" || this.providerId() === "omp" ? /^!!?\s*[^\s=!]/ : /^!\s*[^\s=!]/;
     const bang = this.supportsBang() && !hasAttachments && !/[\r\n]/.test(trimmedRaw) && trimmedRaw.length <= 4000 && bangRe.test(trimmedRaw);
     const noBang = pastes.length > 0;
     const draft = {
@@ -2486,8 +2483,7 @@ export default class HerdrChat extends View {
         const m = draft.slashMatch;
         // The terminal view: a command typed into the TUI opens its screen there (as Ovis peeks the terminal),
         // and the chat comes back once the TUI is at its prompt again.
-        // `/model <name>`, `/effort <level>`, `/thinking <level>`, and `/name <name>` apply in place in the TUI (no picker opens there).
-        if (this.view && m && !draft.hasAttachments && !VIEW_IN_PLACE.has(m[1]) && !((m[1] === "model" || m[1] === "effort" || m[1] === "thinking" || m[1] === "name") && m[2].trim())) this.visitTerminal(cx);
+        if (this.view && m && !draft.hasAttachments && shouldVisitTerminalForSlash(this.providerId(), m[1], m[2])) this.visitTerminal(cx);
       } catch (e) {
         if (generation !== this.memory.generation || this.closed) return;
         this.inflightSends.delete(draft.id);
@@ -4561,7 +4557,12 @@ export default class HerdrChat extends View {
     else if (kind === "confirm") args = { dialog: d.id, confirmed: Boolean(value) };
     else if (kind === "submit") args = { dialog: d.id, value: this.dialog.value() };
     else if (kind === "choice") { if (!value) return; args = { dialog: d.id, ...value }; }
-    else if (kind === "answers") { if (!value) return; args = { dialog: d.id, answers: value }; }
+    else if (kind === "answers") {
+      if (!value) return;
+      args = value.__answers && typeof value.__answers === "object"
+        ? { dialog: d.id, answers: value.__answers, ...(value.__notes ? { notes: value.__notes } : {}) }
+        : { dialog: d.id, answers: value };
+    }
     else if (kind === "artifact") { if (!value) return; args = { dialog: d.id, ...value }; }
     else args = { dialog: d.id, value };
     const visitTerm = Boolean(this.view && kind === "choice" && d.method === "permission"

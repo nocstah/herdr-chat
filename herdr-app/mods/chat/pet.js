@@ -504,6 +504,7 @@ function normalizeProvider(raw) {
   if (s.includes("claude")) return "claude";
   if (s.includes("antigravity") || s === "agy") return "antigravity";
   if (s.includes("codex")) return "codex";
+  if (s === "omp" || s.includes("oh-my-pi")) return "pi";
   if (s === "pi" || s.startsWith("pi ")) return "pi";
   return null;
 }

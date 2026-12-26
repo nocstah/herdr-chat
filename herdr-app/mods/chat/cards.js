@@ -706,8 +706,12 @@ function toolBody(it, d, c, flat = false) {
       })))
       .when(Boolean(cmdText && c.copy && c.copied), (e) => e.child(div().flex_none().child(copyButton(`cmd:${it.id}`, cmdText, c, { size: 11.5, tip: "Copy command" })))));
   }
-  // Code Mode's REPL call: the script it handed over (its title is its description).
+  // Code Mode's REPL call or omp `eval` cell: the script it handed over (with optional language badge).
   if (d.type === "script" && d.code) {
+    if (d.lang) {
+      parts.push(h_flex().gap(6).items_center()
+        .child(chip(d.lang === "py" ? "Python" : d.lang === "js" ? "JavaScript (Bun)" : String(d.lang), t.accent, t)));
+    }
     toolOutputParts(parts, {
       key: `script:${it.id}`,
       boxKey: `${it.id}-code`,
@@ -1036,23 +1040,37 @@ export function planProgress(plan) {
 export { samePlan } from "./plan-logic.js";
 
 export function planSteps(p, t, { idle = false, c = null, idPrefix = "plan" } = {}) {
+  const renderStep = (x, keySuffix) => {
+    const st = x.status;
+    const activeInProgress = st === "in_progress" && !idle;
+    const mark = st === "completed" ? icon("circle-check", 13).text_color(t.ansi2)
+      : st === "in_progress" ? icon("circle-half", 13).text_color(activeInProgress ? t.accent : t.dim)
+        : st === "failed" ? icon("x", 13).text_color(t.ansi1)
+          : st === "skipped" ? icon("ban", 12).text_color(t.dim)
+            : icon("circle", 13).text_color(t.dim);
+    return h_flex().gap(8).items_start().text_size(13)
+      .child(div().pt(3).child(mark))
+      .child(div().flex_1().min_w(0).line_height("20px").cursor_text()
+        .text_color(st === "completed" || st === "skipped" ? t.dim : st === "failed" ? t.ansi1 : activeInProgress ? t.foreground : t.muted)
+        .when(st === "completed" || st === "skipped", (e) => e.line_through())
+        .when(activeInProgress || st === "failed", (e) => e.font_medium())
+        .child(selectablePlain(`${idPrefix}-st-${keySuffix}`, x.text, { onSelect: c?.onSelect, itemId: idPrefix, findQuery: c?.findQuery, findColor: c?.findColor })));
+  };
+  const phases = Array.isArray(p.phases) && p.phases.length ? p.phases : null;
+  const body = phases
+    ? v_flex().gap(8).children(phases.map((ph, pi) => {
+        const phSteps = ph.steps ?? [];
+        const phDone = phSteps.filter((s) => s.status === "completed" || s.status === "skipped").length;
+        const phComplete = phSteps.length > 0 && phDone === phSteps.length;
+        return v_flex().gap(3)
+          .child(h_flex().gap(6).items_center().text_size(11.5)
+            .child(div().font_semibold().text_color(phComplete ? t.ansi2 : t.accent).child(ph.name))
+            .child(div().text_color(t.dim).child(`${phDone}/${phSteps.length}`)))
+          .child(v_flex().gap(3).pl(6).children(phSteps.map((x, si) => renderStep(x, `p${pi}-${si}`))));
+      }))
+    : v_flex().gap(3).children((p.steps ?? []).map((x, idx) => renderStep(x, String(idx))));
   return v_flex().gap(6)
     .when(Boolean(p.explanation), (e) => e.child(div().text_size(12.5).text_color(t.muted).cursor_text()
       .child(selectablePlain(`${idPrefix}-expl`, p.explanation, { onSelect: c?.onSelect, itemId: idPrefix, findQuery: c?.findQuery, findColor: c?.findColor }))))
-    .child(v_flex().gap(3).children((p.steps ?? []).map((x, idx) => {
-      const st = x.status;
-      const activeInProgress = st === "in_progress" && !idle;
-      const mark = st === "completed" ? icon("circle-check", 13).text_color(t.ansi2)
-        : st === "in_progress" ? icon("circle-half", 13).text_color(activeInProgress ? t.accent : t.dim)
-          : st === "failed" ? icon("x", 13).text_color(t.ansi1)
-            : st === "skipped" ? icon("ban", 12).text_color(t.dim)
-              : icon("circle", 13).text_color(t.dim);
-      return h_flex().gap(8).items_start().text_size(13)
-        .child(div().pt(3).child(mark))
-        .child(div().flex_1().min_w(0).line_height("20px").cursor_text()
-          .text_color(st === "completed" || st === "skipped" ? t.dim : st === "failed" ? t.ansi1 : activeInProgress ? t.foreground : t.muted)
-          .when(st === "completed" || st === "skipped", (e) => e.line_through())
-          .when(activeInProgress || st === "failed", (e) => e.font_medium())
-          .child(selectablePlain(`${idPrefix}-st-${idx}`, x.text, { onSelect: c?.onSelect, itemId: idPrefix, findQuery: c?.findQuery, findColor: c?.findColor })));
-    })));
+    .child(body);
 }

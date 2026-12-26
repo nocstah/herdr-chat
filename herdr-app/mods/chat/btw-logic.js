@@ -151,6 +151,7 @@ export function btwEngineLabel(provider, via = "agent") {
     case "claude": return "Claude fork · read-only";
     case "codex": return "Codex fork · read-only";
     case "pi": return "Pi fork · read-only";
+    case "omp": return "omp fork · read-only";
     default: return "Side chat · read-only";
   }
 }

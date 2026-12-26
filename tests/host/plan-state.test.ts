@@ -3,10 +3,11 @@ import assert from "node:assert/strict";
 // @ts-expect-error plain JS mod file (no .d.ts)
 import { defaultPlanOpen, nextPlanOpen, planStripState, samePlan } from "../../herdr-app/mods/chat/plan-logic.js";
 
-test("defaultPlanOpen expands by default for Antigravity and Codex", () => {
+test("defaultPlanOpen expands by default for Antigravity, Codex and omp", () => {
   assert.equal(defaultPlanOpen("antigravity"), true);
   assert.equal(defaultPlanOpen("claude"), false);
   assert.equal(defaultPlanOpen("codex"), true);
+  assert.equal(defaultPlanOpen("omp"), true);
   assert.equal(defaultPlanOpen("pi"), false);
   assert.equal(defaultPlanOpen(null), false);
   assert.equal(defaultPlanOpen(undefined), false);

@@ -65,10 +65,10 @@ async function openChat(provider) {
 const term = (addr) => terminals().find((t) => t.address === addr);
 const word = (s) => (typeof s === "string" ? s : s?.state ?? null);
 const base = (p) => String(p ?? "").split("/").pop();
-const NAMES = { ...Object.fromEntries(CHOICES.map((c) => [c.id, c.label])), antigravity: "Antigravity" };
+const NAMES = { ...Object.fromEntries(CHOICES.map((c) => [c.id, c.label])), antigravity: "Antigravity", omp: "omp" };
 
 // Herdr's names for the agents (its status reports Claude Code as claude-code) → ours.
-const HERDR_AGENTS = { pi: "pi", claude: "claude", "claude-code": "claude", codex: "codex", antigravity: "antigravity", agy: "antigravity" };
+const HERDR_AGENTS = { pi: "pi", claude: "claude", "claude-code": "claude", codex: "codex", antigravity: "antigravity", agy: "antigravity", omp: "omp", "oh-my-pi": "omp" };
 
 /** The agent a terminal runs, as Herdr reports it (an id of CHOICES or VIEW_AGENTS), else null. */
 export function agentOf(t) {
