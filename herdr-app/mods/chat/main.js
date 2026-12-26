@@ -6504,14 +6504,17 @@ export default class HerdrChat extends View {
       case "conflict:go": return this.goToConflict(cx);
       case "conflict:take": return this.fire("take_over", {}, cx);
       case "statuses": return this.setStatusesOpen(!this.statusesOpen, cx);
-      // The folder under the composer: its path copied.
+      // The folder under the composer or agent name: its path copied.
       case "folder": {
         const path = this.store.state.cwd || this.cwd || "";
         if (!path) return;
+        const h = String(this.homeDir ?? "").replace(/\/+$/, "");
+        const shown = h && (path === h || path.startsWith(h + "/")) ? "~" + path.slice(h.length) : path;
         cx.write_to_clipboard(path);
         this.copied = path.length;
         this.lastCopy = { id: "folder", len: path.length, text: path };
-        return this.flash(`Copied ${path.replace(this.homeDir, "~")}`, cx);
+        notify({ title: "Copied path", body: shown, level: "info" });
+        return this.flash(`Copied ${shown}`, cx);
       }
       // The + menu: native file picker, "@" or "/" menus, or the clipboard's image.
       case "chip:resources": {

@@ -50,6 +50,10 @@ test("cards.js renders assistant errors, notices, short tool outputs, and plans 
   `;
   const herdrSrc = `
     export const appHome = () => "/tmp/herdr-test-home";
+    export const home = () => "/home/noc";
+    export const readTextFile = async () => null;
+    export const shared = () => null;
+    export const notify = () => null;
     export const settings = () => ({ zoom: 1, font_family: "monospace" });
     export const theme = () => ({
       background: "#111111", surface: "#181818", raised: "#222222", hover: "#2a2a2a",
@@ -211,6 +215,126 @@ test("cards.js renders assistant errors, notices, short tool outputs, and plans 
     assert.ok(planCopyBtn, "plan card should expose a Copy button");
     planCopyBtn._clicks[0]({}, cx);
     assert.deepEqual(copied.at(-1), { id: "plan:p-1", text: "Steps\n\n[~] Fix copyability" });
+  } finally {
+    hooks.deregister();
+  }
+});
+
+test("chrome.js makes folder paths under the agent name (emptyState) and on the chat bar (underRow) clickable to copy", async () => {
+  const gpuiKitSrc = `
+    function makeNode(tag) {
+      const node = { _tag: tag, _id: null, _tip: null, _children: [], _mouseDown: new Map(), _clicks: [] };
+      const proxy = new Proxy(node, {
+        get(target, prop) {
+          if (prop in target) return target[prop];
+          if (prop === "id") return (v) => { target._id = v; return proxy; };
+          if (prop === "tooltip") return (v) => { target._tip = v; return proxy; };
+          if (prop === "on_mouse_down") return (btn, fn) => { target._mouseDown.set(btn, fn); return proxy; };
+          if (prop === "on_click") return (fn) => { target._clicks.push(fn); return proxy; };
+          if (prop === "child") return (ch) => { if (ch != null) target._children.push(ch); return proxy; };
+          if (prop === "children") return (chs) => { if (Array.isArray(chs)) for (const ch of chs) if (ch != null) target._children.push(ch); return proxy; };
+          if (prop === "when") return (cond, fn) => (cond ? fn(proxy) : proxy);
+          if (prop === "hover") return (fn) => { fn(makeNode("hover")); return proxy; };
+          return () => proxy;
+        },
+      });
+      return proxy;
+    }
+    export class View {}
+    export const div = () => makeNode("div");
+    export const image = () => makeNode("image");
+    export const svg = () => makeNode("svg");
+  `;
+  const gpuiBaseSrc = `
+    import { div } from "gpui-kit";
+    export const v_flex = () => div();
+    export const h_flex = () => div();
+    export const Popover = { new: () => div() };
+    export const Scrollbar = { horizontal: () => div(), vertical: () => div() };
+    export const TextView = { markdown: () => div() };
+  `;
+  const herdrSrc = `
+    export const appHome = () => "/tmp/herdr-test-home";
+    export const home = () => "/home/noc";
+    export const readTextFile = async () => null;
+    export const shared = () => null;
+    export const notify = () => null;
+    export const settings = () => ({ zoom: 1, font_family: "monospace" });
+    export const theme = () => ({
+      background: "#111111", surface: "#181818", raised: "#222222", hover: "#2a2a2a",
+      border: "#333333", input: "#444444", foreground: "#eeeeee", muted: "#aaaaaa",
+      dim: "#777777", accent: "#5599ff", selection: "#334466",
+      ansi1: "#ff5555", ansi2: "#55ff55", ansi3: "#ffff55", ansi4: "#5555ff", blocked: "#ffaa00", working: "#5599ff",
+    });
+  `;
+  const hooks = registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier === "gpui-kit" || specifier === "gpui-base" || specifier === "herdr") {
+        return { url: `chrome-copy-mock:${specifier}`, shortCircuit: true };
+      }
+      return nextResolve(specifier, context);
+    },
+    load(url, context, nextLoad) {
+      if (url === "chrome-copy-mock:gpui-kit") return { format: "module", source: gpuiKitSrc, shortCircuit: true };
+      if (url === "chrome-copy-mock:gpui-base") return { format: "module", source: gpuiBaseSrc, shortCircuit: true };
+      if (url === "chrome-copy-mock:herdr") return { format: "module", source: herdrSrc, shortCircuit: true };
+      return nextLoad(url, context);
+    },
+  });
+
+  const walkAll = (node: any, pred: (n: any) => boolean, out: any[] = []): any[] => {
+    if (!node || typeof node !== "object") return out;
+    if (pred(node)) out.push(node);
+    for (const ch of node._children ?? []) walkAll(ch, pred, out);
+    return out;
+  };
+
+  try {
+    const modUrl = new URL("../../herdr-app/mods/chat/chrome.js", import.meta.url).href;
+    const { emptyState, underRow }: any = await import(modUrl);
+    const controls: string[] = [];
+    const t = {
+      background: "#111111", surface: "#181818", raised: "#222222", hover: "#2a2a2a",
+      border: "#333333", input: "#444444", foreground: "#eeeeee", muted: "#aaaaaa",
+      dim: "#777777", accent: "#5599ff", selection: "#334466",
+      ansi1: "#ff5555", ansi2: "#55ff55", ansi3: "#ffff55", ansi4: "#5555ff", blocked: "#ffaa00", working: "#5599ff",
+    };
+    const v = {
+      cwd: "/home/noc/code/inapse-spaces",
+      homeDir: "/home/noc",
+      sharedChat: null,
+      store: { state: { cwd: "/home/noc/code/inapse-spaces", capabilities: {}, model: { name: "Claude" } } },
+      providerId: () => "claude",
+      providerName: () => "Claude Code",
+      visibleStatuses: () => [],
+      hiddenStatuses: () => [],
+      control: (what: string) => controls.push(what),
+    };
+    let stopped = 0;
+    const cx = { stop_propagation() { stopped++; } };
+
+    // 1. emptyState path under agent name is clickable and triggers "folder" copy
+    const emptyTree = emptyState(v, t);
+    const emptyFolder = walkAll(emptyTree, (n) => n._id === "empty-folder")[0];
+    assert.ok(emptyFolder, "emptyState should render clickable #empty-folder path");
+    assert.equal(emptyFolder._tip, "~/code/inapse-spaces · Click to copy");
+    assert.ok(emptyFolder._children.includes("~/code/inapse-spaces"));
+    emptyFolder._clicks[0]({}, cx);
+    assert.deepEqual(controls, ["folder"]);
+    assert.equal(stopped, 1);
+
+    // 2. Shared chat emptyState keeps non-clickable host attribution
+    const sharedTree = emptyState({ ...v, sharedChat: { hostName: "Knut" }, sharedMeta: () => ({ hostName: "Knut" }) }, t);
+    assert.equal(walkAll(sharedTree, (n) => n._id === "empty-folder").length, 0);
+
+    // 3. underRow folder chip triggers "folder" copy and stops propagation
+    const barTree = underRow(v, t, { width: 720 });
+    const barFolder = walkAll(barTree, (n) => n._id === "folder")[0];
+    assert.ok(barFolder, "underRow should render clickable #folder chip");
+    assert.equal(barFolder._tip, "~/code/inapse-spaces · Click to copy");
+    barFolder._clicks[0]({}, cx);
+    assert.deepEqual(controls, ["folder", "folder"]);
+    assert.equal(stopped, 2);
   } finally {
     hooks.deregister();
   }

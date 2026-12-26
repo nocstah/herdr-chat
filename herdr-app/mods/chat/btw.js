@@ -21,7 +21,7 @@ import { randomBytes } from "crypto";
 import * as fs from "fs/promises";
 import { div } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, Scrollbar, Textarea, TextareaState, TextView } from "gpui-base";
-import { appHome, exec, focused, home, keys, layout, openOverlay, panes, run, setShared, shared, spaces, theme } from "herdr";
+import { appHome, exec, focused, home, keys, layout, notify, openOverlay, panes, run, setShared, shared, spaces, theme } from "herdr";
 import { Connection } from "./connection.js";
 import { keepKeys } from "./keymap.js";
 import { actionName, bindShortcuts, keyHint, loadShortcuts } from "./shortcuts.js";
@@ -1228,7 +1228,11 @@ export class BtwPane {
 
     // ---- Under the composer, laid out as the main chat's row (chrome.js underRow): on the left a new side question,
     // the folder and what the keys do now; on the right the way out to a full chat, the mode (read-only) and the model.
-    const cwdDisplay = (this.cwd || "").replace(this.homeDir, "~");
+    const rawCwd = this.cwd || "";
+    const homeBase = String(this.homeDir ?? "").replace(/\/+$/, "");
+    const cwdDisplay = homeBase && (rawCwd === homeBase || rawCwd.startsWith(homeBase + "/"))
+      ? "~" + rawCwd.slice(homeBase.length)
+      : rawCwd;
     const folderName = cwdDisplay === "~" || cwdDisplay === "/" ? cwdDisplay : cwdDisplay.split("/").filter(Boolean).at(-1) ?? cwdDisplay;
     const latestModel = active?.exchanges?.slice().reverse().find((e) => e.model)?.model ?? this.parentModel;
     const modelText = latestModel ? modelLabel(shortModelName(latestModel)) : null;
@@ -1249,12 +1253,17 @@ export class BtwPane {
     if (cwdDisplay) {
       left.push(
         chip("btw-folder", {
-          tip: `${cwdDisplay} · click to copy`,
+          tip: `${cwdDisplay} · Click to copy`,
           onClick: (_e, cx) => {
-            cx.write_to_clipboard(this.cwd || cwdDisplay);
-            this.flash("Copied folder path", cx);
+            cx.stop_propagation();
+            const copyVal = this.cwd || cwdDisplay;
+            cx.write_to_clipboard(copyVal);
+            notify({ title: "Copied path", body: cwdDisplay, level: "info" });
+            this.flash(`Copied ${cwdDisplay}`, cx);
           },
         })
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .accessibility_label(`Copy path ${this.cwd || cwdDisplay}`)
           .flex_shrink(1)
           .min_w(0)
           .child(icon("folder", 13))

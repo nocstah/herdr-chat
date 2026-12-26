@@ -113,6 +113,12 @@ export function footerTier(width) {
 const MODE_LABELS = { default: "Manual", acceptEdits: "Accept edits", "accept-edits": "Accept edits", plan: "Plan", auto: "Auto", bypassPermissions: "Bypass", dontAsk: "Don't ask" };
 const EFFORT_LABELS = { minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "Extra high", max: "Max" };
 const cap = (s) => String(s).charAt(0).toUpperCase() + String(s).slice(1);
+function formatHomePath(p, homeDir) {
+  const s = String(p ?? "");
+  if (!s) return "";
+  const h = String(homeDir ?? "").replace(/\/+$/, "");
+  return h && (s === h || s.startsWith(h + "/")) ? "~" + s.slice(h.length) : s;
+}
 export const effortLabel = (level) => (level && level !== "default" ? EFFORT_LABELS[level] ?? cap(level) : null);
 export const modeLabel = (id, modes) => (id ? modes?.find((m) => m.id === id)?.label ?? MODE_LABELS[id] ?? cap(id) : null);
 
@@ -158,10 +164,16 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
     left.push(h_flex().id("under-lead").flex_none().gap(0).items_center().mr(2).children(leadEls));
     drawn.push("lead");
   }
-  const cwd = (s.cwd || v.cwd || "").replace(v.homeDir, "~");
+  const rawCwd = s.cwd || v.cwd || "";
+  const cwd = formatHomePath(rawCwd, v.homeDir);
   if (cwd) {
     const name = cwd === "~" || cwd === "/" ? cwd : cwd.split("/").filter(Boolean).at(-1) ?? cwd;
-    left.push(underChip("folder", t, { tip: `${cwd} · click to copy`, onClick: (_e, cx) => v.control("folder", cx) }).flex_shrink(1).min_w(0)
+    left.push(underChip("folder", t, {
+      tip: `${cwd} · Click to copy`,
+      onClick: (_e, cx) => { cx.stop_propagation(); v.control("folder", cx); },
+    }).on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .accessibility_label(`Copy path ${rawCwd || cwd}`)
+      .flex_shrink(1).min_w(0)
       .child(icon("folder", 13))
       .when(!tiny, (e) => e.child(div().min_w(0).max_w(Math.max(60, Math.round(width * 0.3))).truncate().child(name))));
     drawn.push("folder");
@@ -1036,14 +1048,34 @@ export function branchChip(v, t, { width }) {
 export function emptyState(v, t) {
   const s = v.store.state;
   const m = v.sharedChat ? v.sharedMeta?.() : null;
+  const rawCwd = v.sharedChat ? "" : (s.cwd || v.cwd || "");
   const sub = v.sharedChat
     ? [m?.hostName ? `Shared by ${m.hostName}` : "Shared session", m?.sessionTitle || null].filter(Boolean).join(" · ")
-    : (s.cwd || v.cwd || "").replace(v.homeDir, "~");
+    : formatHomePath(rawCwd, v.homeDir);
   return v_flex().items_center().gap(6).pb(20)
     .child(h_flex().gap(10).items_center().text_color(t.foreground)
       .child(providerIcon(v.providerId(), 26))
       .child(div().text_size(28).font_semibold().child(v.providerName())))
-    .when(Boolean(sub), (e) => e.child(div().max_w(460).truncate().text_size(12.5).text_color(t.dim).child(sub)));
+    .when(Boolean(sub), (e) => e.child(
+      v.sharedChat
+        ? div().max_w(460).truncate().text_size(12.5).text_color(t.dim).child(sub)
+        : div()
+            .id("empty-folder")
+            .max_w(460)
+            .px(8)
+            .py(2)
+            .rounded(6)
+            .truncate()
+            .text_size(12.5)
+            .text_color(t.dim)
+            .cursor_pointer()
+            .hover((st) => st.bg(t.hover).text_color(t.foreground))
+            .tooltip(`${sub} · Click to copy`)
+            .accessibility_label(`Copy path ${rawCwd || sub}`)
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .on_click((_e, cx) => { cx.stop_propagation(); v.control("folder", cx); })
+            .child(sub),
+    ));
 }
 
 function sharedDiagBox(lines, t) {
