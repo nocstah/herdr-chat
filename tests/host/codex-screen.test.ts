@@ -302,6 +302,36 @@ test("Codex 0.177+ approvals, wrapped titles, sidebar stripping, working status,
   assert.equal(codexAtPrompt("reverse-i-search: test"), false);
 });
 
+test("the left Command Center and right preview frame the Codex conversation", () => {
+  const frame = (lines: string[], preview = false) => lines.map((line, i) => {
+    const last = i === lines.length - 1;
+    const left = i === 0 ? "  Command Center" : last ? "  ^x a focus Command Center" : "";
+    const right = last ? " ^x s focus sidebar" : " › file preview";
+    return left.padEnd(36) + "│ " + (preview ? line.padEnd(82) + "│" + right : line);
+  }).join("\n");
+  const main = [
+    "• Queued follow-up inputs", "  ? 1 question", "    shift+← to answer", "",
+    "› Ask Codex to do anything", "", "  GPT-6 high fast · ~/project", "  ← for agents · ? for shortcuts",
+  ];
+  assert.equal(codexAtPrompt("Example layout\n  ^x a focus Command Center  │ › example"), false);
+  const compact = frame(main.slice(-4)).replace("  Command Center".padEnd(36), "  Command Center 文".padEnd(35));
+  assert.equal(codexAtPrompt(compact), true);
+  for (const preview of [false, true]) {
+    const ready = frame(main, preview);
+    assert.equal(codexAtPrompt(ready), true);
+    assert.equal(codexQueuedCollapsed(ready), true);
+    assert.deepEqual(readCodexStatusBar(ready), { modelLabel: "GPT-6", effort: "high", tier: "Fast" });
+
+    const approval = frame([
+      "› Earlier prompt", "  Would you like to run the following command?", "", "  $ echo ok", "",
+      "› 1. Yes, proceed (y)", "  2. No (esc)", "", "  Press enter to confirm or esc to cancel",
+    ], preview);
+    assert.equal(codexAtPrompt(approval), false);
+    assert.equal(readCodexPrompt(approval)?.kind, "approval");
+    assert.equal(codexAtPrompt(frame([...main, "  enter submit   ctrl+] skip   alt+↓ main prompt"], preview)), false);
+  }
+});
+
 test("the compact live tool, timer, terminal count and tier survive a tall or wrapped composer", () => {
   const prompt = "› Ask Codex to do anything\n  GPT-6.3-Astra xhigh flex · ~/sample · 60% context left";
   const status = "• Working (1m 12s • esc to interrupt)";

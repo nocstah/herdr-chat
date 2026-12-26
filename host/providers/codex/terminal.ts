@@ -30,7 +30,7 @@ import { CodexPanels } from "./panels.ts";
 import { AsyncQuestions, questionReplies } from "./async-questions.ts";
 import { codexModels, modelAnswer, newLines, startingModel } from "./models.ts";
 import { imageLines, pruneImages, saveImages, withImageLines } from "../sent-images.ts";
-import { codexAtPrompt, codexHooksOverlayOpen, codexMovesTo, codexPromptKey, codexQueuedCollapsed, readCodexPrompt, readCodexStatusBar, readCodexActivity } from "./screen.ts";
+import { codexAtPrompt, codexHooksOverlayOpen, codexMovesTo, codexPromptKey, codexQueuedCollapsed, readCodexPrompt, readCodexStatusBar, readCodexActivity, stripCodexSidebar } from "./screen.ts";
 import { waitForPrompt } from "../prompt-wait.ts";
 import type { PromptWait } from "../prompt-wait.ts";
 import type { CodexPrompt, CodexRow } from "./screen.ts";
@@ -361,7 +361,6 @@ export class CodexTerminalAdapter implements ProviderAdapter {
   private statuses = new Map<string, string>();
   private warning: string | null = null;
   private activityTextNow: string | null = null;
-  private lastScreenModelKey: string | null = null;
   private answering = false;
   private askHold = 0;
   private pendingHooksOverlayUntil = 0;
@@ -652,9 +651,8 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     const bar = readCodexStatusBar(screen);
     if (!bar) return;
     this.emit({ type: "status", key: "codex-tier", text: bar.tier });
-    const key = `${bar.modelLabel}\0${bar.effort ?? ""}`;
-    if (key === this.lastScreenModelKey) return;
-    this.lastScreenModelKey = key;
+    // Reconcile against the current state on every read. History can restore
+    // the last turn's effort while the terminal footer still shows a newer pick.
     const want = bar.modelLabel.toLowerCase();
     const match = codexModels(this.home()).find((m) => m.id.toLowerCase() === want || m.name.toLowerCase() === want);
     if (match && match.id !== this.modelNow) {
@@ -701,7 +699,6 @@ export class CodexTerminalAdapter implements ProviderAdapter {
       for (const id of this.asyncQuestions.ids()) this.emit({ type: "ask_closed", id });
       this.asyncQuestions = new AsyncQuestions();
       this.stopWorkStatus();
-      this.lastScreenModelKey = null;
       if (!first) {
         for (const key of this.statuses.keys()) this.emit({ type: "status", key, text: null });
         this.usageNow = { contextTokens: null, contextWindow: null };
@@ -1246,6 +1243,9 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     if (!this.codexRuns()) throw new Error("Codex isn't running in its terminal. Start it there (Ctrl+Shift+J flips to it).");
     const { forceSend, screen: checkedScreen } = await this.guardSendScreen();
     const before = checkedScreen !== undefined ? checkedScreen : await this.screenText();
+    const conversationBefore = before === null ? null : stripCodexSidebar(before);
+    const expected = /--reasoning=(\S+)$/.exec(line)?.[1];
+    const changingPersistent = expected === "persistent" || this.effortNow === "persistent";
     let sent: { code: number | null; out: string } | null = null;
     let sentAt = 0;
     void this.hc(["send", "--json", ...(forceSend ? ["--force"] : []), this.opts.terminal, line], 70_000).then((r) => {
@@ -1257,12 +1257,15 @@ export class CodexTerminalAdapter implements ProviderAdapter {
       const done = sent as { code: number | null; out: string } | null;
       if (done && done.code !== 0) throw new Error(`Couldn't type into the terminal: ${sendError(done.out) || `hc exit ${done.code}`}`);
       const after = await this.screenText();
-      const answer = after === null ? null : modelAnswer(newLines(before, after));
+      const answer = after === null ? null : modelAnswer(newLines(conversationBefore, stripCodexSidebar(after)));
       if (answer && "refused" in answer) throw new Error(`Codex: ${answer.refused}`);
       if (answer) return;
+      // An effort-only command may just update the footer. A transition to the
+      // requested level confirms it even while hc is waiting for a new turn.
+      if (after && line === `/model --reasoning=${expected}` && expected && changingPersistent
+          && before && readCodexStatusBar(before)?.effort !== expected && readCodexStatusBar(after)?.effort === expected) return;
       if (done && Date.now() - sentAt > 1000) {
-        const expected = /--reasoning=(\S+)$/.exec(line)?.[1];
-        if (expected && (expected === "persistent" || this.effortNow === "persistent")
+        if (expected && changingPersistent
             && (!after || readCodexStatusBar(after)?.effort !== expected)) {
           throw new Error("Codex did not confirm the change to Persistent mode. Check the terminal before sending.");
         }

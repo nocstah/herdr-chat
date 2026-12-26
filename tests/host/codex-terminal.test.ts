@@ -459,6 +459,14 @@ test("the chat toggles Persistent in the attached TUI and waits for confirmation
       assert.equal((await picked).disposition, "handled");
       assert.equal(chat.state.thinking, level);
       assert.notEqual(r.adapter.btwContext().thinking, "persistent");
+      if (level === "persistent") {
+        // Reopening a view can replay the previous turn before the new
+        // thread settings reach the rollout. Its live footer still wins.
+        for (let reload = 0; reload < 2; reload++) {
+          await r.adapter.history();
+          await until("Persistent after history reload", () => chat.state.thinking === level);
+        }
+      }
     }
     assert.equal(r.calls().length, 2);
   } finally { await chat.shutdown(); r.done(); }
@@ -657,9 +665,24 @@ test("chat keeps an async question after completion and prioritizes a blocking a
     const d=chat.state.dialog!;
     assert.equal(d.method,"questions");
     if(d.method!=="questions") throw new Error("Expected questions");
-    chat.dialogAnswer({dialog:d.id,answers:{[d.questions[0]!.id]:"A custom color"}});
-    await until("answer sent",()=>r.calls().some(c=>c[0]==="send"));
-    assert.match(r.calls().find(c=>c[0]==="send").at(-1),/A custom color/);
+    // The idle TUI has a Command Center to the left of the composer. An Other
+    // answer must reach the question exactly once, without navigating that pane.
+    r.screen([
+      "  Command Center".padEnd(36) + "│ • Done",
+      " ".repeat(36) + "│",
+      " ".repeat(36) + "│ › Ask Codex to do anything",
+      " ".repeat(36) + "│",
+      " ".repeat(36) + "│   GPT-6 high · ~/proj",
+      "  ^x a focus Command Center".padEnd(36) + "│   ← for agents · ? for shortcuts",
+    ].join("\n"));
+    const q = d.questions[0]!;
+    const answer = "A custom color + blue";
+    chat.dialogAnswer({ dialog: d.id, answers: { [q.id]: answer } });
+    await until("answer sent or rejected", () => r.calls().some(c => c[0] === "send") || chat.state.dialog !== null);
+    const sends = r.calls().filter(c => c[0] === "send");
+    assert.equal(sends.length, 1);
+    assert.deepEqual(JSON.parse(sends[0].at(-1).split("\n")[1]), [{ answer, question: q.question, questionItemId: q.id }]);
+    assert.ok(!r.calls().some(c => c[0] === "keys"));
     assert.equal(chat.state.dialog,null);
   } finally { await chat.shutdown(); r.done(); }
 });

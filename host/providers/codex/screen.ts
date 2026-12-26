@@ -48,13 +48,27 @@ const blank = (l: string) => !l.trim();
 const indent = (l: string) => /^\s*/.exec(l)![0].length;
 
 /**
- * Codex 0.177+ can open a right-hand file/preview sidebar separated by a vertical `│` across the
- * viewport (footer ending in `│ ^x s focus sidebar`). Strip that divider and everything right of it
- * so dialog, status, prompt and transcript parsers read only the main conversation pane.
+ * Keep the conversation between Codex's optional left Command Center and right file preview.
+ * Both use a full-height `│`. Identify the left pane by its focus shortcut before looking for
+ * the preview divider, otherwise we can discard the composer and keep just the agent list.
  */
 export function stripCodexSidebar(screen: string): string {
-  const raw = screen.replace(/\r/g, "").split("\n");
+  let raw = screen.replace(/\r/g, "").split("\n");
   while (raw.length && blank(raw.at(-1)!)) raw.pop();
+  const left = /^\s*(?:\^x|ctrl\+x)\s+a\s+focus (?:Agent )?Command Center\s*│/i.exec(raw.at(-1) ?? "");
+  if (left) {
+    const col = left[0].length - 1;
+    // A lone line quoting the shortcut is not enough to identify a pane.
+    if (!raw.slice(-4, -1).some((line) => line[col] === "│")) return screen;
+    raw = raw.map((line) => {
+      // A wide character in a session title can shift the separator's string index.
+      const at = line[col] === "│" ? col : line.indexOf("│");
+      return at < 0 ? line : line.slice(at + 1).replace(/^ /, "");
+    });
+    screen = raw.join("\n");
+  }
+
+  // The right-hand preview can still be open alongside the Command Center.
   const sample = raw.slice(-30);
   if (sample.length < 6) return screen;
   const counts = new Map<number, number>();
