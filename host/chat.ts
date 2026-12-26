@@ -2398,7 +2398,10 @@ export class Chat {
         await this.showSessionInfo();
         return;
       case "reload":
-        return this.resume();
+        this.toast("info", `Reloading ${this.agent}…`);
+        await this.resume();
+        this.toast("info", `${this.agent} reloaded.`);
+        return;
       case "model": {
         const m = /^([^/\s]+)\/(\S+)$/.exec(rest);
         if (m) return this.setModel(m[1]!, m[2]!);

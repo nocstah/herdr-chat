@@ -47,10 +47,14 @@ test("Pi exits between turns: surfaced at once, not only on the next send", asyn
     await c.waitFor((x) => x.state.phase === "exited", 5000, "exited while idle");
     assert.match(c.state.error, /code 3/);
     assert.ok(c.items.some((i) => i.kind === "notice" && i.level === "error" && /\/reload/.test(i.text)));
-    // /reload restarts it.
+    // /reload restarts it and emits toast feedback.
+    const toastsBefore = c.toasts.length;
     await c.req("send", { text: "/reload" });
     await c.waitFor(idle, 10_000, "idle after reload");
     assert.equal(c.state.error, null);
+    const reloadToasts = c.toasts.slice(toastsBefore).map((t) => `${t.level}:${t.text}`);
+    assert.ok(reloadToasts.includes("info:Reloading Pi…"), `expected start toast, got ${JSON.stringify(reloadToasts)}`);
+    assert.ok(reloadToasts.includes("info:Pi reloaded."), `expected completion toast, got ${JSON.stringify(reloadToasts)}`);
     h.artifact("crash-between-turns");
   } finally {
     await h.stop();
