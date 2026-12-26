@@ -155,6 +155,9 @@ export function resolveChatLedgeY({ x = 0, prevY = 0, width = 60, colOuterW = 80
   return floorY;
 }
 
+/** Tallest a 208 px Jarvis frame can be drawn without enlarging it on a 1.6667x screen (208 / 1.6667). */
+const JARVIS_NATIVE_H = 124;
+
 /**
  * Computes the rendered inline Chat pet sprite height in layout px, honoring `cfg.jarvisSize`
  * independently for Jarvis (`jarvis-echo` / `inapse-pi` or the pinned Jarvis chat).
@@ -164,6 +167,7 @@ export function resolveChatPetHeight(cfg, asset = null, isJarvis = false) {
   const petSize = jarvisSized
     ? (Number(cfg?.jarvisSize) || Number(cfg?.size) || 84)
     : (Number(cfg?.size) || 84);
+  if (jarvisSized) return Math.round(clamp(petSize, 44, JARVIS_NATIVE_H, 62));
   return Math.round(clamp(Math.round(petSize * 0.72), 44, 220, 62));
 }
 
@@ -1981,6 +1985,22 @@ export function renderBubble(_t, id, bubble, scale = 1, { tail = "bottom", align
   };
 }
 
+/**
+ * A pet frame with its outer 1px ring clipped away. GPUI packs images edge to edge in one texture and
+ * samples it linearly, so an enlarged frame's last pixel row blends in whatever image is packed beside it:
+ * a razor-thin line that comes and goes with the frames. The clip hides that row without rescaling the art.
+ */
+function petFrameImage(src, width, height) {
+  return div()
+    .absolute()
+    .top(1)
+    .left(1)
+    .w(width - 2)
+    .h(height - 2)
+    .overflow_hidden()
+    .child(image(src).absolute().top(-1).left(-1).w(width).h(height));
+}
+
 function spriteBox(id, asset, row, frame, height, { preload = true, tip = null, onPress = null, gazeIndex = null, overlayChild = null, airborne = false } = {}) {
   const base = String(asset.cacheBase).replace(/\/+$/, "");
   const cw = Number(asset.cellW) > 0 ? Number(asset.cellW) : CELL_W;
@@ -2005,7 +2025,7 @@ function spriteBox(id, asset, row, frame, height, { preload = true, tip = null, 
     .h(height)
     .when(Boolean(tip), (n) => n.tooltip(tip))
     .child(div().absolute().bottom(1).left(Math.round((width - shadowW) / 2)).w(shadowW).h(shadowH).rounded_full().bg(shadowColor))
-    .child(image(src).w(width).h(height))
+    .child(petFrameImage(src, width, height))
     .when(Boolean(overlayChild), (n) => n.child(overlayChild))
     .when(prewarm.length > 0, (n) => n.child(
       h_flex().absolute().left(0).top(0).w(1).h(1).overflow_hidden().opacity(0.004)

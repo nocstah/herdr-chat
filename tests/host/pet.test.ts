@@ -1256,7 +1256,7 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
     //     - ChatPet animates parabolic jump up, rides up when Recap card arrives, tucks "done!" bubble left,
     //       stays perched after settling to idle, returns to composer on next turn, and cold-opens cleanly perched
     const echo = { id: "jarvis-echo", label: "Echo", cacheBase: "data/inapse-spaces/pets/jarvis-echo", cellW: 192, cellH: 208, hasGaze: true, ready: true };
-    assert.equal(petMod.resolveChatPetHeight({ size: 148, jarvisSize: 300 }, echo, true), 216);
+    assert.equal(petMod.resolveChatPetHeight({ size: 148, jarvisSize: 300 }, echo, true), 124);
     assert.equal(petMod.resolveChatPetHeight({ size: 120, jarvisSize: 300 }, fox, false), 86);
 
     // The pinned Jarvis chat has his own pet inside Herdr too, over the crew and over random pets; no other chat does.
@@ -1499,7 +1499,7 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
       const cpJarvis = new petMod.ChatPet();
       const rWork = cpJarvis.render({ ...jarvisOpts, working: true });
       assert.ok(rWork);
-      assert.equal(rWork.spriteHeight, 216);
+      assert.equal(rWork.spriteHeight, 124);
       assert.equal(rWork.offsetY, 0);
       assert.equal(rWork.doneZone, null);
 
@@ -1556,6 +1556,20 @@ test("ChatPet supports 2D drag-and-park, margin placement, top-edge bubble flip,
       const rCold = cpCold.render({ ...jarvisOpts, chatKey: "jarvis-cold", working: false, userBubblePerch: perchNormal });
       assert.ok(rCold);
       assert.equal(rCold.state, "idle");
+      // The frame's outer 1px ring is clipped: enlarged, its last pixel row blends in the image packed beside it in GPUI's atlas
+      const clips: any[] = [];
+      const walk = (n: any) => {
+        for (const c of n?.calls ?? []) {
+          if (c[0] === "child" && c[1]?.kind === "image" && n.calls.some((k: any) => k[0] === "overflow_hidden")) clips.push([n, c[1]]);
+          for (const v of c.slice(1).flat()) if (v?.calls) walk(v);
+        }
+      };
+      walk(rCold.el);
+      const arg = (node: any, name: string) => node.calls.find((c: any) => c[0] === name)?.[1];
+      assert.equal(clips.length, 1);
+      const [clip, img] = clips[0];
+      assert.deepEqual([arg(clip, "top"), arg(clip, "left"), arg(img, "top"), arg(img, "left")], [1, 1, -1, -1]);
+      assert.deepEqual([arg(clip, "w"), arg(clip, "h")], [arg(img, "w") - 2, arg(img, "h") - 2]);
       assert.equal(rCold.doneZone, "user-bubble");
       assert.equal(rCold.offsetY, -272);
       assert.equal(cpCold.donePark?.settled, true);
