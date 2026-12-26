@@ -37,7 +37,7 @@ import { TuiQueue } from "./tui-queue.ts";
 import { BackgroundPoller } from "./background.ts";
 import { activeBranch, forkPointsOf, historyOf } from "./history.ts";
 import { ClaudePlans } from "./plans.ts";
-import { configDir, describeSession, promptText, queuedPrompt, readClaudeTranscriptFrom, sessionFiles, sessionIdOf, sessionPath } from "./sessions.ts";
+import { configDir, describeSession, promptText, queuedPrompt, readClaudeTranscriptFrom, sessionFiles, sessionIdOf, openSessionPath } from "./sessions.ts";
 import { createTailCursor, resetTailCursor, TailGuard, type JsonlTailCursor } from "../../jsonl.ts";
 import { imageLines } from "../sent-images.ts";
 import { processTree } from "../tui.ts";
@@ -853,7 +853,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
       return;
     }
     this.quitSaid = false;
-    const file = sessionPath(r.cwd, r.id, r.dir);
+    const file = openSessionPath(r.cwd, r.id, r.dir);
     // Background work dies with its process: what started before this one's start isn't running.
     this.background.follow(file, r.startedAt, r.pid);
     if (file === this.file) return;
@@ -1218,8 +1218,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
       }
       await this.typeCommand("/branch");
       const copy = await this.movedFrom(original);
-      const file = sessionPath(reg.cwd, copy, reg.dir);
-      const records = await this.settledRecords(file);
+      const { file, records } = await this.settledRecords(() => openSessionPath(reg.cwd, copy, reg.dir));
       // The copy's id for the answer before that message (Claude Code 2.1.341 keeps the ids and notes `forkedFrom`).
       const at = records.find((r) => r.uuid === p.at && !r.isSidechain)?.uuid ?? records.find((r) => r.forkedFrom?.messageUuid === p.at)?.uuid;
       try {
@@ -1258,17 +1257,19 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
   }
 
   /** A transcript's records once it stops growing for a moment (the copy is written as the TUI moves to it). */
-  private async settledRecords(file: string, ms = 3000): Promise<Rec[]> {
+  private async settledRecords(path: () => string, ms = 3000): Promise<{ file: string; records: Rec[] }> {
+    let file: string;
     let last = -1;
     for (const t0 = Date.now(); ; await new Promise((r) => setTimeout(r, 150))) {
       let size = -1;
+      file = path();
       try {
         size = statSync(file).size;
       } catch {}
       if ((size > 0 && size === last) || Date.now() - t0 > ms) break;
       last = size;
     }
-    return existsSync(file) ? this.readRecords(0, file, false).records : [];
+    return { file, records: existsSync(file) ? this.readRecords(0, file, false).records : [] };
   }
 
   /** The screen once `f` finds what it looks for there, or null after `ms`. */

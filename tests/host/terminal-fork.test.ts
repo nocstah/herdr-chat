@@ -131,7 +131,8 @@ const S1 = "11111111-1111-4111-8111-111111111111";
 const BRANCH = "33333333-3333-4333-8333-333333333333";
 const CLEAR = "44444444-4444-4444-8444-444444444444";
 
-function rig(rows: string[], extra: Rec = {}) {
+/** `started`: the folder the session was started in, when it was resumed from another one (its transcripts stay in that project). */
+function rig(rows: string[], extra: Rec = {}, started = "proj") {
   const d = mkdtempSync(join(tmpdir(), "herdr-chat-tvf-"));
   const cfg = join(d, "claude");
   const cwd = join(d, "proj");
@@ -145,7 +146,7 @@ function rig(rows: string[], extra: Rec = {}) {
   const pid = tui.pid!;
   const registry = join(cfg, "sessions", `${pid}.json`);
   writeFileSync(registry, JSON.stringify({ pid, sessionId: S1, cwd, status: "idle", kind: "interactive" }));
-  const transcript = (id: string) => sessionPath(cwd, id, cfg);
+  const transcript = (id: string) => sessionPath(join(d, started), id, cfg);
   mkdirSync(dirname(transcript(S1)), { recursive: true });
   writeFileSync(join(d, "tui.json"), JSON.stringify({
     mode: "prompt", input: "", rows, originalRows: rows, session: S1, registry, project: dirname(transcript(S1)), branchId: BRANCH, clearId: CLEAR, ...extra,
@@ -258,6 +259,20 @@ test("/fork in the terminal view: /branch, /rewind to before the message (a same
     assert.deepEqual(userTexts(await r.adapter.history()), ["Fix the bug", "Try something else"]);
     // The original is as it was.
     assert.equal(readFileSync(r.transcript(S1), "utf8").trim().split("\n").length, c.recs.length);
+  } finally {
+    r.done();
+  }
+});
+
+test("/fork in the terminal view: a session resumed from another folder than it was started in", async () => {
+  const c = conversation(["Fix the bug", "Try again"]);
+  const r = rig(["Fix the bug", "Try again"], {}, "home");
+  try {
+    r.write(S1, c.recs);
+    await r.startIdle();
+    assert.deepEqual(await r.adapter.fork!(c.p[1]!.uuid), { text: "Try again" });
+    assert.equal((r.events.filter((e) => e.type === "session").at(-1) as any).file, r.transcript(BRANCH));
+    assert.deepEqual(userTexts(await r.adapter.history()), ["Fix the bug"]);
   } finally {
     r.done();
   }

@@ -30,6 +30,7 @@ import { basename, dirname, join, sep } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { presentTool } from "./tools.ts";
 import { CLAUDE_TOOLS } from "./providers/claude/tools.ts";
+import { findClaudeSessionFile } from "./providers/claude/sessions.ts";
 import { CODEX_TOOLS } from "./providers/codex/tools.ts";
 import { PI_TOOLS } from "./providers/pi/tools.ts";
 import { sessionDirs as piSessionDirs } from "./providers/pi/sessions.ts";
@@ -132,18 +133,6 @@ export function claudeSessionCwd(path: string | null): string | null {
   } finally {
     closeSync(fd);
   }
-}
-
-/** Locate `<configDir>/projects/<any>/<id>.jsonl` when present. */
-export function findClaudeSessionFile(configDir: string, id: string): string | null {
-  const projects = join(configDir, "projects");
-  try {
-    for (const folder of readdirSync(projects)) {
-      const candidate = join(projects, folder, `${id}.jsonl`);
-      if (existsSync(candidate)) return candidate;
-    }
-  } catch {}
-  return null;
 }
 
 /** Locate `rollout-*-<id>.jsonl` in Codex's recent date folders or `sessions` root. */

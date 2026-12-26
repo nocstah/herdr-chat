@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { HOST_ENTRY, HOST_NODE } from "./harness.ts";
@@ -38,6 +38,12 @@ test("tui-session: Pi by its label (with the session's model and thinking), Clau
     mkdirSync(join(claude, "sessions"), { recursive: true });
     writeFileSync(join(claude, "sessions", `${pid}.json`), JSON.stringify({ pid, sessionId: "abc-123", cwd }));
     assert.match(ask("claude", pid, cwd, { CLAUDE_CONFIG_DIR: claude }).error!, /no messages yet/);
+    // Resumed here, started in another folder: its transcript stays in that one's project.
+    const elsewhere = join(claude, "projects", "-elsewhere");
+    mkdirSync(elsewhere, { recursive: true });
+    writeFileSync(join(elsewhere, "abc-123.jsonl"), jsonl([{ type: "user", message: { role: "user", content: "hi" } }]));
+    assert.equal(ask("claude", pid, cwd, { CLAUDE_CONFIG_DIR: claude }).ok?.session, join(elsewhere, "abc-123.jsonl"));
+    rmSync(elsewhere, { recursive: true });
     const project = join(claude, "projects", cwd.replace(/[^A-Za-z0-9]/g, "-"));
     mkdirSync(project, { recursive: true });
     writeFileSync(join(project, "abc-123.jsonl"), jsonl([{ type: "user", message: { role: "user", content: "hi" } }]));

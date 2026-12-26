@@ -34,6 +34,28 @@ export function sessionPath(cwd: string, id: string, dir?: string): string {
   return join(projectDir(cwd, dir), `${id}.jsonl`);
 }
 
+/** Session `id`'s transcript, in whichever project folder has it, or null. */
+export function findClaudeSessionFile(dir: string, id: string): string | null {
+  const projects = join(dir, "projects");
+  try {
+    for (const folder of readdirSync(projects)) {
+      const candidate = join(projects, folder, `${id}.jsonl`);
+      if (existsSync(candidate)) return candidate;
+    }
+  } catch {}
+  return null;
+}
+
+/**
+ * The transcript of a session Claude Code runs in `cwd` now. It stays in the project folder of where the
+ * session was started, also when it's resumed from another folder (2.1.358), so one that isn't under
+ * `cwd`'s is looked for by its id. Not written yet: where a session started in `cwd` gets it.
+ */
+export function openSessionPath(cwd: string, id: string, dir: string = configDir()): string {
+  const file = sessionPath(cwd, id, dir);
+  return existsSync(file) ? file : findClaudeSessionFile(dir, id) ?? file;
+}
+
 export function sessionIdOf(path: string): string {
   return basename(path).replace(/\.jsonl$/, "");
 }

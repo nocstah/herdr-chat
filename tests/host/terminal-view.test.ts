@@ -123,6 +123,43 @@ const prompt = (text: string, parent: string | null = null) => rec({ type: "user
 const answer = (id: string, text: string, parent: string | null, stop: string | null = "end_turn") =>
   rec({ type: "assistant", message: { id, model: "claude-opus-5-5", role: "assistant", content: [{ type: "text", text }], stop_reason: stop, usage: { input_tokens: 1200, output_tokens: 30 } } }, parent);
 
+test("a session resumed from another folder than it was started in: its history and what it writes next, from the folder that has it", async () => {
+  const r = rig();
+  try {
+    // Claude Code's registry names the folder it runs in now; the transcript stays in the first folder's project.
+    const S1 = "11111111-1111-4111-8111-111111111111";
+    const S2 = "22222222-2222-4222-8222-222222222222";
+    const started = sessionPath(join(r.d, "home"), S1, join(r.d, "claude"));
+    mkdirSync(dirname(started), { recursive: true });
+    mkdirSync(dirname(r.transcript(S1)), { recursive: true }); // Claude Code makes this one's project folder too (its memory)
+    const p1 = prompt("What does upload.ts do?");
+    const a1 = answer("m1", "It uploads a file.", p1.uuid);
+    writeFileSync(started, [p1, a1].map((x) => JSON.stringify(x) + "\n").join(""));
+    r.register(S1);
+    r.event({ terminals: [{ address: "t9", state: "live", foreground: { pid: r.pid, name: "claude", argv: ["claude"] }, status: { app: "claude", state: "idle" } }] });
+    await r.adapter.start(null, r.host);
+    assert.equal((r.events.find((e) => e.type === "session") as any).file, started);
+    assert.deepEqual((await r.adapter.history()).filter((e) => e.type === "user_message").map((e: any) => e.text), ["What does upload.ts do?"]);
+
+    r.events.length = 0;
+    const p2 = prompt("And log each one", a1.uuid);
+    appendFileSync(started, [p2, answer("m2", "Logged.", p2.uuid)].map((x) => JSON.stringify(x) + "\n").join(""));
+    await until("the next message", () => r.events.some((e) => e.type === "user_message"));
+    assert.equal((r.events.find((e) => e.type === "user_message") as any).text, "And log each one");
+
+    // A new session there, nothing written yet: expected in the folder it runs in, and read once it's there.
+    r.events.length = 0;
+    r.register(S2);
+    await until("the new session", () => r.events.some((e) => e.type === "session"));
+    assert.equal((r.events.find((e) => e.type === "session") as any).file, r.transcript(S2));
+    assert.deepEqual(await r.adapter.history(), []);
+    r.write(S2, [prompt("start again")]);
+    await until("its first message", () => r.events.some((e) => e.type === "user_message" && e.text === "start again"));
+  } finally {
+    r.done();
+  }
+});
+
 test("the view: the TUI's session as history, a message typed into the terminal, the run with the terminal's status, and a /clear there followed", async () => {
   const r = rig();
   try {
