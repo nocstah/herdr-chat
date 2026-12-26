@@ -556,6 +556,11 @@ export function computeRecapDelta(brief, seen) {
   return { nowNew, newDone, newCount };
 }
 
+/** @param {ReturnType<typeof extractRecapBrief>} brief */
+export function hasRecapContent(brief) {
+  return Boolean(brief && (brief.hasModelRecap || brief.now || brief.done?.length || brief.needsYou || brief.gitText));
+}
+
 /**
  * Resolves whether and how the in-stream End-of-Turn Recap Card should render at the bottom of an idle Chat View.
  * Smart density defaults:
@@ -590,15 +595,8 @@ export function resolveRecapFooterState(opts) {
   if (mode === "off" || opts.working || opts.sub || opts.readOnly || opts.userMovedOn || opts.dismissed) {
     return hidden;
   }
-  if (!opts.brief) {
-    if (opts.loadingReentry) {
-      return { visible: true, layout: "loading", embedsReplies: false, showNow: false, updating: true, isColdReentry: true };
-    }
-    return hidden;
-  }
-  // Only render once there is real briefing substance (a model recap, or free lines with now/done/git/needsYou).
   const b = opts.brief;
-  if (!b.hasModelRecap && !b.now && !b.done?.length && !b.needsYou && !b.gitText) {
+  if (!b || !hasRecapContent(b)) {
     if (opts.loadingReentry) {
       return { visible: true, layout: "loading", embedsReplies: false, showNow: false, updating: true, isColdReentry: true };
     }

@@ -319,10 +319,13 @@ export default class HerdrChat extends View {
     this.recapReplies = new RecapReplies(this);
     this._hasInapseSpaces = null;
     if (typeof herdr.readTextFile === "function" && !(typeof herdr.checking === "function" && herdr.checking())) {
-      cx.spawn(async () => {
+      cx.spawn(async (cx2) => {
         try {
           const raw = await herdr.readTextFile(`${appHome()}/mods/inapse-spaces/mod.json`);
-          if (raw != null) this._hasInapseSpaces = true;
+          if (raw != null && !this._hasInapseSpaces) {
+            this._hasInapseSpaces = true;
+            cx2.notify();
+          }
         } catch {}
       });
     }
@@ -8194,7 +8197,11 @@ export default class HerdrChat extends View {
       .child(composer)
       .children([widgetTray(this, below, t)].filter(Boolean))
       // Under the card, as the Claude app has it: the folder and its branch; the model, its effort and the mode.
-      .child(div().px(4).child(underRow(this, t, { width: this.colW() - 8, ...(compact ? { lead: [plus], hint: hintText, hintColor } : {}) })));
+      .child(div().px(4).child(underRow(this, t, {
+        width: this.colW() - 8,
+        recap: compact && !preparing && this.recapReplies?.composerShortcut(recapVisible, footerAtBottom),
+        ...(compact ? { lead: [plus], hint: hintText, hintColor } : {}),
+      })));
     // The terminal view's own Chat | Terminal pill, unless the top bar has the switch: at the top right, or in a slim row.
     const pill = Boolean(this.view) && !this.sub && !this.barSwitch();
     const floats = pill && this.viewFloats();

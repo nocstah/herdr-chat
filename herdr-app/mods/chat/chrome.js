@@ -134,20 +134,33 @@ function underChip(id, t, { tip, onClick, color } = {}) {
 
 // `lead`: the composer's +, drawn here first when the card is a reply's (composer.js `compact`), and
 // `hint` (what the keys do now, or a flash) between the left and the right, where the Claude app has its line.
-export function underRow(v, t, { width, lead = [], hint = null, hintColor = null }) {
+export function underRow(v, t, { width, lead = [], recap = false, hint = null, hintColor = null }) {
   const s = v.store.state;
   const caps = s.capabilities ?? null; // what this agent can do (null until the host says)
+  const recapLabel = width >= 620;
+  const recapWidth = recap ? (recapLabel ? 70 : 26) : 0;
   const resources = !v.sharedChat && !v.sub && !v.peekMode && v._hasInapseSpaces === true && v.memory;
   const resourcesWidth = resources ? (width >= 700 ? 94 : 36) : 0;
-  const tier = footerTier(width - resourcesWidth);
+  const tier = footerTier(width - recapWidth - resourcesWidth);
   v.footerTier = tier;
   const tiny = tier === "xs", small = tiny || tier === "sm";
   const drawn = []; // what it draws, by name (the dump: footerChips)
 
-  // Left: the + (a reply), the folder (a click copies its path), its branch, the statuses.
+  // Reserve the leading buttons even when long model and branch names compete for space.
   const left = [];
   const leadEls = lead.filter(Boolean);
-  const leadWidth = leadEls.length * 26 + resourcesWidth;
+  const leadWidth = leadEls.length * 26 + recapWidth + resourcesWidth;
+  if (leadEls.length) drawn.push("lead");
+  if (recap) {
+    leadEls.push(underChip("chip-recap", t, {
+      tip: "Show this chat’s recap", color: t.accent,
+      onClick: (_e, cx) => { cx.stop_propagation(); v.control("recap:show", cx); },
+    }).accessibility_label("Show this chat’s recap")
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(svg("mods/inapse-spaces/icon-recap.svg").size(14).flex_none())
+      .when(recapLabel, (e) => e.child("Recap")));
+    drawn.push("recap");
+  }
   if (resources) {
     const n = v.memory.resourceCount;
     leadEls.push(underChip("chip-resources", t, {
@@ -159,10 +172,6 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
       .when(width >= 700, el => el.child("Resources"))
       .when(Boolean(n), el => el.child(n > 99 ? "99+" : String(n))));
     drawn.push("resources");
-  }
-  if (leadEls.length) {
-    left.push(h_flex().id("under-lead").flex_none().gap(0).items_center().mr(2).children(leadEls));
-    drawn.push("lead");
   }
   const rawCwd = s.cwd || v.cwd || "";
   const cwd = formatHomePath(rawCwd, v.homeDir);
@@ -337,7 +346,9 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
     drawn.push("hint");
   }
   return h_flex().id("under-row").w_full().h(26).gap(8).items_center().overflow_hidden()
-    .child(h_flex().flex_1().min_w(0).gap(2).items_center().overflow_hidden().children(left))
+    .child(h_flex().flex_1().min_w(leadWidth).gap(2).items_center().overflow_hidden()
+      .when(leadEls.length > 0, (el) => el.child(h_flex().id("under-lead").flex_none().gap(0).items_center().mr(2).children(leadEls)))
+      .children(left))
     .child(h_flex().flex_none().gap(0).items_center().children(right));
 }
 

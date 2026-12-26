@@ -37,6 +37,7 @@ import {
   footerDismissKeyOf,
   formatRecapAge,
   formatReentryBadge,
+  hasRecapContent,
   hasUserMovedOn,
   isAgedOrReentryBrief,
   isAgentOrSpaceSnoozed,
@@ -510,7 +511,9 @@ export class RecapReplies {
     this.footerDismissedKey = brief
       ? footerDismissKeyOf(brief, reentry)
       : (this.loadingReentryAt > 0 ? `loading:${this.loadingReentryAt}` : "dismissed");
-    if (this.loaded?.card) this.dismissedAt = this.loaded.card.recapAt;
+    // isFooterDismissed already hides the embedded replies. Keep an independent
+    // Esc dismissal intact when the user brings this turn back.
+    if (!brief && this.loaded?.card) this.dismissedAt = this.loaded.card.recapAt;
     this.loadingReentryAt = 0;
     this.chat.debug?.mark?.();
     cx?.notify?.();
@@ -522,6 +525,37 @@ export class RecapReplies {
     if (brief) return this.footerDismissedKey === footerDismissKeyOf(brief, reentry);
     if (this.loadingReentryAt > 0) return this.footerDismissedKey === `loading:${this.loadingReentryAt}`;
     return false;
+  }
+
+  /** Keep the composer shortcut out of the way when the timeline already ends in a visible recap. */
+  composerShortcut(footerVisible, atBottom) {
+    if ((footerVisible && atBottom) || this.chat.sub || this.chat.sharedChat || this.chat.isSharedReadOnly?.()) return false;
+    return this.chat.hasInapseSpaces();
+  }
+
+  /** Recheck the clicked chat, even when another split has focus. Never request a new model run. */
+  reveal(cx) {
+    if (this.chat.sub || this.chat.sharedChat || this.chat.isSharedReadOnly?.() || !this.chat.hasInapseSpaces()) return false;
+    const tgt = this.target({ needAgent: false });
+    if (!tgt) {
+      this.chat.flash("Recap is waiting for this chat to connect.", cx);
+      return true;
+    }
+    const mode = normalizeRecapFooterMode(this.chat.recapFooterMode?.());
+    if (mode !== "off" && !this.chat.store.working() && this.loaded?.addr === tgt.addr
+        && this.loaded.space === tgt.space && hasRecapContent(this.loaded.brief) && !this.userMovedOn()) {
+      this.footerDismissedKey = null;
+      this.chat.timeline.toBottom();
+      this.chat.debug?.mark?.();
+      cx.notify();
+    } else {
+      // During a turn or with inline recaps off, peek without moving the reader or changing preferences.
+      herdr.openOverlay({
+        mod: "inapse-spaces", kind: "popup", key: "inapse-recap-card", width: 444,
+        props: { view: "recap-card", address: tgt.addr, space: tgt.space, pane: this.chat.place?.pane ?? null },
+      });
+    }
+    return true;
   }
 
   /** Current actionable quick-reply card when all UI/safety guards hold, else `null`. */
@@ -639,6 +673,7 @@ export class RecapReplies {
   /** Programmable `chat.click:recap:...` handler for tests and keyboard/command automation. */
   /** @param {string} sub @param {any} cx */
   control(sub, cx) {
+    if (sub === "show") return this.reveal(cx);
     if (sub === "toggle") {
       this.toggleFooter(cx);
       return true;
