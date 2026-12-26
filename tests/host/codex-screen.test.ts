@@ -446,3 +446,75 @@ test("Codex 0.179 Hooks need review dialog and /hooks overlays parse and block p
   assert.equal(codexHooksOverlayOpen(shortcutsComposer), false);
   assert.equal(codexAtPrompt(shortcutsComposer), true);
 });
+
+test("transcript prose and quoted hints above Codex's live composer do not look like an open dialog", () => {
+  const proseAbovePrompt = [
+    "  My recommendation:",
+    "",
+    "  1. Press Esc to close Wrap Up. Leave every chat open.",
+    "  2. Let me combine and test everything in a separate working copy.",
+    "",
+    "  Your original files stay untouched. I'll show you the results before committing or pushing anything.",
+    "",
+    "  Shall we proceed that way?",
+    "",
+    "",
+    "› Ask Codex to do anything",
+    "",
+    "  GPT-6.3 Astra persistent fast · ~/code/inapse-spaces · Analyze wrap-up system",
+    "  ← for agents · ? for shortcuts                                                              ∞ Persistent",
+  ].join("\n");
+  assert.equal(codexAtPrompt(proseAbovePrompt), true);
+
+  // Quoted approval/hooks/overlay text above a live composer is transcript, not an open overlay.
+  const quotedApproval = [
+    "  Would you like to run the following command?",
+    "  $ echo hi",
+    "› 1. Yes, proceed (y)",
+    "  Press enter to confirm or esc to cancel",
+    "",
+    "› Ask Codex to do anything",
+    "  GPT-6.3 Astra persistent fast · ~/proj",
+  ].join("\n");
+  assert.equal(readCodexPrompt(quotedApproval), null);
+  assert.equal(codexAtPrompt(quotedApproval), true);
+
+  const quotedHooks = [
+    "  t trust all · enter review · esc close",
+    "",
+    "› Ask Codex to do anything",
+    "  GPT-6.3 Astra persistent fast · ~/proj",
+  ].join("\n");
+  assert.equal(codexHooksOverlayOpen(quotedHooks), false);
+  assert.equal(codexAtPrompt(quotedHooks), true);
+
+  const workingBelowNumberedList = [
+    "  Do you want to continue?",
+    "  1. First option",
+    "  2. Second option",
+    "",
+    "• Working (12s • esc to interrupt)",
+    "",
+    "› Ask Codex to do anything",
+    "  GPT-6.3 Astra persistent fast · ~/proj",
+  ].join("\n");
+  assert.equal(readCodexPrompt(workingBelowNumberedList), null);
+  assert.equal(codexAtPrompt(workingBelowNumberedList), true);
+
+  // An expanded queued async-question card sitting directly above the live composer still blocks prompt sends.
+  const expandedQueueAbovePrompt = [
+    "• Queued follow-up inputs",
+    "  Which color?",
+    "  › 1. Red",
+    "    2. Other",
+    "  enter submit   ctrl+] skip   alt+↓ main prompt",
+    "",
+    "› Ask Codex to do anything",
+    "  GPT-6.3 Astra persistent fast · ~/proj",
+  ].join("\n");
+  assert.equal(codexAtPrompt(expandedQueueAbovePrompt), false);
+
+  // Overlays below an earlier user prompt in the transcript still block prompt detection.
+  assert.equal(codexAtPrompt("› previous prompt\n\n• Done.\n\nreverse-i-search: test"), false);
+  assert.equal(codexAtPrompt("› previous prompt\n\n• Done.\n\nBrowsing transcript · ↑↓/jk scroll · esc back"), false);
+});

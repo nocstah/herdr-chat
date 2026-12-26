@@ -893,3 +893,53 @@ test("Codex 0.179 startup/hooks: surfaces Hooks need review card, handles all 3 
     r.done();
   }
 });
+
+test("an async answer succeeds when the reply above Codex's live prompt mentions Esc to close", async () => {
+  const r = rig();
+  try {
+    const qid = JSON.stringify(["request_user_input_async", "call_wrapup", 0]);
+    r.write(A, [
+      ["session_meta", { id: A, cwd: "/proj", source: "cli" }],
+      r.item({
+        type: "AgentMessage",
+        id: "call_wrapup",
+        delivery: "async",
+        content: [],
+        questions: [{
+          title: "Which route do you want?",
+          options: ["Prepare and test a separate copy", "Guide me through the reports first"],
+        }],
+      }),
+    ]);
+    r.screen([
+      "  My recommendation:",
+      "",
+      "  1. Press Esc to close Wrap Up. Leave every chat open.",
+      "  2. Let me combine and test everything in a separate working copy.",
+      "",
+      "  Shall we proceed that way?",
+      "",
+      "",
+      "› Ask Codex to do anything",
+      "",
+      "  GPT-6.3 Astra persistent fast · ~/proj · Analyze wrap-up system",
+      "  ← for agents · ? for shortcuts                                  ∞ Persistent",
+    ].join("\n"));
+    r.event({ terminals: [{ address: "t5", state: "live", foreground: { pid: 4242, name: "codex", argv: ["codex"] }, status: { app: "codex", state: "done" } }] });
+    await r.adapter.start(null, r.host);
+    await r.adapter.history();
+    r.adapter.answer("tv-async-call_wrapup", { answers: { [qid]: "Prepare and test a separate copy" } });
+    await until("async answer sent", () => r.calls().some((c) => c[0] === "send"));
+    assert.ok(!r.events.some((e) => e.type === "notice" && e.text.includes("another dialog open")));
+    const send = r.calls().find((c) => c[0] === "send")!;
+    assert.deepEqual(send.slice(0, 4), ["send", "--json", "--force", "t5"]);
+    assert.deepEqual(JSON.parse(send[4]!.split("\n")[1]!), [{
+      answer: "Prepare and test a separate copy",
+      question: "Which route do you want?",
+      questionItemId: qid,
+    }]);
+    await until("async question closed", () => r.events.some((e) => e.type === "ask_closed" && e.id === "tv-async-call_wrapup"));
+  } finally {
+    r.done();
+  }
+});

@@ -103,6 +103,7 @@ export function readCodexPrompt(screen: string): CodexPrompt | null {
     break;
   }
   if (f < 0) return null;
+  if (lines.slice(f + 1).some((l) => COMPOSER_RE.test(l.trimStart()))) return null;
   let t = -1;
   let titleEnd = -1;
   let title = "";
@@ -199,6 +200,7 @@ export function codexMovesTo(p: CodexPrompt, to: CodexRow): string[] {
 // confirm", the /hooks overlay's "t trust all · enter review · esc close" / "enter details · esc close",
 // an open async question's "enter submit ... ctrl+] skip"); a running turn's "esc to interrupt"
 // isn't one: the prompt is still there.
+const OPEN_QUEUE_HINT_RE = /\b(?:(?:enter|return)\s+submit\b.*\b(?:ctrl\+\]|skip|main prompt)\b|alt\+↓\s+main prompt)\b/i;
 const OPEN_HINT_RE = /\b(?:esc back|(?:^|·\s+)esc close|esc to (?:cancel|go back|close|dismiss|exit)|esc cancels\.|enter (?:select|default)|enter (?:confirm|continue|review|details)\s*·\s*esc (?:back|close|quit|skip)|enter\/esc continue\s*·|enter to (?:confirm|select|submit|resume|continue)|press enter|(?:enter|return)\s+submit\b.*\b(?:ctrl\+\]|skip|main prompt)\b|alt\+↓\s+main prompt)\b/i;
 const HOOKS_OVERLAY_FOOTER_RE = /\b(?:t trust all\s*·\s*enter review|enter details)\s*·\s*esc close\b|\bt trust\s*·\s*esc back\b/i;
 const OVERLAY_LINE_RE = /^(?:(?:reverse|forward)-i-search:|Browsing(?:\s+transcript)?\s*·)/i;
@@ -208,15 +210,22 @@ const COMPOSER_RE = /^[›»](?:\s|$)(?!\s*\d+\.\s)/;
 /** Whether Codex's interactive `/hooks` manager or per-event hook detail screen is currently open. */
 export function codexHooksOverlayOpen(screen: string): boolean {
   const tail = screenLines(screen).slice(-6);
-  return tail.some((l) => HOOKS_OVERLAY_FOOTER_RE.test(l));
+  const f = tail.findLastIndex((l) => HOOKS_OVERLAY_FOOTER_RE.test(l));
+  return f >= 0 && !tail.slice(f + 1).some((l) => COMPOSER_RE.test(l.trimStart()));
 }
 
 /** Whether Codex shows its prompt with nothing over it (no picker, list, pager or dialog): its composer near the bottom. */
 export function codexAtPrompt(screen: string): boolean {
   if (readCodexPrompt(screen) || codexHooksOverlayOpen(screen)) return false;
   const tail = screenLines(screen).slice(-14);
-  if (tail.some((l) => OPEN_HINT_RE.test(l) || OVERLAY_LINE_RE.test(l.trim()))) return false;
-  return tail.some((l) => COMPOSER_RE.test(l.trimStart()));
+  const composer = tail.findLastIndex((l) => COMPOSER_RE.test(l.trimStart()));
+  if (composer < 0) return false;
+  // Overlay/picker footers render below the cursor row (or replace the composer);
+  // prose in the transcript above the composer ("1. Press Esc to close Wrap Up.") is not an overlay.
+  if (tail.slice(composer + 1).some((l) => OPEN_HINT_RE.test(l) || OVERLAY_LINE_RE.test(l.trim()))) return false;
+  // An expanded queued async-question card can sit directly above the main prompt (`alt+↓ main prompt`).
+  if (tail.slice(0, composer).some((l) => OPEN_QUEUE_HINT_RE.test(l))) return false;
+  return true;
 }
 
 const QUEUED_HEADER_RE = /^(?:•\s*)?Queued follow-up inputs$/i;
