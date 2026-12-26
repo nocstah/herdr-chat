@@ -198,23 +198,147 @@ test("its sub-agents' little pets stay on the card with it", () => {
   }
 });
 
-test("scrolled out of sight it waits by the message box, and goes back when its card shows again", () => {
+/** A card in the text's column, which starts 300 px into the pane. */
+const CODE = { ...CARD, ix: 324 };
+
+/** Draws a fall to its end: every place of its feet on the way (y: 0 = on the message box), and the last draw. */
+function fallOut(p: any, opts: any) {
+  const ys: number[] = [];
+  let r = p.render(opts);
+  for (let i = 0; i < 200 && r.falling; i++) {
+    ys.push(r.offsetY);
+    clock += 16;
+    r = p.render(opts);
+  }
+  return { ys, r };
+}
+
+test("its card scrolled away over the top: it falls from there onto the message box, and lives there", () => {
   config();
   const p = new pet.ChatPet();
+  p.land(CODE, "chat-1");
+  const at = p.render({ ...view, perchRow: "m1", perchRoom: 200 }).left;
+  const viewH = 760; // the pane is 900 high, the message box 120, with a gap between
+  assert.equal(p.trackPerch(200, viewH), null);
+  const wait = p.trackPerch(-40, viewH);
+  assert.ok(wait > 0 && wait <= 150, `it waits ${wait}`);
+  assert.equal(p.perchRow, "m1");
+  clock += wait;
+  assert.equal(p.trackPerch(-300, viewH), null);
+  assert.equal(p.perchRow, null);
+  const { ys, r } = fallOut(p, view);
+  assert.ok(ys[0]! <= -770, `it comes in at the top edge: ${ys[0]}`);
+  // faster and faster, as things fall
+  const steps = ys.slice(1, 20).map((y, i) => y - ys[i]!);
+  for (let i = 1; i < steps.length; i++) assert.ok(steps[i]! >= steps[i - 1]! - 1, `step ${i}: ${steps[i]} after ${steps[i - 1]}`);
+  assert.ok(steps.at(-1)! > steps[1]! * 4);
+  assert.ok(ys.length * 16 > 500 && ys.length * 16 < 1_800, `${ys.length * 16} ms`);
+  assert.ok(ys.some((y, i) => i > 0 && y < ys[i - 1]!), "it bounces once it's down");
+  assert.equal(r.offsetY, 0);
+  assert.equal(r.box, "composer");
+  assert.ok(Math.abs(r.left - at) <= 1, "straight down");
+  // its card shows again: it doesn't jump back up, and is on the message box after a restart too
+  assert.equal(p.trackPerch(300, viewH), null);
+  assert.equal(p.perchRow, null);
+  const again = new pet.ChatPet().render(view);
+  assert.equal(again.box, "composer");
+  assert.ok(Math.abs(again.left - at) <= 1);
+});
+
+test("its card scrolled away under the bottom edge: it steps down onto the message box", () => {
+  config();
+  const p = new pet.ChatPet();
+  p.land(CODE, "chat-1");
+  p.render({ ...view, perchRow: "m1", perchRoom: 700 });
+  p.trackPerch(700, 760);
+  clock += p.trackPerch(2_000, 760);
+  p.trackPerch(2_000, 760);
+  const { ys, r } = fallOut(p, view);
+  assert.ok(ys.length > 0 && ys.every((y) => y >= -30 && y <= 0), JSON.stringify(ys));
+  assert.equal(r.box, "composer");
+  // beside the column there's no message box under it: it lies on the pane's floor
   p.land(CARD, "chat-1");
   p.render({ ...view, perchRow: "m1", perchRoom: 200 });
-  assert.equal(p.trackPerch(-40, 500), 1_200); // the chat looks again then
+  p.trackPerch(200, 760);
+  clock += p.trackPerch(-500, 760);
+  p.trackPerch(-500, 760);
+  const side = fallOut(p, view).r;
+  assert.ok(side.left < 0 && side.offsetY > 60 && side.parked, `${side.left}, ${side.offsetY}`);
+});
+
+test("a moment out of view is no reason to fall: rows that settle, a card that's back at once, a chat that just opened", () => {
+  config();
+  const p = new pet.ChatPet();
+  p.land(CODE, "chat-1");
+  p.trackPerch(200, 760);
+  assert.ok(p.trackPerch(-500, 760) > 0);
+  clock += 40;
+  assert.equal(p.trackPerch(210, 760), null);
+  clock += 5_000;
+  assert.ok(p.trackPerch(-500, 760) > 0); // counted from anew
   assert.equal(p.perchRow, "m1");
+  assert.equal(new pet.ChatPet().trackPerch(-500, 760), null); // on no card
+  // not seen there yet (its chat opens at the end of the talk), or its message is gone: only once that's sure
+  const fresh = new pet.ChatPet();
+  fresh.render({ ...view, perchRow: "m1" });
+  assert.equal(fresh.trackPerch(-500, 0), null);
+  assert.ok(fresh.trackPerch(-500, 760) > 1_000);
+  assert.ok(p.trackPerch(null, 760) > 1_000);
   clock += 1_300;
-  assert.equal(p.trackPerch(-40, 500), null);
-  assert.equal(p.perchRow, null);
-  const waiting = p.render({ ...view, perchRow: null });
-  assert.equal(waiting.rowTop, undefined);
-  assert.equal(p.trackPerch(300, 500), null);
-  assert.equal(p.perchRow, "m1");
-  // the card moved in its row: news once
+  fresh.trackPerch(-500, 760);
+  p.trackPerch(null, 760);
+  assert.equal(fallOut(fresh, view).r.box, "composer");
+  assert.equal(fallOut(p, view).r.box, "composer");
+  // the card it's on moved in its row: news once
+  p.land(CODE, "chat-1");
   assert.equal(p.perchMoved({ ix: 24, iy: 40, iw: 400 }), true);
   assert.equal(p.perchMoved({ ix: 24, iy: 40, iw: 400 }), false);
+});
+
+test("clicked in mid-air it goes on falling; held there while it's scrolled, it stays in hand", () => {
+  config();
+  const p = new pet.ChatPet();
+  const falling = () => {
+    p.land(CODE, "chat-1");
+    p.render({ ...view, perchRow: "m1", perchRoom: 200 });
+    p.trackPerch(200, 760);
+    clock += p.trackPerch(-500, 760);
+    p.trackPerch(-500, 760);
+    for (let i = 0; i < 15; i++) { p.render(view); clock += 16; }
+    return p.render(view);
+  };
+  const r = falling();
+  assert.ok(r.falling && r.offsetY < -100);
+  const on = (el: any, name: string) => el.calls.find((c: any) => c[0] === name && c[1] === "left")[2];
+  const e = { position: { x: 700, y: 300 }, bounds: { x: 660, y: 260, width: 80, height: 80 }, click_count: 1 };
+  on(r.el, "on_mouse_down")(e, cx);
+  const held = p.render(view);
+  assert.equal(held.falling, false);
+  clock += 90;
+  on(held.el, "on_window_mouse_up")(e, cx);
+  assert.equal(p.render(view).falling, true);
+  assert.equal(fallOut(p, view).r.box, "composer");
+  // it says nothing on the way down
+  config({ bubbles: true });
+  const says = (d: any) => d.height > d.spriteHeight + 10;
+  assert.equal(says(p.render({ ...view, working: true })), true);
+  falling();
+  assert.equal(says(p.render({ ...view, working: true })), false);
+  assert.equal(says(fallOut(p, { ...view, working: true }).r), true);
+  config();
+  // switched off, or a second drop, in mid-air: it's down, on the message box
+  falling();
+  config({ chatView: "off" });
+  assert.equal(p.render(view), null);
+  config();
+  assert.equal(p.render(view).box, "composer");
+  // pressed on its card: scrolling that away doesn't take it out of the hand
+  p.land(CODE, "chat-1");
+  const row = { ...view, perchRow: "m1", perchRoom: 200 };
+  on(p.render(row).el, "on_mouse_down")(e, cx);
+  p.trackPerch(200, 760);
+  assert.equal(p.trackPerch(-500, 760), null);
+  assert.equal(p.perchRow, "m1");
 });
 
 test("a margin and the message box are places too, and broken saved ones are left out", () => {

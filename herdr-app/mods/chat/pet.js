@@ -59,8 +59,12 @@ export const TEAM_PREVIEW_STALE_AGE_MS = 15 * 60_000;
 const MAX_TEAM_SEEN_ENTRIES = 24;
 const DRAG_THRESHOLD_PX = 4;
 const HOVER_STILL_MS = 8_000;
-/** Its box scrolled out of sight for this long: it waits on the composer. */
-const PERCH_OUT_MS = 1_200;
+/** Its box is out of sight for this long: it falls. Not at once, as the rows settle for a frame when the chat's width
+ *  changes; and longer while it wasn't seen on that box yet, in a chat that just opened. */
+const PERCH_OUT_MS = 100;
+const PERCH_UNSEEN_MS = 1_200;
+/** It comes in from this far above the timeline: from behind the pane's top edge, under its header. */
+const DROP_IN_PX = 48;
 /** The floating layer takes a pet it's offered in its next frame; after this long there's no such layer. */
 const OFFER_MS = 450;
 const DOUBLE_TAP_MS = 380;
@@ -2094,17 +2098,21 @@ export class ChatPet {
     this.perchRoamer = new ChatRoamer(Date.now(), Math.floor(Math.random() * 100_000) + 7);
     this.perchPlaced = null;
     this.perchOutAt = 0;
-    this.perchAway = false;
+    this.perchSeen = false; // its box was in view: out of view again, it falls
+    this.dropFrom = null; // it does: where its box went, in the timeline
+    this.caught = null; // pressed in mid-air: the fall that goes on when it's only a click
+    this.lastLeft = null;
     this.offer = null; // { id, at, taken }: the pet was offered to the floating layer
     this.noLayerUntil = 0; // no layer answered: it's dragged inside the chat for a while
     this.lastHeight = 62;
+    this.lastWidth = 57;
     this.lastShift = 0;
     this.hovered = false; // the pointer is over it: it covers what's behind it, for the press
     this.hoveredAt = 0;
   }
 
-  /** The row its box is in, while it can be seen there: main.js draws the pet in that row. */
-  get perchRow() { return this.perch?.row && !this.perchAway ? this.perch.row : null; }
+  /** The row its box is in: main.js draws the pet in that row. */
+  get perchRow() { return this.perch?.row && this.dropFrom === null ? this.perch.row : null; }
 
   /** The box it stands on: only that one keeps listening for where it is (pet-boxes.js). */
   get perchBox() { return this.perch?.row ? { row: this.perch.row, box: this.perch.box } : null; }
@@ -2113,16 +2121,36 @@ export class ChatPet {
   land(at, spotKey, now = Date.now()) {
     this._clearTransientState(now, null);
     this.offer = null;
-    this.parkedPos = null;
-    this.perchAway = false;
-    this.perchOutAt = 0;
-    this.perchPlaced = null;
     this.tuckedForTurn = false;
     this.loadedSpotKey = sanitizeSpotKey(spotKey);
+    this._settleOn(at, spotKey, now);
+  }
+
+  /** It falls from where it is. `lives`: what it lands on is its place from then on. */
+  _drop(now, lives = true) {
+    const { x, y } = this.parkedPos;
+    this.fall = Object.assign(new PetDropBody({ x, y, now }), { lives, top: y });
+    this.anim.setFalling(true, now);
+    for (const pa of this.partyAnims.values()) pa.setFalling(true, now);
+  }
+
+  /** At rest after a fall, at `parkedPos`. */
+  _landed(lives, spotKey, now) {
+    if (lives && this.parkedPos.y === 0) this._settleOn({ box: COMPOSER_BOX, x: this.parkedPos.x + this.lastWidth / 2 }, spotKey, now);
+    else if (spotKey) writeSavedChatSpot(spotKey, this.parkedPos);
+  }
+
+  /** This box is its place from now on. */
+  _settleOn(at, spotKey, now) {
+    this.parkedPos = null;
+    this.perchOutAt = 0;
+    this.perchSeen = false;
+    this.dropFrom = null;
+    this.perchPlaced = null;
     this.perch = { ...at };
     this.perchRoamer.walking = false;
     this.perchRoamer.nextWalkAt = now + 2_500;
-    this._savePerch(spotKey);
+    if (spotKey) this._savePerch(spotKey);
   }
 
   _savePerch(spotKey = this.lastSpotKey) {
@@ -2138,23 +2166,21 @@ export class ChatPet {
   }
 
   /**
-   * Where its box's top edge is in the timeline (`edgeY`, null: its row isn't there), once per render of the chat. Out of
-   * sight for a while it waits on the composer, and it's back on its box as soon as that shows again. Returns how long
-   * until the chat has to look again, or null.
+   * Where its box's top edge is in the timeline (`edgeY`, null: its row isn't there), once per render of the chat.
+   * Scrolled out of view, the pet loses its footing: render() lets it fall from there, onto the message box. Returns how
+   * long until the chat has to look again, or null.
    */
   trackPerch(edgeY, viewH, now = Date.now()) {
-    if (!this.perch?.row) return null;
-    const seen = edgeY !== null && edgeY >= this.lastHeight * 0.4 && edgeY <= viewH + 2;
-    if (seen) {
+    if (!this.perch?.row || this.dropFrom !== null || this.dragging || this.offer || !(viewH > 0)) return null;
+    if (edgeY !== null && edgeY >= this.lastHeight * 0.4 && edgeY <= viewH + 2) {
       this.perchOutAt = 0;
-      this.perchAway = false;
+      this.perchSeen = true;
       return null;
     }
-    if (this.perchAway) return null;
     this.perchOutAt ||= now;
-    const left = PERCH_OUT_MS - (now - this.perchOutAt);
+    const left = (this.perchSeen && edgeY !== null ? PERCH_OUT_MS : PERCH_UNSEEN_MS) - (now - this.perchOutAt);
     if (left > 0) return left;
-    this.perchAway = true;
+    this.dropFrom = clamp(edgeY ?? -Infinity, -DROP_IN_PX, viewH, -DROP_IN_PX);
     return null;
   }
 
@@ -2169,9 +2195,10 @@ export class ChatPet {
     if (this.fall && this.lastFallBounds) {
       const landed = this.fall.snapToRest(this.lastFallBounds);
       this.parkedPos = { x: landed.x, y: landed.y };
-      if (spotKey) writeSavedChatSpot(spotKey, this.parkedPos);
+      this._landed(this.fall.lives, spotKey, now);
     }
     this.fall = null;
+    this.caught = null;
     this.donePark = null;
     this.dragging = false;
     this.dragMoved = false;
@@ -2208,7 +2235,7 @@ export class ChatPet {
 
   resetSpot(spotKey = null, now = Date.now()) {
     this.perch = null;
-    this.perchAway = false;
+    this.dropFrom = null;
     this.perchPlaced = null;
     this.parkedPos = null;
     this.donePark = null;
@@ -2450,7 +2477,7 @@ export class ChatPet {
     const spotKey = sanitizeSpotKey(chatKey || paneId || "");
     this.lastSpotKey = spotKey;
     this._ensureSavedSpotLoaded(spotKey);
-    if (cfg.areas === false) this.perch = null;
+    if (cfg.areas === false) this.perch = this.dropFrom = null;
 
     // The floating layer has it: carried, or living on a box outside the chat.
     const carried = this._carriedAway(now);
@@ -2612,31 +2639,27 @@ export class ChatPet {
       : Math.max(12, Math.round(effBottomH - 10));
     const maxPaneY = floorY;
     const resolveFloorY = (x, _y, prevY) => resolveChatLedgeY({ x, prevY, width, colOuterW: effColOuterW, floorY });
-    const fallBounds = { minX: minPaneX, maxX: maxPaneX, minY: minPaneY, maxY: maxPaneY, resolveFloorY };
-    this.lastFallBounds = fallBounds;
-
     this.lastHeight = height;
+    this.lastWidth = width;
     const pace = clamp(height / 62, 0.7, 2.6, 1);
     const bubbleScale = clamp(cfg.bubbleScale, 0.8, 3.5, 1.0);
-    // Its own box, when it stands on one: a card's top edge (drawn in that card's row), the composer's, or a margin's floor.
-    const inRow = Boolean(this.perch?.row && perchRow === this.perch.row);
-    const side = !inRow && this.perch && !isEmpty
-      ? (this.perch.box === LEFT_MARGIN_BOX ? marginLeft : this.perch.box === RIGHT_MARGIN_BOX ? marginRight : 0) : 0;
-    const inSide = side >= width + 8;
-    const sink = Math.max(2, Math.round(height * 0.055));
-    const lean = Math.round(width * 0.2);
-    const ledge = inRow
-      ? { x0: this.perch.ix - marginLeft - lean, w: this.perch.iw + 2 * lean, y: Math.round(perchRoom - (effPaneH - effBottomH) + sink - 6) }
-      : this.perch?.box === COMPOSER_BOX ? { x0: colPad - lean, w: effColOuterW - 2 * colPad + 2 * lean, y: 0 }
-      : inSide ? { x0: this.perch.box === LEFT_MARGIN_BOX ? minPaneX : effColOuterW + 2, w: side - 8, y: floorY } : null;
-    let glide = false;
-    let spriteLeft;
-    let offsetY = 0;
     let nextDelay = null;
     let airborneNow = Boolean(this.dragging && this.dragMoved);
-    const roamOn = cfg.roam !== false;
-    // Under the pointer it stands still, to be picked up; not for ever, as the app may never say that the pointer left.
-    const held = this.hovered && now - this.hoveredAt < HOVER_STILL_MS;
+    const sink = Math.max(2, Math.round(height * 0.055));
+    const lean = Math.round(width * 0.2);
+    if (this.dropFrom !== null && this.perch) {
+      // Its box was scrolled away: it falls from where that went, and lives where it lands.
+      const p = this.perch;
+      const x = this.perchPlaced === p.box && this.lastLeft !== null ? this.lastLeft : p.ix - marginLeft + p.x - width / 2;
+      this.parkedPos = { x: clamp(x, minPaneX, maxPaneX, 14), y: Math.min(0, Math.round(this.dropFrom - (effPaneH - effBottomH) + sink - 6)) };
+      this.perch = null;
+      this.donePark = null;
+      this._drop(now);
+    }
+    this.dropFrom = null;
+    // It may come in from above the pane's top edge, where its box went.
+    const fallBounds = { minX: minPaneX, maxX: maxPaneX, minY: Math.min(minPaneY, this.fall?.top ?? 0), maxY: maxPaneY, resolveFloorY };
+    this.lastFallBounds = fallBounds;
 
     if (!this.dragging && this.fall) {
       const winNow = winOverride !== undefined ? winOverride : herdr.window?.();
@@ -2644,17 +2667,33 @@ export class ChatPet {
       const step = hidden ? this.fall.snapToRest(fallBounds) : this.fall.step(now, fallBounds);
       this.parkedPos = { x: step.x, y: step.y };
       if (step.settled) {
+        const { lives } = this.fall;
         this.fall = null;
-        airborneNow = false;
         this.anim.setFalling(false, now);
         this.roamer.x = clamp(this.parkedPos.x, this.roamer.minX, this.roamer.maxX, this.roamer.x);
-        writeSavedChatSpot(spotKey, this.parkedPos);
+        this._landed(lives, spotKey, now);
       } else {
         airborneNow = step.airborne;
         this.anim.setFalling(step.airborne, now);
         nextDelay = step.nextDelayMs;
       }
     }
+
+    // Its own box, when it stands on one: a card's top edge (drawn in that card's row), the composer's, or a margin's floor.
+    const inRow = Boolean(this.perch?.row && perchRow === this.perch.row);
+    const side = !inRow && this.perch && !isEmpty
+      ? (this.perch.box === LEFT_MARGIN_BOX ? marginLeft : this.perch.box === RIGHT_MARGIN_BOX ? marginRight : 0) : 0;
+    const inSide = side >= width + 8;
+    const ledge = inRow
+      ? { x0: this.perch.ix - marginLeft - lean, w: this.perch.iw + 2 * lean, y: Math.round(perchRoom - (effPaneH - effBottomH) + sink - 6) }
+      : this.perch?.box === COMPOSER_BOX ? { x0: colPad - lean, w: effColOuterW - 2 * colPad + 2 * lean, y: 0 }
+      : inSide ? { x0: this.perch.box === LEFT_MARGIN_BOX ? minPaneX : effColOuterW + 2, w: side - 8, y: floorY } : null;
+    let glide = false;
+    let spriteLeft;
+    let offsetY = 0;
+    const roamOn = cfg.roam !== false;
+    // Under the pointer it stands still, to be picked up; not for ever, as the app may never say that the pointer left.
+    const held = this.hovered && now - this.hoveredAt < HOVER_STILL_MS;
 
     const jarvisIdlePerch = Boolean(
       isJarvisPet
@@ -2699,7 +2738,7 @@ export class ChatPet {
     } else if (this.parkedPos !== null) {
       this.donePark = null;
       spriteLeft = Math.round(clamp(this.parkedPos.x, minPaneX, maxPaneX, 14));
-      offsetY = Math.round(clamp(this.parkedPos.y, minPaneY, maxPaneY, 0));
+      offsetY = Math.round(clamp(this.parkedPos.y, fallBounds.minY, maxPaneY, 0));
       if (this.dragging && this.dragMoved && this.dragDir) {
         this.anim.setWalk(this.dragDir, now);
       } else if (!this.fall) {
@@ -2969,7 +3008,8 @@ export class ChatPet {
     const overTextColumn = !inRightMargin && !inLeftMargin;
     const movingToClearDone = Boolean(this.anim.state === "done" && this.donePark && !this.donePark.settled && overTextColumn);
     const pokedNow = now < this.pokedUntil;
-    const bubble = cfg.bubbles !== false && (!movingToClearDone || pokedNow || teamAlerts > 0 || teamAttn > 0)
+    // Not while it falls: past the lines of the chat the bubble would change sides on the way.
+    const bubble = cfg.bubbles !== false && !this.fall?.lives && (!movingToClearDone || pokedNow || teamAlerts > 0 || teamAttn > 0)
       ? deriveChatBubble({
         state: this.anim.state,
         tool: showToolBubble ? liveTool : null,
@@ -3250,6 +3290,8 @@ export class ChatPet {
       const wasDrag = this.dragMoved;
       const partyId = this.pressedPartyId;
       const downClicks = this.dragDownClickCount;
+      const { caught } = this;
+      this.caught = null;
       this.dragging = false;
       this.dragMoved = false;
       this.dragDir = null;
@@ -3316,6 +3358,7 @@ export class ChatPet {
           }
         }
       }
+      if (caught && !wasDrag && this.parkedPos) this._drop(ts, caught.lives);
       cx.notify();
     };
 
@@ -3323,6 +3366,7 @@ export class ChatPet {
       cx.stop_propagation();
       const ts = Date.now();
       if (this.fall) {
+        this.caught = this.fall;
         this.fall = null;
         this.anim.setFalling(false, ts);
         for (const pa of this.partyAnims.values()) pa.setFalling(false, ts);
@@ -3489,6 +3533,7 @@ export class ChatPet {
       .on_window_mouse_up("left", finishDrag)
       .child(coreGroup);
 
+    this.lastLeft = spriteLeft;
     const topPx = -anchorTopOffset + offsetY;
     return {
       el: groupEl,
