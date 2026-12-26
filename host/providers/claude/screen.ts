@@ -28,8 +28,8 @@ export type Row = {
 };
 
 export type ScreenPrompt =
-  | { kind: "permission"; title: string; question: string; body: string; rows: Row[]; stops: Row[] }
-  | { kind: "plan"; question: string; body: string; planFile: string | null; rows: Row[]; stops: Row[] }
+  | { kind: "permission"; title: string; question: string; body: string; rows: Row[]; stops: Row[]; clipped?: boolean }
+  | { kind: "plan"; question: string; body: string; planFile: string | null; rows: Row[]; stops: Row[]; clipped?: boolean }
   | {
       kind: "question"; header: string | null; tabs: { label: string; answered: boolean }[] | null; question: string;
       /** The options, then the Type something row when there is one (`other`). */
@@ -45,6 +45,7 @@ const SOLID_RE = /^\s*─{8,}/;
 // A dialog's top edge: a rule, or the half-block one over /model's "Switch model?" (Claude Code 2.1.354).
 const EDGE_RE = /^\s*(?:─{8,}|▔{8,})/;
 const DASHED_RE = /^\s*╌{8,}\s*$/;
+const GUTTER_RE = /^\s*│(?:\s|$)/;
 const BOX_RE = /^\[([ ✔✓xX])\]\s+(.*)$/;
 // "ctrl+g to edit in <editor>": the editor is $VISUAL/$EDITOR's name (Vim, Omarchy-launch-editor, …), shown while the cursor is on the row that takes text.
 const QUESTION_HINT_RE = /(?:enter to select.*to navigate.*|(?:(?:↑\/↓ to navigate|←\/→ to switch)\s*·\s*)*(?:enter to (?:select|submit|confirm)|space to toggle)(?:\s*·\s*ctrl\+g to edit in [^·]+?)?\s*·\s*)esc to cancel/i;
@@ -130,35 +131,70 @@ function rowOf(n: number | null, label: string, notes: string[], selected: boole
   return { n, label, ...(notes.length ? { description: notes.join(" ") } : {}), selected, stop };
 }
 
-/** What's above the dialog's rows, up to its top rule: its text lines, the margin taken off. */
-function above(lines: string[], first: number): string[] {
+/** What's above the dialog's rows, up to its top rule: its text lines, the margin taken off, and whether the top scrolled off. */
+function above(lines: string[], first: number): { block: string[]; clipped: boolean } {
   let top = first - 1;
   while (top >= 0 && !EDGE_RE.test(lines[top]!)) top--;
   const block = lines.slice(top + 1, first);
   while (block.length && blank(block[0]!)) block.shift();
   while (block.length && blank(block.at(-1)!)) block.pop();
   const margin = Math.min(...block.filter((l) => !blank(l) && !DASHED_RE.test(l)).map(indent), 1);
-  return block.map((l) => (DASHED_RE.test(l) ? "╌" : l.slice(Math.min(margin, indent(l)))));
+  return {
+    block: block.map((l) => (DASHED_RE.test(l) ? "╌" : l.slice(Math.min(margin, indent(l))))),
+    clipped: top < 0,
+  };
 }
 
-/** Lines as Markdown: what stands between dashed rules (a command, a diff) as code. */
+/** A backtick fence longer than any backtick run inside `lines` (at least 3). */
+function fenceFor(lines: string[]): string {
+  let max = 2;
+  for (const l of lines) {
+    for (const m of l.matchAll(/`+/g)) if (m[0].length > max) max = m[0].length;
+  }
+  return "`".repeat(max + 1);
+}
+
+/** Lines as Markdown: what stands between dashed rules (a command, a diff) or behind a `│` gutter as fenced code. */
 function markdown(block: string[]): string {
   const out: string[] = [];
-  let code = false;
+  let code: string[] | null = null;
+  let gutter: string[] | null = null;
+  const flushCode = () => {
+    if (!code) return;
+    const fence = fenceFor(code);
+    out.push(fence, ...code, fence);
+    code = null;
+  };
+  const flushGutter = () => {
+    if (!gutter) return;
+    const fence = fenceFor(gutter);
+    out.push(fence, ...gutter, fence);
+    gutter = null;
+  };
   for (const l of block) {
     if (l === "╌") {
-      out.push("```");
-      code = !code;
-    } else if (code || !/^Tip: /.test(l)) out.push(code ? l : l.trim());
+      flushGutter();
+      if (code) flushCode();
+      else code = [];
+    } else if (code) {
+      code.push(l);
+    } else if (GUTTER_RE.test(l)) {
+      if (!gutter) gutter = [];
+      gutter.push(l.replace(/^\s*│ ?/, ""));
+    } else {
+      flushGutter();
+      if (!/^Tip: /.test(l)) out.push(l.trim());
+    }
   }
-  if (code) out.push("```");
+  flushGutter();
+  flushCode();
   return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 /** The question over the rows: the text lines just above row 1 (a long one wraps). */
 function questionAbove(block: string[]): { question: string; rest: string[] } {
   let i = block.length;
-  while (i > 0 && block[i - 1] !== "╌" && !blank(block[i - 1]!)) i--;
+  while (i > 0 && block[i - 1] !== "╌" && !blank(block[i - 1]!) && !GUTTER_RE.test(block[i - 1]!)) i--;
   return { question: block.slice(i).map((l) => l.trim()).join(" "), rest: block.slice(0, i) };
 }
 
@@ -337,7 +373,7 @@ function parseConfirm(lines: string[]): ScreenPrompt | null {
   const stops: Row[] = [];
   for (let i = first; i <= last; i++) stops.push({ n: null, label: lines[i]!.replace(/^\s*❯?\s*/, "").replace(/^\d+\.\s+/, "").trim(), selected: i === sel, stop: stops.length });
   if (stops.length < 2) return null;
-  const block = above(lines, first).filter((l) => l !== "╌");
+  const block = above(lines, first).block.filter((l) => l !== "╌");
   const text = block.map((l) => l.trim()).filter(Boolean);
   if (!text.length) return null;
   return { kind: "confirm", title: text[0]!, body: text.slice(1).join("\n"), rows: stops, stops };
@@ -363,27 +399,39 @@ export function readPrompt(screen: string): ScreenPrompt | null {
     if (question) return question;
   }
   if (found) {
-    const block = above(lines, found.first);
+    const { block, clipped } = above(lines, found.first);
     const { question, rest } = questionAbove(block);
     if (/Would you like to proceed\?$/.test(question) && /plan/i.test(question)) {
       const file = /(~?\/\S*\/plans\/\S+?\.md)\b/.exec(lines.slice(found.last).join(" "))?.[1] ?? null;
       // The plan: over the question, or (2.1.330) in a box of its own above a rule.
       let shown = rest;
+      let planClipped = clipped;
       if (!shown.some((l) => l.trim())) {
         let rule = found.first - 1;
         while (rule >= 0 && !SOLID_RE.test(lines[rule]!)) rule--;
-        if (rule > 0) shown = above(lines, rule);
+        if (rule > 0) {
+          const upper = above(lines, rule);
+          shown = upper.block;
+          planClipped = upper.clipped;
+        }
       }
       const inner = shown.filter((l) => !/^(Ready to code\?|Here is Claude's plan:)$/.test(l.trim()));
       const plan = inner.join("\n").replace(/^╌\n?|\n?╌$/g, "").replace(/\n╌\n/g, "\n\n").trim();
       for (const r of found.stops) if (INPUT_RE.test(r.label)) r.input = true;
-      return { kind: "plan", question, body: plan, planFile: file, rows: found.stops, stops: found.stops };
+      return { kind: "plan", question, body: plan, planFile: file, rows: found.stops, stops: found.stops, ...(planClipped ? { clipped: true } : {}) };
     }
     if (/^Do you want to /i.test(question) || last.some((l) => /^Esc to cancel\b/i.test(l))) {
       for (const r of found.stops) if (INPUT_RE.test(r.label)) r.input = true;
-      const title = rest.find((l) => l !== "╌" && l.trim())?.trim() ?? question;
-      const body = markdown(rest.slice(rest.findIndex((l) => l.trim() === title) + 1));
-      return { kind: "permission", title, question, body, rows: found.stops, stops: found.stops };
+      const firstIdx = rest.findIndex((l) => l !== "╌" && l.trim());
+      const firstLine = firstIdx >= 0 ? rest[firstIdx]! : "";
+      const dashCount = rest.filter((l) => l === "╌").length;
+      const clippedDash = clipped && dashCount % 2 === 1;
+      const startsWithGutter = Boolean(firstLine && GUTTER_RE.test(firstLine));
+      const noTitle = firstIdx < 0 || startsWithGutter || clippedDash;
+      const title = noTitle ? (question || "Permission required") : firstLine.trim();
+      const bodyLines = noTitle ? (clippedDash ? ["╌", ...rest] : rest) : rest.slice(firstIdx + 1);
+      const body = markdown(bodyLines);
+      return { kind: "permission", title, question, body, rows: found.stops, stops: found.stops, ...(clipped ? { clipped: true } : {}) };
     }
   }
   if (CONFIRM_HINT_RE.test(hint)) return parseConfirm(lines);
@@ -404,10 +452,53 @@ export function readRestingPrompt(screen: string): ScreenPrompt | null {
   return parseConfirm(lines.slice(edge));
 }
 
-/** What a dialog asks, without where its cursor is or what's checked: the same while only those change. */
+const FULL_DURATION_RE = "(?:\\d+h\\s*(?:\\d+m\\s*)?(?:\\d+s)?|\\d+m\\s*\\d+s|\\d+\\s*(?:minutes?|mins?)\\s*\\d+\\s*(?:seconds?|secs?)|\\d+:\\d{2}|\\d+(?:\\.\\d+)?\\s*(?:seconds?|secs?|s)|\\d+\\s*(?:minutes?|mins?|m))";
+const SEC_DURATION_RE = "(?:(?:\\d+h\\s*)?(?:\\d+m\\s*)?\\d+(?:\\.\\d+)?\\s*(?:seconds?|secs?|s)|\\d+:\\d{2})";
+const DYNAMIC_CUE_AFTER_RE = new RegExp(
+  `(\\b(?:auto[- ]?den(?:y|ies|ying)|den(?:y|ies|ying)|declin(?:e|es|ing)|expir(?:e|es|ing)|clos(?:e|es|ing)|cancel(?:s|ling|ing)?|times?\\s+out|timed?\\s+out|timeout|elapsed|waiting)\\b[^.\\n]{0,24}?)\\b${FULL_DURATION_RE}\\b`,
+  "gi",
+);
+const DYNAMIC_IN_RE = new RegExp(`(\\bin\\s+)${SEC_DURATION_RE}\\b`, "gi");
+const DYNAMIC_BEFORE_LEFT_RE = new RegExp(`\\b${FULL_DURATION_RE}(\\s*(?:left|remaining)\\b)`, "gi");
+const DYNAMIC_ENCLOSED_RE = new RegExp(`([(\\[·]\\s*)${FULL_DURATION_RE}(?=\\s*[)\\]·]|\\s*$)`, "gi");
+const SPINNER_RE = /[\u2800-\u28FF]/g;
+
+/** Strip ticking countdowns and spinner glyphs outside fenced code blocks so prompt identity stays stable. */
+function normalizeDynamicText(text: string): string {
+  if (!text) return text;
+  const lines = text.split("\n");
+  let fence: string | null = null;
+  return lines.map((line) => {
+    const f = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (fence) {
+      if (f && f[1]![0] === fence[0] && f[1]!.length >= fence.length && !line.trim().slice(f[1]!.length).trim()) fence = null;
+      return line;
+    }
+    if (f) {
+      fence = f[1]!;
+      return line;
+    }
+    return line
+      .replace(SPINNER_RE, "")
+      .replace(DYNAMIC_CUE_AFTER_RE, "$1<timer>")
+      .replace(DYNAMIC_IN_RE, "$1<timer>")
+      .replace(DYNAMIC_BEFORE_LEFT_RE, "<timer>$1")
+      .replace(DYNAMIC_ENCLOSED_RE, "$1<timer>");
+  }).join("\n");
+}
+
+/** What a dialog asks, without where its cursor is, what's checked, or live countdown ticks: the same while only those change. */
 export function promptKey(p: ScreenPrompt): string {
-  const rows = p.rows.map((r) => `${r.n ?? ""}${r.input ? "*" : ""}:${r === (p as { other?: Row | null }).other ? "" : r.label}`);
-  const what = p.kind === "question" ? `${p.question}|${(p.tabs ?? []).map((t) => t.label).join(",")}` : p.kind === "review" ? JSON.stringify(p.answers) : p.kind === "permission" ? `${p.title}|${p.question}|${p.body}` : p.kind === "plan" ? p.question : `${p.title}|${p.body}`;
+  const rows = p.rows.map((r) => `${r.n ?? ""}${r.input ? "*" : ""}:${r === (p as { other?: Row | null }).other ? "" : normalizeDynamicText(r.label)}`);
+  const what = p.kind === "question"
+    ? `${normalizeDynamicText(p.question)}|${(p.tabs ?? []).map((t) => t.label).join(",")}`
+    : p.kind === "review"
+      ? JSON.stringify(p.answers)
+      : p.kind === "permission"
+        ? `${normalizeDynamicText(p.title)}|${normalizeDynamicText(p.question)}|${normalizeDynamicText(p.body)}`
+        : p.kind === "plan"
+          ? normalizeDynamicText(p.question)
+          : `${normalizeDynamicText(p.title)}|${normalizeDynamicText(p.body)}`;
   return `${p.kind}|${what}|${rows.join("|")}`;
 }
 

@@ -293,7 +293,18 @@ test("DialogCard and QuestionsForm render Markdown across questions, options, se
     card.sync(permMulti);
     const permMultiTree = card.view(permMulti, 1, THEME, answer, c);
     assert.ok(walkAll(permMultiTree, (n) => n._id === "dlg-message")[0], "multi-line permission plan should render inside scrollable #dlg-message");
-    assert.ok(walkAll(permMultiTree, (n) => n._tag === "TextView").length >= 2, "plan list items should render through TextView.markdown");
+    const permMultiTvs = walkAll(permMultiTree, (n) => n._tag === "TextView");
+    assert.ok(permMultiTvs.length >= 2, "plan list items should render through TextView.markdown");
+    // Dialog Markdown TextView IDs stay stable across dialog id updates so GPUI updates TextViewState in place
+    // rather than remounting an empty >4 KiB async-parsed TextView for 1 frame.
+    const permMultiNext = { ...permMulti, id: "dlg-perm-3" };
+    card.sync(permMultiNext);
+    const permMultiNextTree = card.view(permMultiNext, 1, THEME, answer, c);
+    assert.deepEqual(
+      walkAll(permMultiNextTree, (n) => n._tag === "TextView").map((tv) => tv._id),
+      permMultiTvs.map((tv) => tv._id),
+      "permission dialog Markdown TextView IDs must stay stable across d.id updates",
+    );
 
     // 5. Booldeck card title & context render Markdown
     const deckDialog = {

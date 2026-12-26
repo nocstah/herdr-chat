@@ -541,11 +541,23 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
   /** The dialog on the screen now; null: none it knows; undefined: the screen couldn't be read. */
   private async screenPrompt(): Promise<ScreenPrompt | null | undefined> {
     const text = await this.screenText();
-    return text === null ? undefined : this.status === "blocked" ? readPrompt(text) : readRestingPrompt(text);
+    if (text === null) return undefined;
+    if (this.status !== "blocked") return readRestingPrompt(text);
+    const p = readPrompt(text);
+    // A tall permission or plan dialog whose top rule scrolled above row 0: pull scrollback to recover its header and command start.
+    if (p && (p.kind === "permission" || p.kind === "plan") && p.clipped) {
+      const wider = await this.screenText(160);
+      if (wider !== null) {
+        const full = readPrompt(wider);
+        if (full && full.kind === p.kind) return full;
+      }
+    }
+    return p;
   }
 
-  private async screenText(): Promise<string | null> {
-    const r = await this.hc(["read", "--json", this.opts.terminal], 5000);
+  private async screenText(lines = 0): Promise<string | null> {
+    const args = lines > 0 ? ["read", "--lines", String(lines), "--json", this.opts.terminal] : ["read", "--json", this.opts.terminal];
+    const r = await this.hc(args, 5000);
     try {
       const text = JSON.parse(r.stdout)?.text;
       return typeof text === "string" ? text : null;
@@ -682,8 +694,9 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
       return { id, kind: "permission", title: "Claude Code's plan is ready", ...(message ? { message } : {}), choices: p.rows.map(choice) };
     }
     if (p.kind === "permission") {
-      const message = [p.body, `**${p.question}**`].filter(Boolean).join("\n\n");
-      return { id, kind: "permission", title: p.title, message, choices: p.rows.map(choice) };
+      const q = p.question && p.question !== p.title ? `**${p.question}**` : "";
+      const message = [p.body, q].filter(Boolean).join("\n\n");
+      return { id, kind: "permission", title: p.title, ...(message ? { message } : {}), choices: p.rows.map(choice) };
     }
     return { id, kind: "permission", title: p.title, ...(p.body ? { message: p.body } : {}), choices: p.rows.map(choice) };
   }

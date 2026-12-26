@@ -411,3 +411,137 @@ test("Claude Code 2.1.341: the cursor on the row that takes text names the perso
     assert.equal(pm.submit?.stop, 3);
   }
 });
+
+test("Claude Code 2.1.35x │-guttered permission prompt: fenced code, scrolled-off fallback, and embedded backticks", () => {
+  const guttered = [
+    RULE,
+    " Bash command",
+    " │ S=/tmp/scratch; python3 - <<'E'",
+    " │   const hash = argon2Sync(\"argon2id\", { memory: 64 });",
+    " │   return `$argon2id$v=19$m=64$${b64(hash)}`;",
+    " │",
+    " │ E",
+    "",
+    " Claude Code can't be sure it read this command the way the shell will, so it can't rule out a dangerous removal.",
+    "",
+    " Do you want to proceed?",
+    " ❯ 1. Yes",
+    "   2. No",
+    "",
+    " Esc to cancel · Tab to amend",
+    FOOT,
+  ].join("\n");
+  const p = readPrompt(guttered)!;
+  assert.equal(p.kind, "permission");
+  if (p.kind !== "permission") return;
+  assert.equal(p.clipped, undefined);
+  assert.equal(p.title, "Bash command");
+  assert.equal(p.question, "Do you want to proceed?");
+  assert.equal(
+    p.body,
+    [
+      "```",
+      "S=/tmp/scratch; python3 - <<'E'",
+      "  const hash = argon2Sync(\"argon2id\", { memory: 64 });",
+      "  return `$argon2id$v=19$m=64$${b64(hash)}`;",
+      "",
+      "E",
+      "```",
+      "",
+      "Claude Code can't be sure it read this command the way the shell will, so it can't rule out a dangerous removal.",
+    ].join("\n"),
+  );
+  assert.deepEqual(p.rows.map((r) => r.label), ["Yes", "No"]);
+
+  // Scrolled off row 0 (no top rule, no "Bash command" header): never promote a │ code line to the dialog title.
+  const clipped = [
+    " │ ('import { createHash } from \"node:crypto\";', 'import { argon2Sync } from \"node:crypto\";'),",
+    " │ ('const CONCURRENCY = 8;', 'const CONCURRENCY = 12;'),",
+    " │   const nonce = randomBytes(16);",
+    "",
+    " Do you want to proceed?",
+    " ❯ 1. Yes",
+    "   2. No",
+    "",
+    " Esc to cancel · Tab to amend",
+  ].join("\n");
+  const pc = readPrompt(clipped)!;
+  assert.equal(pc.kind, "permission");
+  if (pc.kind !== "permission") return;
+  assert.equal(pc.clipped, true);
+  assert.equal(pc.title, "Do you want to proceed?");
+  assert.match(pc.body, /^```\n\('import \{ createHash \}/);
+  assert.ok(pc.body.includes("  const nonce = randomBytes(16);"));
+
+  // Embedded triple backticks inside a │-guttered command use a 4-backtick fence so Markdown doesn't break.
+  const nestedTicks = [
+    RULE,
+    " Bash command",
+    " │ cat <<'EOF'",
+    " │ ```ts",
+    " │ const x = 1;",
+    " │ ```",
+    " │ EOF",
+    " Do you want to proceed?",
+    " ❯ 1. Yes",
+    "   2. No",
+    "",
+    " Esc to cancel",
+  ].join("\n");
+  const pn = readPrompt(nestedTicks)!;
+  assert.equal(pn.kind, "permission");
+  if (pn.kind !== "permission") return;
+  assert.equal(pn.question, "Do you want to proceed?", "questionAbove stops at │ gutter even with no blank line");
+  assert.ok(pn.body.startsWith("````\n") && pn.body.endsWith("\n````"), pn.body);
+
+  // Scrolled-off classic ╌-delimited command (opening ╌ above row 0): keep code fenced and avoid using code as title.
+  const clippedDash = [
+    "   const a = 1;",
+    "   const b = 2;",
+    DASH,
+    " Do you want to proceed?",
+    " ❯ 1. Yes",
+    "   2. No",
+    "",
+    " Esc to cancel",
+  ].join("\n");
+  const pd = readPrompt(clippedDash)!;
+  assert.equal(pd.kind, "permission");
+  if (pd.kind !== "permission") return;
+  assert.equal(pd.clipped, true);
+  assert.equal(pd.title, "Do you want to proceed?");
+  assert.equal(pd.body, "```\n  const a = 1;\n  const b = 2;\n```");
+});
+
+test("promptKey ignores ticking auto-deny countdowns in prose/options while keeping distinct commands separate", () => {
+  const make = (cmd: string, warning: string, question: string, noLabel = "No") => readPrompt([
+    RULE,
+    " Bash command",
+    ` │ ${cmd}`,
+    "",
+    ` ${warning}`,
+    "",
+    ` ${question}`,
+    " ❯ 1. Yes",
+    `   2. ${noLabel}`,
+    "",
+    " Esc to cancel · Tab to amend",
+  ].join("\n"))!;
+
+  const base = make("python3 patch.py", "Auto-denying in 2m", "Do you want to proceed? (1m 59s)");
+  const tick1 = make("python3 patch.py", "Auto-denying in 1m 42s", "Do you want to proceed? (1m 42s)");
+  const tick2 = make("python3 patch.py", "Auto-denying in 59s", "Do you want to proceed? (59s)");
+  const tick3 = make("python3 patch.py", "Auto-denying in 0:08", "Do you want to proceed? (0:08)");
+  assert.equal(promptKey(tick1), promptKey(base));
+  assert.equal(promptKey(tick2), promptKey(base));
+  assert.equal(promptKey(tick3), promptKey(base));
+
+  const rowTimerA = make("python3 patch.py", "Safety check", "Do you want to proceed?", "No (42s left)");
+  const rowTimerB = make("python3 patch.py", "Safety check", "Do you want to proceed?", "No (1m 5s left)");
+  assert.equal(promptKey(rowTimerB), promptKey(rowTimerA));
+
+  // Durations inside the fenced command itself MUST keep distinct promptKeys.
+  const sleep5 = make("sleep 5s", "Run command", "Do you want to proceed?");
+  const sleep10 = make("sleep 10s", "Run command", "Do you want to proceed?");
+  assert.notEqual(promptKey(sleep5), promptKey(sleep10));
+});

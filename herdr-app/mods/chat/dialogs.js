@@ -126,7 +126,7 @@ export class DialogCard {
           .on_click((_e, cx) => answer("cancel", null, cx)).child("Esc")))
       .when(Boolean(d.message), (e) => e.child(h_flex().w_full().min_w(0).gap(6).items_start()
         .child(div().flex_1().min_w(0)
-          .child(dialogMarkdown(`dlg-msg-${d.id}`, d.message, t, c, {
+          .child(dialogMarkdown("dlg-msg", d.message, t, c, {
             size: 12.5, lh: "18px", maxH: msgBlock ? 240 : null,
           })))
         .when(Boolean(c?.copy && c?.copied), (x) => x.child(div().flex_none().child(copyButton(`dlg-msg:${d.id}`, d.message, c, { size: 11.5, tip: "Copy" }))))))
@@ -208,11 +208,11 @@ export class DialogCard {
       if (BLOCK_MD_RE.test(msg)) {
         return v_flex().w_full().min_w(0).gap(4)
           .child(div().id("dlg-message").max_h(260).overflow_y_scroll().px(10).py(8).rounded(8).bg(t.background)
-            .child(dialogMarkdown(`dlg-md-${d.id}`, msg, t, c, { size: 13, lh: "19px" })))
+            .child(dialogMarkdown("dlg-md", msg, t, c, { size: 13, lh: "19px" })))
           .when(Boolean(c?.copy && c?.copied), (e) => e.child(h_flex().justify_end().child(copyButton(`dlg-md:${d.id}`, msg, c, { size: 11.5, tip: "Copy" }))));
       }
       const row = h_flex().w_full().min_w(0).gap(6).items_start()
-        .child(div().flex_1().min_w(0).child(dialogMarkdown(`dlg-reason-${d.id}`, msg, t, c, { size: 12.5, lh: "18px" })))
+        .child(div().flex_1().min_w(0).child(dialogMarkdown("dlg-reason", msg, t, c, { size: 12.5, lh: "18px" })))
         .when(Boolean(c?.copy && c?.copied), (e) => e.child(div().flex_none().child(copyButton(`dlg-reason:${d.id}`, msg, c, { size: 11.5, tip: "Copy" }))));
       if (cmdBlock) {
         return v_flex().w_full().min_w(0).gap(3).px(2)

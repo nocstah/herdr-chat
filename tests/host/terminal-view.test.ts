@@ -58,12 +58,18 @@ if (cmd === "events") {
 } else if (cmd === "read") {
   // The screen the test wrote (Claude Code's dialogs are read from it); with cursor.json, the screen for where
   // its cursor is (one per row), which up and down move (left and right on a slider).
+  // When --lines <N> is passed and scrollback.txt exists, return scrollback.txt (simulating terminal history).
+  const wantsLines = rest.includes("--lines");
   let text = "";
   try {
     const c = JSON.parse(fs.readFileSync(dir + "/cursor.json", "utf8"));
     text = c.screens[c.at];
   } catch {
-    try { text = fs.readFileSync(dir + "/screen.txt", "utf8"); } catch {}
+    if (wantsLines && fs.existsSync(dir + "/scrollback.txt")) {
+      text = fs.readFileSync(dir + "/scrollback.txt", "utf8");
+    } else {
+      try { text = fs.readFileSync(dir + "/screen.txt", "utf8"); } catch {}
+    }
   }
   process.stdout.write(JSON.stringify({ complete: true, how: "screen", text }) + "\\n");
 } else {
@@ -1116,6 +1122,66 @@ test("the model from the first moment: the banner names it before any reply, and
     await assert.rejects(r.adapter.setModel("anthropic", "opus"), /working: pick the model when it's done/);
   } finally {
     delete process.env.HERDR_CHAT_BANNER_MS;
+    r.done();
+  }
+});
+
+test("scrolled-off permission dialog recovers header via scrollback and stays stable across countdown ticks", async () => {
+  process.env.HERDR_CHAT_ASK_MS = "40";
+  const r = rig();
+  const RULE = "─".repeat(78);
+  const clipped = (sec: string) => [
+    " │ ('import { createHash } from \"node:crypto\";', 'import { argon2Sync } from \"node:crypto\";'),",
+    " │   const nonce = randomBytes(16);",
+    "",
+    ` Auto-denying in ${sec}`,
+    "",
+    " Do you want to proceed?",
+    " ❯ 1. Yes",
+    "   2. No",
+    "",
+    " Esc to cancel · Tab to amend",
+  ].join("\n");
+  const full = (sec: string) => [
+    RULE,
+    " Bash command",
+    " │ S=/tmp/scratch; python3 - <<'E'",
+    clipped(sec),
+  ].join("\n");
+  try {
+    const S1 = "22222222-2222-4222-8222-222222222222";
+    r.register(S1);
+    writeFileSync(join(r.d, "screen.txt"), clipped("1m 42s"));
+    writeFileSync(join(r.d, "scrollback.txt"), full("1m 42s"));
+    r.event({ terminals: [{ address: "t9", state: "live", foreground: { pid: r.pid, name: "claude", argv: ["claude"] }, status: { app: "claude", state: "blocked" } }] });
+    await r.adapter.start(null, r.host);
+
+    await until("permission card arrives", () => r.events.some((e) => e.type === "ask"));
+    const asks = () => r.events.filter((e): e is Extract<NormalizedEvent, { type: "ask" }> => e.type === "ask");
+    const closed = () => r.events.filter((e) => e.type === "ask_closed");
+    const first = asks()[0]!.ask;
+    assert.equal(first.kind, "permission");
+    assert.equal(first.title, "Bash command", "scrollback recovered the scrolled-off header");
+    if (first.kind === "permission") {
+      assert.ok(first.message?.includes("```\nS=/tmp/scratch; python3 - <<'E'"), first.message);
+    }
+
+    // Countdown ticks twice on screen: the dialog must NOT close/reopen or rotate its id.
+    writeFileSync(join(r.d, "screen.txt"), clipped("1m 41s"));
+    writeFileSync(join(r.d, "scrollback.txt"), full("1m 41s"));
+    await new Promise((res) => setTimeout(res, 120));
+    writeFileSync(join(r.d, "screen.txt"), clipped("59s"));
+    writeFileSync(join(r.d, "scrollback.txt"), full("59s"));
+    await new Promise((res) => setTimeout(res, 120));
+    assert.equal(asks().length, 1, "countdown tick must not emit a duplicate ask");
+    assert.equal(closed().length, 0, "countdown tick must not close the ask");
+
+    // Answering after the countdown ticked still matches promptKey and sends keys cleanly.
+    r.adapter.answer(first.id, { choice: "r0" });
+    await until("answer keys pressed", () => r.calls().some((c) => c[0] === "keys" && c.includes("enter")));
+    assert.equal(r.events.some((e) => e.type === "notice" && /changed in the terminal/.test(e.text)), false);
+  } finally {
+    delete process.env.HERDR_CHAT_ASK_MS;
     r.done();
   }
 });

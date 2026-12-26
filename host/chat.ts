@@ -2060,15 +2060,21 @@ export class Chat {
         d = x;
       }
     }
+    const nonBlocking = d.method === "questions" && d.nonBlocking;
+    const background = this.dialogs.findIndex(x => x.method === "questions" && x.nonBlocking);
+    const existing = this.dialogs.findIndex((x) => x.id === id);
+    if (existing >= 0) {
+      const oldTimer = this.dialogTimers.get(id);
+      if (oldTimer) clearTimeout(oldTimer);
+      this.dialogTimers.delete(id);
+      this.dialogs[existing] = d;
+    } else if (!nonBlocking && background >= 0) this.dialogs.splice(background, 0, d);
+    else this.dialogs.push(d);
     if (ask.timeoutAt !== undefined) {
       d.timeoutAt = ask.timeoutAt;
       // The agent resolves it itself at the timeout; drop it then.
       this.dialogTimers.set(id, setTimeout(() => this.removeDialog(id), Math.max(0, ask.timeoutAt - Date.now())));
     }
-    const nonBlocking = d.method === "questions" && d.nonBlocking;
-    const background = this.dialogs.findIndex(x => x.method === "questions" && x.nonBlocking);
-    if (!nonBlocking && background >= 0) this.dialogs.splice(background, 0, d);
-    else this.dialogs.push(d);
     if (this.runActive && !nonBlocking) this.dialogRun.set(id, this.runSeq);
     this.clearCommandHint();
     this.syncDialogs();
