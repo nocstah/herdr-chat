@@ -4,6 +4,7 @@
 import { typedText } from "./util.js";
 import { pickEditableQueuedForUp, trackQueueOrder } from "./queue-logic.js";
 import { isSystemItem } from "./envelopes.js";
+import { packToolLines } from "./packed-lines.js";
 
 export const EMPTY_STATE = {
   phase: "starting", error: null, cwd: "", sessionFile: null, sessionName: null, agentVersion: null,
@@ -50,6 +51,7 @@ export class Store {
   snapshot(rec) {
     this.state = { ...EMPTY_STATE, ...(rec.state ?? {}) };
     this.items = rec.items ?? [];
+    this.items.forEach(packToolLines);
     this.hasOlder = Boolean(rec.hasOlder);
     this.seq = rec.seq ?? null;
     this.queueOrder = trackQueueOrder([], this.state.queue, { reset: true });
@@ -70,6 +72,7 @@ export class Store {
       if ("queue" in rec.state) this.queueOrder = trackQueueOrder(this.queueOrder, this.state.queue);
     }
     for (const it of rec.upsert ?? []) {
+      packToolLines(it);
       const i = this.index.get(it.id);
       if (i === undefined) {
         this.index.set(it.id, this.items.length);
@@ -89,7 +92,7 @@ export class Store {
   // Older items from `history`, in front.
   prepend(items, hasOlder) {
     const known = new Set(this.items.map((it) => it.id));
-    this.items = [...items.filter((it) => !known.has(it.id)), ...this.items];
+    this.items = [...items.filter((it) => !known.has(it.id)).map(packToolLines), ...this.items];
     this.hasOlder = Boolean(hasOlder);
     this.reindex();
     this.version++;
