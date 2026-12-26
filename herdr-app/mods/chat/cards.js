@@ -13,7 +13,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, TextView } from "gpui-base";
 import { absTime, alpha, count, duration, fileChip, icon, money, plural, relTime, shortPath, spinner, thumbnail, typedText, unwrapHc, unwrapTeammate } from "./util.js";
-import { blocks, copyButton, diffView, outputBox, prose, selectablePlain, textDiff } from "./rich.js";
+import { blocks, copyButton, dialogMarkdown, diffView, outputBox, prose, selectablePlain, textDiff } from "./rich.js";
 import { cardLive, defaultOpen, groupCards, groupSummary, thinkingOpen, thinkingPreview } from "./rows.js";
 import { SPACE } from "./space.js";
 import { keepBreaks } from "./lines.js";
@@ -204,7 +204,9 @@ function user(it, c) {
             view = view.on_selection_change((sel, cx) => c.onSelect(vid, sel, { itemId: it.id, source: md }, cx));
           }
           return v_flex().gap(2)
-            .when(Boolean(pair.question), (e) => e.child(div().text_size(11.5).line_height("16px").text_color(t.muted).child(pair.question)))
+            .when(Boolean(pair.question), (e) => e.child(dialogMarkdown(`qa-q-${it.id}-${idx}`, pair.question, t, c, {
+              size: 11.5, lh: "16px", muted: true, itemId: it.id,
+            })))
             .child(div().text_size(14).line_height(`${SPACE.lineH}px`).child(c.onLink ? view.on_link_click(c.onLink) : view));
         })));
   }

@@ -16,6 +16,7 @@ import { agents, exec, notify, run, setShared, shared } from "herdr";
 import { hostTerminal } from "./connection.js";
 import { bare, machineOf } from "./machines.js";
 import { alpha, frameWindow, icon, spinner } from "./util.js";
+import { inlineMarkdown } from "./rich.js";
 import {
   DEFAULT_RECAP_FOOTER,
   FROZEN_IDLE_MS,
@@ -1089,7 +1090,7 @@ export class RecapReplies {
                   .items_baseline()
                   .flex_wrap()
                   .child(div().flex_none().text_size(10.5).font_semibold().text_color(t.blocked).child("NEEDS YOU"))
-                  .child(div().flex_1().min_w(0).text_size(12.5).line_height("18px").text_color(t.foreground).whitespace_normal().child(replyCard.needsYou)),
+                  .child(div().flex_1().min_w(0).child(inlineMarkdown("recap-footer-needs-q", replyCard.needsYou, t.foreground, (url, cx) => this.chat?.onLink?.(url, cx), t, { size: 12.5, lh: "18px", weight: "normal" }))),
               )
               .child(
                 h_flex()
@@ -1395,7 +1396,7 @@ export class RecapReplies {
               .items_baseline()
               .flex_wrap()
               .child(div().flex_none().text_size(10.5).font_semibold().text_color(t.blocked).child("NEEDS YOU"))
-              .child(div().flex_1().min_w(0).text_size(12.5).line_height("18px").text_color(t.foreground).whitespace_normal().child(card.needsYou)),
+              .child(div().flex_1().min_w(0).child(inlineMarkdown("recap-reply-needs-q", card.needsYou, t.foreground, (url, cx) => this.chat?.onLink?.(url, cx), t, { size: 12.5, lh: "18px", weight: "normal" }))),
           )
           .child(
             h_flex()

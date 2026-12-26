@@ -12,6 +12,13 @@ import { alpha, icon, monoFont } from "./util.js";
 import { SPACE } from "./space.js";
 import { copyField, pasteField } from "./composer.js";
 import { shieldTyping } from "./claim.js";
+import { dialogMarkdown, inlineMarkdown } from "./rich.js";
+
+const safeKey = (s) => String(s ?? "q").replace(/[^a-zA-Z0-9_-]/g, "-");
+const isLongText = (s) => {
+  const raw = String(s ?? "");
+  return raw.length > 600 || raw.split("\n").length > 10;
+};
 
 export class QuestionsForm {
   constructor(questions, { onChange, focusComposer }) {
@@ -211,9 +218,33 @@ export class QuestionsForm {
     return ["↑↓ move", q.multiSelect && "Space ticks", enter, n > 1 ? `1–${n} choose` : n === 1 && "1 chooses", "Esc cancels"].filter(Boolean).join(" · ");
   }
 
-  view(t, answer, c = null) {
+  view(t, answer, c = null, dialogId = "q") {
+    const dlgKey = safeKey(dialogId);
     const qs = this.questions;
     const ready = this.answers() != null;
+    const questionHead = (q, qi, current, tagText) => {
+      const text = String(q.question ?? "");
+      const body = dialogMarkdown(`dlg-q-${dlgKey}-${qi}`, text, t, c, {
+        size: 13, lh: "19px", maxH: isLongText(text) ? 260 : null,
+      });
+      const chip = q.header
+        ? div().flex_none().h(18).px(6).rounded(6).flex().items_center().text_size(10.5)
+            .text_color(current ? t.accent : t.dim).bg(alpha(current ? t.accent : t.muted, 0.14)).child(q.header)
+        : null;
+      const tag = tagText ? div().flex_none().text_size(11).text_color(t.dim).child(tagText) : null;
+      if (text.includes("\n")) {
+        if (!chip && !tag) return body;
+        return v_flex().w_full().min_w(0).gap(4)
+          .child(h_flex().gap(8).items_center()
+            .when(Boolean(chip), (e) => e.child(chip))
+            .when(Boolean(tag), (e) => e.child(tag)))
+          .child(body);
+      }
+      return h_flex().gap(8).items_start()
+        .when(Boolean(chip), (e) => e.child(chip.mt(1)))
+        .child(div().flex_1().min_w(0).child(body))
+        .when(Boolean(tag), (e) => e.child(tag.mt(2)));
+    };
     const blocks = qs.map((q, qi) => {
       const set = this.picked.get(q.id);
       // Some options' previews but not all (a terminal view couldn't read them): the terminal shows each.
@@ -221,12 +252,14 @@ export class QuestionsForm {
       const partial = previews > 0 && previews < (q.options ?? []).length;
       const current = qi === this.cur.q && qs.length > 1;
       const lit = (i) => qi === this.cur.q && i === this.cur.i;
+      const ctxEl = q.context
+        ? dialogMarkdown(`dlg-ctx-${dlgKey}-${qi}`, q.context, t, c, {
+            size: 12, lh: "17px", muted: true, maxH: isLongText(q.context) ? 200 : null,
+          })
+        : null;
       return v_flex().gap(6)
-        .child(h_flex().gap(8).items_center()
-          .when(Boolean(q.header), (e) => e.child(div().flex_none().h(18).px(6).rounded(6).flex().items_center().text_size(10.5)
-            .text_color(current ? t.accent : t.dim).bg(alpha(current ? t.accent : t.muted, 0.14)).child(q.header)))
-          .child(div().flex_1().min_w(0).text_size(13).text_color(t.foreground).child(q.question))
-          .when(q.multiSelect, (e) => e.child(div().text_size(11).text_color(t.dim).child("choose any"))))
+        .when(Boolean(ctxEl), (e) => e.child(ctxEl))
+        .child(questionHead(q, qi, current, q.multiSelect ? "choose any" : null))
         .child(v_flex().gap(4).children((q.options ?? []).map((o, i) => {
           const on = set.has(o.label);
           const mark = q.multiSelect
@@ -240,8 +273,12 @@ export class QuestionsForm {
             .when(Boolean(o.preview), (e) => e.items_start())
             .child(o.preview ? mark.mt(2) : mark)
             .child(v_flex().flex_1().min_w(0)
-              .child(div().text_size(12.5).text_color(t.foreground).child(o.label))
-              .when(Boolean(o.description), (e) => e.child(div().text_size(11.5).text_color(t.dim).child(o.description)))
+              .child(inlineMarkdown(`dlg-opt-${dlgKey}-${qi}-${i}`, o.label, t.foreground, c?.onLink, t, {
+                size: 12.5, lh: "18px", weight: "normal", linkSession: c?.linkSession ?? null, stopLinkPropagation: true,
+              }))
+              .when(Boolean(o.description), (e) => e.child(inlineMarkdown(`dlg-desc-${dlgKey}-${qi}-${i}`, o.description, t.dim, c?.onLink, t, {
+                size: 11.5, lh: "16px", weight: "normal", linkSession: c?.linkSession ?? null, stopLinkPropagation: true,
+              })))
               // Its preview, line for line as the agent laid it out.
               .when(Boolean(o.preview), (e) => e.child(v_flex().mt(6).mb(2).px(10).py(7).rounded(8).border_1().border_color(t.border).bg(t.surface)
                 .font_family(monoFont()).text_size(11.5).line_height("17px").text_color(t.muted)

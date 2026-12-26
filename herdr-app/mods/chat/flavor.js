@@ -540,13 +540,13 @@ export function stripHeading(line) {
   return String(line ?? "").replace(/^ {0,3}#{1,6}(?:\s+|$)/, "").replace(/[ \t]+#+[ \t]*$/, "").trim();
 }
 
-const INLINE_SPAN_RE = /(`+)(?!`)(.+?)(?<!`)\1(?!`)|\[((?:[^[\]`]|`[^`]*`)+)\]\(([^)\s]+)\)|\*\*(?=\S)(.+?)(?<=\S)\*\*|__(?=\S)(.+?)(?<=\S)__|(?<!\*)\*(?=\S)([^*]+?)(?<=\S)\*(?!\*)|~~(?=\S)(.+?)(?<=\S)~~/g;
+const INLINE_SPAN_RE = /(`+)(?!`)(.+?)(?<!`)\1(?!`)|\[((?:[^[\]`]|`[^`]*`)+)\]\(([^)\s]+)\)|\*\*\*(?=\S)(.+?)(?<=\S)\*\*\*|\*\*(?=\S)(.+?)(?<=\S)\*\*|__(?=\S)(.+?)(?<=\S)__|(?<!\*)\*(?=\S)([^*]+?)(?<=\S)\*(?!\*)|(?<!\w)_(?=\S)([^_]+?)(?<=\S)_(?!\w)|~~(?=\S)(.+?)(?<=\S)~~/g;
 
 /**
- * Parses a single-line markdown snippet (heading or table header) into flat inline runs
- * so GPUI native divs can paint it with a real foreground color (working around gpui-shell's
- * TextView resetting text color to theme.foreground) while keeping inline code pills, bold,
- * italic, strikethrough and clickable links intact.
+ * Parses a single-line markdown snippet (heading, table header, or inline form label) into flat
+ * inline runs so GPUI native divs can paint it with a real foreground color (working around
+ * gpui-shell's TextView resetting text color to theme.foreground) while keeping inline code pills,
+ * bold, italic, strikethrough and clickable links intact.
  * @param {string} text
  * @param {{ bold?: boolean, italic?: boolean, strike?: boolean, url?: string }} [style]
  * @returns {Array<{ text: string, code?: boolean, bold?: boolean, italic?: boolean, strike?: boolean, url?: string }>}
@@ -564,7 +564,7 @@ export function parseInlineSpans(text, style = {}) {
   const matches = [];
   let m;
   while ((m = INLINE_SPAN_RE.exec(src)) !== null) {
-    matches.push([m.index, INLINE_SPAN_RE.lastIndex, m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]]);
+    matches.push([m.index, INLINE_SPAN_RE.lastIndex, m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], m[10]]);
   }
   if (!matches.length) {
     const single = [{ ...style, text: src }];
@@ -577,7 +577,7 @@ export function parseInlineSpans(text, style = {}) {
     out.push(run);
   };
   let last = 0;
-  for (const [idx, end, m1, m2, m3, m4, m5, m6, m7, m8] of matches) {
+  for (const [idx, end, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10] of matches) {
     if (idx > last) push({ ...style, text: src.slice(last, idx) });
     if (m1) {
       let body = m2;
@@ -585,12 +585,14 @@ export function parseInlineSpans(text, style = {}) {
       push({ ...style, text: body, code: true });
     } else if (m3 != null && m4 != null) {
       out.push(...parseInlineSpans(m3, { ...style, url: m4 }));
-    } else if (m5 != null || m6 != null) {
-      out.push(...parseInlineSpans(m5 ?? m6, { ...style, bold: true }));
-    } else if (m7 != null) {
-      out.push(...parseInlineSpans(m7, { ...style, italic: true }));
-    } else if (m8 != null) {
-      out.push(...parseInlineSpans(m8, { ...style, strike: true }));
+    } else if (m5 != null) {
+      out.push(...parseInlineSpans(m5, { ...style, bold: true, italic: true }));
+    } else if (m6 != null || m7 != null) {
+      out.push(...parseInlineSpans(m6 ?? m7, { ...style, bold: true }));
+    } else if (m8 != null || m9 != null) {
+      out.push(...parseInlineSpans(m8 ?? m9, { ...style, italic: true }));
+    } else if (m10 != null) {
+      out.push(...parseInlineSpans(m10, { ...style, strike: true }));
     }
     last = end;
   }

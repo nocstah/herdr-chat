@@ -4,16 +4,18 @@
 // first arrives (not in render): `DialogCard.sync` from the record handler.
 
 import { div } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input, TextareaState, Textarea, TextView } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
 import { alpha, icon } from "./util.js";
 import { SPACE } from "./space.js";
 import { toolIcon, toolTitle } from "./cards.js";
-import { copyButton, diffView, selectablePlain } from "./rich.js";
+import { copyButton, dialogMarkdown, diffView, inlineMarkdown, selectablePlain } from "./rich.js";
 import { QuestionsForm } from "./questions.js";
 import { reasonPlaceholder } from "./reason.js";
 import { commandSteps } from "./perm-format.js";
 import { copyField, pasteField } from "./composer.js";
 import { shieldTyping } from "./claim.js";
+
+const BLOCK_MD_RE = /\n|^\s*(?:#{1,6}\s|>|[-*+]\s|\d+[.)]\s|:::|```|\|.*\|)/;
 
 export class DialogCard {
   constructor(onChange, focusComposer) {
@@ -83,13 +85,15 @@ export class DialogCard {
       .hover((s) => s.opacity(0.88)).on_click(fn).child(label);
     let body;
     if (d.method === "permission") return this.permissionView(d, pending, t, answer, c, btn);
-    if (d.method === "questions") return this.frame(d, pending, t, answer, "help", "cancel").children(this.form.view(t, answer, c));
+    if (d.method === "questions") return this.frame(d, pending, t, answer, "help", "cancel", c).children(this.form.view(t, answer, c, d.id));
     if (d.method === "select") {
       body = v_flex().gap(4).children((d.options ?? []).map((o, i) => h_flex().id(`dlg-opt-${i}`).min_h(30).px(10).py(5).gap(8).items_center()
         .rounded(7).border_1().border_color(i === this.sel ? t.accent : t.border).bg(t.background).cursor_pointer()
         .hover((s) => s.bg(t.hover)).on_click((_e, cx) => answer("value", o, cx))
         .child(div().flex_none().w(16).text_size(11).text_color(t.dim).child(i < 9 ? String(i + 1) : ""))
-        .child(div().flex_1().text_size(12.5).text_color(t.foreground).child(o))))
+        .child(div().flex_1().min_w(0).child(inlineMarkdown(`dlg-sel-${d.id}-${i}`, o, t.foreground, c?.onLink, t, {
+          size: 12.5, lh: "18px", weight: "normal", linkSession: c?.linkSession ?? null, stopLinkPropagation: true,
+        })))))
         .child(div().text_size(11).text_color(t.dim).child("↑↓ choose · Enter pick (with the composer empty)"));
     } else if (d.method === "confirm") {
       body = h_flex().gap(8).child(btn("dlg-yes", "Yes", this.sel === 0, (_e, cx) => answer("confirm", true, cx)))
@@ -109,27 +113,34 @@ export class DialogCard {
         .child(h_flex().gap(8).child(btn("dlg-submit", "Submit", true, (_e, cx) => answer("submit", null, cx))));
     }
     const left = d.timeoutAt ? Math.max(0, Math.round((d.timeoutAt - Date.now()) / 1000)) : null;
+    const msgBlock = Boolean(d.message && BLOCK_MD_RE.test(d.message));
     return v_flex().gap(8).p(12).rounded(10).border_1().border_color(t.blocked).bg(t.popover)
       .child(h_flex().gap(8).items_center()
         .child(icon("alert", 13).text_color(t.blocked))
-        .child(div().flex_1().min_w(0).text_size(13).font_semibold().text_color(t.foreground).child(d.title))
+        .child(div().flex_1().min_w(0).child(inlineMarkdown(`dlg-title-${d.id}`, d.title || "The agent asks", t.foreground, c?.onLink, t, {
+          size: 13, lh: "18px", weight: "semibold", linkSession: c?.linkSession ?? null,
+        })))
         .when(pending > 1, (e) => e.child(div().text_size(11).text_color(t.dim).child(`${pending - 1} more waiting`)))
         .when(left != null, (e) => e.child(div().text_size(11).text_color(t.dim).child(`answers itself in ${left}s`)))
         .child(div().id("dlg-cancel").cursor_pointer().text_size(11).text_color(t.dim).hover((s) => s.text_color(t.foreground))
           .on_click((_e, cx) => answer("cancel", null, cx)).child("Esc")))
       .when(Boolean(d.message), (e) => e.child(h_flex().w_full().min_w(0).gap(6).items_start()
-        .child(div().flex_1().min_w(0).cursor_text().text_size(12.5).line_height("18px")
-          .child(selectablePlain(`dlg-msg-${d.id}`, d.message, { onSelect: c?.onSelect })))
+        .child(div().flex_1().min_w(0)
+          .child(dialogMarkdown(`dlg-msg-${d.id}`, d.message, t, c, {
+            size: 12.5, lh: "18px", maxH: msgBlock ? 240 : null,
+          })))
         .when(Boolean(c?.copy && c?.copied), (x) => x.child(div().flex_none().child(copyButton(`dlg-msg:${d.id}`, d.message, c, { size: 11.5, tip: "Copy" }))))))
       .child(body);
   }
 
-  frame(d, pending, t, answer, iconName, cancelLabel) {
+  frame(d, pending, t, answer, iconName, cancelLabel, c = null) {
     const left = d.timeoutAt ? Math.max(0, Math.round((d.timeoutAt - Date.now()) / 1000)) : null;
     return v_flex().w_full().min_w(0).gap(SPACE.block).p(12).rounded(14).border_1().border_color(alpha(t.blocked, 0.7)).bg(t.popover).shadow_md()
       .child(h_flex().gap(8).items_center()
         .child(icon(iconName, 14).text_color(t.blocked))
-        .child(div().flex_1().min_w(0).text_size(13).font_semibold().text_color(t.foreground).child(d.title || "The agent asks"))
+        .child(div().flex_1().min_w(0).child(inlineMarkdown(`dlg-title-${d.id}`, d.title || "The agent asks", t.foreground, c?.onLink, t, {
+          size: 13, lh: "18px", weight: "semibold", linkSession: c?.linkSession ?? null,
+        })))
         .when(pending > 1, (e) => e.child(div().text_size(11).text_color(t.dim).child(`${pending - 1} more waiting`)))
         .when(left != null, (e) => e.child(div().text_size(11).text_color(t.dim).child(`answers itself in ${left}s`)))
         .child(div().id("dlg-cancel").cursor_pointer().text_size(11).text_color(t.dim).hover((s) => s.text_color(t.foreground))
@@ -194,21 +205,14 @@ export class DialogCard {
         .child(Input.new(this.field).h(30).px(10).rounded(8).border_1().border_color(t.input).bg(t.background).text_size(12.5)));
     }
     const reasonView = (msg) => {
-      if (/\n|^#|\*\*/.test(msg)) {
-        const mdId = `dlg-md-${d.id}`;
-        let mdView = TextView.markdown(mdId, msg).selectable(true);
-        if (typeof mdView.raw_html === "function") mdView = mdView.raw_html(false);
-        if (c?.onSelect && typeof mdView.on_selection_change === "function") {
-          mdView = mdView.on_selection_change((sel, cx) => c.onSelect(mdId, sel, { itemId: null, source: msg }, cx));
-        }
+      if (BLOCK_MD_RE.test(msg)) {
         return v_flex().w_full().min_w(0).gap(4)
-          .child(div().id("dlg-message").max_h(260).overflow_y_scroll().px(10).py(8).rounded(8).bg(t.background).text_size(13).cursor_text().child(mdView))
+          .child(div().id("dlg-message").max_h(260).overflow_y_scroll().px(10).py(8).rounded(8).bg(t.background)
+            .child(dialogMarkdown(`dlg-md-${d.id}`, msg, t, c, { size: 13, lh: "19px" })))
           .when(Boolean(c?.copy && c?.copied), (e) => e.child(h_flex().justify_end().child(copyButton(`dlg-md:${d.id}`, msg, c, { size: 11.5, tip: "Copy" }))));
       }
-      const plain = div().flex_1().min_w(0).cursor_text().text_size(12.5).line_height("18px")
-        .child(selectablePlain(`dlg-reason-${d.id}`, msg, { onSelect: c?.onSelect }));
       const row = h_flex().w_full().min_w(0).gap(6).items_start()
-        .child(plain)
+        .child(div().flex_1().min_w(0).child(dialogMarkdown(`dlg-reason-${d.id}`, msg, t, c, { size: 12.5, lh: "18px" })))
         .when(Boolean(c?.copy && c?.copied), (e) => e.child(div().flex_none().child(copyButton(`dlg-reason:${d.id}`, msg, c, { size: 11.5, tip: "Copy" }))));
       if (cmdBlock) {
         return v_flex().w_full().min_w(0).gap(3).px(2)
@@ -217,7 +221,7 @@ export class DialogCard {
       }
       return row;
     };
-    return this.frame(d, pending, t, answer, "shield", hasDeny ? "deny" : "cancel")
+    return this.frame(d, pending, t, answer, "shield", hasDeny ? "deny" : "cancel", c)
       .children(cmdBlock ? [cmdBlock] : [])
       .children(head ? [head] : [])
       .children(diff ? [diff] : [])

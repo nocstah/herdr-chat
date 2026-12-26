@@ -300,6 +300,13 @@ test("stripHeading and parseInlineSpans keep inline code, emphasis and clickable
     { text: " and " },
     { strike: true, text: "old" },
   ]);
+  assert.deepEqual(parseInlineSpans("Use _italic_, ***both***, and keep snake_case_name literal"), [
+    { text: "Use " },
+    { italic: true, text: "italic" },
+    { text: ", " },
+    { bold: true, italic: true, text: "both" },
+    { text: ", and keep snake_case_name literal" },
+  ]);
 });
 
 test("picturesAsLinks: a picture left in prose shows as a link with its words; code spans keep theirs", () => {

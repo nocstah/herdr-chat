@@ -7,7 +7,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, Scrollbar } from "gpui-base";
 import { alpha, icon, message, plural, spinner } from "./util.js";
 import { SPACE } from "./space.js";
-import { markdown } from "./rich.js";
+import { dialogMarkdown, markdown } from "./rich.js";
 import { formatForChat } from "./chat-copy.js";
 import { copyField, pasteField } from "./composer.js";
 import { markTypingShielded, shieldTyping } from "./claim.js";
@@ -490,7 +490,9 @@ export function artifactDialogCard(v, d, pendingDialogs, t, c) {
         .child("Esc")))
     .when(Boolean(tabs), (e) => e.child(tabs))
     .when(Boolean(active.summary), (e) => e.child(
-      div().px(2).text_size(12).line_height("17px").text_color(t.muted).whitespace_normal().child(active.summary),
+      div().px(2).child(dialogMarkdown(`art-inline-sum-${d.id}-${active.name}`, active.summary, t, c, {
+        size: 12, lh: "17px", muted: true, maxH: 120, itemId: `artifact:${active.name}`,
+      })),
     ))
     .child(div().relative().w_full().rounded(10).overflow_hidden().border_1().border_color(t.border).bg(t.background)
       .child(v_flex().id(`art-inline-body-${active.name}`).w_full().min_w(0).max_h(300).overflow_y_scroll().pl(14).pr(16).py(12)
@@ -608,7 +610,9 @@ export function artifactModal(v, s, t, c) {
       ))
       .when(Boolean(active?.summary), (e) => e.child(
         div().flex_none().px(16).py(8).border_b_1().border_color(alpha(t.border, 0.7)).bg(alpha(t.surface, 0.6))
-          .text_size(12).line_height("18px").text_color(t.muted).whitespace_normal().child(active.summary),
+          .child(dialogMarkdown(`art-modal-sum-${active.name}`, active.summary, t, c, {
+            size: 12, lh: "18px", muted: true, maxH: 140, itemId: `artifact:${active.name}`,
+          })),
       ))
       .child(active
         ? div().relative().flex_1().min_h(0).w_full().bg(t.background)

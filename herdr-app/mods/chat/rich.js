@@ -87,8 +87,12 @@ export function selectablePlain(id, text, opts = {}) {
   return view;
 }
 
-// The space above a piece of an answer, after `prev` (null: the first).
-const above = (heading, prev) => (prev == null ? 0 : heading ? SPACE.headingAbove : prev.heading ? SPACE.headingBelow : SPACE.block);
+// The space above a piece of an answer (or compact modal), after `prev` (null: the first).
+const above = (heading, prev, compact = false) => {
+  if (prev == null) return 0;
+  if (compact) return heading ? 12 : prev.heading ? 4 : 8;
+  return heading ? SPACE.headingAbove : prev.heading ? SPACE.headingBelow : SPACE.block;
+};
 
 function renderList(id, items, onLink, t, f, opts) {
   const maxOrd = items.reduce((m, it) => (it.ordered ? Math.max(m, it.marker.length) : m), 0);
@@ -122,61 +126,141 @@ const HEADING_STYLE = [
   { size: 13, lh: "19px" },
 ];
 
-// Native colored inline line for headings and table headers: gpui-shell's TextView.markdown
-// pins its style to Theme::global(cx) and resets foreground to theme.foreground, so we render
-// single-line colored headers directly with GPUI spans while keeping inline code pills, emphasis
-// and clickable links working.
-function styledInline(id, text, color, onLink, t, f, { size = 14, lh = "20px", align = "left", linkSession = null } = {}) {
-  const linkedPaths = onLink ? linkPaths(text) : text;
-  const src = onLink && linkSession ? linkSession(linkedPaths) : linkedPaths;
-  const runs = parseInlineSpans(src);
-  const plain = runs.length === 1 && !runs[0].code && !runs[0].url && !runs[0].italic && !runs[0].strike;
-  if (plain) {
-    return div().w_full().min_w(0).whitespace_normal().text_size(size).line_height(lh).font_semibold().text_color(color)
-      .when(align === "right", (e) => e.text_right())
-      .when(align === "center", (e) => e.text_center())
-      .child(runs[0].text || " ");
-  }
-  const mono = monoFont();
-  const codeSize = Math.max(11.5, Math.round(size * 0.86 * 10) / 10);
-  const parts = [];
-  let seq = 0;
-  for (const r of runs) {
-    const styleEl = (el) => el
-      .when(Boolean(r.bold), (e) => e.font_bold())
-      .when(Boolean(r.italic), (e) => e.italic())
-      .when(Boolean(r.strike), (e) => e.line_through());
-    if (r.code) {
-      const pill = styleEl(div().flex_none().max_w_full().min_w(0).whitespace_normal().font_family(mono).text_size(codeSize).px(4).rounded(4).bg(f.codeBg)
-        .text_color(r.url ? t.accent ?? color : color))
-        .child(r.text);
+const COMPACT_HEADING_STYLE = [
+  null,
+  { size: 16, lh: "22px" },
+  { size: 14.5, lh: "20px" },
+  { size: 13.5, lh: "19px" },
+  { size: 13, lh: "18px" },
+  { size: 12.5, lh: "18px" },
+  { size: 12.5, lh: "18px" },
+];
+
+/**
+ * Renders inline Markdown (`**bold**`, `*italic*`, `_italic_`, `` `code` ``, `~~strike~~`,
+ * `[links](url)`) using native GPUI spans so text inherits an exact `color`, `size`, `lh`, and
+ * `weight` (working around gpui-shell's TextView resetting foreground to `theme.foreground`),
+ * and stays click-transparent inside interactive option rows (`stopLinkPropagation: true`).
+ * Multi-line strings split on `\n` into stacked lines.
+ *
+ * @param {string} id
+ * @param {string} text
+ * @param {string} color
+ * @param {OnLink | null | undefined} onLink
+ * @param {any} t
+ * @param {{ size?: number, lh?: string, align?: string, weight?: "normal" | "medium" | "semibold", linkSession?: LinkSession | null, stopLinkPropagation?: boolean }} [opts]
+ */
+export function inlineMarkdown(
+  id,
+  text,
+  color,
+  onLink,
+  t,
+  {
+    size = 13,
+    lh = "19px",
+    align = "left",
+    weight = "normal",
+    linkSession = null,
+    stopLinkPropagation = false,
+  } = {},
+) {
+  const raw = String(text ?? "");
+  const f = flavorPalette(t);
+  const applyWeight = (el) => (weight === "semibold" ? el.font_semibold() : weight === "medium" ? el.font_medium() : el);
+  const renderLine = (lineId, lineText) => {
+    const linkedPaths = onLink ? linkPaths(lineText) : lineText;
+    const src = onLink && linkSession ? linkSession(linkedPaths) : linkedPaths;
+    const runs = parseInlineSpans(src);
+    const single = runs.length === 1 && !runs[0].code && !runs[0].url && !runs[0].italic && !runs[0].strike;
+    if (single) {
+      return applyWeight(div().w_full().min_w(0).whitespace_normal().text_size(size).line_height(lh).text_color(color))
+        .when(Boolean(runs[0].bold), (e) => e.font_bold())
+        .when(align === "right", (e) => e.text_right())
+        .when(align === "center", (e) => e.text_center())
+        .child(runs[0].text || " ");
+    }
+    const mono = monoFont();
+    const codeSize = Math.max(11, Math.round(size * 0.86 * 10) / 10);
+    const parts = [];
+    let seq = 0;
+    const openUrl = (url, cx) => {
+      if (stopLinkPropagation) cx?.stop_propagation?.();
+      if (onLink) onLink(url, cx);
+      else cx.open_url(url);
+    };
+    for (const r of runs) {
+      const styleEl = (el) => el
+        .when(Boolean(r.bold), (e) => e.font_bold())
+        .when(Boolean(r.italic), (e) => e.italic())
+        .when(Boolean(r.strike), (e) => e.line_through());
+      if (r.code) {
+        const pill = styleEl(div().flex_none().max_w_full().min_w(0).whitespace_normal().font_family(mono).text_size(codeSize).px(4).rounded(4).bg(f.codeBg)
+          .text_color(r.url ? t?.accent ?? color : color))
+          .child(r.text);
+        if (r.url) {
+          const url = r.url;
+          parts.push(pill.id(`${lineId}-sp-${seq++}`).cursor_pointer().hover((s) => s.text_decoration_1())
+            .on_click((_e, cx) => openUrl(url, cx)));
+        } else {
+          parts.push(pill);
+        }
+        continue;
+      }
       if (r.url) {
         const url = r.url;
-        parts.push(pill.id(`${id}-sp-${seq++}`).cursor_pointer().hover((s) => s.text_decoration_1())
-          .on_click((_e, cx) => (onLink ? onLink(url, cx) : cx.open_url(url))));
-      } else {
-        parts.push(pill);
+        for (const word of r.text.match(/\s+|\S+\s*/g) ?? [r.text]) {
+          parts.push(styleEl(div().id(`${lineId}-sp-${seq++}`).flex_none().max_w_full().min_w(0).text_color(t?.accent ?? color).cursor_pointer()
+            .hover((s) => s.text_decoration_1())
+            .on_click((_e, cx) => openUrl(url, cx)))
+            .child(word));
+        }
+        continue;
       }
-      continue;
-    }
-    if (r.url) {
-      const url = r.url;
       for (const word of r.text.match(/\s+|\S+\s*/g) ?? [r.text]) {
-        parts.push(styleEl(div().id(`${id}-sp-${seq++}`).flex_none().text_color(t.accent ?? color).cursor_pointer()
-          .hover((s) => s.text_decoration_1())
-          .on_click((_e, cx) => (onLink ? onLink(url, cx) : cx.open_url(url))))
-          .child(word));
+        parts.push(styleEl(div().flex_none().max_w_full().min_w(0)).child(word));
       }
-      continue;
     }
-    for (const word of r.text.match(/\s+|\S+\s*/g) ?? [r.text]) {
-      parts.push(styleEl(div().flex_none()).child(word));
-    }
+    return applyWeight(h_flex().w_full().min_w(0).flex_wrap().items_center().text_size(size).line_height(lh).text_color(color))
+      .when(align === "right", (e) => e.justify_end())
+      .when(align === "center", (e) => e.justify_center())
+      .children(parts);
+  };
+
+  if (!raw.includes("\n")) return renderLine(id, raw);
+  return v_flex().w_full().min_w(0).gap(2).children(raw.split("\n").map((line, i) => renderLine(`${id}-l${i}`, line)));
+}
+
+// Native colored inline line for headings and table headers.
+function styledInline(id, text, color, onLink, t, _f, { size = 14, lh = "20px", align = "left", linkSession = null } = {}) {
+  return inlineMarkdown(id, text, color, onLink, t, { size, lh, align, weight: "semibold", linkSession });
+}
+
+/**
+ * Renders full Markdown inside a modal dialog / question card (`dialogs.js`, `questions.js`,
+ * `artifacts.js`, echoed replies) with selection, clickable links, inline code pills, lists,
+ * tables, callouts, and `.raw_html(false)` safety.
+ *
+ * @param {string} id
+ * @param {string} text
+ * @param {any} t
+ * @param {any} [c]
+ * @param {{ size?: number, lh?: string, muted?: boolean, maxH?: number | null, itemId?: string | null }} [opts]
+ */
+export function dialogMarkdown(id, text, t, c = null, { size = 13, lh = "19px", muted = false, maxH = null, itemId = null } = {}) {
+  const mdOpts = {
+    compact: true,
+    onSelect: c?.onSelect ? (vid, sel, src, cx) => c.onSelect(vid, sel, { itemId, source: src }, cx) : null,
+    linkSession: c?.linkSession ?? null,
+  };
+  let el = div().w_full().min_w(0).cursor_text().text_size(size).line_height(lh)
+    .text_color(muted ? t.muted : t.foreground)
+    .when(muted, (e) => e.opacity(0.82))
+    .child(markdown(id, String(text ?? ""), c?.onLink, t, mdOpts));
+  if (maxH != null) {
+    el = div().id(`${id}-scroll`).w_full().min_w(0).max_h(maxH).overflow_y_scroll().child(el);
   }
-  return h_flex().w_full().min_w(0).flex_wrap().items_center().text_size(size).line_height(lh).font_semibold().text_color(color)
-    .when(align === "right", (e) => e.justify_end())
-    .when(align === "center", (e) => e.justify_center())
-    .children(parts);
+  return el;
 }
 
 function renderTable(id, chunk, onLink, t, f, opts) {
@@ -203,7 +287,8 @@ function renderChunk(id, p, onLink, t, f, opts) {
     case "heading": {
       const level = Math.max(1, Math.min(6, p.level ?? 1));
       const col = f.heading(level);
-      const st = HEADING_STYLE[level] ?? HEADING_STYLE[4];
+      const table = opts?.compact ? COMPACT_HEADING_STYLE : HEADING_STYLE;
+      const st = table[level] ?? table[4];
       const title = stripHeading(p.text);
       return div().w_full().min_w(0)
         .when(level === 1, (e) => e.pb(4).border_b_1().border_color(f.h1Rule))
@@ -238,13 +323,14 @@ function renderChunk(id, p, onLink, t, f, opts) {
  * @param {string} text
  * @param {OnLink} [onLink]
  * @param {any} [t]
- * @param {{ onSelect?: OnSelect | null, findQuery?: string | null, findColor?: string | null, linkSession?: LinkSession | null, petBox?: ((el: any, id: string, label: string) => any) | null }} [opts]
+ * @param {{ compact?: boolean, onSelect?: OnSelect | null, findQuery?: string | null, findColor?: string | null, linkSession?: LinkSession | null, petBox?: ((el: any, id: string, label: string) => any) | null }} [opts]
  */
 export function markdown(id, text, onLink, t, opts) {
   const parts = mdChunks(picturesAsLinks(text || " "));
   const f = t ? flavorPalette(t) : null;
   if (parts.length === 1) return renderChunk(id, parts[0], onLink, t, f, opts);
-  return v_flex().min_w(0).children(parts.map((p, j) => div().pt(above(p.heading, parts[j - 1])).child(renderChunk(`${id}-${j}`, p, onLink, t, f, opts))));
+  const compact = Boolean(opts?.compact);
+  return v_flex().min_w(0).children(parts.map((p, j) => div().pt(above(p.heading, parts[j - 1], compact)).child(renderChunk(`${id}-${j}`, p, onLink, t, f, opts))));
 }
 
 // Whether a block starts or ends with a heading (for the space around it).
