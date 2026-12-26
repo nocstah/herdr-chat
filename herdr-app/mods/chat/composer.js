@@ -39,8 +39,57 @@ const RECAP_DIGITS = ["1", "2", "3", "4"];
 const COPY_KEYS = MAC ? [] : ["ctrl-shift-c", "ctrl-insert"];
 const PASTE_KEYS = MAC ? [] : ["ctrl-shift-v", "shift-insert"];
 // The composer intercepts standard Ctrl+V / Cmd+V too so large pastes collapse into chips.
-const COMPOSER_PASTE_KEYS = [MAC ? "cmd-v" : "ctrl-v", ...PASTE_KEYS];
+const PRIMARY_PASTE_KEY = MAC ? "cmd-v" : "ctrl-v";
+const WL_PASTE_TIMEOUT_MS = 800;
+const WL_PASTE_UNAVAILABLE_RE = /WAYLAND_DISPLAY|Failed to connect to a compositor|not found|ENOENT/i;
+const WL_PASTE_EMPTY_RE = /Nothing is copied|No selection|Clipboard is empty/i;
 export const ACTIONS = ["herdrchat_enter", "herdrchat_up", "herdrchat_down", "herdrchat_tab", "herdrchat_escape", "herdrchat_space", ...DIGITS.map((d) => `herdrchat_digit_${d}`)];
+
+function readNativeText(cx) {
+  try {
+    return cx.read_from_clipboard() || "";
+  } catch {
+    return "";
+  }
+}
+
+// Reads the live local Wayland text clipboard via `wl-paste`, retrying briefly
+// when a dictation tool (Superwhisper, Voxtype) is mid-swap after `wl-copy`.
+// Omit `on` so Herdr runs `wl-paste` locally (passing `on: ""` asks herdr-core
+// for a remote machine named "" and fails). Never asks the chat's host: a
+// remote chat still pastes this PC's clipboard.
+export async function readWaylandText(cx, { retries = [30, 60], emptyRetries = [30, 60, 100] } = {}) {
+  let attempts = 0;
+  let last = null;
+  let unavailable = false;
+  for (let i = 0; ; i++) {
+    attempts++;
+    let r;
+    try {
+      r = await exec("wl-paste", ["--no-newline", "--type", "text"], { timeout: WL_PASTE_TIMEOUT_MS });
+    } catch (e) {
+      last = { code: -1, stdout: "", stderr: String(e?.message ?? e) };
+      unavailable = true;
+      break;
+    }
+    last = r;
+    if (r?.code === 0 && r.stdout) {
+      return { text: r.stdout, attempts, code: 0, unavailable: false };
+    }
+    const err = String(r?.stderr ?? "");
+    if (WL_PASTE_UNAVAILABLE_RE.test(err)) {
+      unavailable = true;
+      break;
+    }
+    const schedule = WL_PASTE_EMPTY_RE.test(err) ? emptyRetries : retries;
+    if (i < schedule.length && typeof cx?.sleep === "function") {
+      await cx.sleep(schedule[i]);
+    } else {
+      break;
+    }
+  }
+  return { text: "", attempts, code: last?.code ?? -1, unavailable };
+}
 
 // Copies a field's selected slice: true when it copied something.
 export function copyField(field, cx) {
@@ -55,10 +104,21 @@ export function copyField(field, cx) {
 
 export function pasteField(field, cx) {
   if (!field) return;
-  let text;
-  try {
-    text = cx.read_from_clipboard();
-  } catch {}
+  if (LINUX && typeof cx?.spawn === "function") {
+    const value = field.value?.();
+    const selection = JSON.stringify(field.selected_range?.());
+    cx.spawn(async (cx) => {
+      const wl = await readWaylandText(cx);
+      if (value !== field.value?.() || selection !== JSON.stringify(field.selected_range?.())) return;
+      const text = wl.text || (wl.unavailable ? readNativeText(cx) : "");
+      if (text) {
+        field.replace?.(text);
+        cx.notify?.();
+      }
+    });
+    return;
+  }
+  const text = readNativeText(cx);
   if (text) field.replace?.(text);
 }
 
@@ -77,12 +137,14 @@ export function bindComposerKeys(cx) {
   for (const d of RECAP_DIGITS) b.push({ keystroke: d, action: `herdrchat_digit_${d}`, context: "HerdrChatRecap > Input" });
   for (const ctx of CONTEXTS) {
     for (const k of COPY_KEYS) b.push({ keystroke: k, action: "herdrchat_copy", context: `${ctx} > Input` });
-    for (const k of COMPOSER_PASTE_KEYS) b.push({ keystroke: k, action: "herdrchat_paste", context: `${ctx} > Input` });
+    b.push({ keystroke: PRIMARY_PASTE_KEY, action: "herdrchat_paste", context: `${ctx} > Input` });
+    for (const k of PASTE_KEYS) b.push({ keystroke: k, action: "herdrchat_paste_external", context: `${ctx} > Input` });
   }
   // Outside an input (an answer's text selected, the focus on the timeline): the window's selection (selcopy.js).
   for (const k of COPY_KEYS) b.push({ keystroke: k, action: "herdrchat_copy", context: "HerdrChat" });
   // A paste outside an input goes into the composer (claim.js); an input's own paste keys are nearer and win.
-  for (const k of COMPOSER_PASTE_KEYS) b.push({ keystroke: k, action: "herdrchat_paste_anywhere", context: "HerdrChat" });
+  b.push({ keystroke: PRIMARY_PASTE_KEY, action: "herdrchat_paste_anywhere", context: "HerdrChat" });
+  for (const k of PASTE_KEYS) b.push({ keystroke: k, action: "herdrchat_paste_anywhere_external", context: "HerdrChat" });
   for (const ctx of EXTRA_INPUTS) {
     for (const k of COPY_KEYS) b.push({ keystroke: k, action: "herdrchat_copy", context: `${ctx} > Input` });
     for (const k of PASTE_KEYS) b.push({ keystroke: k, action: "herdrchat_paste", context: `${ctx} > Input` });
@@ -137,12 +199,13 @@ export class Composer {
   // `skills()`: the chat's skill commands, [{command, name}] (main.js).
   // `onRemoveChip(chip, cx)`: a chip's ✕.
   // `onPasteCollapse(text, cx)`: large plain-text paste collapsed into a chip.
-  constructor(cx, { onChange, onPasteOther, onPasteCollapse, onRemoveChip, placeholder, skills }) {
+  constructor(cx, { onChange, onPasteOther, onPasteCollapse, onPasteDebug, onRemoveChip, placeholder, skills }) {
     this.ta = TextareaState.new({ placeholder: placeholder ?? "Message…" });
     this.ta.set_auto_grow(1, 10);
     this.skills = skills ?? (() => []);
     this.onRemoveChip = onRemoveChip;
     this.onPasteCollapse = onPasteCollapse;
+    this.onPasteDebug = onPasteDebug;
     this.value = "";
     this.cursor = 0; // where the last edit ended: the state has no getter for it
     this.chips = []; // image, file, or collapsed paste chips
@@ -194,36 +257,69 @@ export class Composer {
     if (!copyField(this.ta, cx)) this.copyMiss?.(cx);
   }
 
-  // A paste key of COMPOSER_PASTE_KEYS (and a paste the field found no text in): large plain-text pastes collapse
-  // into a chip (keeping formatting verbatim and the composer tidy); short pastes go inline at the cursor; empty
-  // text falls back to image paste. GPUI can miss an external Wayland text offer (dictation is one): on Linux,
-  // wl-paste is asked before a paste of no text counts as an image. Never the chat's host: a remote chat still
-  // pastes this PC's clipboard.
-  pasteKey(cx) {
+  // A paste key (and a paste the field found no text in): large plain-text pastes collapse into a chip
+  // (keeping formatting verbatim and the composer tidy); short pastes go inline at the cursor; empty text
+  // falls back to image paste. On Linux Wayland, dictation tools (Superwhisper, Voxtype) and Super+V send
+  // Ctrl+Shift+V or Shift+Insert right after `wl-copy`: calling GPUI's `cx.read_from_clipboard()` first can
+  // read stale pre-dictation text or synchronously block on a prior image offer (up to 4s) while the tool
+  // restores the clipboard. For those chords (`preferExternal`), read the live Wayland clipboard off-thread
+  // first with a brief swap retry, falling back to GPUI only if `wl-paste` is unavailable (e.g. X11).
+  pasteKey(cx, { claimingFocus = false, preferExternal = false } = {}) {
     const request = ++this.pasteRequest;
-    let text;
-    try {
-      text = cx.read_from_clipboard();
-    } catch {}
-    if (text) {
-      this.pasteText(text, cx);
-      return;
-    }
-    if (!LINUX) {
-      this.onPasteOther?.(cx);
-      return;
+    const report = (outcome, extra = {}) => {
+      this.onPasteDebug?.({
+        at: Date.now(),
+        preferExternal,
+        claimingFocus,
+        focused: this.focused,
+        outcome,
+        ...extra,
+      });
+    };
+    if (!(preferExternal && LINUX)) {
+      const text = readNativeText(cx);
+      if (text) {
+        report("native", { nativeLen: text.length });
+        this.pasteText(text, cx);
+        return;
+      }
+      if (!LINUX) {
+        report("other", { nativeLen: 0 });
+        this.onPasteOther?.(cx);
+        return;
+      }
     }
     const revision = this.pasteRevision;
     const value = this.ta.value();
     const selection = JSON.stringify(this.ta.selected_range?.());
+    const retries = preferExternal ? [30, 60] : [25];
     cx.spawn(async (cx) => {
-      const r = await exec("wl-paste", ["--no-newline", "--type", "text"], { on: "", timeout: 800 }).catch(() => null);
+      const wl = await readWaylandText(cx, { retries });
       // A slow read must not overwrite later typing, a new selection, or a
-      // different field. A newer paste also supersedes this one.
-      if (request !== this.pasteRequest || revision !== this.pasteRevision || !this.focused
-          || value !== this.ta.value() || selection !== JSON.stringify(this.ta.selected_range?.())) return;
-      if (r?.code === 0 && r.stdout) this.pasteText(r.stdout, cx);
-      else this.onPasteOther?.(cx);
+      // different field. A newer paste also supersedes this one. When
+      // pasteAnywhere just focused the composer, GPUI delivers the `focus`
+      // event on the next frame, so allow the paste while focus is pending
+      // (a subsequent blur still bumps pasteRevision and cancels it).
+      if (request !== this.pasteRequest || revision !== this.pasteRevision || !(this.focused || claimingFocus)
+          || value !== this.ta.value() || selection !== JSON.stringify(this.ta.selected_range?.())) {
+        report("cancelled", { wlAttempts: wl.attempts, wlCode: wl.code, wlLen: wl.text.length });
+        return;
+      }
+      if (wl.text) {
+        report("wl-paste", { wlAttempts: wl.attempts, wlCode: wl.code, wlLen: wl.text.length });
+        this.pasteText(wl.text, cx);
+        return;
+      }
+      if (preferExternal && wl.unavailable) {
+        const fallback = readNativeText(cx);
+        if (fallback) {
+          report("native-fallback", { nativeLen: fallback.length, wlAttempts: wl.attempts, wlCode: wl.code });
+          this.pasteText(fallback, cx);
+          return;
+        }
+      }
+      report("other", { wlAttempts: wl.attempts, wlCode: wl.code, wlUnavailable: wl.unavailable });
+      this.onPasteOther?.(cx);
     });
   }
 
@@ -548,7 +644,8 @@ export class Composer {
     if (compact) wrap = wrap.flex_1();
     for (const a of ACTIONS) wrap = wrap.on_action(a, (_e, cx) => c.action(a, cx));
     if (COPY_KEYS.length) wrap = wrap.on_action("herdrchat_copy", (_e, cx) => this.copyKey(cx));
-    wrap = wrap.on_action("herdrchat_paste", (_e, cx) => this.pasteKey(cx));
+    wrap = wrap.on_action("herdrchat_paste", (_e, cx) => this.pasteKey(cx))
+      .on_action("herdrchat_paste_external", (_e, cx) => this.pasteKey(cx, { preferExternal: true }));
     const field = Textarea.new(this.ta).w_full().text_size(14).line_height(LINE_H).text_color(t.foreground).bg(alpha(t.background, 0));
     wrap = wrap.child((compact ? field.pl(16).pr(4).py(10) : field.px(16).pt(13).pb(8))
       .token((tok, _cx) => skillPillEl(tok, t)));

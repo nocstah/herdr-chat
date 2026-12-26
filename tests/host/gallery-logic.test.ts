@@ -155,10 +155,11 @@ test("read origin exclusion, turn grouping, compare pairing, inline density, quo
 
   assert.equal(formatImageQuoteRef({ name: "hero.png", sourcePath: "/proj/out/hero.png", revision: 2 }, "/proj"), "`out/hero.png` (v2) ");
 
-  const calls: Array<{ cmd: string; args: string[] }> = [];
+  const calls: Array<{ cmd: string; args: string[]; opts?: { on?: string | null; timeout?: number } }> = [];
   const ok = await copyImageFileToClipboard(
-    async (cmd: string, args: string[]) => {
-      calls.push({ cmd, args });
+    async (cmd: string, args: string[], opts?: { on?: string | null; timeout?: number }) => {
+      if (typeof opts?.on === "string") throw new Error(`unknown machine ${JSON.stringify(opts.on)}`);
+      calls.push({ cmd, args, opts });
       return { exit: 0 };
     },
     "/tmp/a'$(whoami).png",
@@ -169,5 +170,6 @@ test("read origin exclusion, turn grouping, compare pairing, inline density, quo
   assert.equal(calls[0]!.cmd, "sh");
   assert.equal(calls[0]!.args[3], "image/png");
   assert.equal(calls[0]!.args[4], "/tmp/a'$(whoami).png");
+  assert.equal(calls[0]!.opts?.on, undefined, "local clipboard copy must omit `on` rather than passing empty string");
   assert.ok(!calls[0]!.args[1]!.includes("whoami"), "path must never be interpolated into shell script");
 });

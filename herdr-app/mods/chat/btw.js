@@ -38,7 +38,7 @@ import { HOVER_CLAIM_MS, consumeShieldedTyping, mayClaim, shieldTyping, typedCha
 import { LINUX, MAC } from "./platform.js";
 import { fileLink, resolveFilePath } from "./paths.js";
 import { openFile } from "./files.js";
-import { copyField } from "./composer.js";
+import { copyField, readWaylandText } from "./composer.js";
 import { resolveChatGlass, GLASS_SHARED, glassColumnPalette } from "./glass.js";
 import { modelLabel } from "./model-label.js";
 import { MOD, PROVIDER_NAMES, absTime, alpha, beginChatFrame, endChatFrame, homeRel, icon, message, monoFont, plural, providerIcon, relTime, spinner } from "./util.js";
@@ -153,6 +153,8 @@ export class BtwPane {
     this.rootFocus = cx.focus_handle();
     this.scroll = ScrollHandle.new();
     this.inputFocused = false;
+    this.pasteRevision = 0;
+    this.pasteRequest = 0;
     this.input = null;
     this.createInput();
     // The layout frames this pane with a header (its name, a close button): the pane then draws no close of its own.
@@ -193,7 +195,10 @@ export class BtwPane {
   createInput() {
     const ta = TextareaState.new({});
     ta.set_auto_grow(1, 8);
-    ta.on("change", (_e, cx) => cx.notify());
+    ta.on("change", (_e, cx) => {
+      this.pasteRevision++;
+      cx.notify();
+    });
     ta.on("focus", (_e, cx) => {
       this.inputFocused = true;
       this.keysElsewhere = false;
@@ -201,6 +206,7 @@ export class BtwPane {
     });
     ta.on("blur", (_e, cx) => {
       this.inputFocused = false;
+      this.pasteRevision++;
       cx.notify();
     });
     this.input = ta;
@@ -446,30 +452,49 @@ export class BtwPane {
     cx.notify();
   }
 
-  pasteIntoInput(cx) {
+  pasteIntoInput(cx, { claimingFocus = false, preferExternal = false } = {}) {
     if (!this.input) return;
-    let text = "";
-    try { text = cx.read_from_clipboard() ?? ""; } catch {}
-    if (text) {
-      this.input.replace?.(text);
-      cx.notify();
-      return;
+    const request = ++this.pasteRequest;
+    const readNative = () => {
+      try { return cx.read_from_clipboard() ?? ""; } catch { return ""; }
+    };
+    if (!(preferExternal && LINUX)) {
+      const text = readNative();
+      if (text) {
+        this.input.replace?.(text);
+        cx.notify();
+        return;
+      }
+      if (!LINUX) return;
     }
-    if (!LINUX) return;
+    const revision = this.pasteRevision;
+    const value = this.input.value?.();
+    const selection = JSON.stringify(this.input.selected_range?.());
+    const retries = preferExternal ? [30, 60] : [25];
     cx.spawn(async (cx) => {
-      const r = await exec("wl-paste", ["--no-newline", "--type", "text"], { on: "", timeout: 800 }).catch(() => null);
-      if (!this.closed && this.inputFocused && r?.code === 0 && r.stdout) {
-        this.input?.replace?.(r.stdout);
+      const wl = await readWaylandText(cx, { retries });
+      if (
+        this.closed
+        || request !== this.pasteRequest
+        || revision !== this.pasteRevision
+        || !(this.inputFocused || claimingFocus)
+        || value !== this.input?.value?.()
+        || selection !== JSON.stringify(this.input?.selected_range?.())
+      ) return;
+      const text = wl.text || (preferExternal && wl.unavailable ? readNative() : "");
+      if (text) {
+        this.input?.replace?.(text);
         cx.notify();
       }
     });
   }
 
-  pasteAnywhere(cx) {
+  pasteAnywhere(cx, { preferExternal = false } = {}) {
     if (this.closed) return;
     this.textSelection = null;
+    const claimingFocus = !this.inputFocused;
     this.focusInput();
-    this.pasteIntoInput(cx);
+    this.pasteIntoInput(cx, { claimingFocus, preferExternal });
   }
 
   onTextSelection(viewId, sel, meta, cx) {
@@ -1085,6 +1110,7 @@ export class BtwPane {
           if (!copyField(this.input, cx)) this.copySelectedText(cx);
         })
         .on_action("herdrchat_paste", (_e, cx) => this.pasteIntoInput(cx))
+        .on_action("herdrchat_paste_external", (_e, cx) => this.pasteIntoInput(cx, { preferExternal: true }))
         // The placeholder, under the field (whose own background is clear) so the caret draws over it.
         .when(!textNow, (e) =>
           e.child(
@@ -1333,6 +1359,7 @@ export class BtwPane {
       })
       .on_action("herdrchat_copy", (_e, cx) => this.copySelectedText(cx))
       .on_action("herdrchat_paste_anywhere", (_e, cx) => this.pasteAnywhere(cx))
+      .on_action("herdrchat_paste_anywhere_external", (_e, cx) => this.pasteAnywhere(cx, { preferExternal: true }))
       .on_action(actionName("focusComposer"), (_e, cx) => this.focusOrQuoteSelection(cx))
       .on_action(actionName("stop"), (_e, cx) => this.handleEscape(cx))
       .on_action(actionName("latest"), (_e, cx) => this.scrollToBottom(cx))

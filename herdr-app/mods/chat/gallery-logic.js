@@ -115,7 +115,7 @@ export async function copyImageFileToClipboard(execFn, absPath, mimeType, { mac 
         'osascript -e "on run argv" -e "set the clipboard to (read (POSIX file (item 1 of argv)) as «class PNGf»)" -e "end run" "$f" >/dev/null 2>&1',
         'rc=$?; [ -n "$tmp" ] && rm -f "$tmp"; exit $rc',
       ].join("; ");
-      const res = await execFn("sh", ["-c", script, "_", absPath, mime], { on: "", timeout: 5000 });
+      const res = await execFn("sh", ["-c", script, "_", absPath, mime], { timeout: 5000 });
       return res?.exit === 0 || res?.code === 0 || res?.ok === true;
     }
     // Linux: prefer wl-copy on Wayland, else xclip on X11; redirect stdio so background clipboard holders never block exec.
@@ -129,7 +129,7 @@ export async function copyImageFileToClipboard(execFn, absPath, mimeType, { mac 
       '  exit 127',
       'fi',
     ].join("\n");
-    const res = await execFn("sh", ["-c", script, "_", mime, absPath], { on: "", timeout: 4000 });
+    const res = await execFn("sh", ["-c", script, "_", mime, absPath], { timeout: 4000 });
     return res?.exit === 0 || res?.code === 0 || res?.ok === true;
   } catch {
     return false;

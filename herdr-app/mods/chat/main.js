@@ -508,8 +508,9 @@ export default class HerdrChat extends View {
         if (this.launch?.queued) this.cancelStartupSend(cx);
         this.updateMenu(cx); this.rebalancePastes(cx); this.debug.mark(); cx.notify();
       },
-      onPasteOther: (cx) => this.pasteImage(cx),
+      onPasteOther: (cx) => this.pasteImage(cx, { silentIfEmpty: true }),
       onPasteCollapse: (text, cx) => this.collapsePaste(text, cx),
+      onPasteDebug: (info) => { this.lastPaste = info; this.debug.mark(); },
       // req logs a failure. An older host has no detach_image / detach_file: its chips aren't the chat's copies.
       onRemoveChip: (ch, cx) => this.handleRemoveChip(ch, cx),
       skills: () => this.commandList().filter((c) => c.source === "skill").map((c) => ({ command: c.name, name: c.name.replace(/^skill:/, "") })),
@@ -2878,20 +2879,25 @@ export default class HerdrChat extends View {
     return false;
   }
 
-  pasteImage(cx) {
+  pasteImage(cx, { silentIfEmpty = false } = {}) {
     if (this.sharedChat) return this.flash("Sending images from a shared chat isn't enabled yet", cx);
     // A host on another machine would read that machine's clipboard: this computer's goes there instead.
-    if (this.remoteMachine()) return this.pasteImageThere(cx);
+    if (this.remoteMachine()) return this.pasteImageThere(cx, { silentIfEmpty });
     this.fire("clipboard_image", {}, cx, (d, cx) => {
-      if (d?.path) this.composer.addChip(d.path, { size: d.size ?? null });
-      else this.flash("The clipboard has no image", cx);
+      if (d?.path) {
+        this.composer.addChip(d.path, { size: d.size ?? null });
+        if (this.lastPaste) this.lastPaste = { ...this.lastPaste, outcome: "image" };
+      } else {
+        if (this.lastPaste) this.lastPaste = { ...this.lastPaste, outcome: "no-image" };
+        if (!silentIfEmpty) this.flash("The clipboard has no image", cx);
+      }
       this.debug.mark();
     });
   }
 
   // This computer's clipboard image for a host on another machine: saved here by this computer's
   // own host program (`clipboard-image`), sent beside the host there, then made the chat's copy.
-  pasteImageThere(cx) {
+  pasteImageThere(cx, { silentIfEmpty = false } = {}) {
     cx.spawn(async (cx) => {
       try {
         const cfg = await readConfig();
@@ -2901,11 +2907,17 @@ export default class HerdrChat extends View {
         const file = `${dir}/${this.chat}-${Date.now()}-paste.png`;
         const r = await exec("/usr/bin/env", [...(cfg.node ? [`HERDR_CHAT_NODE=${cfg.node}`] : []), cfg.host, "clipboard-image", "--out", file]);
         if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim().replace(/^herdr-chat-host: /, "") || "couldn't read the clipboard");
-        if (!JSON.parse(r.stdout || "{}")?.path) return this.flash("The clipboard has no image", cx);
+        if (!JSON.parse(r.stdout || "{}")?.path) {
+          if (this.lastPaste) this.lastPaste = { ...this.lastPaste, outcome: "no-image" };
+          if (!silentIfEmpty) this.flash("The clipboard has no image", cx);
+          this.debug.mark();
+          return;
+        }
         try {
           const there = await this.putForHost(file);
           const d = await this.req("attach_image", { path: there }, cx);
           this.composer.addChip(d.path, { size: d.size ?? null });
+          if (this.lastPaste) this.lastPaste = { ...this.lastPaste, outcome: "image" };
         } finally {
           fs.unlink(file).catch(() => {});
         }
@@ -4841,10 +4853,11 @@ export default class HerdrChat extends View {
 
   // Ctrl+V, Ctrl+Shift+V (Super+V) or Shift+Insert outside the chat's inputs: into the composer, as its own paste.
   /** @param {import("gpui-kit").Context} cx */
-  pasteAnywhere(cx) {
+  pasteAnywhere(cx, { preferExternal = false } = {}) {
     if (this.isSharedReadOnly() || this.keysBusy()) return;
+    const claimingFocus = !this.composer.focused;
     this.composer.focus();
-    this.composer.pasteKey(cx);
+    this.composer.pasteKey(cx, { claimingFocus, preferExternal });
     cx.notify();
   }
 
@@ -7471,7 +7484,7 @@ export default class HerdrChat extends View {
       place: this.place, zoomed: me?.zoomed ?? null, zoomedPane: panes().find((p) => p.tab === me?.tab && p.zoomed)?.pane ?? null, paneTitle: me?.title ?? null, name: this.displayName(),
       tabName: spaces().flatMap((sp) => sp.tabs).find((x) => x.id === me?.tab)?.name ?? null, host: host ? { address: host.address, status: host.status } : null,
       hostPane: this.hostPane()?.pane ?? null, focusedPane: focused()?.pane ?? null,
-      flash: this.flashText?.text ?? null, lastSend: this.lastSend ?? null, lastAnswer: this.lastAnswer ?? null, copied: this.copied ?? null,
+      flash: this.flashText?.text ?? null, lastSend: this.lastSend ?? null, lastAnswer: this.lastAnswer ?? null, copied: this.copied ?? null, lastPaste: this.lastPaste ?? null,
       ops: this.ops.slice(-20).map((o) => ({ op: o.op, ok: o.ok, error: o.error, data: o.op === "send" || o.op === "abort" || o.op === "handoff" ? o.data : undefined })),
       log: this.logLines.slice(-30),
       // v2 view state
@@ -8201,6 +8214,7 @@ export default class HerdrChat extends View {
     root = root.on_action("herdrchat_copy", (_e, cx) => this.copySelectedText(cx));
     // Typing, pasting, and the pointer over the chat: the composer claims the keyboard (claim.js).
     root = root.on_action("herdrchat_paste_anywhere", (_e, cx) => this.pasteAnywhere(cx))
+      .on_action("herdrchat_paste_anywhere_external", (_e, cx) => this.pasteAnywhere(cx, { preferExternal: true }))
       .on_key_down((e, cx) => this.typeAnywhere(e, cx))
       .on_hover((h, cx) => this.hoverClaim(h, cx))
       .on_mouse_down("left", () => this.pressIn())
