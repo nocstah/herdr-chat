@@ -42,9 +42,10 @@ import { createTailCursor, resetTailCursor, TailGuard, type JsonlTailCursor } fr
 import { imageLines } from "../sent-images.ts";
 import { processTree } from "../tui.ts";
 import { CLAUDE_TOOLS } from "./tools.ts";
+import { API_CATALOG_BY_VENDOR, hasSavedApiKey, resolveClaudeBilling } from "../billing.ts";
 import { AgentError } from "../types.ts";
 import type {
-  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BackgroundDetail, BtwContext, Capabilities, Disposition, ForkPoint, ForkToTabPlan, ImageBlock,
+  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BackgroundDetail, BillingInfo, BtwContext, Capabilities, Disposition, ForkPoint, ForkToTabPlan, ImageBlock,
   NormalizedEvent, PromptMode, ProviderAdapter, SessionSource, StartInfo, UsageInfo,
 } from "../types.ts";
 
@@ -349,6 +350,7 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
   /** The /model picker's rows as last read (setModel): the chat's picker lists them from then on. */
   private pickerRows: PickerRow[] | null = null;
   private lastUsage: Rec | null = null;
+  private billingNow: BillingInfo | null = null;
   /** The effort and permission mode the TUI runs with, as its records last said (the mode shown, not set: the TUI owns it). */
   private effort: string | null = null;
   private mode: string | null = null;
@@ -839,9 +841,36 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
     return null;
   }
 
+  private refreshBilling(): void {
+    const pid = this.agent?.pid ?? this.fg?.pid ?? null;
+    const dir = this.agent?.dir ?? (pid ? envOf(pid, "CLAUDE_CONFIG_DIR") : null) ?? configDir();
+    const env: Record<string, string | null | undefined> = pid
+      ? {
+          HOME: envOf(pid, "HOME") ?? homedir(),
+          ANTHROPIC_API_KEY: envOf(pid, "ANTHROPIC_API_KEY") ? "1" : null,
+          ANTHROPIC_AUTH_TOKEN: envOf(pid, "ANTHROPIC_AUTH_TOKEN") ? "1" : null,
+          CLAUDE_CODE_USE_BEDROCK: envOf(pid, "CLAUDE_CODE_USE_BEDROCK"),
+          CLAUDE_CODE_USE_VERTEX: envOf(pid, "CLAUDE_CODE_USE_VERTEX"),
+          CLAUDE_CODE_USE_FOUNDRY: envOf(pid, "CLAUDE_CODE_USE_FOUNDRY"),
+        }
+      : {
+          HOME: homedir(),
+          ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY ? "1" : null,
+          ANTHROPIC_AUTH_TOKEN: process.env.ANTHROPIC_AUTH_TOKEN ? "1" : null,
+          CLAUDE_CODE_USE_BEDROCK: process.env.CLAUDE_CODE_USE_BEDROCK,
+          CLAUDE_CODE_USE_VERTEX: process.env.CLAUDE_CODE_USE_VERTEX,
+          CLAUDE_CODE_USE_FOUNDRY: process.env.CLAUDE_CODE_USE_FOUNDRY,
+        };
+    const next = resolveClaudeBilling({ configDir: dir, env, homeDir: env.HOME ?? homedir() });
+    if (this.billingNow?.kind === next.kind && this.billingNow?.label === next.label && this.billingNow?.provider === next.provider) return;
+    this.billingNow = next;
+    this.emit({ type: "billing", billing: next });
+  }
+
   private checkSession(force = false): void {
     if (this.forking && !force) return;
     const r = this.registry();
+    this.refreshBilling();
     if (!r) {
       this.background.stop(); // its background work ended with it
       // Back at the shell: say so once; sends are refused until Claude Code runs again.
@@ -1430,17 +1459,45 @@ export class ClaudeTerminalAdapter implements ProviderAdapter {
    * it runs carries the model's own id and name ("claude-opus-5-5", "Opus 5.5"), so the chat marks it.
    */
   async listModels(): Promise<AgentModel[]> {
-    const m = (id: string, name: string) => ({ provider: "anthropic", id, name, reasoning: true, enabled: true });
-    if (this.pickerRows) {
-      return this.pickerRows.map((r) => {
-        const now = r.alias !== "default" && r.model !== null && modelIdOf(r.model) === this.model ? this.model : null;
-        // By its alias where no other row has it ("opus"), else by its label ("Opus (1M context)").
-        const id = this.pickerRows!.filter((x) => x.alias === r.alias).length === 1 ? r.alias : r.label;
-        return now ? m(now, modelName(now)) : m(id, r.alias === "default" ? r.label : r.model ?? r.label);
+    this.refreshBilling();
+    const activeKind = this.billingNow?.kind ?? "oauth";
+    const m = (id: string, name: string): AgentModel => ({ provider: "anthropic", id, name, reasoning: true, enabled: true, billing: activeKind });
+    const base: AgentModel[] = this.pickerRows
+      ? this.pickerRows.map((r) => {
+          const now = r.alias !== "default" && r.model !== null && modelIdOf(r.model) === this.model ? this.model : null;
+          // By its alias where no other row has it ("opus"), else by its label ("Opus (1M context)").
+          const id = this.pickerRows!.filter((x) => x.alias === r.alias).length === 1 ? r.alias : r.label;
+          return now ? m(now, modelName(now)) : m(id, r.alias === "default" ? r.label : r.model ?? r.label);
+        })
+      : (() => {
+          const family = this.model ? /^claude-([a-z]+)-/.exec(this.model)?.[1] : undefined;
+          return MODEL_CHOICES.map(([alias, label]) => (alias === family && this.model ? m(this.model, modelName(this.model)) : m(alias, label)));
+        })();
+
+    if (activeKind !== "api" && activeKind !== "team" && hasSavedApiKey("anthropic")) {
+      for (const entry of API_CATALOG_BY_VENDOR.anthropic) {
+        base.push({
+          provider: "anthropic-api",
+          id: entry.id,
+          name: entry.name,
+          reasoning: entry.reasoning,
+          enabled: true,
+          billing: "api",
+          handoff: { harness: "claude", targetBilling: "api", apiVendor: "anthropic", modelId: entry.id },
+        });
+      }
+    } else if (activeKind === "api" || activeKind === "team") {
+      base.push({
+        provider: "anthropic-oauth",
+        id: "default",
+        name: "Claude Subscription (Default)",
+        reasoning: true,
+        enabled: true,
+        billing: "oauth",
+        handoff: { harness: "claude", targetBilling: "oauth", modelId: "" },
       });
     }
-    const family = this.model ? /^claude-([a-z]+)-/.exec(this.model)?.[1] : undefined;
-    return MODEL_CHOICES.map(([alias, label]) => (alias === family && this.model ? m(this.model, modelName(this.model)) : m(alias, label)));
+    return base;
   }
 
   async commands(): Promise<AgentCommand[]> {

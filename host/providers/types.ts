@@ -12,12 +12,14 @@ import type { SwarmSnapshot, SwarmMemberTranscript, SwarmActionRequest } from ".
 import type { ArtifactEntry, ArtifactReviewAction, ArtifactReviewRequest, ArtifactReviewStatus } from "./antigravity/artifacts.ts";
 import type { BtwContext, BtwExchange, BtwState, BtwThread, BtwToolStep } from "../btw-types.ts";
 import type { ModUi } from "../modui.ts";
+import type { ApiVendor, BillingInfo, BillingKind, ModelHandoffTarget } from "./billing.ts";
 
 export type {
   ToolDetail, UserSource, StopReason, Usage, PlanStep, TaskNotificationMeta,
   SwarmSnapshot, SwarmMemberTranscript, SwarmActionRequest,
   ArtifactEntry, ArtifactReviewAction, ArtifactReviewRequest, ArtifactReviewStatus,
   BtwContext, BtwExchange, BtwState, BtwThread, BtwToolStep,
+  ApiVendor, BillingInfo, BillingKind, ModelHandoffTarget,
 };
 
 /** Provider ids. The core treats this as an opaque string; these are the known ones. */
@@ -370,6 +372,7 @@ export type NormalizedEvent = Common &
      */
     | { type: "session"; id?: string | null; file?: string | null; name?: string | null; reload?: boolean }
     | { type: "model"; model: ModelInfo }
+    | { type: "billing"; billing: BillingInfo | null }
     | { type: "thinking"; level: string }
     | { type: "permission_mode"; mode: string | null }
     | { type: "capabilities"; capabilities: Partial<Capabilities> }
@@ -398,7 +401,19 @@ export type PromptMode = "auto" | "steer" | "followUp";
 export type Disposition = "started" | "handled" | "queued" | (string & {});
 
 export type AgentCommand = { name: string; description: string; source: "extension" | "prompt" | "skill" };
-export type AgentModel = { persistent?: boolean; provider: string; id: string; name: string; reasoning: boolean; enabled: boolean; available?: boolean };
+export type AgentModel = {
+  persistent?: boolean;
+  provider: string;
+  id: string;
+  name: string;
+  reasoning: boolean;
+  enabled: boolean;
+  available?: boolean;
+  /** Billing mode for this model option (`oauth`, `api`, `local`, `team`). */
+  billing?: BillingKind;
+  /** Present when selecting this model crosses a single-auth harness boundary and requires a guided tab handoff. */
+  handoff?: ModelHandoffTarget;
+};
 /**
  * A saved session. `cwd`: the folder it ran in (null when the agent doesn't say);
  * `messageCount`: null when the agent's list doesn't count them (Codex).

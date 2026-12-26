@@ -1,7 +1,30 @@
 // Model picker ordering, availability classification, and display formatting.
 // Pure JS (no GPUI or Herdr imports) so Node tests import it directly.
 
-const defaultModelTab = (p) => String(p).replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+const PROVIDER_TAB_LABELS = {
+  "anthropic-api": "Anthropic · API",
+  "anthropic-oauth": "Claude · Subscription",
+  "openai-api": "OpenAI · API",
+  "openai-oauth": "ChatGPT · Subscription",
+  "google-api": "Google · API",
+  "google-oauth": "Antigravity · Subscription",
+  "api-anthropic": "Anthropic · API",
+  "api-openai": "OpenAI · API",
+  "api-gemini": "Google · API",
+  "team-anthropic": "Team · Claude API",
+  "team-openai": "Team · OpenAI API",
+  "team-gemini": "Team · Gemini API",
+  "google-ai-ultra": "Google AI Ultra",
+  "openai-codex": "OpenAI Codex",
+};
+
+export function formatProviderTab(p) {
+  const key = String(p ?? "").trim();
+  if (Object.hasOwn(PROVIDER_TAB_LABELS, key)) return PROVIDER_TAB_LABELS[key];
+  return key.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+const defaultModelTab = formatProviderTab;
 
 /** True for Inapse local and trusted shared-gateway Pi providers (`inapse-local`, `inapse-local-*`). */
 export function isLocalOrSharedProvider(provider) {
@@ -98,8 +121,19 @@ export function classifyModel(m, { isJarvis = false, hasUnavailable = false } = 
       statusText: "cloud · not for Jarvis",
     };
   }
+  if (m.handoff) {
+    const toApi = m.handoff.targetBilling === "api";
+    return {
+      state: "handoff",
+      rank: 1.5,
+      tone: "normal",
+      badge: toApi ? "$ API · New tab" : "Subscription · New tab",
+      statusText: toApi ? "opens isolated API tab" : "opens Subscription tab",
+    };
+  }
+  const billingBadge = m.billing === "api" ? "$ API" : m.billing === "team" ? "Team API" : null;
   if (m.available === true) {
-    return { state: "available", rank: 0, tone: "available", badge: "Available", statusText: null };
+    return { state: "available", rank: 0, tone: "available", badge: billingBadge ?? "Available", statusText: null };
   }
   if (m.available === false) {
     return { state: "unloaded", rank: 2, tone: "muted", badge: null, statusText: "not loaded" };
@@ -108,9 +142,49 @@ export function classifyModel(m, { isJarvis = false, hasUnavailable = false } = 
     state: "enabled",
     rank: 1,
     tone: hasUnavailable ? "available" : "normal",
-    badge: hasUnavailable ? "Available" : null,
+    badge: billingBadge ?? (hasUnavailable ? "Available" : null),
     statusText: null,
   };
+}
+
+/**
+ * Builds a compact, bounded Markdown handoff brief from timeline items so a
+ * cross-billing switch (Subscription ↔ API) can carry conversation context into
+ * an isolated sibling tab without leaking secrets or oversized tool dumps.
+ */
+export function buildHandoffBrief(items, { providerName = "Agent", modelName = "", cwd = "", maxChars = 3200 } = {}) {
+  const list = Array.isArray(items) ? items : [];
+  const turns = [];
+  for (const it of list) {
+    if (!it || typeof it !== "object") continue;
+    if (it.kind === "user" && typeof it.text === "string" && it.text.trim()) {
+      turns.push({ role: "User", text: it.text.trim() });
+    } else if (it.kind === "assistant" && typeof it.text === "string" && it.text.trim()) {
+      turns.push({ role: "Assistant", text: it.text.trim() });
+    }
+  }
+  const recent = turns.slice(-8);
+  const lines = [
+    "# Session Handoff",
+    `Continued from ${providerName}${modelName ? ` (${modelName})` : ""}${cwd ? ` in \`${cwd}\`` : ""}.`,
+    "",
+  ];
+  if (!recent.length) {
+    lines.push("No prior turns recorded yet.");
+    return lines.join("\n");
+  }
+  lines.push("## Recent Context");
+  let used = lines.join("\n").length;
+  const kept = [];
+  for (let i = recent.length - 1; i >= 0; i--) {
+    const t = recent[i];
+    const body = t.text.length > 650 ? `${t.text.slice(0, 650).trimEnd()}…` : t.text;
+    const block = `\n### ${t.role}\n${body}\n`;
+    if (kept.length > 0 && used + block.length > maxChars) break;
+    kept.unshift(block);
+    used += block.length;
+  }
+  return lines.join("\n") + kept.join("");
 }
 
 /**

@@ -195,18 +195,39 @@ export function underRow(v, t, { width, lead = [], hint = null, hintColor = null
     drawn.push("replyStyle");
   }
   const u = s.usage;
-  const cost = caps?.cost === false || tier !== "full" ? null : u?.cost ?? null;
+  const suppressCost = caps?.cost === false || s.billing?.kind === "oauth" || s.billing?.kind === "local";
+  const cost = suppressCost || tier !== "full" ? null : u?.cost ?? null;
   if (u && (u.percent != null || cost != null)) {
     const win = u.contextWindow ?? s.model?.contextWindow ?? null;
     const tip = [
       u.percent != null ? `${Math.round(u.percent)}% of the context window` : null,
       u.contextTokens != null ? `${count(u.contextTokens)}${win ? ` / ${count(win)}` : ""} tokens` : null,
-      (caps?.cost === false ? null : u?.cost ?? null) != null ? `${money(u.cost)} this session` : null,
+      (!suppressCost ? u?.cost ?? null : null) != null ? `${money(u.cost)} this session` : null,
     ].filter(Boolean).join(" · ");
     right.push(underChip("chip-context", t, { tip })
       .when(u.percent != null, (e) => e.child(ring(u.percent, t)).when(tier === "full", (x) => x.child(div().text_size(11.5).child(`${Math.round(u.percent)}%`))))
       .when(cost != null, (e) => e.child(div().text_size(11.5).text_color(t.dim).child(money(cost)))));
     drawn.push("context", ...(cost != null ? ["cost"] : []));
+  }
+  const billing = s.billing?.label ? s.billing : null;
+  if (billing && !tiny) {
+    const isApi = billing.kind === "api";
+    const isTeam = billing.kind === "team";
+    const billColor = isApi ? (t.working ?? t.accent) : isTeam ? t.accent : t.dim;
+    const billLabel = isApi && !billing.label.startsWith("$") ? `$ ${billing.label}` : billing.label;
+    const billTip = isShared
+      ? `Billing: ${billing.label} (controlled by host)`
+      : `Billing: ${billing.label} · click to switch model or billing mode`;
+    const chip = underChip("chip-billing", t, {
+      color: billColor,
+      tip: billTip,
+      ...(isShared ? {} : { onClick: (_e, cx) => v.control("chip:model", cx) }),
+    })
+      .when(isApi, (e) => e.bg(alpha(billColor, 0.14)).border_1().border_color(alpha(billColor, 0.4)))
+      .when(isTeam, (e) => e.bg(alpha(t.accent, 0.12)))
+      .child(div().max_w(small ? 85 : 175).truncate().child(billLabel));
+    right.push(chip);
+    drawn.push("billing");
   }
   const name = s.model?.name ?? s.model?.id ?? null;
   const modelTip = isShared

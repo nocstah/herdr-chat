@@ -36,6 +36,7 @@ import type { PiFooterInfo, PiPrompt } from "./screen.ts";
 import { PI_THINKING_LEVELS, modelEnabled } from "./adapter.ts";
 import { agentDir, clonePiSessionForFork, readPiEntriesFrom, readSettings } from "./sessions.ts";
 import { PI_TOOLS } from "./tools.ts";
+import { resolvePiBilling } from "../billing.ts";
 import { imageLines, pruneImages, saveImages } from "../sent-images.ts";
 import { waitForPrompt } from "../prompt-wait.ts";
 import { forkingNow, refuseFork, refuseInput, typeUntil } from "../terminal-fork.ts";
@@ -206,11 +207,14 @@ export class PiTerminalAdapter implements ProviderAdapter {
     this.host?.emit(ev);
     if (ev.type === "model") {
       this.modelNow = { provider: ev.model.provider, id: ev.model.id };
+      const billing = resolvePiBilling({ provider: ev.model.provider, agentDir: this.agentDir ?? agentDir(), env: process.env });
+      this.host?.emit({ type: "billing", billing });
       this.host?.emit({
         type: "capabilities",
         capabilities: {
           thinkingLevels: ev.model.reasoning ? PI_THINKING_LEVELS : [],
           images: ev.model.input.includes("image"),
+          cost: billing?.kind !== "oauth" && billing?.kind !== "local",
         },
       });
     } else if (ev.type === "thinking") {
@@ -1090,16 +1094,19 @@ export class PiTerminalAdapter implements ProviderAdapter {
       list.map((m) => ({ provider: m.provider, id: m.id })),
       { agentDirPath: this.agentDir ?? agentDir() },
     );
+    const dir = this.agentDir ?? agentDir();
     return list.map((m) => {
       const key = `${m.provider}/${m.id}`;
       const avail = availability.get(key);
       const catalogName = catalog.get(key)?.name;
+      const billing = resolvePiBilling({ provider: m.provider, agentDir: dir, env: process.env })?.kind;
       return {
         provider: m.provider,
         id: m.id,
         name: m.name && m.name !== m.id ? m.name : (catalogName ?? m.name),
         reasoning: m.reasoning,
         enabled: hasScoped ? modelEnabled(enabledPatterns, m.provider, m.id) : true,
+        ...(billing ? { billing } : {}),
         ...(avail !== undefined ? { available: avail } : {}),
       };
     });

@@ -18,6 +18,7 @@ import type {
   ModelInfo, AgentCommand, AgentModel, SessionSource, UsageInfo, SessionStatsInfo, PromptMode, Disposition, StopReason, Usage, EventOf, ForkPoint, ForkToTabPlan,
 } from "../types.ts";
 import { PI_TOOLS } from "./tools.ts";
+import { resolvePiBilling } from "../billing.ts";
 import { userText } from "./skill.ts";
 import { typedText } from "../../skill.ts";
 import { isSystemEnvelope } from "../../envelopes.ts";
@@ -294,8 +295,16 @@ export class PiAdapter implements ProviderAdapter {
 
   private emitModel(model: ModelInfo): void {
     this.currentModel = model;
+    const billing = resolvePiBilling({ provider: model.provider, agentDir: agentDir(), env: process.env });
     this.emit({ type: "model", model });
-    this.emit({ type: "capabilities", capabilities: { images: model.input.includes("image") } });
+    this.emit({ type: "billing", billing });
+    this.emit({
+      type: "capabilities",
+      capabilities: {
+        images: model.input.includes("image"),
+        cost: billing?.kind !== "oauth" && billing?.kind !== "local",
+      },
+    });
   }
 
   private async refreshState(): Promise<void> {
@@ -929,16 +938,19 @@ export class PiAdapter implements ProviderAdapter {
       list.map((m: Rec) => ({ provider: String(m.provider), id: String(m.id), baseUrl: m.baseUrl })),
       { agentDirPath: agentDir() },
     );
+    const dir = agentDir();
     return list.map((m: Rec) => {
       const provider = String(m.provider);
       const id = String(m.id);
       const avail = availability.get(`${provider}/${id}`);
+      const billing = resolvePiBilling({ provider, agentDir: dir, env: process.env })?.kind;
       return {
         provider,
         id,
         name: String(m.name ?? m.id),
         reasoning: m.reasoning === true,
         enabled: hasScoped ? modelEnabled(enabled, provider, id) : true,
+        ...(billing ? { billing } : {}),
         ...(avail !== undefined ? { available: avail } : {}),
       };
     });

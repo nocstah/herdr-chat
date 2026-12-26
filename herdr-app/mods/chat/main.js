@@ -113,7 +113,7 @@ import { fileLink, resolveFilePath } from "./paths.js";
 import { buildChatSessionIndex, extractSessionTokens, linkSessions, resolveSessionTarget, sessionLink } from "./session-links.js";
 import { findAutoRan, hasTabBlock, localFolderCandidates, oneLine as bangLine, pickLocalSpace, pickSpawnTerminalCommand, runLink, runMarkKey, shouldSpawnTerminalWindow, tabScript, terminalScript } from "./bang.js";
 import { Find, searchLoaded } from "./find.js";
-import { isLoopbackUrl, loopbackModelsUrl, parseOpenAiModelsPayload, prepareModelPicker } from "./model-picker.js";
+import { buildHandoffBrief, formatProviderTab, isLoopbackUrl, loopbackModelsUrl, parseOpenAiModelsPayload, prepareModelPicker } from "./model-picker.js";
 import { buildRows, cardLive, defaultOpen, groupCards, plainProgress } from "./rows.js";
 import { space } from "./space.js";
 import { ACTIVITY_HEIGHT_MIN, activityDrawer, backgroundStrip, clampActivityHeight, editingQueuedBar, effortLabel, emptyState, micButton, planStrip, plusButton, preparingState, queueChips, queueLabels, sharedUnavailableState, underRow, widgetTray } from "./chrome.js";
@@ -207,7 +207,7 @@ const VIEW_IN_PLACE = new Set(["persistent", "compact", "clear", "context", "ini
 // A model provider's name for the model picker's scope tabs: its id with the dashes
 // out. The agent names its providers (two Claude Code logins are two providers, so an
 // account is a tab); the mod names none of them.
-const modelTab = (p) => p.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+const modelTab = formatProviderTab;
 
 const LINE_IDS = new WeakMap();
 let NEXT_LINE_ID = 0;
@@ -4126,6 +4126,15 @@ export default class HerdrChat extends View {
         const { providers, tabs, rows } = prepareModelPicker(models, { current: cur, isJarvis, modelTab });
         const picker = new Picker("model", "Model", rows(null), (it, cx) => {
           this.closePicker(cx);
+          if (it.m?.handoff) {
+            this.openBillingHandoffPicker(it.m, cx);
+            return;
+          }
+          const curBilling = this.store.state.billing?.kind ?? null;
+          if (it.m?.billing === "api" && curBilling && curBilling !== "api") {
+            this.openLiveApiConfirmPicker(it, cx);
+            return;
+          }
           this.fire("set_model", { provider: it.m.provider, modelId: it.m.id }, cx);
         }, {
           hint: keyHint("model"),
@@ -4138,6 +4147,163 @@ export default class HerdrChat extends View {
         this.openPicker(picker, cx);
       } catch (e) {
         this.flash(`models: ${message(e)}`, cx);
+      }
+    });
+  }
+
+  openLiveApiConfirmPicker(it, cx) {
+    const items = [
+      {
+        value: "confirm",
+        label: `Switch to API credits · ${it.label}`,
+        detail: `${it.m.provider}/${it.m.id} · uses API credits instead of your subscription`,
+        twoLine: true,
+      },
+      { value: "cancel", label: "Cancel", detail: "Stay on current billing mode", twoLine: true },
+    ];
+    this.openPicker(new Picker("confirm-api", "Switch to API credits?", items, (choice, cx2) => {
+      this.closePicker(cx2);
+      if (choice.value === "confirm") {
+        this.fire("set_model", { provider: it.m.provider, modelId: it.m.id }, cx2);
+      }
+    }), cx);
+  }
+
+  openBillingHandoffPicker(model, cx) {
+    const handoff = model?.handoff;
+    if (!handoff) return;
+    const toApi = handoff.targetBilling === "api";
+    const modeWord = toApi ? "API credits" : "Subscription";
+    const title = `Switch to ${modeWord} · ${model.name || model.id}`;
+    const items = [
+      {
+        value: "handoff",
+        label: `Open linked ${modeWord} tab with context handoff`,
+        detail: "Creates a compact context brief and opens a separate isolated tab (keeps this tab intact)",
+        twoLine: true,
+      },
+      {
+        value: "fresh",
+        label: `Open fresh ${modeWord} tab (no context)`,
+        detail: `Starts a clean ${modeWord} session in this folder`,
+        twoLine: true,
+      },
+      { value: "cancel", label: "Cancel", detail: "Stay on this tab", twoLine: true },
+    ];
+    this.openPicker(new Picker("billing-handoff", title, items, (choice, cx2) => {
+      this.closePicker(cx2);
+      if (choice.value === "handoff" || choice.value === "fresh") {
+        this.launchBillingHandoff(model, { withContext: choice.value === "handoff" }, cx2);
+      }
+    }), cx);
+  }
+
+  async runAgentctlJson(args) {
+    if (typeof herdr.exec !== "function") throw new Error("herdr.exec is unavailable");
+    const ah = typeof appHome === "function" ? appHome() : "";
+    const script = [
+      'cfg="$1/mods/inapse-spaces/config.json"; shift',
+      'ctl=""',
+      'if [ -f "$cfg" ]; then ctl=$(sed -nE \'s/.*"agentctl"[[:space:]]*:[[:space:]]*"([^"]+)".*/\\1/p\' "$cfg" | head -n 1); fi',
+      'if [ -z "$ctl" ] || [ ! -x "$ctl" ]; then',
+      '  if [ -x "$HOME/.local/bin/agentctl" ]; then ctl="$HOME/.local/bin/agentctl"',
+      '  elif command -v agentctl >/dev/null 2>&1; then ctl="agentctl"',
+      '  else echo "agentctl not found" >&2; exit 127; fi',
+      'fi',
+      'exec "$ctl" "$@"',
+    ].join("\n");
+    const r = await herdr.exec("/bin/sh", ["-c", script, "sh", ah || "", ...args], { timeout: 15_000 });
+    if (r.code !== 0) {
+      throw new Error((r.stderr || r.stdout || `agentctl exit ${r.code}`).trim());
+    }
+    return JSON.parse((r.stdout || "{}").trim());
+  }
+
+  launchBillingHandoff(model, { withContext = false } = {}, cx) {
+    const handoff = model?.handoff;
+    if (!handoff) return;
+    if (this.remoteMachine?.()) {
+      this.flash("API handoff is available on local spaces only", cx);
+      return;
+    }
+    const me = this.myPane();
+    const sp = this.findPlace()?.space ?? (me ? spaces().find((x) => x.tabs.some((tb) => tb.id === me.tab))?.id ?? null : null);
+    const cwd = this.cwd ?? this.store.state.cwd ?? null;
+    const fromTab = focused()?.tab ?? me?.tab ?? null;
+    const toApi = handoff.targetBilling === "api";
+    const brief = withContext
+      ? buildHandoffBrief(this.store.items, {
+          providerName: this.providerName(),
+          modelName: this.store.state.model?.name ?? this.store.state.model?.id ?? "",
+          cwd: cwd ?? "",
+        })
+      : null;
+    if (brief) {
+      try { cx?.write_to_clipboard?.(brief); } catch {}
+    }
+
+    cx.spawn(async (cx2) => {
+      try {
+        let handoffFile = null;
+        if (brief && typeof herdr.writeTextFile === "function") {
+          const staged = await this.runAgentctlJson(["api-chat", "handoff-stage", "--json"]);
+          if (staged?.path && String(staged.path).startsWith("/")) {
+            await herdr.writeTextFile(staged.path, brief, "");
+            handoffFile = staged.path;
+          }
+        }
+        const prepArgs = toApi
+          ? [
+              "api-chat", "prepare", handoff.modelId || model.id,
+              "--agent", handoff.harness,
+              ...(cwd ? ["--cwd", cwd] : []),
+              ...(handoffFile ? ["--handoff-file", handoffFile] : []),
+              "--json",
+            ]
+          : [
+              "api-chat", "prepare-oauth", handoff.harness,
+              ...(cwd ? ["--cwd", cwd] : []),
+              ...(handoffFile ? ["--handoff-file", handoffFile] : []),
+              "--json",
+            ];
+        const res = await this.runAgentctlJson(prepArgs);
+        if (!Array.isArray(res?.argv) || !res.argv.length) {
+          throw new Error("Could not prepare launch command for target billing mode.");
+        }
+        const tabName = res.tabName || (toApi ? `API · ${this.providerName()}` : this.providerName());
+        const tabArgs = {
+          name: tabName,
+          ...(sp ? { space: sp } : {}),
+          ...(cwd ? { folder: cwd } : {}),
+          argv: res.argv,
+        };
+        const wantChat = this.view && sp && typeof herdr.exec === "function" && shared("herdr-chat.instant-launch") === 1;
+        if (wantChat) {
+          const r = await herdr.exec("herdr-app", ["do", "tab.new", JSON.stringify({ ...tabArgs, focus: false })], { timeout: 5000 });
+          const made = r.code === 0 ? JSON.parse(r.stdout || "null") : null;
+          if (made?.terminal && made?.tab && made?.space) {
+            const launchesKey = "inapse-spaces.chat-launches";
+            const now = Date.now();
+            const recent = Object.values(shared(launchesKey) ?? {})
+              .filter((x) => typeof x?.terminal === "string" && Number.isSafeInteger(x.at) && now - x.at < 15000)
+              .slice(-15);
+            const req = { provider: handoff.harness, space: made.space, tab: made.tab, terminal: made.terminal, from: fromTab, folder: cwd, at: now };
+            setShared(launchesKey, Object.fromEntries([...recent, req].map((x) => [x.terminal, x])));
+            run(`new-chat.wake:${made.terminal}`);
+          } else {
+            run("tab.new", tabArgs);
+          }
+        } else {
+          run("tab.new", tabArgs);
+        }
+        this.flash(
+          withContext
+            ? `Opened ${tabName} with context handoff`
+            : `Opened ${tabName}`,
+          cx2,
+        );
+      } catch (e) {
+        this.flash(`Billing switch failed: ${message(e)}`, cx2);
       }
     });
   }

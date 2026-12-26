@@ -49,6 +49,7 @@ import {
 } from "./swarm.ts";
 import type { SwarmActionRequest, SwarmMemberTranscript, SwarmSnapshot } from "./swarm.ts";
 import { ANTIGRAVITY_TOOLS } from "./tools.ts";
+import { API_CATALOG_BY_VENDOR, hasSavedApiKey, parseAgySettingsProvider, resolveAntigravityBilling } from "../billing.ts";
 import { firstLine } from "../../tools.ts";
 import { imageLines, pruneImages, saveImages, withImageLines } from "../sent-images.ts";
 import { waitForPrompt } from "../prompt-wait.ts";
@@ -57,7 +58,7 @@ import type { RewindList } from "../terminal-fork.ts";
 import type { PromptWait } from "../prompt-wait.ts";
 import { AgentError } from "../types.ts";
 import type {
-  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BackgroundDetail, Capabilities, Disposition, ForkPoint, ForkToTabPlan, ImageBlock,
+  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BackgroundDetail, BillingInfo, Capabilities, Disposition, ForkPoint, ForkToTabPlan, ImageBlock,
   NormalizedEvent, PermissionChoice, PermissionMode, PromptMode, ProviderAdapter, QuotaWarning, SessionSource, StartInfo, UsageInfo,
 } from "../types.ts";
 
@@ -513,6 +514,9 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     this.opts.log(`terminal ${this.opts.terminal}: ${msg}`);
   }
 
+  private billingNow: BillingInfo | null = null;
+  private agySettingsArg: string | null = null;
+
   private defaultDataDir(): string {
     if (this.dataDir) return this.dataDir;
     const pid = this.tuiPid() ?? this.fg?.pid;
@@ -520,6 +524,35 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     if (override) return override;
     const home = (pid ? this.io.env(pid, "HOME") : null) ?? homedir();
     return join(home, ".gemini", "antigravity-cli");
+  }
+
+  private refreshBilling(bannerText?: string | null): void {
+    const pid = this.tuiPid() ?? this.fg?.pid ?? null;
+    const argv = pid ? this.io.argv(pid) : (this.fg?.argv ?? []);
+    const parsed = parseAgySettingsProvider(argv);
+    if (parsed.rawArg) this.agySettingsArg = parsed.rawArg;
+    const env: Record<string, string | null | undefined> = pid
+      ? {
+          GEMINI_API_KEY: this.io.env(pid, "GEMINI_API_KEY") ? "1" : null,
+          GOOGLE_API_KEY: this.io.env(pid, "GOOGLE_API_KEY") ? "1" : null,
+          AGY_ADC_AUTH: this.io.env(pid, "AGY_ADC_AUTH"),
+          GOOGLE_GENAI_USE_VERTEXAI: this.io.env(pid, "GOOGLE_GENAI_USE_VERTEXAI"),
+        }
+      : {
+          GEMINI_API_KEY: process.env.GEMINI_API_KEY ? "1" : null,
+          GOOGLE_API_KEY: process.env.GOOGLE_API_KEY ? "1" : null,
+          AGY_ADC_AUTH: process.env.AGY_ADC_AUTH,
+          GOOGLE_GENAI_USE_VERTEXAI: process.env.GOOGLE_GENAI_USE_VERTEXAI,
+        };
+    const next = resolveAntigravityBilling({ argv, dataDir: this.defaultDataDir(), env, bannerText });
+    if (this.billingNow?.kind === next.kind && this.billingNow?.label === next.label && this.billingNow?.provider === next.provider) return;
+    const kindChanged = this.billingNow !== null && this.billingNow.kind !== next.kind;
+    this.billingNow = next;
+    this.emit({ type: "billing", billing: next });
+    if (kindChanged) {
+      this.catalogAt = 0;
+      void this.loadCatalog(true);
+    }
   }
 
   // ---------------------------------------------------------------- the terminal
@@ -1723,7 +1756,11 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
 
   private runModelsCmd(): Promise<AgyModelGroup[]> {
     return new Promise((resolve) => {
-      const p = spawn(this.opts.command || "agy", ["models"], { cwd: this.opts.cwd, stdio: ["ignore", "pipe", "pipe"] });
+      const apiMode = this.billingNow?.kind === "api" && this.billingNow.provider === "google";
+      const args = apiMode
+        ? ["--no-server", "--settings", this.agySettingsArg || '{"modelProvider":"gemini"}', "models"]
+        : ["models"];
+      const p = spawn(this.opts.command || "agy", args, { cwd: this.opts.cwd, stdio: ["ignore", "pipe", "pipe"] });
       let stdout = "";
       const timer = setTimeout(() => p.kill(), 12_000);
       p.stdout.on("data", (d) => (stdout += d));
@@ -2018,9 +2055,11 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     this.watch();
     await Promise.race([this.snapshot, new Promise((r) => setTimeout(r, 5000))]);
     if (!this.live) throw new AgentError(`Terminal ${this.opts.terminal} has ended.`, true);
+    this.refreshBilling();
     // Warm the model catalog in the background so effort tiers and model names populate quickly.
     void this.loadCatalog();
     await this.checkSession();
+    this.refreshBilling();
     if (!this.file && session && existsSync(session)) {
       this.file = session;
       this.emit({ type: "session", id: this.conversationId, file: session });
@@ -2781,6 +2820,8 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
   }
 
   async listModels(): Promise<AgentModel[]> {
+    this.refreshBilling();
+    const activeKind = this.billingNow?.kind ?? "oauth";
     const groups = await this.loadCatalog();
     const out: AgentModel[] = groups.map((g) => ({
       provider: g.provider,
@@ -2788,10 +2829,34 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       name: g.name,
       reasoning: g.efforts.length > 0,
       enabled: true,
+      billing: activeKind,
     }));
     if (this.modelNow && !findModelGroup(groups, this.modelNow)) {
       const { info } = modelInfoOf(this.modelNow);
-      out.unshift({ provider: info.provider, id: info.id, name: info.name, reasoning: Boolean(this.effortNow), enabled: true });
+      out.unshift({ provider: info.provider, id: info.id, name: info.name, reasoning: Boolean(this.effortNow), enabled: true, billing: activeKind });
+    }
+    if (activeKind !== "api" && hasSavedApiKey("gemini")) {
+      for (const entry of API_CATALOG_BY_VENDOR.gemini) {
+        out.push({
+          provider: "google-api",
+          id: entry.id,
+          name: entry.name,
+          reasoning: entry.reasoning,
+          enabled: true,
+          billing: "api",
+          handoff: { harness: "antigravity", targetBilling: "api", apiVendor: "gemini", modelId: entry.id },
+        });
+      }
+    } else if (activeKind === "api") {
+      out.push({
+        provider: "google-oauth",
+        id: "default",
+        name: "Antigravity Subscription (Default)",
+        reasoning: true,
+        enabled: true,
+        billing: "oauth",
+        handoff: { harness: "antigravity", targetBilling: "oauth", modelId: "" },
+      });
     }
     return out;
   }
@@ -2853,7 +2918,10 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
   }
 
   async commands(): Promise<AgentCommand[]> {
-    return VIEW_COMMANDS.map(([name, description]) => ({ name, description, source: "extension" as const }));
+    const apiMode = this.billingNow?.kind === "api";
+    return VIEW_COMMANDS
+      .filter(([name]) => !apiMode || (name !== "usage" && name !== "credits"))
+      .map(([name, description]) => ({ name, description, source: "extension" as const }));
   }
 
   async usage(): Promise<UsageInfo> {

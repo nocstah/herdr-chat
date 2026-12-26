@@ -30,7 +30,7 @@ import type { ModUi } from "./modui.ts";
 import { presentTool, prettyArgs } from "./tools.ts";
 import { AgentError } from "./providers/types.ts";
 import type {
-  ProviderAdapter, AdapterHost, NormalizedEvent, EventOf, Capabilities, Ask, AskAnswer, ModelInfo, PermissionChoice, Question, AgentModel, ForkPoint, ForkToTabPlan, PlanLimits, Background, QuotaWarning, SwarmSnapshot, ArtifactEntry, BtwState, BtwThread, SessionStatsInfo,
+  ProviderAdapter, AdapterHost, NormalizedEvent, EventOf, Capabilities, Ask, AskAnswer, ModelInfo, PermissionChoice, Question, AgentModel, ForkPoint, ForkToTabPlan, PlanLimits, Background, QuotaWarning, SwarmSnapshot, ArtifactEntry, BtwState, BtwThread, SessionStatsInfo, BillingInfo,
 } from "./providers/types.ts";
 import { BtwManager } from "./btw.ts";
 import { QuickReplies, QuickReplyStore, digestReply, quickDigest, quickQuestion, wantsQuickReply } from "./quick-reply.ts";
@@ -147,6 +147,7 @@ export type ChatState = {
   sessionName: string | null;
   agentVersion: string | null;
   model: ModelInfo | null;
+  billing: BillingInfo | null;
   thinking: string | null;
   /** The agent's current plan (Timeline.plan), shown above the composer; null: none. */
   plan: Plan | null;
@@ -654,7 +655,7 @@ export class Chat {
     });
     this.state = {
       phase: "starting", error: null, cwd: opts.cwd, sessionFile: opts.session, sessionName: null, agentVersion: null,
-      model: null, thinking: null, plan: null, usage: null, queue: { steering: [], followUp: [] }, dialog: null, dialogsPending: 0,
+      model: null, billing: null, thinking: null, plan: null, usage: null, queue: { steering: [], followUp: [] }, dialog: null, dialogsPending: 0,
       statuses: [], widgets: [], title: null, editorText: null, commands: [],
       provider: this.adapter.id, providerName: this.adapter.name, capabilities: structuredClone(this.adapter.capabilities), permissionMode: null,
       handoff: null, conflict: null, git: null, background: null, quotaWarning: null, activityText: null, activityLog: [], swarm: null, artifacts: [], btw: null, modUi: null, media: [],
@@ -1585,6 +1586,9 @@ export class Chat {
           if (this.state.thinking === "persistent") this.set({ thinking: null });
         }
         this.set({ model: ev.model });
+        return;
+      case "billing":
+        this.set({ billing: ev.billing });
         return;
       case "thinking":
         if (ev.level !== "persistent") this.beforePersistent = ev.level;

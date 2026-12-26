@@ -36,12 +36,13 @@ import type { PromptWait } from "../prompt-wait.ts";
 import type { CodexPrompt, CodexRow } from "./screen.ts";
 import { readImageFileLazy } from "./adapter.ts";
 import { CODEX_TOOLS } from "./tools.ts";
+import { API_CATALOG_BY_VENDOR, hasSavedApiKey, resolveCodexBilling } from "../billing.ts";
 import { isSystemEnvelope } from "../../envelopes.ts";
 import { createTailCursor, readJsonlFrom, resetTailCursor, TailGuard, type JsonlTailCursor, type OversizedLineInfo } from "../../jsonl.ts";
 import { makeJsonlLazyImage } from "../../image-cache.ts";
 import { AgentError } from "../types.ts";
 import type {
-  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BtwContext, Capabilities, Disposition, ForkToTabPlan, ImageBlock, NormalizedEvent,
+  AdapterHost, AdapterOptions, AgentCommand, AgentModel, Ask, AskAnswer, BillingInfo, BtwContext, Capabilities, Disposition, ForkToTabPlan, ImageBlock, NormalizedEvent,
   PromptMode, ProviderAdapter, SessionSource, StartInfo, UsageInfo, SwarmActionRequest, ArtifactReviewRequest,
 } from "../types.ts";
 
@@ -724,9 +725,29 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     }
   }
 
+  private billingNow: BillingInfo | null = null;
+
   private home(): string {
     if (this.fg) return resolveCodexHome(this.fg.pid, this.io);
     return process.env.CODEX_HOME ?? join(homedir(), ".codex");
+  }
+
+  private refreshBilling(): void {
+    const pid = this.tuiPid() ?? this.fg?.pid ?? null;
+    const codexHome = this.home();
+    const env: Record<string, string | null | undefined> = pid
+      ? {
+          OPENAI_API_KEY: this.io.env(pid, "OPENAI_API_KEY") ? "1" : null,
+          CODEX_API_KEY: this.io.env(pid, "CODEX_API_KEY") ? "1" : null,
+        }
+      : {
+          OPENAI_API_KEY: process.env.OPENAI_API_KEY ? "1" : null,
+          CODEX_API_KEY: process.env.CODEX_API_KEY ? "1" : null,
+        };
+    const next = resolveCodexBilling({ codexHome, env });
+    if (this.billingNow?.kind === next.kind && this.billingNow?.label === next.label && this.billingNow?.provider === next.provider) return;
+    this.billingNow = next;
+    this.emit({ type: "billing", billing: next });
   }
 
   private tail(): void {
@@ -997,6 +1018,7 @@ export class CodexTerminalAdapter implements ProviderAdapter {
     await Promise.race([this.snapshot, new Promise((r) => setTimeout(r, 5000))]);
     if (!this.live) throw new AgentError(`Terminal ${this.opts.terminal} has ended.`, true);
     await this.checkSession();
+    this.refreshBilling();
     if (!this.file && session && existsSync(session)) {
       this.file = session;
       this.thread = UUID.exec(basename(session))?.[0] ?? null;
@@ -1221,9 +1243,43 @@ export class CodexTerminalAdapter implements ProviderAdapter {
 
   /** Codex's /model picker's models (models.ts), and the current one if the catalog hides it. */
   async listModels(): Promise<AgentModel[]> {
-    return codexModels(this.home())
+    this.refreshBilling();
+    const activeKind = this.billingNow?.kind ?? "oauth";
+    const base: AgentModel[] = codexModels(this.home())
       .filter((m) => m.listed || m.id === this.modelNow)
-      .map((m) => ({ provider: "openai", id: m.id, name: m.name, reasoning: m.efforts.length > 0, enabled: true, ...(m.efforts.includes("persistent") ? { persistent: true } : {}) }));
+      .map((m) => ({
+        provider: "openai",
+        id: m.id,
+        name: m.name,
+        reasoning: m.efforts.length > 0,
+        enabled: true,
+        billing: activeKind,
+        ...(m.efforts.includes("persistent") ? { persistent: true } : {}),
+      }));
+    if (activeKind !== "api" && activeKind !== "team" && hasSavedApiKey("openai")) {
+      for (const entry of API_CATALOG_BY_VENDOR.openai) {
+        base.push({
+          provider: "openai-api",
+          id: entry.id,
+          name: entry.name,
+          reasoning: entry.reasoning,
+          enabled: true,
+          billing: "api",
+          handoff: { harness: "codex", targetBilling: "api", apiVendor: "openai", modelId: entry.id },
+        });
+      }
+    } else if (activeKind === "api" || activeKind === "team") {
+      base.push({
+        provider: "openai-oauth",
+        id: "default",
+        name: "ChatGPT Subscription (Default)",
+        reasoning: true,
+        enabled: true,
+        billing: "oauth",
+        handoff: { harness: "codex", targetBilling: "oauth", modelId: "" },
+      });
+    }
+    return base;
   }
 
   /** The Codex TUI's process in the terminal (the foreground, or one under it). */
