@@ -156,7 +156,7 @@ import {
 import { galleryNarrowBar, galleryPanel } from "./gallery.js";
 import { bgDetailLines, bgTicking } from "./background.js";
 import { openExternalFolder, openFile, openFolder, resolveRelativeFallback } from "./files.js";
-import { Composer } from "./composer.js";
+import { Composer, composerRenderSnapshot, shouldNotifyOnComposerChange } from "./composer.js";
 import { Picker, menuView, slashItems, wheel as wheelMenu } from "./menus.js";
 import { DialogCard } from "./dialogs.js";
 import { Debug } from "./debug.js";
@@ -505,11 +505,26 @@ export default class HerdrChat extends View {
     this.ranBangs = new Map();
     this.ranBangsLoadedKey = null;
     this.persistedRanBangs = {};
+    this._lastComposerRenderSig = null;
+    this._tickSnap = null;
+    this.filesDebounceTimer = null;
     this.composer = new Composer(cx, {
       placeholder: `Message ${PROVIDER_NAMES[this.provider ?? DEFAULT_PROVIDER] ?? "the agent"}…`,
-      onChange: (cx) => {
-        if (this.launch?.queued) this.cancelStartupSend(cx);
-        this.updateMenu(cx); this.rebalancePastes(cx); this.debug.mark(); cx.notify();
+      onChange: (cx, meta = {}) => {
+        const prevSig = this._lastComposerRenderSig;
+        let startupCancelled = false;
+        if (this.launch?.queued) {
+          this.cancelStartupSend(cx);
+          startupCancelled = true;
+        }
+        this.updateMenu(cx);
+        this.rebalancePastes(cx);
+        this.debug.mark();
+        const nextSig = this.composerRenderSig();
+        this._lastComposerRenderSig = nextSig;
+        if (shouldNotifyOnComposerChange(prevSig, nextSig, { ...meta, startupCancelled })) {
+          cx.notify();
+        }
       },
       onPasteOther: (cx) => this.pasteImage(cx, { silentIfEmpty: true }),
       onPasteCollapse: (text, cx) => this.collapsePaste(text, cx),
@@ -627,13 +642,55 @@ export default class HerdrChat extends View {
     this.notifyChat(cx, nested);
   }
 
+  composerRenderSig() {
+    const working = Boolean(this.store?.working?.());
+    return composerRenderSnapshot(this.composer, {
+      picker: this.picker,
+      launchQueued: Boolean(this.launch?.queued),
+      hasDialog: Boolean(this.store?.state?.dialog),
+      hasRunAsk: Boolean(this.runAsk),
+      editingQueued: Boolean(this.editingQueued),
+      peekMode: Boolean(this.peekMode),
+      hasFlash: Boolean(this.flashText),
+      working,
+      stoppable: working || Boolean(this.hasRunningBang?.()),
+    });
+  }
+
+  _snapPanes() {
+    if (!this._tickSnap) return panes();
+    return (this._tickSnap.panes ??= panes());
+  }
+
+  _snapSpaces() {
+    if (!this._tickSnap) return spaces();
+    return (this._tickSnap.spaces ??= spaces());
+  }
+
+  _snapFocused() {
+    if (!this._tickSnap) return focused();
+    if (this._tickSnap.focused === undefined) this._tickSnap.focused = focused();
+    return this._tickSnap.focused;
+  }
+
+  _snapTerminals() {
+    if (!this._tickSnap) return terminals();
+    return (this._tickSnap.terminals ??= terminals());
+  }
+
+  _snapWindow() {
+    if (!this._tickSnap) return appWindow();
+    if (this._tickSnap.win === undefined) this._tickSnap.win = appWindow();
+    return this._tickSnap.win;
+  }
+
   // ---- where this chat lives ---------------------------------------------------
 
   // This chat's pane, tab and space, or null until known. Never guessed from
   // focus (feedback row 12): lookupPlace() reads it from the layout document.
   findPlace() {
     if (!this.place) return null;
-    const p = panes().find((x) => x.pane === this.place.pane);
+    const p = this._snapPanes().find((x) => x.pane === this.place.pane);
     if (!p) {
       this.log(`place lost: pane ${this.place.pane} is gone`);
       this.place = null;
@@ -642,7 +699,7 @@ export default class HerdrChat extends View {
     }
     // A whole tab can move between spaces without changing its id. Never
     // reuse the last space when the new layout has not arrived yet.
-    const liveSpace = spaces().find((sp) => sp.tabs.some((x) => x.id === p.tab))?.id;
+    const liveSpace = this._snapSpaces().find((sp) => sp.tabs.some((x) => x.id === p.tab))?.id;
     if (!liveSpace) {
       this.place = null;
       this.placeFrom = null;
@@ -729,7 +786,7 @@ export default class HerdrChat extends View {
     const me = this.myPane();
     const name = this.displayName();
     if (!me || name === "New chat") return;
-    const tab = spaces().flatMap((sp) => sp.tabs).find((t) => t.id === me.tab);
+    const tab = this._snapSpaces().flatMap((sp) => sp.tabs).find((t) => t.id === me.tab);
     if (!tab) return;
     const locked = shared("inapse-spaces.names")?.tabs?.[me.tab]?.u === 1;
     if (locked && tab.named) { this.tabName = null; this.tabAutoNamed = true; return; }
@@ -745,7 +802,7 @@ export default class HerdrChat extends View {
   }
 
   myPane() {
-    return this.place ? panes().find((p) => p.pane === this.place.pane) ?? null : null;
+    return this.place ? this._snapPanes().find((p) => p.pane === this.place.pane) ?? null : null;
   }
 
   // The terminal view's terminal as this app names it: "t5", or "cypherpunk/t5" in that machine's
@@ -756,7 +813,7 @@ export default class HerdrChat extends View {
 
   hostPane() {
     const term = hostTerminal(this.chat);
-    return term ? panes().find((p) => p.terminal === term.address) ?? null : null;
+    return term ? this._snapPanes().find((p) => p.terminal === term.address) ?? null : null;
   }
 
   // Zoom another pane of this tab over the rest (a hand-off's terminal, the
@@ -771,8 +828,8 @@ export default class HerdrChat extends View {
     const w = this.zoomWant;
     const me = this.myPane();
     if (!w || !me) return;
-    if (focused()?.tab !== me.tab) return; // not while another tab shows
-    const target = w.pane ? panes().find((p) => p.pane === w.pane) : me;
+    if (this._snapFocused()?.tab !== me.tab) return; // not while another tab shows
+    const target = w.pane ? this._snapPanes().find((p) => p.pane === w.pane) : me;
     if (!target || Boolean(target.zoomed) === w.on || Date.now() > w.until) {
       this.zoomWant = null;
       return;
@@ -805,13 +862,24 @@ export default class HerdrChat extends View {
   }
 
   tick(cx) {
+    this._tickSnap = {};
+    try {
+      this._tickBody(cx);
+    } finally {
+      this._tickSnap = null;
+    }
+  }
+
+  _tickBody(cx) {
     this.checkStartup(cx);
     const me = this.myPane();
+    const curFocus = this._snapFocused();
+    const win = this._snapWindow();
     // Layout moves only while this tab is the shown one: a chat in a
     // background tab must never pull the person over to it.
-    const shown = Boolean(me) && focused()?.tab === me.tab;
-    this.memory.observe(cx, shown && appWindow()?.active !== false && appWindow()?.visible !== false &&
-      (!this.view || this.face === "chat") && (focused()?.pane === me.pane || !panes().some(p => p.tab === me.tab && p.zoomed && p.pane !== me.pane)));
+    const shown = Boolean(me) && curFocus?.tab === me.tab;
+    this.memory.observe(cx, shown && win?.active !== false && win?.visible !== false &&
+      (!this.view || this.face === "chat") && (curFocus?.pane === me.pane || !this._snapPanes().some(p => p.tab === me.tab && p.zoomed && p.pane !== me.pane)));
     const idleBg = !shown
       && Boolean(this.place)
       && !this.handoff
@@ -832,7 +900,7 @@ export default class HerdrChat extends View {
     this.applyZoom();
     if (this.store.loaded && !this.sub && !this.view && !this.sharedChat) this.renameTab();
     let changed = false;
-    const zk = `${Boolean(me?.zoomed)}:${panes().find((p) => p.tab === me?.tab && p.zoomed)?.pane ?? ""}`;
+    const zk = `${Boolean(me?.zoomed)}:${this._snapPanes().find((p) => p.tab === me?.tab && p.zoomed)?.pane ?? ""}`;
     if (zk !== this.lastZoomed) { this.lastZoomed = zk; this.debug.mark(); } // the dump shows it
     if (!this.sub && !this.sharedChat) {
       if (this.healHost(cx)) changed = true;
@@ -860,8 +928,8 @@ export default class HerdrChat extends View {
       this.bgDetail = null;
       changed = true;
     }
-    const visible = appWindow()?.visible !== false;
-    if (visible && (bgTicking(this.store.state.background) || this.bgOpenId)) {
+    const visible = win?.visible !== false;
+    if (visible && (shown || this.bgOpenId) && (bgTicking(this.store.state.background) || this.bgOpenId)) {
       const sec = Math.floor(Date.now() / 1000);
       if (sec !== this.bgSecond) {
         this.bgSecond = sec;
@@ -878,7 +946,7 @@ export default class HerdrChat extends View {
     // The hand-off's terminal (in its dialog): finished, back to the chat (the
     // host resumes the agent by itself).
     if (this.handoff?.terminal) {
-      const t = terminals().find((x) => x.address === this.handoff.terminal);
+      const t = this._snapTerminals().find((x) => x.address === this.handoff.terminal);
       // terminals() learns of a new terminal a moment after hc run returns.
       if (t?.state === "live") this.handoff.seen = true;
       const gone = this.handoff.seen ? t?.state !== "live" : Date.now() - this.handoff.at > 15000;
@@ -889,9 +957,10 @@ export default class HerdrChat extends View {
     if (this.store.loaded && !this.handoffChecked && Date.now() - (this.loadedAt ?? 0) > 1500) {
       this.handoffChecked = true;
       const h = this.store.state.handoff;
-      const live = (a) => terminals().some((x) => x.address === a && x.state === "live");
+      const liveTerms = this._snapTerminals();
+      const live = (a) => liveTerms.some((x) => x.address === a && x.state === "live");
       if (this.store.state.phase === "handoff" && h && !this.handoff) {
-        const tui = h.terminal ?? terminals().find((x) => x.state === "live" && x.labels?.["herdr-chat.tui"] === this.chat)?.address ?? null;
+        const tui = h.terminal ?? liveTerms.find((x) => x.state === "live" && x.labels?.["herdr-chat.tui"] === this.chat)?.address ?? null;
         if (h.terminal && !live(h.terminal)) {
           this.log(`the hand-off's terminal ${h.terminal} is gone: resume`);
           this.fire("resume", {}, cx);
@@ -904,9 +973,9 @@ export default class HerdrChat extends View {
     if (this.olderWanted && !this.loadingOlder && this.conn.status === "connected") this.fetchOlder(cx);
     // The editor, zoomed over the tab; closed, its pane goes (and the zoom with it): back to the chat.
     if (this.editorTerm) {
-      const t = terminals().find((x) => x.address === this.editorTerm.address);
+      const t = this._snapTerminals().find((x) => x.address === this.editorTerm.address);
       if (t?.state === "live") this.editorTerm.seen = true;
-      const tp = !this.editorTerm.focused && panes().find((p) => p.terminal === this.editorTerm.address);
+      const tp = !this.editorTerm.focused && this._snapPanes().find((p) => p.terminal === this.editorTerm.address);
       if (tp && shown) { run("pane.focus", { pane: tp.pane }); this.zoomPane(tp.pane, true); this.editorTerm.focused = true; }
       if (this.editorTerm.seen ? t?.state !== "live" : Date.now() - this.editorTerm.at > 15000) {
         this.editorTerm = null;
@@ -939,9 +1008,9 @@ export default class HerdrChat extends View {
     if (this.mirrorWanted?.size) this.loadMirrors(cx);
     if (this.lazyWanted?.size && !this.lazyLoading && this.conn.status === "connected") this.loadLazyImages(cx);
     if (!this.sharedChat && Date.now() - (this.sweptAt ?? 0) > 30000) this.sweepOrphans(cx);
-    // Elapsed seconds (thinking, the activity line) while Pi works: data, once a second while visible.
+    // Elapsed seconds (thinking, the activity line) while working: once a second only when this tab is shown.
     const sec = Math.floor(Date.now() / 1000);
-    if (visible && (this.store.working() || this.store.state.dialog) && sec !== this.lastSec) { this.lastSec = sec; changed = true; }
+    if (visible && shown && (this.store.working() || this.store.state.dialog) && sec !== this.lastSec) { this.lastSec = sec; changed = true; }
     if (this.copiedAt.size) for (const [k, at] of this.copiedAt) if (Date.now() - at > 1500) {
       this.copiedAt.delete(k);
       this._copiedVer++;
@@ -950,7 +1019,7 @@ export default class HerdrChat extends View {
     }
     if (this.flashText && Date.now() - this.flashText.at > 6000) { this.flashText = null; changed = true; }
     if (this.confirmClose && Date.now() - this.confirmClose > 10000) { this.confirmClose = null; changed = true; }
-    if (this.store.state.dialog?.timeoutAt) changed = true;
+    if (visible && shown && this.store.state.dialog?.timeoutAt) changed = true;
     if (changed) { this.debug.mark(); cx.notify(); }
   }
 
@@ -1032,14 +1101,15 @@ export default class HerdrChat extends View {
       h = this.hide = { terminal: term.address, at: Date.now(), pane: null, tab: null, hidden: null, checkedAt: 0, writes: [], errors: 0, stale: true };
       this.debug.mark();
     }
-    const sig = panes().filter((p) => p.tab === me.tab).map((p) => p.pane).sort().join(",");
+    const allPanes = this._snapPanes();
+    const sig = allPanes.filter((p) => p.tab === me.tab).map((p) => p.pane).sort().join(",");
     if (sig !== this.tabSig) { this.tabSig = sig; this.tabSigAt = Date.now(); h.stale = true; }
     // Quiet: no pane or tab moved in the last second, here or in any tab (see beforeAppRead).
-    const world = `${spaces().flatMap((s) => s.tabs.map((t) => t.id)).join(",")}|${panes().map((p) => p.pane).join(",")}`;
+    const world = `${this._snapSpaces().flatMap((s) => s.tabs.map((t) => t.id)).join(",")}|${allPanes.map((p) => p.pane).join(",")}`;
     if (world !== this.worldSig) { this.worldSig = world; this.worldSigAt = Date.now(); }
     const quiet = Date.now() - (this.tabSigAt ?? 0) > 400 && Date.now() - (this.worldSigAt ?? 0) > 1000;
     // Another client can drop the flag without moving a pane: checked every 5 s while the tab shows.
-    const period = focused()?.tab === me.tab ? 5000 : 30000;
+    const period = this._snapFocused()?.tab === me.tab ? 5000 : 30000;
     const due = h.stale || h.hidden !== true || Date.now() - h.checkedAt > period;
     if (h.busy || !quiet || !due || Date.now() - h.checkedAt < 900) return;
     h.busy = true;
@@ -3571,13 +3641,23 @@ export default class HerdrChat extends View {
   // ---- menus and pickers --------------------------------------------------------
 
   updateMenu(cx) {
+    const cancelFilesDebounce = () => {
+      if (this.filesDebounceTimer) {
+        try { this.filesDebounceTimer.cancel?.(); } catch {}
+        this.filesDebounceTimer = null;
+      }
+    };
     const w = this.composer.wanted();
     if (!w) {
+      this.filesToken = (this.filesToken ?? 0) + 1;
+      cancelFilesDebounce();
       this.composer.menu = null;
       return;
     }
     const prev = this.composer.menu;
     if (w.kind === "slash") {
+      this.filesToken = (this.filesToken ?? 0) + 1;
+      cancelFilesDebounce();
       const list = w.skillsOnly ? this.commandList().filter((c) => c.source === "skill") : this.commandList();
       const items = slashItems(list, w.query);
       const same = prev?.kind === "slash" && prev.query === w.query && prev.start === w.start;
@@ -3589,19 +3669,31 @@ export default class HerdrChat extends View {
     const menu = { kind: "files", query: w.query, items: prev?.kind === "files" ? prev.items : [], sel: 0, loading: true };
     this.composer.menu = menu;
     const token = (this.filesToken = (this.filesToken ?? 0) + 1);
-    cx.spawn(async (cx) => {
-      try {
-        const d = await this.req("files", { query: w.query, limit: 50 }, cx);
-        if (token !== this.filesToken || this.composer.menu !== menu) return;
-        menu.items = d?.files ?? [];
-        menu.loading = false;
-        if (!menu.items.length) this.composer.menu = null;
-      } catch {
-        if (this.composer.menu === menu) this.composer.menu = null;
-      }
-      this.debug.mark();
-      cx.notify();
-    });
+    cancelFilesDebounce();
+    const runQuery = (c) => {
+      if (this.closed || token !== this.filesToken || this.composer.menu !== menu) return;
+      c.spawn(async (cx2) => {
+        try {
+          const d = await this.req("files", { query: w.query, limit: 50 }, cx2);
+          if (token !== this.filesToken || this.composer.menu !== menu) return;
+          menu.items = d?.files ?? [];
+          menu.loading = false;
+          if (!menu.items.length) this.composer.menu = null;
+        } catch {
+          if (this.composer.menu === menu) this.composer.menu = null;
+        }
+        this.debug.mark();
+        cx2.notify();
+      });
+    };
+    if (typeof cx?.timer?.after === "function") {
+      this.filesDebounceTimer = cx.timer.after(60, (c) => {
+        this.filesDebounceTimer = null;
+        runQuery(c ?? cx);
+      });
+    } else {
+      runQuery(cx);
+    }
   }
 
   // The slash commands: the host's (built-ins, then the agent's).
@@ -8188,8 +8280,16 @@ export default class HerdrChat extends View {
       const ct = this.activityScroll.content_size();
       if (ct.height > 0 && off.y + vp.height >= ct.height - 2) this.activityFollow = true;
     }
+    this._lastComposerRenderSig = this.composerRenderSig();
     const bottom = v_flex().id("chat-bottom").w_full().gap(8)
-      .on_size_change((sz, cx) => { if (sz.height !== this.bottomH) { this.bottomH = sz.height; this.debug.mark(); } })
+      .on_size_change((sz, cx) => {
+        if (Math.abs(sz.height - (this.bottomH ?? 0)) > 0.5) {
+          const prevH = this.bottomH ?? 0;
+          this.bottomH = sz.height;
+          this.debug.mark();
+          if (prevH > 0) cx?.notify?.();
+        }
+      })
       .when(Boolean(dialogEl), (e) => e.child(dialogEl))
       .when(Boolean(sharedApproval), (e) => e.child(sharedApproval))
       .when(Boolean(quotaCard), (e) => e.child(quotaCard))

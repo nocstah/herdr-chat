@@ -20,7 +20,7 @@ import { div } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea } from "gpui-base";
 import { alpha, fileChip, icon, spinner, thumbnail } from "./util.js";
 import { formatMention } from "./file-picker.js";
-import { canUnpackInline, detectInsertedSpan, pasteChipTitle, pastePreviewLine, shouldCollapsePaste } from "./paste.js";
+import { canUnpackInline, pasteChipTitle, pastePreviewLine, shouldCollapsePaste } from "./paste.js";
 import { docChipBadge, docChipTooltip } from "./doc-logic.js";
 import { follow } from "./menus.js";
 import { keyHint } from "./shortcuts.js";
@@ -220,30 +220,32 @@ export class Composer {
       this.pasteRevision++;
       const before = this.value;
       const next = this.ta.value();
-      if (!this.suppressPasteCollapse && this.onPasteCollapse) {
-        const ins = detectInsertedSpan(before, next);
-        if (ins && shouldCollapsePaste(ins.inserted)) {
-          const restored = next.slice(0, ins.start) + next.slice(ins.end);
-          this.suppressPasteCollapse = true;
-          try {
-            const tokens = this.skillSpans(restored);
-            this.ta.set_value(tokens.length ? { text: restored, tokens } : restored);
-            this.ta.set_selected_range({ start: ins.start, end: ins.start });
-            this.value = restored;
-            this.cursor = ins.start;
-          } finally {
-            this.suppressPasteCollapse = false;
-          }
-          this.onPasteCollapse(ins.inserted, cx);
-          onChange?.(cx);
-          return;
+      const diff = diffEdit(before, next);
+      if (!this.suppressPasteCollapse && this.onPasteCollapse && diff.inserted && shouldCollapsePaste(diff.inserted)) {
+        const restored = next.slice(0, diff.start) + next.slice(diff.end);
+        this.suppressPasteCollapse = true;
+        try {
+          const tokens = this.skillSpans(restored);
+          this.ta.set_value(tokens.length ? { text: restored, tokens } : restored);
+          this.ta.set_selected_range({ start: diff.start, end: diff.start });
+          this.value = restored;
+          this.cursor = diff.start;
+        } finally {
+          this.suppressPasteCollapse = false;
         }
+        this.onPasteCollapse(diff.inserted, cx);
+        onChange?.(cx, { before, next: restored, collapsed: true, pillConverted: false, historyCleared: false });
+        return;
       }
       this.value = next;
-      this.cursor = editEnd(before, this.value);
-      if (this.history && this.value !== this.history.text) this.history = null;
-      this.pillTyped(before);
-      onChange?.(cx);
+      this.cursor = diff.end;
+      let historyCleared = false;
+      if (this.history && this.value !== this.history.text) {
+        this.history = null;
+        historyCleared = true;
+      }
+      const pillConverted = Boolean(this.pillTyped(before));
+      onChange?.(cx, { before, next: this.value, collapsed: false, pillConverted, historyCleared });
     });
     this.ta.on("focus", (_e, cx) => { this.focused = true; cx.notify(); });
     this.ta.on("blur", (_e, cx) => { this.focused = false; this.pasteRevision++; cx.notify(); });
@@ -411,19 +413,20 @@ export class Composer {
     return this.tokens().filter((t) => t.token.id.startsWith("skill:"));
   }
 
-  // A skill command typed out in full, then a space or newline: a pill.
+  // A skill command typed out in full, then a space or newline: a pill. Returns true when a pill was inserted.
   pillTyped(before) {
-    if (this.value.length !== before.length + 1 || !/\s/.test(this.value[this.cursor - 1] ?? "")) return;
+    if (this.value.length !== before.length + 1 || !/\s/.test(this.value[this.cursor - 1] ?? "")) return false;
     const head = this.value.slice(0, this.cursor - 1);
     const m = /(^|\s)\/(\S+)$/.exec(head);
     const s = m && this.skills().find((x) => x.command === m[2]);
-    if (!s) return;
+    if (!s) return false;
     const start = head.length - m[2].length - 1;
-    if (this.tokens().some((t) => t.range.start < head.length && t.range.end > start)) return;
+    if (this.tokens().some((t) => t.range.start < head.length && t.range.end > start)) return false;
     this.ta.set_selected_range({ start, end: head.length });
     this.ta.replace_with_token(skillToken(s));
     this.ta.set_selected_range({ start: this.cursor, end: this.cursor });
     this.value = this.ta.value();
+    return true;
   }
 
   // A skill picked from the menu: a pill in place of the "/query" being typed, then a space.
@@ -703,13 +706,85 @@ function skillPillEl(tok, t) {
     .child(icon("book", 11.5)).child(tok.token.label ?? tok.token.text);
 }
 
-// Where an edit from `a` to `b` ends in `b`: after what was typed or pasted.
-function editEnd(a, b) {
-  let p = 0;
-  while (p < a.length && p < b.length && a[p] === b[p]) p++;
-  let s = 0;
-  while (s < a.length - p && s < b.length - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
-  return b.length - s;
+// Single-pass diff between `before` and `after`: computes both the inserted span (for paste
+// collapse) and the edit end offset (for cursor tracking) without scanning the draft twice.
+function diffEdit(before, after) {
+  let prefix = 0;
+  const minLen = Math.min(before.length, after.length);
+  while (prefix < minLen && before.charCodeAt(prefix) === after.charCodeAt(prefix)) prefix++;
+  let suffix = 0;
+  const maxSuffix = minLen - prefix;
+  while (
+    suffix < maxSuffix
+    && before.charCodeAt(before.length - 1 - suffix) === after.charCodeAt(after.length - 1 - suffix)
+  ) {
+    suffix++;
+  }
+  const end = after.length - suffix;
+  return { start: prefix, end, inserted: end > prefix ? after.slice(prefix, end) : "" };
+}
+
+/** Captures cheap JS-visible composer render state so plain typing can skip redundant root chat redraws. */
+export function composerRenderSnapshot(composer, {
+  picker = null,
+  launchQueued = false,
+  hasDialog = false,
+  hasRunAsk = false,
+  editingQueued = false,
+  peekMode = false,
+  hasFlash = false,
+  working = false,
+  stoppable = false,
+} = {}) {
+  const val = String(composer?.value ?? "");
+  const chips = Array.isArray(composer?.chips) ? composer.chips : [];
+  const menu = composer?.menu ?? null;
+  return {
+    rawEmpty: val.length === 0,
+    trimmedEmpty: !val.trim(),
+    context: typeof composer?.context === "function" ? composer.context() : "",
+    hasMenu: Boolean(menu),
+    menuKind: menu?.kind ?? null,
+    menuQuery: menu?.query ?? null,
+    menuLen: menu?.items?.length ?? 0,
+    menuSel: menu?.sel ?? 0,
+    menuLoading: Boolean(menu?.loading),
+    hasPicker: Boolean(picker),
+    chipsLen: chips.length,
+    hasPastes: chips.some((ch) => ch?.kind === "paste"),
+    hasHistory: Boolean(composer?.history),
+    hasAskCard: Boolean(composer?.askCard),
+    hasRecapCard: Boolean(composer?.recapCard),
+    launchQueued: Boolean(launchQueued),
+    hasDialog: Boolean(hasDialog),
+    hasRunAsk: Boolean(hasRunAsk),
+    editingQueued: Boolean(editingQueued),
+    peekMode: Boolean(peekMode),
+    hasFlash: Boolean(hasFlash),
+    working: Boolean(working),
+    stoppable: Boolean(stoppable),
+  };
+}
+
+/**
+ * Conservative fast-path predicate for composer text changes: returns false ONLY when both before
+ * and after are ordinary non-empty, non-whitespace drafts with zero JS-visible UI state changes
+ * (menus, pickers, chips/pastes, key context, history, queued launch, dialogs, or buttons).
+ */
+export function shouldNotifyOnComposerChange(prev, next, meta = {}) {
+  if (!prev || !next) return true;
+  if (meta.collapsed || meta.pillConverted || meta.historyCleared || meta.startupCancelled) return true;
+  if (prev.rawEmpty || next.rawEmpty || prev.trimmedEmpty || next.trimmedEmpty) return true;
+  if (prev.hasMenu || next.hasMenu || prev.hasPicker || next.hasPicker) return true;
+  if (prev.hasPastes || next.hasPastes || prev.chipsLen !== next.chipsLen) return true;
+  if (prev.hasHistory || next.hasHistory) return true;
+  if (prev.launchQueued || next.launchQueued) return true;
+  if (prev.hasDialog || next.hasDialog || prev.hasRunAsk || next.hasRunAsk) return true;
+  if (prev.context !== next.context) return true;
+  if (prev.hasAskCard !== next.hasAskCard || prev.hasRecapCard !== next.hasRecapCard) return true;
+  if (prev.editingQueued !== next.editingQueued || prev.peekMode !== next.peekMode) return true;
+  if (prev.hasFlash !== next.hasFlash || prev.working !== next.working || prev.stoppable !== next.stoppable) return true;
+  return false;
 }
 
 function escapeRe(s) {
