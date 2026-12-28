@@ -159,12 +159,26 @@ export function formatReentryBadge(reentry, now = Date.now()) {
   return age && age !== "just now" ? `${word} · ${age}` : word;
 }
 
-/** True when `brief` is a cold re-entry or aged past `STALE_REPLY_AGE_MS`, so 1–4 instant-send quick replies must stay disarmed. */
+/**
+ * True when `brief` is a cold re-entry (unarchived, resumed, restored, wrapup — or in-place `/resume` hydrating),
+ * where past questions render calmly as read-only `ASKED` text with no reply buttons (matching `inapse-spaces` `brief.js`).
+ */
+/** @param {any} brief @param {{ kind?: string, at?: number } | null | undefined} [clientReentry] */
+export function isColdReentryBrief(brief, clientReentry = null) {
+  if (brief?.reentry) return true;
+  if (clientReentry?.kind === "resumed") return true;
+  return false;
+}
+
+/**
+ * True when `brief` is a cold re-entry, thawed (24h+ idle), or aged past `STALE_REPLY_AGE_MS`,
+ * so `1`–`4` instant-send keyboard shortcuts stay disarmed (clickable buttons still show on live fresh turns).
+ */
 /** @param {any} brief @param {{ kind?: string, at?: number } | null | undefined} [clientReentry] @param {number} [now] */
 export function isAgedOrReentryBrief(brief, clientReentry = null, now = Date.now()) {
   if (!brief) return false;
-  if (brief.reentry) return true;
-  if (clientReentry?.kind && clientReentry.kind !== "away") return true;
+  if (isColdReentryBrief(brief, clientReentry)) return true;
+  if (clientReentry?.kind === "thawed") return true;
   const refAt = brief.sessionAt > 0 ? brief.sessionAt : (brief.recapAt > 0 ? brief.recapAt : brief.at);
   if (typeof refAt === "number" && Number.isFinite(refAt) && refAt > 0 && now - refAt > STALE_REPLY_AGE_MS) {
     return true;
@@ -404,10 +418,11 @@ export function extractRecapReplyCard(listPayload, bareTerminal) {
   if (replies.length === 0) return null;
   const recapAt = typeof tab.recapAt === "number" && Number.isFinite(tab.recapAt) ? tab.recapAt : 0;
   if (recapAt <= 0) return null;
+  const hasReentry = Boolean(tab.reentry && typeof tab.reentry === "object" && typeof tab.reentry.kind === "string" && tab.reentry.kind);
   return {
     terminal: bareTerminal,
     recapAt,
-    fresh: tab.fresh === true,
+    fresh: tab.fresh === true && !hasReentry,
     needsYou: needsYou.slice(0, 320),
     replies,
   };
@@ -712,7 +727,8 @@ export function shouldFetchRecapReplies(opts) {
  *   dismissedAt: number | null,
  *   sentAt: number | null,
  *   userMovedOn: boolean,
- *   agedOrReentry?: boolean,
+ *   coldReentry?: boolean,
+ *   shortcutsDisarmed?: boolean,
  *   footerDismissed?: boolean,
  * }} state
  */
@@ -731,15 +747,16 @@ export function visibleRecapReplyCard(state) {
     dismissedAt,
     sentAt,
     userMovedOn,
-    agedOrReentry = false,
+    coldReentry = false,
+    shortcutsDisarmed = false,
     footerDismissed = false,
   } = state;
   if (!enabled) return null;
   if (!card || !card.fresh || !card.needsYou || !Array.isArray(card.replies) || card.replies.length === 0) return null;
   if (working || hasDialog || hasSharedApproval || hasQuotaCard || hasRunAsk || readOnly || sub || agentBlocked) return null;
-  if (userMovedOn || agedOrReentry || footerDismissed) return null;
+  if (userMovedOn || coldReentry || footerDismissed) return null;
   if (dismissedAt === card.recapAt || sentAt === card.recapAt) return null;
-  return card;
+  return shortcutsDisarmed ? { ...card, shortcuts: false } : card;
 }
 
 /**
@@ -757,12 +774,12 @@ export function mergeReplyIntoDraft(existingDraft, reply) {
  * Resolves a 1-based numeric shortcut (`1`–`MAX_RECAP_REPLIES`) against an active Recap quick-answer card.
  * Returns `"busy"` while a reply send is already in flight, `"miss"` when out of range or unavailable,
  * or `{ kind: "reply", index, reply }` when matched.
- * @param {{ replies?: string[] } | null | undefined} card
+ * @param {{ replies?: string[], shortcuts?: boolean } | null | undefined} card
  * @param {number} digit
  * @param {{ busy?: boolean }} [opts]
  */
 export function resolveRecapDigitShortcut(card, digit, { busy = false } = {}) {
-  if (!card || !Array.isArray(card.replies) || !Number.isInteger(digit)) return { kind: "miss" };
+  if (!card || card.shortcuts === false || !Array.isArray(card.replies) || !Number.isInteger(digit)) return { kind: "miss" };
   const limit = Math.min(card.replies.length, MAX_RECAP_REPLIES);
   if (digit < 1 || digit > limit) return { kind: "miss" };
   if (busy) return { kind: "busy" };
@@ -774,10 +791,12 @@ export function resolveRecapDigitShortcut(card, digit, { busy = false } = {}) {
 /**
  * Compact keyboard shortcut hint shown beneath the Recap quick-answer chips (matching DialogCard's footer style).
  * @param {number} count
+ * @param {{ shortcuts?: boolean }} [opts]
  */
-export function recapShortcutHint(count) {
+export function recapShortcutHint(count, { shortcuts = true } = {}) {
   const n = Math.min(Math.max(0, Math.floor(Number(count) || 0)), MAX_RECAP_REPLIES);
   if (n <= 0) return "";
+  if (!shortcuts) return "Click to reply · Shift+click edit · Esc dismiss";
   const range = n === 1 ? "1 reply" : `1–${n} reply`;
   return `${range} · Shift+click edit · Esc dismiss (with the composer empty)`;
 }

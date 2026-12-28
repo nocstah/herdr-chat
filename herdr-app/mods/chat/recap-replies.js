@@ -41,6 +41,7 @@ import {
   hasUserMovedOn,
   isAgedOrReentryBrief,
   isAgentOrSpaceSnoozed,
+  isColdReentryBrief,
   mergeReplyIntoDraft,
   normalizeRecapFooterMode,
   recapShortcutHint,
@@ -571,7 +572,8 @@ export class RecapReplies {
     if (!tgt || this.loaded.addr !== tgt.addr || this.loaded.space !== tgt.space) return null;
     const userMovedOn = this.userMovedOn();
     const brief = this.loaded.brief ?? null;
-    const agedOrReentry = isAgedOrReentryBrief(brief, this.clientReentry);
+    const coldReentry = isColdReentryBrief(brief, this.clientReentry);
+    const shortcutsDisarmed = isAgedOrReentryBrief(brief, this.clientReentry);
     const footerDismissed = this.isFooterDismissed(brief);
     return visibleRecapReplyCard({
       enabled,
@@ -587,7 +589,8 @@ export class RecapReplies {
       dismissedAt: this.dismissedAt,
       sentAt: this.sent?.at ?? null,
       userMovedOn,
-      agedOrReentry,
+      coldReentry,
+      shortcutsDisarmed,
       footerDismissed,
     });
   }
@@ -719,16 +722,19 @@ export class RecapReplies {
   }
 
   /** Renders the clickable 1–4 quick-reply chips (shared between sticky bar and embedded in-stream Recap card). */
-  /** @param {any} t @param {{ replies: string[] }} card */
+  /** @param {any} t @param {{ replies: string[], shortcuts?: boolean }} card */
   renderReplyChips(t, card) {
     const sending = this.sending;
+    const shortcuts = card.shortcuts !== false;
     return card.replies.map((reply, idx) => {
       const isSending = sending === reply;
       const busy = sending !== null;
       const keyNum = idx + 1;
       const tip = isSending
         ? `Sending: ${reply}`
-        : `Press ${keyNum} or click to send “${reply}”\nShift+click or right-click: edit in composer`;
+        : (shortcuts
+          ? `Press ${keyNum} or click to send “${reply}”\nShift+click or right-click: edit in composer`
+          : `Click to send “${reply}”\nShift+click or right-click: edit in composer`);
       return h_flex()
         .id(`recap-reply-chip-${idx}`)
         .min_h(26)
@@ -766,7 +772,7 @@ export class RecapReplies {
                   else this.send(reply, cx);
                 }),
             )
-            .when(!isSending, (el) =>
+            .when(!isSending && shortcuts, (el) =>
               el.child(div().id(`recap-reply-key-${idx}`).flex_none().text_size(10.5).font_semibold().text_color(t.dim).child(String(keyNum))),
             )
             .child(div().min_w(0).text_size(12).font_medium().text_color(t.foreground).whitespace_normal().child(isSending ? `… ${reply}` : reply)),
@@ -890,20 +896,20 @@ export class RecapReplies {
         .child(div().flex_none().child(spinner(11, t.accent)))
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.muted).child("Catching up on resumed session…"))
         .child(dismissBtn);
-      return { el: loadingRow, layout: "loading", embedsReplies: false };
+      return { el: loadingRow, layout: "loading", embedsReplies: false, armShortcuts: false };
     }
 
     if (!brief) return null;
     this._lastResolvedLayout = st.layout;
     const embedsReplies = Boolean(st.embedsReplies && flags.canEmbedReplies !== false);
-    const agedOrReentry = isAgedOrReentryBrief(brief, this.clientReentry, nowMs);
+    const coldReentry = isColdReentryBrief(brief, this.clientReentry);
     const reentryBadge = formatReentryBadge(reentry, nowMs);
     const looseEnds = Array.isArray(reentry?.looseEnds) ? reentry.looseEnds : [];
     const dossierId = reentry?.dossierId ?? null;
 
     const km = kindMeta(t, brief.kind);
     const wrapBadge = wrapBadgeMeta(t, brief);
-    const accentColor = embedsReplies || (!agedOrReentry && brief.needsYou && brief.fresh && !brief.stale) ? t.blocked : km.color;
+    const accentColor = embedsReplies || (!coldReentry && brief.needsYou && brief.fresh && !brief.stale) ? t.blocked : km.color;
     const cardBg = alpha(t.surface ?? t.popover, 0.78);
     const borderCol = embedsReplies ? alpha(t.blocked, 0.44) : alpha(accentColor, 0.32);
 
@@ -969,7 +975,7 @@ export class RecapReplies {
       : null;
 
     if (st.layout === "compact") {
-      const hasAsk = Boolean(replyCard || (!agedOrReentry && brief.needsYou && brief.fresh && !brief.stale));
+      const hasAsk = Boolean(replyCard || (!coldReentry && brief.needsYou && brief.fresh && !brief.stale));
       const compactRow = h_flex()
         .id("recap-footer-compact")
         .w_full()
@@ -1022,7 +1028,7 @@ export class RecapReplies {
               .child(icon("chevron-down", 12).text_color(t.dim)))
             .child(dismissBtn),
         );
-      return { el: compactRow, layout: "compact", embedsReplies: false };
+      return { el: compactRow, layout: "compact", embedsReplies: false, armShortcuts: false };
     }
 
     // ---- Expanded End-of-Turn / Catch-Up Briefing Card ----
@@ -1147,15 +1153,15 @@ export class RecapReplies {
               ),
           )
           .child(h_flex().id("recap-reply-chips").w_full().gap(6).flex_wrap().items_center().children(this.renderReplyChips(t, replyCard)))
-          .child(div().id("recap-reply-hint").text_size(11).text_color(t.dim).child(recapShortcutHint(replyCard.replies.length)))
-      : (!agedOrReentry && brief.needsYou && brief.fresh && !brief.stale
+          .child(div().id("recap-reply-hint").text_size(11).text_color(t.dim).child(recapShortcutHint(replyCard.replies.length, { shortcuts: replyCard.shortcuts !== false })))
+      : (!coldReentry && brief.needsYou && brief.fresh && !brief.stale
           ? labelRow(
               "recap-footer-needs-line",
               "NEEDS",
               div().text_size(12.5).line_height("18px").text_color(t.foreground).whitespace_normal().child(brief.needsYou),
               { labelColor: t.blocked, dotColor: t.blocked },
             )
-          : (agedOrReentry && brief.needsYou
+          : (coldReentry && brief.needsYou
               ? labelRow(
                   "recap-footer-past-ask",
                   "ASKED",
@@ -1394,7 +1400,7 @@ export class RecapReplies {
           .child(footerBar),
       );
 
-    return { el: expandedCard, layout: "expanded", embedsReplies };
+    return { el: expandedCard, layout: "expanded", embedsReplies, armShortcuts: Boolean(embedsReplies && replyCard?.shortcuts !== false) };
   }
 
   /** Renders the compact sticky Recap quick-answer card above the composer, or `null` when none applies or already embedded in the visible footer. */
@@ -1453,7 +1459,7 @@ export class RecapReplies {
           ),
       )
       .child(h_flex().id("recap-reply-chips").w_full().gap(6).flex_wrap().items_center().children(chips))
-      .child(div().id("recap-reply-hint").text_size(11).text_color(t.dim).child(recapShortcutHint(card.replies.length)));
+      .child(div().id("recap-reply-hint").text_size(11).text_color(t.dim).child(recapShortcutHint(card.replies.length, { shortcuts: card.shortcuts !== false })));
 
     return h_flex()
       .id("recap-reply-bar")

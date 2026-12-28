@@ -31,6 +31,7 @@ import {
   hasUserMovedOn,
   isAgedOrReentryBrief,
   isAgentOrSpaceSnoozed,
+  isColdReentryBrief,
   mergeReplyIntoDraft,
   normalizeRecapFooterMode,
   recapShortcutHint,
@@ -385,7 +386,7 @@ test("herdr-chat main.js, composer.js, shortcuts.js, and recap-replies.js wire 1
   assert.match(shortcutsSrc, /"HerdrChatRecap > Input"/);
   assert.match(mainSrc, /this\.recapReplies = new RecapReplies\(this\)/);
   assert.match(mainSrc, /this\.recapReplies\?\.sync\(cx\)/);
-  assert.match(mainSrc, /this\.composer\.recapCard = Boolean\(\(recapReplyCard \|\| embeddedInFooter\) && !this\.recapReplies\?\.sending\)/);
+  assert.match(mainSrc, /this\.composer\.recapCard = Boolean\(recapShortcutsArmed && !this\.recapReplies\?\.sending\)/);
   assert.ok(
     mainSrc.indexOf("this.composer.recapCard = Boolean(") < mainSrc.indexOf("this.composer.view("),
     "composer.recapCard must be updated before composer.view() computes key_context()",
@@ -656,6 +657,10 @@ test("cold re-entry parsing, stale-reply safety guard, snooze helper, and Ctrl+O
   assert.equal(formatReentryBadge(brief.reentry, now), "Unarchived · 12d ago");
   assert.equal(formatReentryBadge({ kind: "thawed", at: now - 2 * 86_400_000 }, now), "Thawed · idle 2d");
   assert.equal(formatReentryBadge({ kind: "away", at: now - 3 * 3600_000 }, now), "Welcome back · 3h");
+  assert.equal(isColdReentryBrief(brief, null), true);
+  assert.equal(isColdReentryBrief({ reentry: null }, { kind: "resumed", at: now }), true);
+  assert.equal(isColdReentryBrief({ reentry: null }, { kind: "thawed", at: now }), false);
+  assert.equal(isColdReentryBrief({ reentry: null }, { kind: "unsnoozed", at: now }), false);
   assert.equal(isAgedOrReentryBrief(brief, null, now), true);
   assert.equal(
     isAgedOrReentryBrief({ recapAt: now - STALE_REPLY_AGE_MS - 1000, sessionAt: 0, at: 0, reentry: null }, null, now),
@@ -665,11 +670,32 @@ test("cold re-entry parsing, stale-reply safety guard, snooze helper, and Ctrl+O
     isAgedOrReentryBrief({ recapAt: now - 10_000, sessionAt: now - 10_000, at: now - 10_000, reentry: null }, null, now),
     false,
   );
+  assert.equal(
+    isAgedOrReentryBrief({ recapAt: now - 10_000, sessionAt: now - 10_000, at: now - 10_000, reentry: null }, { kind: "unsnoozed", at: now - 5_000 }, now),
+    false,
+  );
+  // extractRecapReplyCard marks cold re-entry tabs non-fresh even if upstream passed fresh: true
+  const reCard = extractRecapReplyCard(
+    {
+      tabs: [
+        {
+          terminal: "t42",
+          recapAt: twelveDaysAgo,
+          fresh: true,
+          reentry: { kind: "unarchived", at: twelveDaysAgo },
+          recap: { needsYou: "Deploy to staging now?", replies: ["Yes, deploy", "Hold off"] },
+        },
+      ],
+    },
+    "t42",
+  );
+  assert.equal(reCard?.fresh, false);
   assert.equal(effectiveReentryOf({ reentry: null }, { kind: "thawed", at: 123 })?.kind, "thawed");
   assert.equal(footerDismissKeyOf(brief, brief.reentry), `${twelveDaysAgo}:unarchived:${twelveDaysAgo}`);
 
-  // visibleRecapReplyCard disarms on agedOrReentry or footerDismissed
-  const activeCard = { terminal: "t42", recapAt: now - 1000, fresh: true, needsYou: "Continue?", replies: ["Yes"] };
+  // visibleRecapReplyCard disarms completely on coldReentry/footerDismissed, while aged live sessions
+  // keep clickable reply buttons with 1–4 keyboard shortcuts disarmed (matching the lower-bar Recap popup)
+  const activeCard = { terminal: "t42", recapAt: now - 1000, fresh: true, needsYou: "Continue?", replies: ["Yes", "Hold off"] };
   const baseVis = {
     enabled: true,
     card: activeCard,
@@ -685,8 +711,16 @@ test("cold re-entry parsing, stale-reply safety guard, snooze helper, and Ctrl+O
     sentAt: null,
     userMovedOn: false,
   };
-  assert.ok(visibleRecapReplyCard(baseVis));
-  assert.equal(visibleRecapReplyCard({ ...baseVis, agedOrReentry: true }), null);
+  const liveVis = visibleRecapReplyCard(baseVis);
+  assert.ok(liveVis);
+  assert.notEqual(liveVis.shortcuts, false);
+  assert.deepEqual(resolveRecapDigitShortcut(liveVis, 1), { kind: "reply", index: 0, reply: "Yes" });
+  const agedVis = visibleRecapReplyCard({ ...baseVis, shortcutsDisarmed: true });
+  assert.ok(agedVis);
+  assert.equal(agedVis.shortcuts, false);
+  assert.deepEqual(resolveRecapDigitShortcut(agedVis, 1), { kind: "miss" });
+  assert.equal(recapShortcutHint(2, { shortcuts: false }), "Click to reply · Shift+click edit · Esc dismiss");
+  assert.equal(visibleRecapReplyCard({ ...baseVis, coldReentry: true }), null);
   assert.equal(visibleRecapReplyCard({ ...baseVis, footerDismissed: true }), null);
 
   // Snooze helper checks agent and space snooze entries

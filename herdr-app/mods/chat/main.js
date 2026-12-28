@@ -8109,7 +8109,11 @@ export default class HerdrChat extends View {
       : null;
     const embeddedInFooter = Boolean(recapFooter?.embedsReplies);
     const recapReplyCard = this.recapReplies?.view(t, { ...recapFlags, embeddedInFooter }) ?? null;
-    this.composer.recapCard = Boolean((recapReplyCard || embeddedInFooter) && !this.recapReplies?.sending);
+    const recapShortcutsArmed = Boolean(
+      recapFooter?.armShortcuts
+      || (recapReplyCard && this.recapReplies?.activeCard(recapFlags)?.shortcuts !== false),
+    );
+    this.composer.recapCard = Boolean(recapShortcutsArmed && !this.recapReplies?.sending);
     c.recapFooterEl = recapFooter?.el ?? null;
     const recapVisible = Boolean(recapFooter?.el);
     this._recapVisibleLastFrame = recapVisible;
