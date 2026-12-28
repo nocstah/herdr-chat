@@ -183,7 +183,8 @@ type Item =
   | { id; kind: "notice"; ts; level: "info" | "warning" | "error";
       source: "notify" | "retry" | "compaction" | "extension_error" | "host" | "queue" | "plan";
       text: string; spans?: Span[] }
-  | { id; kind: "custom"; ts; customType: string; text: string };   // display:true custom messages
+  | { id; kind: "custom"; ts; customType: string; text: string;
+      advisor?: { notes: { note: string; severity: "blocker" | "concern" | "nit" | "note"; advisor?: string; turn?: number; turnsAgo?: number }[]; delayed?: boolean } };   // display:true custom messages
 
 // v2: assistant text split into render blocks by the host (fences in the order they appear).
 type Block =

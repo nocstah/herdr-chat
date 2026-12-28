@@ -4,10 +4,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 // @ts-expect-error a plain JS module of the mod's
-import { isDarkBg, themeSig, flavorPalette, decorateInlineCode, inlineCodeRanges, findMatchRanges, mdChunks, parseStepsBlock, parseTableRow, splitToolVerb, toolVerb, stripHeading, parseInlineSpans, picturesAsLinks } from "../../herdr-app/mods/chat/flavor.js";
+import { isDarkBg, themeSig, flavorPalette, decorateInlineCode, inlineCodeRanges, findMatchRanges, mdChunks, parseStepsBlock, parseStatsBlock, parseTreeBlock, parseColonMembers, coalesceColonBlocks, parseTableRow, splitToolVerb, toolVerb, stripHeading, parseInlineSpans, picturesAsLinks } from "../../herdr-app/mods/chat/flavor.js";
 // @ts-expect-error a plain JS module of the mod's
 import { formatForChat } from "../../herdr-app/mods/chat/chat-copy.js";
 import { splitBlocks } from "../../host/blocks.ts";
+import { Renderer } from "../../host/render.ts";
 import { CODEX_PERMISSION_MODES } from "../../host/providers/codex/adapter.ts";
 
 const DARK = {
@@ -411,4 +412,150 @@ test("mdChunks & parseStepsBlock parse omp :::steps blocks (titles, ✓/✗/○,
     { status: "done", text: "Done" },
     { status: "pending", text: "Todo" },
   ]);
+});
+
+test("mdChunks, splitBlocks, Renderer, and coalesceColonBlocks handle omp tabs, columns, cards, details, stats, and tree", () => {
+  const tabsDoc = [
+    "## Target Config",
+    "",
+    "::::tabs",
+    ":::tab 1. Basalt (Lean-512K)",
+    "Keep every Lean flag and raise `--max-context 524288`.",
+    ":::",
+    "",
+    ":::tab 2. ~/.omp/agent/models.yml",
+    "Add `modelOverrides`:",
+    "",
+    "```yaml",
+    "providers:",
+    "  inapse-local:",
+    "    api: openai-completions",
+    "```",
+    ":::",
+    "",
+    ":::tab 3. ~/.omp/agent/WATCHDOG.md",
+    "```markdown",
+    "# Watchdog Rules",
+    "- Stay silent unless concrete.",
+    "```",
+    ":::",
+    "::::",
+  ].join("\n");
+
+  // Host splitBlocks + Renderer keep the whole ::::tabs intact and pre-highlight embedded code
+  const hostBlocks = new Renderer(null).renderBlocks(tabsDoc, false);
+  assert.equal(hostBlocks.length, 1);
+  assert.equal(hostBlocks[0]?.type, "markdown");
+  assert.ok(hostBlocks[0].codeLines, "embedded fenced code blocks get pre-highlighted");
+  const yamlKey = "yaml\0providers:\n  inapse-local:\n    api: openai-completions";
+  assert.ok(hostBlocks[0].codeLines[yamlKey]?.length === 3, "yaml codeLines keyed by lang\\0code");
+
+  const tabChunks = mdChunks(hostBlocks[0].text);
+  assert.deepEqual(tabChunks.map((c: any) => c.kind), ["heading", "tabs"]);
+  assert.equal(tabChunks[1].tabs.length, 3);
+  assert.equal(tabChunks[1].tabs[0].label, "1. Basalt (Lean-512K)");
+  assert.equal(tabChunks[1].tabs[1].label, "2. ~/.omp/agent/models.yml");
+  const tab2Chunks = mdChunks(tabChunks[1].tabs[1].body);
+  assert.deepEqual(tab2Chunks.map((c: any) => c.kind), ["prose", "code"]);
+  assert.equal(tab2Chunks[1].lang, "yaml");
+  assert.ok(tab2Chunks[1].code.includes("inapse-local:"));
+
+  // Legacy shattered blocks (as an already-running old host sends) coalesce back cleanly with syntax lines intact
+  const fakeLines = [[{ text: "providers", fg: "syn:attr" }, { text: ":" }]];
+  const shattered = [
+    { type: "markdown", text: "## Target Config\n\n::::tabs\n:::tab 1. Basalt\nKeep flags.\n:::\n\n:::tab 2. models.yml\nAdd:" },
+    { type: "code", lang: "yaml", code: "providers:", open: false, lines: fakeLines },
+    { type: "markdown", text: ":::\n::::" },
+  ];
+  const healed = coalesceColonBlocks(shattered);
+  assert.equal(healed.length, 1);
+  assert.equal(healed[0].type, "markdown");
+  assert.deepEqual(healed[0].codeLines["yaml\0providers:"], fakeLines);
+  const healedChunks = mdChunks(healed[0].text);
+  assert.deepEqual(healedChunks.map((c: any) => c.kind), ["heading", "tabs"]);
+  assert.equal(healedChunks[1].tabs.length, 2);
+
+  // Same-length 3-colon nested :::columns / :::column (real omp output)
+  const colsDoc = [
+    ":::columns",
+    ":::column Pros",
+    "- Frees 100% RAM",
+    ":::",
+    "",
+    ":::column Cons",
+    "- 1-2s cold start",
+    ":::",
+    ":::",
+  ].join("\n");
+  assert.equal(splitBlocks(colsDoc, false).length, 1);
+  const colChunks = mdChunks(colsDoc);
+  assert.equal(colChunks.length, 1);
+  assert.equal(colChunks[0].kind, "columns");
+  assert.deepEqual(colChunks[0].columns.map((c: any) => c.label), ["Pros", "Cons"]);
+
+  // :::cards, :::details, :::stats, :::tree
+  const richBlocksDoc = [
+    "::::cards",
+    ":::card Option A",
+    "Fast local.",
+    ":::",
+    ":::card Option B",
+    "Hybrid cloud.",
+    ":::",
+    "::::",
+    "",
+    ":::details Full log output",
+    "Line 1",
+    "Line 2",
+    ":::",
+    "",
+    ":::stats",
+    "- 42.1 → 13.7 GiB · Basalt RAM RSS (−68%, 0 GiB SSD)",
+    "- 7.0s → 4.7s · Cold load time",
+    "- $0.00 · Local inference cost",
+    ":::",
+    "",
+    ":::tree Project layout",
+    "- host/",
+    "  - blocks.ts",
+    "  - render.ts",
+    "- README.md",
+    ":::",
+  ].join("\n");
+
+  const chunks = mdChunks(richBlocksDoc);
+  assert.deepEqual(chunks.map((c: any) => c.kind), ["cards", "details", "stats", "tree"]);
+  assert.equal(chunks[0].cards.length, 2);
+  assert.equal(chunks[1].title, "Full log output");
+  assert.equal(chunks[2].items.length, 3);
+  assert.equal(chunks[2].items[0].before, "42.1");
+  assert.equal(chunks[2].items[0].value, "13.7 GiB");
+  assert.equal(chunks[2].items[0].delta, null, "does not duplicate % delta when label already includes one");
+  assert.equal(chunks[2].items[1].before, "7.0s");
+  assert.equal(chunks[2].items[1].value, "4.7s");
+  assert.equal(chunks[2].items[1].delta, "−33%");
+  assert.equal(chunks[2].items[2].before, null);
+  assert.equal(chunks[2].items[2].value, "$0.00");
+
+  assert.equal(chunks[3].title, "Project layout");
+  assert.deepEqual(
+    chunks[3].nodes.map((n: any) => [n.prefix, n.text, n.isDir]),
+    [
+      ["├── ", "host/", true],
+      ["│   ├── ", "blocks.ts", false],
+      ["│   └── ", "render.ts", false],
+      ["└── ", "README.md", false],
+    ],
+  );
+
+  // formatForChat strips all colon fences cleanly
+  const copied = formatForChat(tabsDoc);
+  assert.equal(copied.includes(":::"), false, "formatForChat strips all ::: fences");
+  assert.ok(copied.includes("1. Basalt (Lean-512K)"));
+  assert.ok(copied.includes("2. ~/.omp/agent/models.yml"));
+
+  // Direct parser exports sanity
+  assert.equal(parseColonMembers(["plain text"], "tab"), null);
+  assert.equal(parseStatsBlock(["  "]), null);
+  assert.equal(parseTreeBlock(["  "]), null);
 });

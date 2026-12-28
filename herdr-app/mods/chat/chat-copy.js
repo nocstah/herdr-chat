@@ -736,8 +736,8 @@ function formatBlocks(lines, refs) {
       continue;
     }
 
-    // OMP colon-fenced callout / steps container (`:::note Title` … `:::`)
-    const colonOpen = /^ {0,3}(:{3,})[ \t]*(note|tip|important|warning|caution|insight|steps)(?:[ \t]+(.*?))?[ \t]*$/i.exec(line);
+    // OMP colon-fenced structured blocks (`:::note`, `:::steps`, `::::tabs`, `:::columns`, `:::cards`, `:::details`, `:::stats`, `:::tree`)
+    const colonOpen = /^ {0,3}(:{3,})[ \t]*(note|tip|important|warning|caution|insight|steps|tabs|tab|details|columns|column|cards|card|stats|tree)(?:[ \t]+(.*?))?[ \t]*$/i.exec(line);
     if (colonOpen) {
       flushPara();
       const outerLen = colonOpen[1].length;
@@ -776,7 +776,7 @@ function formatBlocks(lines, refs) {
         i++;
       }
       const body = formatBlocks(inner, refs);
-      if (kind === "steps") {
+      if (kind === "steps" || kind === "tabs" || kind === "tab" || kind === "columns" || kind === "column" || kind === "cards" || kind === "card" || kind === "details" || kind === "stats" || kind === "tree") {
         const text = title ? (body ? `${title}\n${body}` : title) : body;
         if (text) blocks.push({ kind: "callout", text, blankBefore });
       } else {

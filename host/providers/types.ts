@@ -28,6 +28,24 @@ export type ProviderId = "pi" | "claude" | "codex" | "antigravity" | "omp" | (st
 /** Base64 image content, as it arrives from the agent. The core saves it to a file. */
 export type ImageBlock = { data: string; mimeType: string };
 
+/** Severity of an omp advisor finding (`details.notes[].severity`). */
+export type AdvisorSeverity = "blocker" | "concern" | "nit" | "note";
+
+/** One parsed note emitted by an omp advisor (`custom_message`, `customType: "advisor"`). */
+export type AdvisorNote = {
+  note: string;
+  severity: AdvisorSeverity;
+  advisor?: string;
+  turn?: number;
+  turnsAgo?: number;
+};
+
+/** Structured omp advisor payload carried on `CustomItem` alongside clean fallback `text`. */
+export type AdvisorData = {
+  notes: AdvisorNote[];
+  delayed?: boolean;
+};
+
 /** Internal brand preventing untrusted parsed JSON objects from spoofing a `LazyImage`. */
 const LAZY_IMAGE_BRAND = Symbol("herdr.lazyImage");
 
@@ -312,8 +330,8 @@ export type NormalizedEvent = Common &
      * Rolls back the optimistic timeline item, settles `expectRun`, and retains the draft.
      */
     | { type: "send_failed"; clientId: string; reason: string }
-    /** Custom (extension) message, shown as its own item. */
-    | { type: "custom"; customType: string; text: string }
+    /** Custom (extension) message, shown as its own item. `advisor` carries structured omp advisor notes. */
+    | { type: "custom"; customType: string; text: string; advisor?: AdvisorData }
     | { type: "assistant_start" }
     | { type: "assistant_block_start"; index: number; kind: "text" | "thinking" }
     | { type: "assistant_delta"; index: number; kind: "text" | "thinking"; delta: string }

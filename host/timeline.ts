@@ -4,13 +4,13 @@
 import { stripAnsi, toSpans } from "./ansi.ts";
 import type { Span } from "./ansi.ts";
 import { presentTool, applyResult, prettyArgs, NO_TOOLS, type ToolMap } from "./tools.ts";
-import type { NormalizedEvent, EventOf, ImageBlock, AnyImageBlock, LazyImage, AssistantBlock, SkillRef, TaskNotificationMeta } from "./providers/types.ts";
+import type { NormalizedEvent, EventOf, ImageBlock, AnyImageBlock, LazyImage, AssistantBlock, SkillRef, TaskNotificationMeta, AdvisorData, AdvisorNote, AdvisorSeverity } from "./providers/types.ts";
 import { isLazyImage } from "./providers/types.ts";
 import { imageSize, type ImageFile, type ImageSize } from "./imagesize.ts";
 import { lazyImageRef, isLazyImageRef } from "./image-cache.ts";
 import type { QuickReply } from "./quick-reply.ts";
 
-export type { ImageBlock, AnyImageBlock, LazyImage, SkillRef, TaskNotificationMeta };
+export type { ImageBlock, AnyImageBlock, LazyImage, SkillRef, TaskNotificationMeta, AdvisorData, AdvisorNote, AdvisorSeverity };
 
 export const LIMITS = {
   imagesPerItem: 8,
@@ -48,7 +48,7 @@ export type UserItem = Nested & {
 };
 export type DiffLine = { kind: "hunk" | "add" | "del" | "ctx" | "meta"; old?: number; new?: number; spans: Span[] };
 export type Block =
-  | { type: "markdown"; text: string }
+  | { type: "markdown"; text: string; codeLines?: Record<string, Span[][]> }
   | { type: "code"; lang: string | null; code: string; open: boolean; lines?: Span[][] }
   | { type: "mermaid"; source: string; open: boolean; svg?: string; ascii?: Span[][]; error?: string }
   | { type: "image"; alt: string; src: string; path: string; size: ImageSize | null };
@@ -64,7 +64,7 @@ export type ToolItem = Nested & {
   durationMs?: number; imageFiles?: ImageFile[]; outputLines?: Span[][]; detail: ToolDetail;
 };
 export type NoticeItem = Nested & { id: string; kind: "notice"; ts: number; level: "info" | "warning" | "error"; source: "notify" | "retry" | "compaction" | "extension_error" | "host" | "queue" | "plan"; text: string; spans?: Span[] };
-export type CustomItem = Nested & { id: string; kind: "custom"; ts: number; customType: string; text: string };
+export type CustomItem = Nested & { id: string; kind: "custom"; ts: number; customType: string; text: string; advisor?: AdvisorData };
 export type PlanStep = { text: string; status: "pending" | "in_progress" | "completed" | "skipped" | "failed" };
 export type PlanPhase = { name: string; steps: PlanStep[] };
 /** A list of steps: the agent's plan (chat state, shown above the composer), or a subagent's card. */
@@ -117,7 +117,7 @@ export function toWire(item: Item): WireItem {
 /** What find-in-chat looks through in an item (Timeline.search). */
 function searchText(it: Item): string {
   switch (it.kind) {
-    case "user": case "assistant": case "notice": return it.text ?? "";
+    case "user": case "assistant": case "notice": case "custom": return it.text ?? "";
     case "tool": return it.title ?? "";
     default: return "";
   }
@@ -418,8 +418,24 @@ export class Timeline {
     this.dirty.add(id);
   }
 
-  addCustom(customType: string, text: string, ts = Date.now()): CustomItem {
-    return this.add({ id: newId("c"), kind: "custom", ts, customType, text: bounded(stripAnsi(text)) });
+  addCustom(customType: string, text: string, ts = Date.now(), advisor?: AdvisorData): CustomItem {
+    const cleanAdvisor = advisor?.notes?.length
+      ? {
+          notes: advisor.notes.slice(0, 64).map((n) => ({
+            ...n,
+            note: bounded(stripAnsi(n.note), 32 * 1024),
+          })),
+          ...(advisor.delayed ? { delayed: true } : {}),
+        }
+      : undefined;
+    return this.add({
+      id: newId("c"),
+      kind: "custom",
+      ts,
+      customType,
+      text: bounded(stripAnsi(text)),
+      ...(cleanAdvisor ? { advisor: cleanAdvisor } : {}),
+    });
   }
 
   private replacePlan(plan: Plan | null): void {
@@ -596,7 +612,7 @@ export class Timeline {
         this.addUser(ev.text, ev.images, ev.source ?? "extension", ev.from, now, ev.imageBlocks ?? [], ev.skill, { via: ev.via, taskNotification: ev.taskNotification });
         return true;
       case "custom":
-        this.addCustom(ev.customType, ev.text, now);
+        this.addCustom(ev.customType, ev.text, now, ev.advisor);
         return true;
       case "notice":
         this.addNotice(ev.level, ev.source, ev.text, now);

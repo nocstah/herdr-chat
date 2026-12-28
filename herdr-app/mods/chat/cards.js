@@ -13,7 +13,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, TextView } from "gpui-base";
 import { absTime, alpha, count, duration, fileChip, icon, money, plural, relTime, shortPath, spinner, thumbnail, typedText, unwrapHc, unwrapTeammate } from "./util.js";
-import { blocks, copyButton, dialogMarkdown, diffView, outputBox, prose, selectablePlain, textDiff } from "./rich.js";
+import { blocks, copyButton, dialogMarkdown, diffView, markdown, outputBox, prose, selectablePlain, textDiff } from "./rich.js";
 import { cardLive, defaultOpen, groupCards, groupSummary, thinkingOpen, thinkingPreview } from "./rows.js";
 import { SPACE } from "./space.js";
 import { keepBreaks } from "./lines.js";
@@ -23,6 +23,7 @@ import { quickReplyView } from "./quick-reply.js";
 import { formatForChat } from "./chat-copy.js";
 import { assistantCopyText, assistantErrorText, noticeText, planCopyText, toolCopyText } from "./selcopy.js";
 import { formatCodexRepliesText, parseCodexQuestionReply, parseSystemEnvelope, provenanceLabel } from "./envelopes.js";
+import { ADVISOR_FOLD_LIMIT, advisorAgeTooltip, isAdvisorReportType, parseAdvisorItem } from "./advisor.js";
 
 export const TOOL_PREVIEW = 20;
 
@@ -945,25 +946,183 @@ function notice(it, c) {
     ));
 }
 
-function custom(it, c) {
+function advisorCard(it, adv, c) {
   const t = c.t;
+  const f = flavorPalette(t);
+  const top = f.advisor(adv.topSeverity);
+  const single = adv.notes.length === 1;
+  const firstNote = adv.notes[0];
+  const expandable = adv.notes.length > ADVISOR_FOLD_LIMIT;
+  const findHit = Boolean(c.findQuery && c.findItem === it.id);
+  const open = !expandable || findHit || c.expanded.has(`adv:${it.id}`);
+  const visibleNotes = open ? adv.notes : adv.notes.slice(0, ADVISOR_FOLD_LIMIT);
+  const hiddenCount = adv.notes.length - visibleNotes.length;
+
+  const severityPill = (sev, labelText) => {
+    const st = f.advisor(sev);
+    return h_flex().flex_none().h(19).px(6).gap(4).items_center().rounded(6)
+      .bg(st.badgeBg).border_1().border_color(st.badgeBorder)
+      .child(icon(st.icon, 10.5).text_color(st.color))
+      .child(div().text_size(10.5).font_bold().text_color(st.color).child(labelText));
+  };
+
+  const agePill = (note, keySuffix) => {
+    if (note.turnsAgo == null || !(note.turnsAgo > 0)) return null;
+    const tip = advisorAgeTooltip(note);
+    return h_flex().id(`adv-age-${it.id}-${keySuffix}`).flex_none().h(19).px(6).gap(4).items_center().rounded(6)
+      .bg(alpha(t.muted, 0.14)).border_1().border_color(alpha(t.muted, 0.25))
+      .when(Boolean(tip), (e) => e.tooltip(tip))
+      .child(icon("clock", 10).text_color(t.muted))
+      .child(div().text_size(10.5).font_medium().text_color(t.muted).child(`T-${note.turnsAgo}`));
+  };
+
+  const sourcePill = (name) => {
+    if (!name) return null;
+    return h_flex().flex_none().h(19).px(6).items_center().rounded(6)
+      .bg(alpha(t.foreground, f.dark ? 0.09 : 0.07))
+      .child(div().text_size(10.5).font_medium().text_color(t.foreground).child(name));
+  };
+
+  const on = c.hover === it.id;
+  const canCopy = Boolean(adv.copyText && c.copy && c.copied);
+  const canQuote = Boolean(adv.copyText && !c.readOnly && c.quote);
+
+  const headerLeft = h_flex().flex_1().min_w(0).flex_wrap().gap(6).items_center()
+    .child(h_flex().w(20).h(20).flex_none().rounded(6).items_center().justify_center().bg(top.badgeBg)
+      .child(icon("eye", 12).text_color(top.color)))
+    .child(div().flex_none().text_size(11).font_bold().text_color(top.color).child("ADVISOR"))
+    .when(Boolean(adv.sharedAdvisor), (e) => e.child(sourcePill(adv.sharedAdvisor)))
+    .when(single, (e) => {
+      const st = f.advisor(firstNote.severity);
+      const age = agePill(firstNote, "0");
+      return e
+        .child(severityPill(firstNote.severity, st.label.toUpperCase()))
+        .when(Boolean(age), (x) => x.child(age));
+    })
+    .when(!single, (e) => e
+      .child(div().flex_none().text_size(11).font_medium().text_color(t.muted).child(plural(adv.notes.length, "note")))
+      .children(adv.counts.map((g) => severityPill(g.severity, `${g.count} ${g.severity}${g.count === 1 ? "" : "s"}`))));
+
+  const headerRight = h_flex().flex_none().gap(2).items_center()
+    .when(on && Boolean(it.ts), (e) => e.child(
+      div().id(`ts-${it.id}`).px(4).text_size(11).text_color(t.dim).tooltip(absTime(it.ts)).child(relTime(it.ts, c.now)),
+    ))
+    .when(canQuote && on, (e) => e.child(
+      h_flex().id(`adv-quote-${it.id}`).h(22).w(24).items_center().justify_center().rounded(6).cursor_pointer()
+        .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .tooltip("Quote advisor note in your reply")
+        .on_click((_e, cx) => { cx.stop_propagation(); c.quote(it, cx, adv.copyText); })
+        .child(icon("quote", 12)),
+    ))
+    .when(canCopy, (e) => e.child(
+      copyButton(`cu:${it.id}`, adv.copyText, c, { size: 11.5, tip: "Copy advisor note" }),
+    ));
+
+  const header = h_flex().w_full().min_w(0).px(12).py(6).gap(8).items_center()
+    .bg(top.headerBg).border_b_1().border_color(top.headerLine)
+    .child(headerLeft)
+    .child(headerRight);
+
+  const mdOpts = {
+    compact: true,
+    onSelect: c.onSelect ? (vid, sel, src, cx) => c.onSelect(vid, sel, { itemId: it.id, source: src }, cx) : null,
+    findQuery: c.findQuery ?? null,
+    findColor: c.findColor ?? null,
+    linkSession: c.linkSession ?? null,
+    codeBg: c.codeBg,
+    line: c.line,
+    copy: c.copy,
+    copied: c.copied,
+    isOpen: (k) => Boolean(c.expanded?.has(k)),
+    toggleOpen: (k, cx) => c.toggle?.(k, cx),
+  };
+
+  let body;
+  if (single) {
+    body = div().w_full().min_w(0).px(12).py(9).cursor_text().text_size(13.5).line_height("20px").text_color(t.foreground)
+      .child(markdown(`cu-${it.id}-n0`, firstNote.note || " ", c.onLink, t, mdOpts));
+  } else {
+    body = v_flex().w_full().min_w(0).children(visibleNotes.map((n, idx) => {
+      const st = f.advisor(n.severity);
+      const age = agePill(n, String(idx));
+      const src = adv.multiAdvisor && n.advisor ? sourcePill(n.advisor) : null;
+      const meta = h_flex().w_full().min_w(0).flex_wrap().gap(5).items_center()
+        .child(severityPill(n.severity, st.label.toUpperCase()))
+        .when(Boolean(src), (e) => e.child(src))
+        .when(Boolean(age), (e) => e.child(age));
+      return v_flex().w_full().min_w(0)
+        .when(idx > 0, (e) => e.border_t_1().border_color(alpha(t.border, 0.55)))
+        .px(12).py(8)
+        .child(v_flex().w_full().min_w(0).pl(9).border_l_2().border_color(st.color).gap(5)
+          .child(meta)
+          .child(div().w_full().min_w(0).cursor_text().text_size(13.5).line_height("20px").text_color(t.foreground)
+            .child(markdown(`cu-${it.id}-n${idx}`, n.note || " ", c.onLink, t, mdOpts))));
+    }));
+  }
+
+  const toggleBar = expandable
+    ? h_flex().id(`adv-more-${it.id}`).w_full().h(28).px(12).gap(6).items_center()
+        .border_t_1().border_color(top.headerLine).cursor_pointer()
+        .text_size(11.5).font_medium().text_color(top.color)
+        .hover((s) => s.bg(alpha(top.color, f.dark ? 0.12 : 0.08)))
+        .on_click((_e, cx) => c.toggle(`adv:${it.id}`, cx))
+        .child(icon(open ? "chevron-up" : "chevron-down", 12).text_color(top.color))
+        .child(open ? "Show fewer notes" : `Show ${plural(hiddenCount, "more note")}`)
+    : null;
+
+  // Concentric rounded(9) + border_l_3 inside rounded(10).border_1 curves the semantic accent rail cleanly around corners.
+  const inner = v_flex().w_full().min_w(0).rounded(9).overflow_hidden().border_l_3().border_color(top.rail)
+    .child(header)
+    .child(body)
+    .when(Boolean(toggleBar), (e) => e.child(toggleBar));
+
+  const card = v_flex().id(`adv-${it.id}`).w_full().min_w(0).rounded(10).overflow_hidden()
+    .border_1().border_color(top.border).bg(top.bg)
+    .when(Boolean(c.petBox), (e) => c.petBox(e, it.id, "Advisor"))
+    .child(inner);
+
+  return hoverable(v_flex(), it, c, adv.copyText, adv.hasRawOriginal ? it.text : null).child(card);
+}
+
+function custom(it, c) {
+  const adv = parseAdvisorItem(it);
+  if (adv) return advisorCard(it, adv, c);
+
+  const t = c.t;
+  const f = flavorPalette(t);
   const vid = `cu-${it.id}`;
   const md = it.text || " ";
-  let view = TextView.markdown(vid, md).selectable(true);
-  if (typeof view.raw_html === "function") view = view.raw_html(false);
-  if (c.findQuery && c.findColor && typeof view.highlight_range === "function") {
-    for (const r of findMatchRanges(md, c.findQuery)) view = view.highlight_range(r.start, r.end, c.findColor);
-  }
-  if (c.onSelect && typeof view.on_selection_change === "function") {
-    view = view.on_selection_change((sel, cx) => c.onSelect(vid, sel, { itemId: it.id, source: md }, cx));
-  }
+  const isAdvReport = isAdvisorReportType(it.customType);
+  const reportTone = isAdvReport ? f.advisor("nit") : null;
+  const mdOpts = {
+    compact: true,
+    onSelect: c.onSelect ? (id, sel, src, cx) => c.onSelect(id, sel, { itemId: it.id, source: src }, cx) : null,
+    findQuery: c.findQuery ?? null,
+    findColor: c.findColor ?? null,
+    linkSession: c.linkSession ?? null,
+    codeBg: c.codeBg,
+    line: c.line,
+    copy: c.copy,
+    copied: c.copied,
+    isOpen: (k) => Boolean(c.expanded?.has(k)),
+    toggleOpen: (k, cx) => c.toggle?.(k, cx),
+  };
   return hoverable(v_flex(), it, c, it.text ?? "")
-    .child(v_flex().gap(4).px(12).py(8).rounded(10).border_1().border_color(t.border)
-      .when(Boolean(c.petBox), (e) => c.petBox(e, it.id, "Message"))
-      .child(h_flex().gap(6).items_center()
-        .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).child(it.customType ?? "message"))
+    .child(v_flex().w_full().min_w(0).rounded(10).overflow_hidden().border_1()
+      .border_color(reportTone ? reportTone.border : t.border)
+      .when(Boolean(reportTone), (e) => e.bg(reportTone.bg))
+      .when(Boolean(c.petBox), (e) => c.petBox(e, it.id, isAdvReport ? "Advisor" : "Message"))
+      .child(h_flex().gap(6).px(12).pt(isAdvReport ? 6 : 8).pb(isAdvReport ? 6 : 4).items_center()
+        .when(Boolean(reportTone), (e) => e.bg(reportTone.headerBg).border_b_1().border_color(reportTone.headerLine))
+        .when(Boolean(reportTone), (e) => e.child(h_flex().w(20).h(20).flex_none().rounded(6).items_center().justify_center().bg(reportTone.badgeBg)
+          .child(icon("eye", 12).text_color(reportTone.color))))
+        .child(div().flex_1().min_w(0).text_size(isAdvReport ? 11.5 : 11)
+          .when(isAdvReport, (e) => e.font_semibold().text_color(reportTone.color))
+          .when(!isAdvReport, (e) => e.text_color(t.dim))
+          .child(it.customType ?? "message"))
         .when(Boolean(it.text && c.copy && c.copied), (e) => e.child(copyButton(`cu:${it.id}`, it.text ?? "", c, { size: 11.5, tip: "Copy" }))))
-      .child(div().text_size(13.5).child(c.onLink ? view.on_link_click(c.onLink) : view)));
+      .child(div().w_full().min_w(0).px(12).pt(isAdvReport ? 9 : 2).pb(isAdvReport ? 9 : 8).cursor_text().text_size(13.5).line_height("20px").text_color(t.foreground)
+        .child(markdown(vid, md, c.onLink, t, mdOpts))));
 }
 
 // A subagent (ToolDetail "agent"): its description, then the steps its run

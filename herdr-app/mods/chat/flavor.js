@@ -128,6 +128,31 @@ export function flavorPalette(t) {
         default: return make(blue, "Note", "info", dark ? 0.085 : 0.065, dark ? 0.28 : 0.22);
       }
     },
+    advisor(severity) {
+      const amber = th.blocked ?? yellow;
+      const make = (color, label, icon, bgA, borderA, headA, badgeA) => ({
+        color,
+        bg: withAlpha(color, bgA),
+        border: withAlpha(color, borderA),
+        headerBg: withAlpha(color, headA),
+        headerLine: withAlpha(color, dark ? 0.22 : 0.16),
+        badgeBg: withAlpha(color, badgeA),
+        badgeBorder: withAlpha(color, dark ? 0.42 : 0.32),
+        rail: color,
+        label,
+        icon,
+      });
+      switch (severity) {
+        case "blocker":
+          return make(red, "Blocker", "ban", dark ? 0.105 : 0.075, dark ? 0.38 : 0.30, dark ? 0.10 : 0.065, dark ? 0.20 : 0.14);
+        case "concern":
+          return make(amber, "Concern", "alert", dark ? 0.09 : 0.07, dark ? 0.34 : 0.27, dark ? 0.09 : 0.06, dark ? 0.18 : 0.14);
+        case "nit":
+          return make(dark ? cyan : blue, "Nit", "sparkles", dark ? 0.08 : 0.06, dark ? 0.28 : 0.22, dark ? 0.08 : 0.05, dark ? 0.16 : 0.12);
+        default:
+          return make(blue, "Note", "info", dark ? 0.08 : 0.06, dark ? 0.28 : 0.22, dark ? 0.08 : 0.05, dark ? 0.16 : 0.12);
+      }
+    },
     steps: {
       done: green,
       doneBg: withAlpha(green, dark ? 0.16 : 0.12),
@@ -140,6 +165,17 @@ export function flavorPalette(t) {
       pendingBorder: withAlpha(th.muted ?? "#888888", dark ? 0.28 : 0.22),
       rail: withAlpha(th.foreground ?? "#888888", dark ? 0.16 : 0.14),
       headerBg: withAlpha(th.foreground ?? "#888888", dark ? 0.04 : 0.03),
+    },
+    blocks: {
+      headerBg: withAlpha(th.foreground ?? "#888888", dark ? 0.04 : 0.03),
+      tabActiveBg: withAlpha(accent, dark ? 0.18 : 0.13),
+      tabActiveBorder: withAlpha(accent, dark ? 0.45 : 0.34),
+      tabActiveFg: accent,
+      statValue: proseHeading ?? accent,
+      statDeltaFg: dark ? cyan : blue,
+      statDeltaBg: withAlpha(dark ? cyan : blue, dark ? 0.16 : 0.11),
+      treeDir: proseHeading ?? (dark ? cyan : blue),
+      treeGuide: withAlpha(th.muted ?? "#888888", dark ? 0.62 : 0.52),
     },
     tool(type) {
       switch (type) {
@@ -301,10 +337,11 @@ const HEADING_RE = /^ {0,3}(#{1,6})(?:\s+(.*?)|$)/;
 const HR_RE = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/;
 const QUOTE_RE = /^ {0,3}> ?(.*)$/;
 const CALLOUT_RE = /^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION|INSIGHT)\]\s*$/i;
-const COLON_OPEN_RE = /^ {0,3}(:{3,})[ \t]*(note|tip|important|warning|caution|insight|steps)(?:[ \t]+(.*?))?[ \t]*$/i;
+const COLON_OPEN_RE = /^ {0,3}(:{3,})[ \t]*(note|tip|important|warning|caution|insight|steps|tabs|tab|details|columns|column|cards|card|stats|tree)(?:[ \t]+(.*?))?[ \t]*$/i;
 const COLON_ANY_OPEN_RE = /^ {0,3}(:{3,})[ \t]*[a-z][a-z0-9_-]*(?:[ \t]+.*)?$/i;
 const COLON_CLOSE_RE = /^ {0,3}(:{3,})[ \t]*$/;
-const STEP_ITEM_RE = /^[ \t]*(?:[-*+][ \t]+)?(?:(✓|✔|✅|\[[xX]\])|(✗|✘|❌)|(○|◯|◌|\[[ \t]\]))[ \t]+(.*)$/;
+const TOP_FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const STEP_ITEM_RE = /^[ \t]*(?:[-*+][ \t]+)?(?:(✓|✔|✅|\[[xX]\])|(✗|✘|❌|\[!\])|(○|◯|◌|\[[ \t]\]))[ \t]+(.*)$/;
 const LIST_ITEM_RE = /^( *)([-*+]|(\d{1,9})([.)]))[ \t]+(.*)$/;
 const TASK_RE = /^\[([ xX])\][ \t]+(.*)$/;
 const TABLE_SEP_RE = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)*\|?\s*$/;
@@ -329,6 +366,266 @@ export function parseStepsBlock(bodyLines) {
     }
   }
   return items;
+}
+
+const STAT_NUM_RE = /^~?\s*([-+]?\d+(?:,\d{3})*(?:\.\d+)?)(.*)$/;
+const STAT_ARROW_RE = /\s(?:→|->)\s/;
+
+function computeStatDelta(before, after, label) {
+  if (/%/.test(label)) return null;
+  const mb = STAT_NUM_RE.exec(before.trim());
+  const ma = STAT_NUM_RE.exec(after.trim());
+  if (!mb || !ma) return null;
+  const unitB = mb[2].trim();
+  const unitA = ma[2].trim();
+  if (unitB && unitA && unitB !== unitA) return null;
+  const vb = Number(mb[1].replace(/,/g, ""));
+  const va = Number(ma[1].replace(/,/g, ""));
+  if (!Number.isFinite(vb) || !Number.isFinite(va) || vb === 0) return null;
+  const pct = Math.round(((va - vb) / vb) * 100);
+  if (!pct) return null;
+  return `${pct < 0 ? "−" : "+"}${Math.abs(pct)}%`;
+}
+
+/** Parses `:::stats` body lines (`- value · label` or `- before → after · label`) into metric tiles. */
+export function parseStatsBlock(bodyLines) {
+  const rawItems = [];
+  for (let i = 0; i < bodyLines.length; i++) {
+    const line = bodyLines[i];
+    if (!line.trim()) continue;
+    const bm = /^[ \t]*[-*+][ \t]+(.*)$/.exec(line);
+    if (bm) {
+      rawItems.push(bm[1].trim());
+    } else if (rawItems.length && /^[ \t]+/.test(line)) {
+      rawItems[rawItems.length - 1] += " " + line.trim();
+    } else {
+      rawItems.push(line.trim());
+    }
+  }
+  if (!rawItems.length) return null;
+  return rawItems.map((entry) => {
+    const clean = entry.replace(/\s+/g, " ").trim();
+    const sep = clean.lastIndexOf(" · ");
+    const metric = sep < 0 ? clean : clean.slice(0, sep).trim();
+    const label = sep < 0 ? "" : clean.slice(sep + 3).trim();
+    const arrow = STAT_ARROW_RE.exec(metric);
+    if (arrow) {
+      const before = metric.slice(0, arrow.index).trim();
+      const after = metric.slice(arrow.index + arrow[0].length).trim();
+      const delta = computeStatDelta(before, after, label);
+      return { before, value: after, delta, label };
+    }
+    return { before: null, value: metric, delta: null, label };
+  });
+}
+
+function looksLikeDir(text) {
+  const s = String(text ?? "").trim();
+  if (!s) return false;
+  const unquoted = s.replace(/^`([^`]+)`/, "$1").trim();
+  if (unquoted.endsWith("/")) return true;
+  return /^[^\s`]+\/(?:\s|$)/.test(unquoted);
+}
+
+/** Parses `:::tree` nested list lines into flattened display nodes with `├──`/`└──`/`│` connectors. */
+export function parseTreeBlock(bodyLines) {
+  const roots = [];
+  const stack = []; // Array<{ indent: number, node: { text: string, children: any[] } }>
+  for (let i = 0; i < bodyLines.length; i++) {
+    const raw = bodyLines[i];
+    if (!raw.trim()) continue;
+    const expanded = raw.replace(/\t/g, "  ");
+    const m = /^( *)(?:[-*+][ \t]+)?(.*)$/.exec(expanded);
+    if (!m) continue;
+    const indent = m[1].length;
+    const text = m[2].trim();
+    if (!text) continue;
+    const node = { text, children: [] };
+    while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
+    if (stack.length) stack[stack.length - 1].node.children.push(node);
+    else roots.push(node);
+    stack.push({ indent, node });
+  }
+  if (!roots.length) return null;
+  const rows = [];
+  const walk = (list, prefix) => {
+    for (let i = 0; i < list.length; i++) {
+      const n = list[i];
+      const isLast = i === list.length - 1;
+      const isDir = n.children.length > 0 || looksLikeDir(n.text);
+      rows.push({
+        prefix: `${prefix}${isLast ? "└── " : "├── "}`,
+        text: n.text,
+        isDir,
+      });
+      if (n.children.length) {
+        walk(n.children, `${prefix}${isLast ? "    " : "│   "}`);
+      }
+    }
+  };
+  walk(roots, "");
+  return rows;
+}
+
+/** Splits a `tabs` / `columns` / `cards` body into child member blocks (`tab` / `column` / `card`). */
+export function parseColonMembers(bodyLines, memberKind) {
+  const memberRe = new RegExp(`^ {0,3}(:{3,})[ \\t]*${memberKind}(?:[ \\t]+(.*?))?[ \\t]*$`, "i");
+  const members = [];
+  const leading = [];
+  for (let i = 0; i < bodyLines.length; i++) {
+    const line = bodyLines[i];
+    const m = memberRe.exec(line);
+    if (m) {
+      const outerLen = m[1].length;
+      const label = (m[2] ?? "").trim() || null;
+      const { body, endIdx } = collectColonBlock(bodyLines, i, outerLen);
+      i = endIdx;
+      while (body.length && !body[0].trim()) body.shift();
+      while (body.length && !body[body.length - 1].trim()) body.pop();
+      members.push({ label, bodyLines: body });
+    } else if (members.length) {
+      members[members.length - 1].bodyLines.push(line);
+    } else {
+      leading.push(line);
+    }
+  }
+  if (!members.length) return null;
+  if (leading.some((l) => l.trim())) {
+    members[0].bodyLines.unshift(...leading, "");
+  }
+  return members.map((mem, idx) => {
+    const b = mem.bodyLines.slice();
+    while (b.length && !b[0].trim()) b.shift();
+    while (b.length && !b[b.length - 1].trim()) b.pop();
+    const fallbackLabel = memberKind === "tab" ? `Tab ${idx + 1}` : null;
+    return { label: mem.label ?? fallbackLabel, body: b.join("\n") || " " };
+  });
+}
+
+function advanceColonStack(lines, stack) {
+  let innerFence = null;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (innerFence) {
+      const cf = FENCE_RE.exec(l);
+      if (cf && cf[1][0] === innerFence[0] && cf[1].length >= innerFence.length && !l.trim().slice(cf[1].length).trim()) {
+        innerFence = null;
+      }
+      continue;
+    }
+    const fo = TOP_FENCE_OPEN_RE.exec(l);
+    if (fo && !(fo[1][0] === "`" && fo[2].includes("`"))) {
+      innerFence = fo[1];
+      continue;
+    }
+    const closeM = COLON_CLOSE_RE.exec(l);
+    if (closeM) {
+      if (!stack.length) continue;
+      const len = closeM[1].length;
+      if (stack.length > 1 && len >= stack[0] && len > stack[stack.length - 1]) {
+        stack.length = 0;
+        continue;
+      }
+      if (len >= stack[stack.length - 1]) stack.pop();
+      continue;
+    }
+    const openM = stack.length === 0 ? COLON_OPEN_RE.exec(l) : COLON_ANY_OPEN_RE.exec(l);
+    if (openM) stack.push(openM[1].length);
+  }
+}
+
+function fenceForCode(code) {
+  let max = 2;
+  for (const m of String(code ?? "").matchAll(/`+/g)) {
+    if (m[0].length > max) max = m[0].length;
+  }
+  return "`".repeat(max + 1);
+}
+
+const COALESCE_CACHE = new WeakMap();
+
+/**
+ * Rejoins OMP colon-fenced containers (`::::tabs`, `:::columns`, `:::cards`, `:::details`, etc.)
+ * that an older running host split around embedded fenced code blocks, preserving any host
+ * syntax-highlighted `lines` on the resulting markdown block's `codeLines` map.
+ *
+ * @param {Array<any>} blocks
+ * @returns {Array<any>}
+ */
+export function coalesceColonBlocks(blocks) {
+  if (!Array.isArray(blocks) || blocks.length < 2) return blocks;
+  const hit = COALESCE_CACHE.get(blocks);
+  if (hit && hit.len === blocks.length && hit.first === blocks[0] && hit.last === blocks[blocks.length - 1]) {
+    return hit.out;
+  }
+  let hasColon = false;
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (b?.type === "markdown" && typeof b.text === "string" && b.text.includes(":::")) {
+      hasColon = true;
+      break;
+    }
+  }
+  if (!hasColon) {
+    COALESCE_CACHE.set(blocks, { len: blocks.length, first: blocks[0], last: blocks[blocks.length - 1], out: blocks });
+    return blocks;
+  }
+  const out = [];
+  let changed = false;
+  for (let i = 0; i < blocks.length; i++) {
+    const b = blocks[i];
+    if (!b || b.type !== "markdown" || typeof b.text !== "string" || !b.text.includes(":::")) {
+      out.push(b);
+      continue;
+    }
+    const stack = [];
+    advanceColonStack(b.text.split("\n"), stack);
+    if (!stack.length) {
+      out.push(b);
+      continue;
+    }
+    changed = true;
+    const parts = [b.text];
+    const codeLines = b.codeLines ? { ...b.codeLines } : {};
+    let hasCodeLines = Boolean(b.codeLines && Object.keys(b.codeLines).length);
+    while (stack.length && i + 1 < blocks.length) {
+      i++;
+      const next = blocks[i];
+      if (!next) continue;
+      if (next.type === "code") {
+        const lang = next.lang ?? "";
+        const code = String(next.code ?? "");
+        const fence = fenceForCode(code);
+        parts.push(`${fence}${lang}\n${code}\n${fence}`);
+        if (next.lines?.length) {
+          codeLines[`${lang}\0${code}`] = next.lines;
+          hasCodeLines = true;
+        }
+      } else if (next.type === "mermaid") {
+        const src = String(next.source ?? "");
+        const fence = fenceForCode(src);
+        parts.push(`${fence}mermaid\n${src}\n${fence}`);
+      } else if (next.type === "markdown") {
+        const txt = String(next.text ?? "");
+        parts.push(txt);
+        if (next.codeLines) {
+          Object.assign(codeLines, next.codeLines);
+          hasCodeLines = true;
+        }
+        advanceColonStack(txt.split("\n"), stack);
+      } else if (next.type === "image") {
+        parts.push(`![${next.alt ?? ""}](${next.src ?? ""})`);
+      }
+    }
+    out.push({
+      type: "markdown",
+      text: parts.join("\n\n"),
+      ...(hasCodeLines ? { codeLines } : {}),
+    });
+  }
+  const result = changed ? out : blocks;
+  COALESCE_CACHE.set(blocks, { len: blocks.length, first: blocks[0], last: blocks[blocks.length - 1], out: result });
+  return result;
 }
 
 /** Collects lines inside a colon-fenced block starting at `startIdx`, honoring nested `:::` and code fences. */
@@ -516,6 +813,32 @@ export function mdChunks(text) {
       if (f && f[1][0] === fence[0] && f[1].length >= fence.length && !line.trim().slice(f[1].length).trim()) fence = null;
       continue;
     }
+    // Top-level fenced code block (e.g. inside `:::tab`, `:::details`, `:::column`, `:::card`, or custom cards):
+    // emit as a typed `code` chunk so rich.js renders a styled code card with language badge and Copy button.
+    const topF = cur.length === 0 ? TOP_FENCE_OPEN_RE.exec(line) : null;
+    if (topF && !(topF[1][0] === "`" && topF[2].includes("`"))) {
+      const fChar = topF[1][0];
+      const fLen = topF[1].length;
+      const rawLang = (topF[2].trim().split(/\s+/)[0] ?? "").replace(/^\{\.?/, "").replace(/[{}].*$/, "");
+      const lang = rawLang || null;
+      const rawLines = [line];
+      const codeLines = [];
+      let closed = false;
+      for (let j = i + 1; j < lines.length; j++) {
+        const l = lines[j];
+        rawLines.push(l);
+        const cf = /^ {0,3}(`+|~+)[ \t]*$/.exec(l);
+        if (cf && cf[1][0] === fChar && cf[1].length >= fLen) {
+          closed = true;
+          i = j;
+          break;
+        }
+        codeLines.push(l);
+      }
+      if (!closed) i = lines.length - 1;
+      out.push({ kind: "code", lang, code: codeLines.join("\n"), open: !closed, text: rawLines.join("\n"), heading: false });
+      continue;
+    }
     const f = FENCE_RE.exec(line);
     if (f) {
       fence = f[1];
@@ -533,8 +856,8 @@ export function mdChunks(text) {
       out.push({ kind: "heading", level: hm[1].length, text: line, heading: true });
       continue;
     }
-    // OMP colon-fenced callout (`:::note`, `:::tip`, `:::important`, `:::warning`, `:::caution`, `:::insight`)
-    // and stepper/checklist (`:::steps`) blocks, supporting optional titles and nested `:::` fences.
+    // OMP colon-fenced structured blocks (`note`/`tip`/`important`/`warning`/`caution`/`insight`,
+    // `steps`, `tabs`/`tab`, `details`, `columns`/`column`, `cards`/`card`, `stats`, `tree`).
     const cmOpen = COLON_OPEN_RE.exec(line);
     if (cmOpen) {
       pushProse();
@@ -545,15 +868,48 @@ export function mdChunks(text) {
       i = endIdx;
       while (body.length && !body[0].trim()) body.shift();
       while (body.length && !body[body.length - 1].trim()) body.pop();
+      const rawJoined = raw.join("\n");
+      const bodyJoined = body.join("\n") || " ";
       if (blockKind === "steps") {
         const stepItems = parseStepsBlock(body);
-        if (stepItems) {
-          out.push({ kind: "steps", title, items: stepItems, body: body.join("\n") || " ", text: raw.join("\n"), heading: false });
+        out.push({ kind: "steps", title, items: stepItems ?? [], body: bodyJoined, text: rawJoined, heading: false });
+      } else if (blockKind === "tabs" || blockKind === "tab") {
+        const tabs = blockKind === "tab"
+          ? [{ label: title ?? "Tab 1", body: bodyJoined }]
+          : parseColonMembers(body, "tab");
+        if (tabs && tabs.length) {
+          out.push({ kind: "tabs", title: blockKind === "tabs" ? title : null, tabs, text: rawJoined, heading: false });
         } else {
-          out.push({ kind: "steps", title, items: [], body: body.join("\n") || " ", text: raw.join("\n"), heading: false });
+          out.push({ kind: "callout", alert: "note", title, body: bodyJoined, text: rawJoined, heading: false });
         }
+      } else if (blockKind === "columns" || blockKind === "column") {
+        const columns = blockKind === "column"
+          ? [{ label: title, body: bodyJoined }]
+          : parseColonMembers(body, "column");
+        if (columns && columns.length) {
+          out.push({ kind: "columns", title: blockKind === "columns" ? title : null, columns, text: rawJoined, heading: false });
+        } else {
+          out.push({ kind: "callout", alert: "note", title, body: bodyJoined, text: rawJoined, heading: false });
+        }
+      } else if (blockKind === "cards" || blockKind === "card") {
+        const cards = blockKind === "card"
+          ? [{ label: title, body: bodyJoined }]
+          : parseColonMembers(body, "card");
+        if (cards && cards.length) {
+          out.push({ kind: "cards", title: blockKind === "cards" ? title : null, cards, text: rawJoined, heading: false });
+        } else {
+          out.push({ kind: "callout", alert: "note", title, body: bodyJoined, text: rawJoined, heading: false });
+        }
+      } else if (blockKind === "details") {
+        out.push({ kind: "details", title: title || "Details", body: bodyJoined, text: rawJoined, heading: false });
+      } else if (blockKind === "stats") {
+        const statItems = parseStatsBlock(body);
+        out.push({ kind: "stats", title, items: statItems ?? [], body: bodyJoined, text: rawJoined, heading: false });
+      } else if (blockKind === "tree") {
+        const nodes = parseTreeBlock(body);
+        out.push({ kind: "tree", title, nodes: nodes ?? [], body: bodyJoined, text: rawJoined, heading: false });
       } else {
-        out.push({ kind: "callout", alert: blockKind, title, body: body.join("\n") || " ", text: raw.join("\n"), heading: false });
+        out.push({ kind: "callout", alert: blockKind, title, body: bodyJoined, text: rawJoined, heading: false });
       }
       continue;
     }

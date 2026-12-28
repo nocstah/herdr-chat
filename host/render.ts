@@ -281,9 +281,53 @@ export class Renderer {
     }
   }
 
+  /** Pre-highlights closed fenced code blocks embedded inside omp colon-fenced markdown containers (e.g. `::::tabs`). */
+  private embeddedCodeLines(md: string): Record<string, Span[][]> | undefined {
+    if (!md.includes(":::") || (!md.includes("```") && !md.includes("~~~"))) return undefined;
+    const lines = md.split(/\r?\n/);
+    let out: Record<string, Span[][]> | undefined;
+    for (let i = 0; i < lines.length; i++) {
+      const m = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(lines[i]!);
+      if (!m) continue;
+      const char = m[1]![0]!;
+      const len = m[1]!.length;
+      const info = m[2]!;
+      if (char === "`" && info.includes("`")) continue;
+      const rawLang = (info.trim().split(/\s+/)[0] ?? "").replace(/^\{\.?/, "").replace(/[{}].*$/, "");
+      const lang = rawLang || null;
+      const body: string[] = [];
+      let closed = false;
+      for (let j = i + 1; j < lines.length; j++) {
+        const cm = /^ {0,3}(`+|~+)[ \t]*$/.exec(lines[j]!);
+        if (cm && cm[1]![0] === char && cm[1]!.length >= len) {
+          closed = true;
+          i = j;
+          break;
+        }
+        body.push(lines[j]!);
+      }
+      if (!closed) break;
+      const code = body.join("\n");
+      const mapKey = `${lang ?? ""}\0${code}`;
+      if (out && Object.hasOwn(out, mapKey)) continue;
+      const cacheKey = hash(lang ?? "", code);
+      let hi = this.code.get(cacheKey);
+      if (!hi) {
+        hi = highlight(code, lang, true).lines;
+        this.code.set(cacheKey, hi);
+      }
+      (out ??= {})[mapKey] = hi;
+    }
+    return out;
+  }
+
   renderBlocks(text: string, streaming: boolean): Block[] {
     const blocks = splitBlocks(text, streaming, (src) => this.picture(src, streaming), { inlineRefs: true }).map((b): Block => {
-      if (b.type === "markdown" || b.type === "image") return b;
+      if (b.type === "image") return b;
+      if (b.type === "markdown") {
+        const codeLines = this.embeddedCodeLines(b.text);
+        return codeLines ? { ...b, codeLines } : b;
+      }
       if (b.type === "code") {
         if (b.open) {
           const lang = b.lang ?? null;
@@ -307,9 +351,16 @@ export class Renderer {
     });
     let spans = 0;
     for (const b of blocks) {
-      if (b.type !== "code" || !b.lines) continue;
-      spans += b.lines.reduce((a, l) => a + l.length, 0);
-      if (spans > MAX_SPANS) delete b.lines;
+      if (b.type === "code" && b.lines) {
+        spans += b.lines.reduce((a, l) => a + l.length, 0);
+        if (spans > MAX_SPANS) delete b.lines;
+      } else if (b.type === "markdown" && b.codeLines) {
+        for (const [k, ls] of Object.entries(b.codeLines)) {
+          spans += ls.reduce((a, l) => a + l.length, 0);
+          if (spans > MAX_SPANS) delete b.codeLines[k];
+        }
+        if (!Object.keys(b.codeLines).length) delete b.codeLines;
+      }
     }
     return blocks;
   }

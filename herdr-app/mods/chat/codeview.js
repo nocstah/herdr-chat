@@ -467,6 +467,7 @@ export class CodeView extends View {
     if (p.markdown != null) {
       const owner = owners.get(p.owner);
       const itemId = p.itemId ?? String(p.key ?? "").split(":")[0] ?? null;
+      const blk = owner?.code?.block(p.key);
       return markdown(
         p.id,
         p.markdown,
@@ -478,6 +479,31 @@ export class CodeView extends View {
           findColor: p.findQuery ? alpha(t.ansi3 ?? t.accent, 0.35) : null,
           linkSession: owner ? (s) => owner.linkSessionText(s) : null,
           petBox: owner?.petBoxes?.on ? (el, id, label) => owner.petBoxes.box(el, id, label) : null,
+          codeLines: blk?.codeLines ?? null,
+          codeBg: t.background,
+          line: alpha(t.border, 0.7),
+          copy: (id, text, cx) => {
+            owner?.copy(id, text, cx);
+            (this.copiedIds ??= new Set()).add(id);
+            this.changed(cx);
+            cx?.timer?.after?.(1600, (cx) => { this.copiedIds?.delete(id); this.changed(cx); });
+          },
+          copied: (id) => Boolean(this.copiedIds?.has(id) || owner?.copied?.(id)),
+          isOpen: (k) => Boolean(this.foldState?.has(k)),
+          toggleOpen: (k, cx) => {
+            const s = (this.foldState ??= new Set());
+            if (s.has(k)) s.delete(k);
+            else s.add(k);
+            this.changed(cx);
+          },
+          activeTab: (k, n) => {
+            const v = this.tabChoice?.get(k) ?? 0;
+            return v >= 0 && v < n ? v : 0;
+          },
+          setTab: (k, idx, cx) => {
+            (this.tabChoice ??= new Map()).set(k, idx);
+            this.changed(cx);
+          },
         },
       );
     }

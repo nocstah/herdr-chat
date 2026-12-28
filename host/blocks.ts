@@ -107,7 +107,7 @@ export function pictureLine(line: string): { alt: string; src: string }[] | null
 
 const OPEN_RE = /^([ \t]*)(`{3,}|~{3,})(.*)$/;
 const LIST_RE = /^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+|$)/;
-const COLON_CONTAINER_OPEN_RE = /^ {0,3}(:{3,})[ \t]*(note|tip|important|warning|caution|insight|steps)(?:[ \t]+.*)?$/i;
+const COLON_CONTAINER_OPEN_RE = /^ {0,3}(:{3,})[ \t]*(note|tip|important|warning|caution|insight|steps|tabs|tab|details|columns|column|cards|card|stats|tree)(?:[ \t]+.*)?$/i;
 const COLON_ANY_OPEN_RE = /^ {0,3}(:{3,})[ \t]*[a-z][a-z0-9_-]*(?:[ \t]+.*)?$/i;
 const COLON_CLOSE_RE = /^ {0,3}(:{3,})[ \t]*$/;
 

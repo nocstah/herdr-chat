@@ -110,7 +110,7 @@ export function searchLoaded(items, query) {
   if (!q) return { matches, total, capped: false };
   for (const it of items) {
     if (it.parent) continue;
-    const text = it.kind === "tool" ? it.title : ["user", "assistant", "notice"].includes(it.kind) ? it.text : "";
+    const text = it.kind === "tool" ? it.title : ["user", "assistant", "notice", "custom"].includes(it.kind) ? it.text : "";
     if (!text) continue;
     const hay = String(text).toLowerCase();
     let n = 0;

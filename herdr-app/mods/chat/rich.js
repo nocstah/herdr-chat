@@ -12,7 +12,7 @@ import { SPACE } from "./space.js";
 import { linkPaths } from "./paths.js";
 import { verbatimPlainMarkdown } from "./paste.js";
 import { oneLine, runsInCode } from "./bang.js";
-import { decorateInlineCode, findMatchRanges, flavorPalette, inlineCodeRanges, mdChunks, parseInlineSpans, picturesAsLinks, stripHeading } from "./flavor.js";
+import { coalesceColonBlocks, decorateInlineCode, findMatchRanges, flavorPalette, inlineCodeRanges, mdChunks, parseInlineSpans, picturesAsLinks, stripHeading } from "./flavor.js";
 import { groupVerificationBlocks, verificationOpen } from "./verification.js";
 
 export { mdChunks };
@@ -357,6 +357,205 @@ function renderSteps(id, p, onLink, t, f, opts) {
   return opts?.petBox ? opts.petBox(card, id, title ?? "Steps") : card;
 }
 
+const STREAM_TABS = new WeakMap();
+
+function streamTabState(expanded) {
+  if (!expanded || typeof expanded !== "object") return null;
+  let m = STREAM_TABS.get(expanded);
+  if (!m) { m = new Map(); STREAM_TABS.set(expanded, m); }
+  return m;
+}
+
+function renderTabs(id, p, onLink, t, f, opts) {
+  const tabs = Array.isArray(p.tabs) ? p.tabs : [];
+  if (!tabs.length) return prose(id, p.text ?? " ", onLink, { ...opts, t });
+  const blk = f.blocks;
+  const tabKey = `tabs:${id}`;
+  let activeIdx = opts?.activeTab ? opts.activeTab(tabKey, tabs.length) : 0;
+  if (activeIdx < 0 || activeIdx >= tabs.length) activeIdx = 0;
+  const fq = String(opts?.findQuery ?? "").trim().toLowerCase();
+  if (fq) {
+    const cur = tabs[activeIdx];
+    const curHit = `${cur?.label ?? ""}\n${cur?.body ?? ""}`.toLowerCase().includes(fq);
+    if (!curHit) {
+      const hitIdx = tabs.findIndex((tb) => `${tb.label ?? ""}\n${tb.body ?? ""}`.toLowerCase().includes(fq));
+      if (hitIdx >= 0) activeIdx = hitIdx;
+    }
+  }
+  const active = tabs[activeIdx] ?? tabs[0];
+  const bar = h_flex().w_full().min_w(0).flex_wrap().gap(4).px(8).py(6).items_center()
+    .bg(blk.headerBg).border_b_1().border_color(alpha(t.border, 0.75))
+    .when(Boolean(p.title), (e) => e.child(
+      div().flex_none().pr(6).text_size(11.5).font_semibold().text_color(t.muted).child(p.title),
+    ))
+    .children(tabs.map((tb, idx) => {
+      const selected = idx === activeIdx;
+      return h_flex().id(`${id}-tab-${idx}`).flex_none().px(9).py(4).rounded(7).items_center()
+        .border_1().border_color(selected ? blk.tabActiveBorder : alpha(t.border, 0))
+        .when(selected, (e) => e.bg(blk.tabActiveBg).font_semibold().text_color(blk.tabActiveFg))
+        .when(!selected, (e) => e.text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground)))
+        .on_click((_e, cx) => opts?.setTab?.(tabKey, idx, cx))
+        .child(div().text_size(12).line_height("16px").child(tb.label || `Tab ${idx + 1}`));
+    }));
+  const body = div().w_full().min_w(0).px(12).py(10)
+    .child(markdown(`${id}-tb-${activeIdx}`, active.body || " ", onLink, t, { ...opts, compact: true }));
+  const card = v_flex().id(`tabs-${id}`).w_full().min_w(0).rounded(10).overflow_hidden()
+    .border_1().border_color(t.border).bg(t.surface)
+    .child(bar).child(body);
+  return opts?.petBox ? opts.petBox(card, id, p.title ?? "Tabs") : card;
+}
+
+function renderPanelGrid(id, items, perRow, onLink, t, f, opts, { headColor, petLabel }) {
+  const blk = f.blocks;
+  const rows = [];
+  for (let i = 0; i < items.length; i += perRow) rows.push(items.slice(i, i + perRow));
+  const grid = v_flex().w_full().min_w(0).gap(10).children(rows.map((rowItems, ri) =>
+    h_flex().w_full().min_w(0).gap(10).items_stretch().children(rowItems.map((item, ci) => {
+      const idx = ri * perRow + ci;
+      const card = v_flex().flex_1().min_w(0).rounded(10).overflow_hidden()
+        .border_1().border_color(t.border).bg(t.surface)
+        .when(Boolean(item.label), (e) => e.child(
+          h_flex().w_full().min_w(0).px(12).py(7).items_center()
+            .bg(blk.headerBg).border_b_1().border_color(alpha(t.border, 0.7))
+            .child(div().flex_1().min_w(0).child(
+              styledInline(`${id}-h-${idx}`, item.label, headColor, onLink, t, f, { size: 12.5, lh: "18px", linkSession: opts?.linkSession ?? null }),
+            )),
+        ))
+        .child(div().w_full().min_w(0).px(12).py(9)
+          .child(markdown(`${id}-b-${idx}`, item.body || " ", onLink, t, { ...opts, compact: true })));
+      return opts?.petBox ? opts.petBox(card, `${id}-${idx}`, item.label ?? petLabel) : card;
+    })),
+  ));
+  return grid;
+}
+
+function renderColumns(id, p, onLink, t, f, opts) {
+  const cols = Array.isArray(p.columns) ? p.columns : [];
+  if (!cols.length) return prose(id, p.text ?? " ", onLink, { ...opts, t });
+  const perRow = cols.length <= 3 ? cols.length : 2;
+  return renderPanelGrid(id, cols, perRow, onLink, t, f, opts, { headColor: f.tableHead, petLabel: "Column" });
+}
+
+function renderCards(id, p, onLink, t, f, opts) {
+  const cards = Array.isArray(p.cards) ? p.cards : [];
+  if (!cards.length) return prose(id, p.text ?? " ", onLink, { ...opts, t });
+  const perRow = cards.length === 1 ? 1 : 2;
+  return renderPanelGrid(id, cards, perRow, onLink, t, f, opts, { headColor: t.foreground, petLabel: "Card" });
+}
+
+function renderDetails(id, p, onLink, t, f, opts) {
+  const blk = f.blocks;
+  const foldKey = `details:${id}`;
+  const fq = String(opts?.findQuery ?? "").trim().toLowerCase();
+  const findHit = Boolean(fq && String(p.body ?? "").toLowerCase().includes(fq));
+  const open = findHit || Boolean(opts?.isOpen?.(foldKey));
+  const title = typeof p.title === "string" && p.title.trim() ? p.title.trim() : "Details";
+  const head = h_flex().id(`det-h-${id}`).w_full().min_w(0).px(12).py(7).gap(7).items_center()
+    .bg(blk.headerBg).cursor_pointer().hover((s) => s.bg(t.hover))
+    .on_click((_e, cx) => opts?.toggleOpen?.(foldKey, cx))
+    .child(icon(open ? "chevron-down" : "chevron-right", 12).text_color(t.muted))
+    .child(div().flex_1().min_w(0).child(
+      styledInline(`${id}-dt`, title, t.foreground, onLink, t, f, { size: 12.5, lh: "18px", linkSession: opts?.linkSession ?? null }),
+    ))
+    .child(div().flex_none().text_size(11).text_color(t.dim).child(open ? "Hide" : "Show"));
+  const card = v_flex().id(`det-${id}`).w_full().min_w(0).rounded(10).overflow_hidden()
+    .border_1().border_color(t.border).bg(t.surface)
+    .child(head)
+    .when(open, (e) => e.child(
+      div().w_full().min_w(0).border_t_1().border_color(alpha(t.border, 0.7)).px(12).py(9)
+        .child(markdown(`${id}-db`, p.body || " ", onLink, t, { ...opts, compact: true })),
+    ));
+  return opts?.petBox ? opts.petBox(card, id, title) : card;
+}
+
+function renderStats(id, p, onLink, t, f, opts) {
+  const items = Array.isArray(p.items) ? p.items : [];
+  if (!items.length) return div().w_full().min_w(0).child(markdown(`${id}-st`, p.body || " ", onLink, t, opts));
+  const blk = f.blocks;
+  const title = typeof p.title === "string" && p.title.trim() ? p.title.trim() : null;
+  const perRow = items.length === 1 ? 1 : (items.length === 3 && items.every((x) => (x.label?.length ?? 0) <= 44)) ? 3 : 2;
+  const rows = [];
+  for (let i = 0; i < items.length; i += perRow) rows.push(items.slice(i, i + perRow));
+  const card = v_flex().id(`stats-${id}`).w_full().min_w(0).rounded(10).overflow_hidden()
+    .border_1().border_color(t.border).bg(t.surface)
+    .when(Boolean(title), (e) => e.child(
+      h_flex().w_full().min_w(0).px(12).py(7).gap(7).items_center()
+        .bg(blk.headerBg).border_b_1().border_color(alpha(t.border, 0.7))
+        .child(icon("sparkles", 12).text_color(blk.statValue))
+        .child(div().flex_1().min_w(0).child(
+          styledInline(`${id}-sh`, title, t.foreground, onLink, t, f, { size: 12.5, lh: "18px", linkSession: opts?.linkSession ?? null }),
+        )),
+    ))
+    .children(rows.map((rowItems, ri) =>
+      h_flex().w_full().min_w(0).items_stretch()
+        .when(ri > 0, (e) => e.border_t_1().border_color(alpha(t.border, 0.65)))
+        .children(rowItems.map((st, ci) => {
+          const idx = ri * perRow + ci;
+          const valRow = h_flex().w_full().min_w(0).flex_wrap().gap(5).items_center()
+            .when(Boolean(st.before), (e) => e
+              .child(div().flex_none().text_size(12.5).font_medium().text_color(t.dim).child(st.before))
+              .child(div().flex_none().text_size(12).text_color(t.dim).child("→")))
+            .child(div().flex_none().text_size(14.5).font_bold().text_color(blk.statValue).child(st.value))
+            .when(Boolean(st.delta), (e) => e.child(
+              div().flex_none().px(5).py(1).rounded(5).bg(blk.statDeltaBg)
+                .text_size(10.5).font_semibold().text_color(blk.statDeltaFg).child(st.delta),
+            ));
+          return v_flex().flex_1().min_w(0).px(12).py(9).gap(3)
+            .when(ci > 0, (e) => e.border_l_1().border_color(alpha(t.border, 0.65)))
+            .child(valRow)
+            .when(Boolean(st.label), (e) => e.child(
+              inlineMarkdown(`${id}-sl-${idx}`, st.label, t.muted, onLink, t, { size: 12, lh: "17px", linkSession: opts?.linkSession ?? null }),
+            ));
+        })),
+    ));
+  return opts?.petBox ? opts.petBox(card, id, title ?? "Stats") : card;
+}
+
+function renderTree(id, p, onLink, t, f, opts) {
+  const nodes = Array.isArray(p.nodes) ? p.nodes : [];
+  if (!nodes.length) return div().w_full().min_w(0).child(markdown(`${id}-tr`, p.body || " ", onLink, t, opts));
+  const blk = f.blocks;
+  const title = typeof p.title === "string" && p.title.trim() ? p.title.trim() : null;
+  const mono = monoFont();
+  const card = v_flex().id(`tree-${id}`).w_full().min_w(0).rounded(10).overflow_hidden()
+    .border_1().border_color(t.border).bg(t.surface)
+    .when(Boolean(title), (e) => e.child(
+      h_flex().w_full().min_w(0).px(12).py(7).gap(7).items_center()
+        .bg(blk.headerBg).border_b_1().border_color(alpha(t.border, 0.7))
+        .child(icon("folder", 12).text_color(blk.treeDir))
+        .child(div().flex_1().min_w(0).child(
+          styledInline(`${id}-th`, title, t.foreground, onLink, t, f, { size: 12.5, lh: "18px", linkSession: opts?.linkSession ?? null }),
+        )),
+    ))
+    .child(v_flex().w_full().min_w(0).px(12).py(9).gap(1).font_family(mono).text_size(12.5).line_height("20px")
+      .children(nodes.map((n, idx) =>
+        h_flex().w_full().min_w(0).items_start()
+          .child(div().flex_none().text_color(blk.treeGuide).child(n.prefix))
+          .child(div().flex_1().min_w(0)
+            .child(inlineMarkdown(`${id}-tn-${idx}`, n.text, n.isDir ? blk.treeDir : t.foreground, onLink, t, {
+              size: 12.5, lh: "20px", weight: n.isDir ? "semibold" : "normal", linkSession: opts?.linkSession ?? null,
+            }))),
+      )));
+  return opts?.petBox ? opts.petBox(card, id, title ?? "Tree") : card;
+}
+
+function renderEmbeddedCode(id, p, t, opts) {
+  const lang = p.lang ?? null;
+  const code = p.code ?? "";
+  const lines = opts?.codeLines?.[`${lang ?? ""}\0${code}`] ?? null;
+  const cardCtx = {
+    t,
+    mono: monoFont(),
+    line: opts?.line ?? alpha(t.border, 0.7),
+    codeBg: opts?.codeBg ?? t.background,
+    expanded: { has: (k) => Boolean(opts?.isOpen?.(k)) },
+    toggle: (k, cx) => opts?.toggleOpen?.(k, cx),
+    copy: opts?.copy ?? (() => {}),
+    copied: opts?.copied ?? (() => false),
+  };
+  return codeCard(id, lang, code, lines, Boolean(p.open), cardCtx);
+}
+
 function renderChunk(id, p, onLink, t, f, opts) {
   if (!t) return prose(id, p.text, onLink, opts);
   switch (p.kind) {
@@ -376,6 +575,20 @@ function renderChunk(id, p, onLink, t, f, opts) {
       return renderCallout(id, p, onLink, t, f, opts);
     case "steps":
       return renderSteps(id, p, onLink, t, f, opts);
+    case "tabs":
+      return renderTabs(id, p, onLink, t, f, opts);
+    case "columns":
+      return renderColumns(id, p, onLink, t, f, opts);
+    case "cards":
+      return renderCards(id, p, onLink, t, f, opts);
+    case "details":
+      return renderDetails(id, p, onLink, t, f, opts);
+    case "stats":
+      return renderStats(id, p, onLink, t, f, opts);
+    case "tree":
+      return renderTree(id, p, onLink, t, f, opts);
+    case "code":
+      return renderEmbeddedCode(id, p, t, opts);
     case "blockquote":
       return div().w_full().min_w(0).pl(12).pr(10).py(6).rounded_r(8)
         .border_l_2().border_color(f.quoteBar).bg(f.quoteBg)
@@ -431,12 +644,28 @@ function renderOneBlock(b, key, it, c, gap) {
   else {
     const live = mounted((view) => view);
     if (live) return live;
+    const tabsMap = streamTabState(c.expanded);
     el = markdown(`md-${key.replace(/[^a-z0-9_-]/gi, "-")}`, b.text, c.onLink, c.t, {
       onSelect: c.onSelect ? (vid, sel, src, cx) => c.onSelect(vid, sel, { itemId: it.id, source: src }, cx) : null,
       findQuery: c.findQuery ?? null,
       findColor: c.findColor ?? null,
       linkSession: c.linkSession ?? null,
       petBox: c.petBox ?? null,
+      codeLines: b.codeLines ?? null,
+      codeBg: c.codeBg,
+      line: c.line,
+      copy: c.copy,
+      copied: c.copied,
+      isOpen: (k) => Boolean(c.expanded?.has(k)),
+      toggleOpen: (k, cx) => c.toggle?.(k, cx),
+      activeTab: (k, n) => {
+        const v = tabsMap?.get(k) ?? 0;
+        return v >= 0 && v < n ? v : 0;
+      },
+      setTab: (k, idx, cx) => {
+        tabsMap?.set(k, idx);
+        c.toggle?.(`tabtick:${k}`, cx);
+      },
     });
   }
   return div().pt(gap).child(el);
@@ -478,7 +707,7 @@ function verificationSection(entry, it, c, gap) {
 
 /** An assistant message's rich blocks (render.ts), its text as one while it has none. @param {any} it @returns {any[]} */
 export function replyBlocks(it) {
-  return it.blocks?.length ? it.blocks : [{ type: "markdown", text: it.text ?? "" }];
+  return it.blocks?.length ? coalesceColonBlocks(it.blocks) : [{ type: "markdown", text: it.text ?? "" }];
 }
 
 // An assistant message's body.

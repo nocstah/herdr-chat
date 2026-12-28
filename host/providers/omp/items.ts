@@ -25,6 +25,7 @@ import type {
   UsageInfo,
 } from "../types.ts";
 import { isPlainObject } from "./bind.ts";
+import { parseOmpAdvisorMessage } from "./advisor.ts";
 import { formatOmpModelName, parseOmpModelRef, type OmpBillingInfo, type OmpCatalogModel } from "./models.ts";
 
 const SIDE_BRANCH_TYPES: Record<string, true> = {
@@ -428,9 +429,18 @@ export class OmpSessionFollower {
     }
 
     if (type === "custom_message") {
-      const text = contentText(entry.content);
-      if (text && entry.display !== false) {
-        out.push({ type: "custom", customType: String(entry.customType ?? "extension"), text, ts });
+      if (entry.display === false) return out;
+      const customType = String(entry.customType ?? "extension");
+      const rawText = contentText(entry.content);
+      if (customType === "advisor") {
+        const parsed = parseOmpAdvisorMessage(entry.details, rawText);
+        if (parsed) {
+          out.push({ type: "custom", customType, text: parsed.text, advisor: parsed.advisor, ts });
+        }
+        return out;
+      }
+      if (rawText) {
+        out.push({ type: "custom", customType, text: rawText, ts });
       }
       return out;
     }
