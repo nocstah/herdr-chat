@@ -12,6 +12,7 @@ import { SPACE } from "./space.js";
 import { linkPaths } from "./paths.js";
 import { verbatimPlainMarkdown } from "./paste.js";
 import { oneLine, runsInCode } from "./bang.js";
+import { keepBreaks } from "./lines.js";
 import { coalesceColonBlocks, decorateInlineCode, findMatchRanges, flavorPalette, inlineCodeRanges, mdChunks, parseInlineSpans, picturesAsLinks, stripHeading } from "./flavor.js";
 import { groupVerificationBlocks, verificationOpen } from "./verification.js";
 
@@ -359,7 +360,7 @@ function renderSteps(id, p, onLink, t, f, opts) {
 
 const STREAM_TABS = new WeakMap();
 
-function streamTabState(expanded) {
+export function streamTabState(expanded) {
   if (!expanded || typeof expanded !== "object") return null;
   let m = STREAM_TABS.get(expanded);
   if (!m) { m = new Map(); STREAM_TABS.set(expanded, m); }
@@ -598,7 +599,7 @@ function renderChunk(id, p, onLink, t, f, opts) {
     case "list":
       return renderList(id, p.items, onLink, t, f, opts);
     default:
-      return prose(id, p.text, onLink, { ...opts, t });
+      return prose(id, opts?.preserveLineBreaks ? keepBreaks(p.text) : p.text, onLink, { ...opts, t });
   }
 }
 
@@ -608,7 +609,7 @@ function renderChunk(id, p, onLink, t, f, opts) {
  * @param {string} text
  * @param {OnLink} [onLink]
  * @param {any} [t]
- * @param {{ compact?: boolean, onSelect?: OnSelect | null, findQuery?: string | null, findColor?: string | null, linkSession?: LinkSession | null, petBox?: ((el: any, id: string, label: string) => any) | null }} [opts]
+ * @param {{ compact?: boolean, preserveLineBreaks?: boolean, onSelect?: OnSelect | null, findQuery?: string | null, findColor?: string | null, linkSession?: LinkSession | null, petBox?: ((el: any, id: string, label: string) => any) | null, codeLines?: Record<string, any> | null, codeBg?: any, line?: any, copy?: any, copied?: any, isOpen?: ((k: string) => boolean) | null, toggleOpen?: ((k: string, cx: any) => void) | null, activeTab?: ((k: string, n: number) => number) | null, setTab?: ((k: string, idx: number, cx: any) => void) | null }} [opts]
  */
 export function markdown(id, text, onLink, t, opts) {
   const parts = mdChunks(picturesAsLinks(text || " "));

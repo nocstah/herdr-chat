@@ -13,7 +13,7 @@
 import { div } from "gpui-kit";
 import { v_flex, h_flex, TextView } from "gpui-base";
 import { absTime, alpha, count, duration, fileChip, icon, money, plural, relTime, shortPath, spinner, thumbnail, typedText, unwrapHc, unwrapTeammate } from "./util.js";
-import { blocks, copyButton, dialogMarkdown, diffView, markdown, outputBox, prose, selectablePlain, textDiff } from "./rich.js";
+import { blocks, copyButton, dialogMarkdown, diffView, markdown, outputBox, prose, selectablePlain, streamTabState, textDiff } from "./rich.js";
 import { cardLive, defaultOpen, groupCards, groupSummary, thinkingOpen, thinkingPreview } from "./rows.js";
 import { SPACE } from "./space.js";
 import { keepBreaks } from "./lines.js";
@@ -24,6 +24,7 @@ import { formatForChat } from "./chat-copy.js";
 import { assistantCopyText, assistantErrorText, noticeText, planCopyText, toolCopyText } from "./selcopy.js";
 import { formatCodexRepliesText, parseCodexQuestionReply, parseSystemEnvelope, provenanceLabel } from "./envelopes.js";
 import { ADVISOR_FOLD_LIMIT, advisorAgeTooltip, isAdvisorReportType, parseAdvisorItem } from "./advisor.js";
+import { foldReport, formatReportText, reportSeverity } from "./report.js";
 
 export const TOOL_PREVIEW = 20;
 
@@ -287,16 +288,30 @@ function skillPill(it, c) {
 
 // A message another agent sent with `hc send` (a subagent's report, `<hc from=…>`):
 // left-aligned like the agent's side, a card headed "↩ from t7 review", the body as
-// markdown, folded to its first lines when long (a click on the header or "Show all" opens it).
-const REPORT_LINES = 10;
+// rich markdown (with automatic structure for dense single-line walls of text), folded
+// cleanly at block/word boundaries when long (a click on the header or "Show all" opens it).
 function report(it, from, text, c) {
   const t = c.t;
-  const lines = (text ?? "").split("\n");
-  const long = lines.length > REPORT_LINES + 2 || (text ?? "").length > 1200;
-  const open = !long || c.expanded.has(`report:${it.id}`);
-  const shown = open ? text : lines.slice(0, REPORT_LINES).join("\n").slice(0, 1000).trimEnd() + "\n\n…";
+  const f = flavorPalette(t);
+  const rawText = String(text ?? "");
+  const formatted = formatReportText(rawText);
+  const display = formatted.text;
+  const folded = foldReport(display);
+  const long = folded.long;
+  const findHit = Boolean(c.findQuery && c.findItem === it.id);
+  const open = !long || findHit || c.expanded.has(`report:${it.id}`);
+  const shown = open ? display : folded.preview;
+  const sev = reportSeverity(rawText);
+  const accentColor = sev === "critical" ? t.ansi1 : sev === "high" ? t.blocked : (t.ansi6 ?? t.dim);
+  const borderColor = sev === "critical" ? alpha(t.ansi1, 0.42) : sev === "high" ? alpha(t.blocked, 0.38) : t.border;
+  const headerBg = sev === "critical"
+    ? alpha(t.ansi1, f.dark ? 0.11 : 0.06)
+    : sev === "high"
+      ? alpha(t.blocked, f.dark ? 0.11 : 0.06)
+      : f.blocks.headerBg;
+  const copyText = formatted.changed ? display : rawText;
   // Its actions sit in the header (a click there doesn't fold the card): no row under it.
-  const acts = h_flex().id(`report-acts-${it.id}`).flex_none().on_click((_e, cx) => cx.stop_propagation()).child(actions(it, null, c, { text, chatCopy: true }));
+  const acts = h_flex().id(`report-acts-${it.id}`).flex_none().on_click((_e, cx) => cx.stop_propagation()).child(actions(it, null, c, { text: copyText, chatCopy: true }));
   // Resolve the sender short code (`from` = "t242" or "t242 review") into a clickable session chip when known.
   const fromToken = String(from ?? "").trim().split(/\s+/)[0] ?? "";
   const fromSession = fromToken && c.resolveSession ? c.resolveSession(fromToken) : null;
@@ -314,28 +329,47 @@ function report(it, from, text, c) {
       .child(div().min_w(0).truncate().font_medium().text_color(t.foreground).child(fromDisplay))
       .child(div().flex_none().text_size(11).text_color(t.accent).child("↗"))
     : div().min_w(0).truncate().font_medium().text_color(fromSession && !fromSession.alive ? t.muted : t.foreground).child(fromDisplay);
-  return hoverable(v_flex(), it, c)
-    .child(v_flex().id(`report-${it.id}`).w_full().rounded(10).border_1().border_color(t.border).bg(t.surface).overflow_hidden()
+  const tabsMap = streamTabState(c.expanded);
+  const mdOpts = {
+    compact: true,
+    preserveLineBreaks: true,
+    onSelect: c.onSelect ? (vid, sel, src, cx) => c.onSelect(vid, sel, { itemId: it.id, source: src }, cx) : null,
+    findQuery: c.findQuery ?? null,
+    findColor: c.findColor ?? null,
+    linkSession: c.linkSession ?? null,
+    codeBg: c.codeBg,
+    line: c.line,
+    copy: c.copy,
+    copied: c.copied,
+    isOpen: (k) => Boolean(c.expanded?.has(k)),
+    toggleOpen: (k, cx) => c.toggle?.(k, cx),
+    activeTab: (k, n) => {
+      const v = tabsMap?.get(k) ?? 0;
+      return v >= 0 && v < n ? v : 0;
+    },
+    setTab: (k, idx, cx) => {
+      tabsMap?.set(k, idx);
+      c.toggle?.(`tabtick:${k}`, cx);
+    },
+  };
+  return hoverable(v_flex(), it, c, copyText, formatted.changed ? rawText : null)
+    .child(v_flex().id(`report-${it.id}`).w_full().rounded(10).border_1().border_color(borderColor).bg(t.surface).overflow_hidden()
       .when(Boolean(c.petBox), (e) => c.petBox(e, it.id, "Report"))
-      .child(h_flex().id(`report-head-${it.id}`).h(30).px(10).gap(7).items_center().text_size(12).text_color(t.muted)
+      .child(h_flex().id(`report-head-${it.id}`).h(30).px(10).gap(7).items_center().bg(headerBg).text_size(12).text_color(t.muted)
         .when(long, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => c.toggle(`report:${it.id}`, cx)))
-        .child(icon("corner-up-right", 12).text_color(t.ansi6 ?? t.dim))
+        .child(icon("corner-up-right", 12).text_color(accentColor))
         .child(div().flex_none().child("from"))
         .child(fromEl)
         .child(div().flex_1())
         .child(acts)
         .when(long, (e) => e.child(h_flex().flex_none().gap(4).items_center().text_size(11.5).text_color(t.dim)
-          .child(open ? "Fold" : plural(lines.length, "line")).child(icon(open ? "chevron-up" : "chevron-down", 11)))))
-      .child(div().border_t_1().border_color(c.line).px(12).py(8).text_size(13.5).line_height("20px")
-        .child(prose(`rp-${it.id}-${open ? 1 : 0}`, keepBreaks(shown) || " ", c.onLink, {
-          t,
-          onSelect: c.onSelect ? (vid, sel, src, cx) => c.onSelect(vid, sel, { itemId: it.id, source: src }, cx) : null,
-          findQuery: c.findQuery ?? null,
-          findColor: c.findColor ?? null,
-          linkSession: c.linkSession ?? null,
-        })))
-      .when(long && !open, (e) => e.child(div().id(`report-more-${it.id}`).px(12).pb(8).text_size(11.5).text_color(t.accent).cursor_pointer()
-        .on_click((_e, cx) => c.toggle(`report:${it.id}`, cx)).child("Show all"))));
+          .child(open ? "Fold" : folded.badge).child(icon(open ? "chevron-up" : "chevron-down", 11)))))
+      .child(div().border_t_1().border_color(c.line).px(12).py(9).cursor_text().text_size(13.5).line_height("20px").text_color(t.foreground)
+        .child(markdown(`rp-${it.id}-${open ? 1 : 0}`, shown || " ", c.onLink, t, mdOpts)))
+      .when(long && !open, (e) => e.child(h_flex().id(`report-more-${it.id}`).px(12).pb(8).gap(4).items_center().text_size(11.5).text_color(t.accent).cursor_pointer()
+        .on_click((_e, cx) => c.toggle(`report:${it.id}`, cx))
+        .child(icon("chevron-down", 11))
+        .child(folded.moreLabel))));
 }
 
 // A compact left-aligned event card for automated/system notifications (`<task-notification>`,
