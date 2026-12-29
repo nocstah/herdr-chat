@@ -142,6 +142,56 @@ const view = {
 };
 const CARD = { row: "m1", box: "c1", label: "Code", ix: 24, iy: 10, iw: 400, x: 176 };
 
+test("a visible pet only renews its timestamp for the floating layer or a pane link", () => {
+  config({ floating: false, chatView: "always", roam: false });
+  const p = new pet.ChatPet();
+  const hint = () => app.store.get(pet.PET_CHAT_VISIBLE_SHARED).panes.p1;
+  p.render(view);
+  const first = hint();
+  assert.equal(first.visible, true);
+  for (let i = 0; i < 5; i++) {
+    clock += 12_000;
+    p.render(view);
+    assert.equal(hint(), first);
+  }
+  const rawPaneComm = { at: clock, edges: [{ state: "active", fromPane: "p1", toPane: "p2" }] };
+  p.render({ ...view, rawPaneComm });
+  assert.equal(hint().at, clock);
+  clock += 12_000;
+  p.render({ ...view, rawPaneComm });
+  assert.equal(hint().at, clock);
+
+  config({ chatView: "always", avoidDuplicateInChat: false });
+  const last = hint();
+  clock += 24_000;
+  p.render(view);
+  assert.equal(hint(), last);
+  config({ chatView: "always" });
+  p.render(view);
+  assert.equal(hint().at, clock);
+  clock += 12_000;
+  p.render(view);
+  assert.equal(hint().at, clock);
+});
+
+test("with floating off a tucked pet still reports focus and visibility changes", () => {
+  config({ floating: false, chatView: "always" });
+  const p = new pet.ChatPet();
+  const hint = () => app.store.get(pet.PET_CHAT_VISIBLE_SHARED).panes.p1;
+  p.tuckedForTurn = true;
+  assert.equal(p.render({ ...view, focusedPane: "p2" }), null);
+  const first = hint();
+  assert.equal(first.visible, true);
+  clock += 36_000;
+  p.render({ ...view, focusedPane: "p2" });
+  assert.equal(hint(), first);
+  p.render(view);
+  assert.equal(hint().at, clock);
+  config({ floating: false, chatView: "off" });
+  p.render(view);
+  assert.equal(hint().visible, false);
+});
+
 test("a pet let go on a card stands in that card's row, walks along it, and is there again after a restart", () => {
   config();
   const p = new pet.ChatPet();

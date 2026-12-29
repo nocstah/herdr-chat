@@ -80,8 +80,8 @@ export function runsHost(t) {
 }
 
 // The live core terminal running this chat's host, if any.
-export function hostTerminal(chat) {
-  return terminals().find((t) => t.labels?.["herdr-chat.chat"] === chat && t.state === "live" && runsHost(t)) ?? null;
+export function hostTerminal(chat, all = terminals()) {
+  return all.find((t) => t.labels?.["herdr-chat.chat"] === chat && t.state === "live" && runsHost(t)) ?? null;
 }
 
 // hc run's error, for the person. The host starts as /usr/bin/env, which is

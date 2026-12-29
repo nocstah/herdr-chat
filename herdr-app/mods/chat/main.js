@@ -193,11 +193,37 @@ import { COVER_SHARED, READY_SHARED, instantLaunch, startupStatus, matchesStartu
 import { SHARED_PANES, buildSharedPaneEntry, formatSharedDiagnostics, mergeSharedPaneMap, nextSharedStatus, removeSharedPaneEntry, resolveSharedConnState } from "./teammate.js";
 import { shouldVisitTerminalForSlash } from "./slash-policy.js";
 
+function streamingAnswer(item) {
+  return item.kind === "assistant" && item.streaming && !item.parent && !item.error &&
+    !item.stopReason && Boolean(item.text?.trim());
+}
+
 const COL_MAX = 800;
 const APP_READ_AFTER_ECHO = 380; // ms from seeing a label echo to just before the app's next read (beforeAppRead)
 const CONSUMED_INITIAL_PROMPTS = new Set();
 const INITIAL_PROMPT_MAX_AGE_MS = 120_000;
 let VIEWS = 0;
+const MAINTENANCE_TICKS = 5;
+const POLL_GROUP_MS = 100;
+let nextMaintenancePhase = 0;
+// A visibility hint for idle chats sharing this window. Keep just pane ids, never
+// terminal records. Actions and the active chat always use a fresh tick snapshot.
+let visiblePanes = null;
+let backgroundStatuses = null;
+
+// Only passive chat/terminal face polls can join a nearby read of this machine.
+// Drop it on settlement. Focus, resize, edits and orphan checks need fresh data.
+const faceReads = new Map();
+function pollFaces(machine, fresh) {
+  const at = Date.now();
+  const pending = faceReads.get(machine);
+  if (!fresh && pending && at >= pending.at && at - pending.at < POLL_GROUP_MS) return pending;
+  const read = { at, doc: readDoc(machine).finally(() => {
+    if (faceReads.get(machine) === read) faceReads.delete(machine);
+  }) };
+  faceReads.set(machine, read);
+  return read;
+}
 
 const IMAGE = /\.(png|jpe?g|gif|webp)$/i;
 
@@ -440,7 +466,7 @@ export default class HerdrChat extends View {
     this.petRev = 0;
     this.lastPetSig = "";
     this.lastPetInput = null;
-    this.bgTickSkip = 0;
+    this.bgTickSkip = null;
     if (shared(GLASS_SHARED) === undefined) {
       cx.spawn(async (cx) => {
         try {
@@ -678,6 +704,17 @@ export default class HerdrChat extends View {
     return (this._tickSnap.terminals ??= terminals());
   }
 
+  _snapAgents() {
+    if (!this._tickSnap) return agents();
+    return (this._tickSnap.agents ??= agents());
+  }
+
+  _snapHost() {
+    if (!this._tickSnap) return hostTerminal(this.chat);
+    if (this._tickSnap.host === undefined) this._tickSnap.host = hostTerminal(this.chat, this._snapTerminals());
+    return this._tickSnap.host;
+  }
+
   _snapWindow() {
     if (!this._tickSnap) return appWindow();
     if (this._tickSnap.win === undefined) this._tickSnap.win = appWindow();
@@ -812,7 +849,7 @@ export default class HerdrChat extends View {
   }
 
   hostPane() {
-    const term = hostTerminal(this.chat);
+    const term = this._snapHost();
     return term ? this._snapPanes().find((p) => p.terminal === term.address) ?? null : null;
   }
 
@@ -870,18 +907,44 @@ export default class HerdrChat extends View {
     }
   }
 
+  // A pane can move to a split in the current tab between layout reads. Check
+  // that once for nearby background timers, bypassing the hint on direct focus.
+  _outsideTab(focus) {
+    if (!this.place || this.place.pane === focus?.pane) return false;
+    if (!focus?.tab) return true;
+    if (this.place.tab === focus.tab) return false;
+    const now = Date.now();
+    if (!visiblePanes || visiblePanes.tab !== focus.tab || now < visiblePanes.at || now - visiblePanes.at >= POLL_GROUP_MS) {
+      const ids = new Set();
+      for (const p of this._snapPanes()) if (p.tab === focus.tab) ids.add(p.pane);
+      visiblePanes = { tab: focus.tab, ids, at: now };
+    }
+    return !visiblePanes.ids.has(this.place.pane);
+  }
+
+  // A hidden working chat still checks its terminal every 400 ms. A changed
+  // status wakes the full poll. Never use this hint to focus or manage a host.
+  _sameBackgroundStatus() {
+    if (!this.view || (this.viewStatus !== "working" && this.viewStatus !== "idle")) return false;
+    const at = Date.now();
+    if (!backgroundStatuses || at < backgroundStatuses.at || at - backgroundStatuses.at >= POLL_GROUP_MS) {
+      const byAddress = new Map();
+      for (const t of this._snapTerminals()) if (t.state === "live") byAddress.set(t.address, t.status);
+      backgroundStatuses = { at, byAddress };
+    }
+    return backgroundStatuses.byAddress.get(this.view) === this.viewStatus;
+  }
+
   _tickBody(cx) {
     this.checkStartup(cx);
-    const me = this.myPane();
     const curFocus = this._snapFocused();
-    const win = this._snapWindow();
-    // Layout moves only while this tab is the shown one: a chat in a
-    // background tab must never pull the person over to it.
-    const shown = Boolean(me) && curFocus?.tab === me.tab;
-    this.memory.observe(cx, shown && win?.active !== false && win?.visible !== false &&
-      (!this.view || this.face === "chat") && (curFocus?.pane === me.pane || !this._snapPanes().some(p => p.tab === me.tab && p.zoomed && p.pane !== me.pane)));
-    const idleBg = !shown
-      && Boolean(this.place)
+    const working = this.store.working();
+    const workChanged = working !== (this.wasWorkingOnTick ?? false);
+    this.wasWorkingOnTick = working;
+    const canDefer = this.place && !this.launch
+      && !workChanged
+      && (!working || (this.viewAttach && this.store.loaded && this.conn.status === "connected" && !this.replacing()))
+      && !this.faceAgain && this.faceReadAt !== 0
       && !this.handoff
       && !this.editorTerm
       && !this.olderWanted
@@ -891,11 +954,25 @@ export default class HerdrChat extends View {
       && !this.copiedAt.size
       && !this.flashText
       && !this.confirmClose
-      && !this.store.working()
-      && !this.store.state.dialog
+      && !this.store.state.dialog && !this.store.state.dialogsPending
       && !this.bgOpenId
       && !bgTicking(this.store.state.background);
-    if (idleBg && (++this.bgTickSkip % 5) !== 0) return;
+    if (canDefer && this._outsideTab(curFocus)) {
+      // Spread the two-second checks of chats restored together across five polls.
+      this.bgTickSkip ??= nextMaintenancePhase++ % MAINTENANCE_TICKS;
+      if (++this.bgTickSkip % MAINTENANCE_TICKS !== 0 && (!working || this._sameBackgroundStatus())) {
+        // Keep draft persistence, delivery timeouts and away tracking at 400 ms.
+        this.memory.observe(cx, false);
+        return;
+      }
+    }
+    const me = this.myPane();
+    const win = this._snapWindow();
+    // Layout moves only while this tab is the shown one: a chat in a
+    // background tab must never pull the person over to it.
+    const shown = Boolean(me) && curFocus?.tab === me.tab;
+    this.memory.observe(cx, shown && win?.active !== false && win?.visible !== false &&
+      (!this.view || this.face === "chat") && (curFocus?.pane === me.pane || !this._snapPanes().some(p => p.tab === me.tab && p.zoomed && p.pane !== me.pane)));
     if (!this.peekMode && !this.findPlace()) this.lookupPlace(cx);
     this.applyZoom();
     if (this.store.loaded && !this.sub && !this.view && !this.sharedChat) this.renameTab();
@@ -1034,18 +1111,18 @@ export default class HerdrChat extends View {
     // autoStart): once its terminal has ended, start the new one for certain.
     const hl = this.healing;
     // An old host that said bye but hangs on its way out (hosts before 0.3 waited on their clients): ended for it.
-    if (hl && !hl.restarted && !hl.killed && Date.now() - hl.at > 5000 && this.conn.status !== "connected" && terminals().some((t) => t.address === hl.terminal && t.state === "live")) {
+    if (hl && !hl.restarted && !hl.killed && Date.now() - hl.at > 5000 && this.conn.status !== "connected" && this._snapTerminals().some((t) => t.address === hl.terminal && t.state === "live")) {
       hl.killed = true;
       this.log(`the old host ${hl.terminal} didn't end after its shutdown: killing it`);
       run("terminal.kill", { terminal: hl.terminal });
     }
-    if (hl && !hl.restarted && !terminals().some((t) => t.address === hl.terminal && t.state === "live") && this.conn.status !== "connected") {
+    if (hl && !hl.restarted && !this._snapTerminals().some((t) => t.address === hl.terminal && t.state === "live") && this.conn.status !== "connected") {
       hl.restarted = true;
       this.byeAt = null; // (its bye was ours, not another chat's)
       this.conn.restart();
       this.log(`the old host ${hl.terminal} ended: starting its replacement`);
     }
-    const term = hostTerminal(this.chat);
+    const term = this._snapHost();
     if (term?.parent) return false; // a sub-agent is its parent's: never restarted from here
     // Labels name tabs as the terminal's own machine does ("tb1"); the place as the app does ("box/tb1").
     const label = qualify(machineOf(term?.address), term?.labels?.["herdr.tab"]);
@@ -1078,7 +1155,7 @@ export default class HerdrChat extends View {
   // A host older than the install (update.js): restart it once the person asked and the chat is quiet.
   updateTick(cx) {
     if (this.conn.status !== "connected" || !this.store.loaded) return false;
-    const host = hostTerminal(this.chat);
+    const host = this._snapHost();
     if (!this.updater.due({ welcome: this.conn.welcome, state: this.store.state, host, replacing: this.replacing() })) return false;
     this.replaceHost(host, "update", cx);
     return true;
@@ -1094,7 +1171,7 @@ export default class HerdrChat extends View {
   // the tab shows (30 s when it doesn't), and written only when the tab is quiet. If the flag can't be written or
   // doesn't stick, the pane is resized to 0 px instead (fallbackHide).
   keepHostHidden(me, cx) {
-    const term = hostTerminal(this.chat);
+    const term = this._snapHost();
     if (!me || !term || this.placeFrom !== "doc" || !this.place) return;
     let h = this.hide;
     if (h?.terminal !== term.address) {
@@ -1267,17 +1344,18 @@ export default class HerdrChat extends View {
   // terminal view's. Stale panes go out with the next change.
   /** @param {any} me */
   publishShows(me) {
-    const addr = this.view ?? hostTerminal(this.chat)?.address ?? null;
+    const addr = this.view ?? this._snapHost()?.address ?? null;
     if (!addr) return;
     const map = /** @type {Record<string, string>} */ (shared(SHOWS) ?? {});
-    const live = new Set(panes().map((p) => p.pane));
+    const chats = /** @type {Record<string, string>} */ (shared(CHATS) ?? {});
+    if (map[me.pane] === addr && chats[addr] === this.chat) return;
+    const live = new Set(this._snapPanes().map((p) => p.pane));
     let nextShows = map;
     if (map[me.pane] !== addr) {
       nextShows = Object.fromEntries(Object.entries(map).filter(([p]) => live.has(p)));
       nextShows[me.pane] = addr;
       setShared(SHOWS, nextShows);
     }
-    const chats = /** @type {Record<string, string>} */ (shared(CHATS) ?? {});
     if (chats[addr] !== this.chat) {
       const liveAddrs = new Set([...Object.entries(nextShows).filter(([p]) => live.has(p)).map(([, a]) => a), addr]);
       const nextChats = Object.fromEntries(Object.entries(chats).filter(([a]) => liveAddrs.has(a)));
@@ -1292,7 +1370,7 @@ export default class HerdrChat extends View {
   publishView(me) {
     const map = /** @type {Record<string, string>} */ (shared(VIEW_PANES) ?? {});
     if (map[me.pane] === this.view) return;
-    const live = new Set(panes().map((p) => p.pane));
+    const live = new Set(this._snapPanes().map((p) => p.pane));
     const next = Object.fromEntries(Object.entries(map).filter(([p]) => live.has(p)));
     next[me.pane] = /** @type {string} */ (this.view);
     setShared(VIEW_PANES, next);
@@ -1303,9 +1381,9 @@ export default class HerdrChat extends View {
     if (!this.store.loaded || !me?.pane) return;
     const map = /** @type {Record<string, any>} */ (shared(READY_SHARED) ?? {});
     const cur = map[me.pane];
-    const term = this.view ?? hostTerminal(this.chat)?.address ?? null;
+    const term = this.view ?? this._snapHost()?.address ?? null;
     if (cur && cur.loaded === true && cur.chat === this.chat && cur.terminal === term) return;
-    const live = new Set(panes().map((p) => p.pane));
+    const live = new Set(this._snapPanes().map((p) => p.pane));
     const next = Object.fromEntries(Object.entries(map).filter(([p]) => live.has(p)));
     next[me.pane] = { loaded: true, chat: this.chat, terminal: term, at: Date.now() };
     setShared(READY_SHARED, next);
@@ -1324,7 +1402,7 @@ export default class HerdrChat extends View {
     const st = nextSharedStatus(this._sharedTracker, { working, blocked, ended, shown, now: Date.now() });
     this._sharedTracker = st;
     this._sharedPaneId = me.pane;
-    const allSpaces = spaces() ?? [];
+    const allSpaces = this._snapSpaces() ?? [];
     const space = this.place?.space
       ?? allSpaces.find((s) => (s.tabs ?? []).some((tb) => tb.id === me.tab))?.id
       ?? null;
@@ -1346,7 +1424,7 @@ export default class HerdrChat extends View {
       joinedAt: this._sharedJoinedAt,
     });
     if (!entry) return;
-    const live = new Set((panes() ?? []).map((p) => p.pane));
+    const live = new Set((this._snapPanes() ?? []).map((p) => p.pane));
     live.add(me.pane);
     const { changed, next } = mergeSharedPaneMap(shared(SHARED_PANES), entry, live);
     if (changed) setShared(SHARED_PANES, next);
@@ -1806,7 +1884,7 @@ export default class HerdrChat extends View {
   // client), so "done" becomes "idle" as for any agent you look at.
   markSeen(me, cx) {
     // The terminal view: the agent is the attached terminal, not drawn while its chat face shows.
-    const term = this.view ? terminals().find((t) => t.address === this.view) : hostTerminal(this.chat);
+    const term = this.view ? this._snapTerminals().find((t) => t.address === this.view) : this._snapHost();
     if (!term || term.turn == null || !appWindow()?.active || focused()?.tab !== me.tab) return;
     const key = `${term.address}:${term.turn}`;
     if (String(term.labels?.["herdr.seen"] ?? "") === String(term.turn) || this.seenSent === key) return;
@@ -2110,6 +2188,7 @@ export default class HerdrChat extends View {
         this.conn.resync();
         return;
       }
+      this.advanceRowsCache(rec);
       if (rec.state) {
         this.afterState(cx);
         if (this.sharedChat) this.publishShared();
@@ -2279,8 +2358,8 @@ export default class HerdrChat extends View {
     if (!this.launch || this.closed) return;
     const launch = this.launch;
     const address = this.view;
-    const terminal = terminals().find((t) => t.address === address);
-    const layout = this.placeFrom === "doc" ? panes() : [];
+    const terminal = this._snapTerminals().find((t) => t.address === address);
+    const layout = this.placeFrom === "doc" ? this._snapPanes() : [];
     const paired = layout.some((p) => p.pane === this.place.pane && p.tab === launch.tab)
       && layout.some((p) => p.tab === launch.tab && p.terminal === address);
     // The pane header and keyboard shortcut can switch faces outside showFace().
@@ -2687,13 +2766,17 @@ export default class HerdrChat extends View {
     const here = Boolean(me) && focused()?.tab === me.tab;
     if (!this.faceReading && Date.now() - (this.faceReadAt ?? 0) > (here ? 2000 : machine ? 8000 : 5000)) {
       this.faceReading = true;
-      const started = (this.faceReadAt = Date.now());
+      const address = this.view;
+      const fresh = here || this.faceReadAt === 0;
+      this.faceReadAt = Date.now();
       cx.spawn(async (cx) => {
         try {
-          const f = facesOf(await readDoc(machine), bare(this.view));
-          // A flip here since the read began is newer than what it read.
-          if ((sharedFace(this.view)?.at ?? 0) > started) return;
-          this.faceDocAt = started;
+          const read = pollFaces(machine, fresh);
+          const doc = await read.doc;
+          // Compare with the original request time, even if this view joined later.
+          if (this.closed || this.view !== address || (sharedFace(address)?.at ?? 0) > read.at) return;
+          const f = facesOf(doc, bare(address));
+          this.faceDocAt = read.at;
           const was = this.face;
           this.face = f ? faceOf(f) : null;
           if (this.face !== was) { this.debug.mark(); cx.notify(); }
@@ -2703,11 +2786,11 @@ export default class HerdrChat extends View {
         }
       });
     }
-    const term = terminals().find((t) => t.address === this.view);
+    const term = this._snapTerminals().find((t) => t.address === this.view);
     const status = term?.state === "live" ? term.status ?? null : "ended";
     if (status !== this.viewStatus) { this.viewStatus = status; changed = true; }
     const f = focused();
-    const tp = panes().find((p) => p.terminal === this.view);
+    const tp = this._snapPanes().find((p) => p.terminal === this.view);
     if (!this.popoutMode && me && f && f.tab === me.tab && Date.now() - (this.faceFocusAt ?? 0) > 250) {
       const to = this.face === "chat" && tp && f.pane === tp.pane ? me.pane : this.face === "terminal" && tp && f.pane === me.pane ? tp.pane : null;
       // The face may be another app's flip this one hasn't read yet (the keyboard then went to the face
@@ -2925,7 +3008,7 @@ export default class HerdrChat extends View {
 
   /** Guarantees ephemeral `/btw` cleanup if the split-right pane is closed via Herdr's pane-close key. */
   checkBtwPaneClosed(cx) {
-    const live = findLiveBtwPane(shared(BTW_PANES_SHARED), this.chat, panes());
+    const live = findLiveBtwPane(shared(BTW_PANES_SHARED), this.chat, this._snapPanes());
     if (live) {
       this.knownBtwPane = live.pane;
       this.btwPaneGoneAt = 0;
@@ -2934,7 +3017,7 @@ export default class HerdrChat extends View {
     }
     if (!this.knownBtwPane) return false;
     // If the pane still exists in `panes()` (e.g. mid mod hot-reload), keep waiting.
-    if (panes().some((p) => p.pane === this.knownBtwPane)) {
+    if (this._snapPanes().some((p) => p.pane === this.knownBtwPane)) {
       this.btwPaneGoneAt = 0;
       return false;
     }
@@ -5841,14 +5924,14 @@ export default class HerdrChat extends View {
     if (this._inFrame) return this.cachedSessionIndex();
     const now = Date.now();
     if (this.sessionIdx && now - this.sessionIdx.at < SESSION_INDEX_MS) return this.sessionIdx.index;
-    const currentAddress = this.view ?? hostTerminal(this.chat)?.address ?? null;
+    const currentAddress = this.view ?? this._snapHost()?.address ?? null;
     const currentSpace = this.place?.space ?? null;
     const currentMachine = this.remoteMachine() ?? (currentAddress ? machineOf(currentAddress) : null);
     const index = buildChatSessionIndex({
-      agents: agents(),
-      terminals: terminals(),
-      spaces: spaces(),
-      panes: panes(),
+      agents: this._snapAgents(),
+      terminals: this._snapTerminals(),
+      spaces: this._snapSpaces(),
+      panes: this._snapPanes(),
       currentSpace,
       currentMachine,
       currentAddress,
@@ -7179,11 +7262,11 @@ export default class HerdrChat extends View {
   // ---- a sub-agent's chat ----------------------------------------------------------
 
   subTerm() {
-    return this.sub ? terminals().find((t) => t.address === this.sub) ?? null : null;
+    return this.sub ? this._snapTerminals().find((t) => t.address === this.sub) ?? null : null;
   }
 
   subStatus() {
-    return agents().find((a) => a.address === this.sub)?.status ?? this.subTerm()?.status ?? null;
+    return this._snapAgents().find((a) => a.address === this.sub)?.status ?? this.subTerm()?.status ?? null;
   }
 
   subKey() {
@@ -7863,6 +7946,28 @@ export default class HerdrChat extends View {
     const ui = this.modUi.ui;
     const p = ui?.panes?.find((x) => x.id === ui.shown);
     return Math.min(p?.rows ? p.rows * 18 + 60 : 300, 360);
+  }
+
+  // The store increments its version even for a clock or usage update. Keep the
+  // rows across state-only patches; cachedRows still checks phase, dialog and style.
+  // During a reply the last visible text row can change without regrouping the
+  // history. Keep row ids and offsets, replacing only the row the renderer draws.
+  advanceRowsCache(rec) {
+    const hit = this._rowsCache;
+    if (!hit || hit.ver + 1 !== this.store.version || hit.items !== this.store.items ||
+        hit.len !== hit.items.length || rec.remove?.length) return;
+    if (rec.upsert?.length) {
+      if (rec.upsert.length !== 1 || (hit.phase !== "working" && hit.phase !== "compacting")) return;
+      const item = rec.upsert[0];
+      const i = hit.rows.length - 2; // activity follows the live answer
+      const row = hit.rows[i];
+      if (row?.kind !== "item" || row.item.id !== item.id || item !== hit.items[hit.len - 1]) return;
+      // A first word, tool call, nested item or completed message can change
+      // earlier folds, spacing or footers. Leave those to the full builder.
+      if (!streamingAnswer(row.item) || !streamingAnswer(item)) return;
+      hit.rows[i] = { ...row, item };
+    }
+    hit.ver = this.store.version;
   }
 
   /** Memoized spaced timeline rows; rebuilt only when store version, phase, dialog, or plainMode changes. */

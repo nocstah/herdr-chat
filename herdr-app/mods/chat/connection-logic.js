@@ -295,7 +295,8 @@ export async function connectOnce(conn, deps, cx) {
         if (welcomed && rec.t !== "ping") conn.o.onRecord(rec, cx); // ping: the host's keepalive
       }
       if (wrongChat) break;
-      if (recs.length) conn.o.onFlush?.(cx);
+      // Keepalives carry no chat changes. A mixed batch still flushes once.
+      if (recs.some((rec) => rec.t !== "ping")) conn.o.onFlush?.(cx);
       if (badSnapshot) {
         conn.set("reconnecting", `snapshot failed: ${badSnapshot}`, cx);
         break;

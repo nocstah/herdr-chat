@@ -2320,7 +2320,7 @@ export class ChatPet {
     return 0;
   }
 
-  _reportVisibility(paneId, visible, now, anchor = null, { trackAnchor = false, focusedPane: focusedPaneOverride = undefined } = {}) {
+  _reportVisibility(paneId, visible, now, anchor = null, { trackAnchor = false, floatingYields = false, focusedPane: focusedPaneOverride = undefined } = {}) {
     if (!paneId || typeof herdr.setShared !== "function") return;
     const vis = Boolean(visible);
     const focusedPane = focusedPaneOverride !== undefined
@@ -2365,7 +2365,9 @@ export class ChatPet {
       || existingEntry?.visible !== vis
       || missingAnchor
       || anchorMoved;
-    const staleHeartbeat = vis && now - this.lastHeartbeatAt >= HEARTBEAT_MS;
+    // Updating just the timestamp redraws the whole window. Only the floating
+    // layer avoiding a duplicate and live pane links need a fresh timestamp.
+    const staleHeartbeat = vis && (floatingYields || trackAnchor) && now - this.lastHeartbeatAt >= HEARTBEAT_MS;
     if (!changed && !staleHeartbeat) return;
 
     this.lastReportedVisible = vis;
@@ -2485,7 +2487,8 @@ export class ChatPet {
       if (carried > 0) this._schedule(cx, carried, isClosed);
       return null;
     }
-    if (cfg.home === "herdr" && cfg.areas !== false && cfg.floating !== false && cfg.avoidDuplicateInChat !== false) {
+    const floatingYields = cfg.floating !== false && cfg.avoidDuplicateInChat !== false;
+    if (cfg.home === "herdr" && cfg.areas !== false && floatingYields) {
       this._clearTransientState(now, null);
       this._reportVisibility(paneId, false, now, null, { focusedPane });
       return null;
@@ -2584,7 +2587,7 @@ export class ChatPet {
       // Keep Floating Pet yielded while user explicitly tucked this Chat pane's pet away
       this.teamPreviewUntil = 0;
       this._clearTransientState(now, spotKey);
-      this._reportVisibility(paneId, true, now, null, { focusedPane });
+      this._reportVisibility(paneId, true, now, null, { focusedPane, floatingYields });
       return null;
     }
 
@@ -3075,7 +3078,7 @@ export class ChatPet {
         paneH: Math.round(effPaneH),
         ...(anchorPaneW > effPaneW + 2 ? { chatW: Math.round(effPaneW) } : {}),
       },
-      { trackAnchor: Boolean(paneComm), focusedPane },
+      { trackAnchor: Boolean(paneComm), focusedPane, floatingYields },
     );
     const onRightHalf = spriteLeftInPane + width / 2 > effPaneW * 0.54;
 

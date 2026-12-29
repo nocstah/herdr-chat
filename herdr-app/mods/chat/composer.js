@@ -416,6 +416,7 @@ export class Composer {
   // A skill command typed out in full, then a space or newline: a pill. Returns true when a pill was inserted.
   pillTyped(before) {
     if (this.value.length !== before.length + 1 || !/\s/.test(this.value[this.cursor - 1] ?? "")) return false;
+    if (!this.value.includes("/")) return false;
     const head = this.value.slice(0, this.cursor - 1);
     const m = /(^|\s)\/(\S+)$/.exec(head);
     const s = m && this.skills().find((x) => x.command === m[2]);
@@ -501,6 +502,7 @@ export class Composer {
   // "@query" at the end.
   wanted() {
     const v = this.value;
+    if (!v.includes("/") && !v.includes("@")) return null;
     const inPill = (at) => this.tokens().some((t) => t.range.start <= at && t.range.end > at);
     const slash = /^\/([^\s]*)$/.exec(v);
     if (slash && !inPill(0)) return { kind: "slash", query: slash[1], start: 0 };
@@ -709,6 +711,10 @@ function skillPillEl(tok, t) {
 // Single-pass diff between `before` and `after`: computes both the inserted span (for paste
 // collapse) and the edit end offset (for cursor tracking) without scanning the draft twice.
 function diffEdit(before, after) {
+  // Let the engine compare the unchanged prefix for typing, pasting or
+  // backspacing at the end. Interior edits still need both boundaries.
+  if (after.startsWith(before)) return { start: before.length, end: after.length, inserted: after.slice(before.length) };
+  if (before.startsWith(after)) return { start: after.length, end: after.length, inserted: "" };
   let prefix = 0;
   const minLen = Math.min(before.length, after.length);
   while (prefix < minLen && before.charCodeAt(prefix) === after.charCodeAt(prefix)) prefix++;

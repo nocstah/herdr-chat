@@ -373,3 +373,19 @@ test("native chat whose host stopped on a reused port stays stopped without repe
   assert.equal(ensureCalls, 2);
   assert.equal(conn.status, "stopped");
 });
+
+test("a keepalive skips the chat redraw and mixed batches flush once", async () => {
+  let flushes = 0;
+  const { conn, records } = makeConn({ o: { onFlush: () => flushes++ } });
+  const batches = [["welcome"], ["ping"], ["ping", "ping"], ["ping", "patch", "patch"]];
+  await connectOnce(conn, {
+    hostSide: () => null,
+    readRegistry: () => ({ pid: 1, wsPort: 1234 }),
+    open: () => ({
+      send() {}, close() {},
+      next: () => batches.shift()?.map((t) => JSON.stringify({ t })) ?? null,
+    }),
+  }, {});
+  assert.deepEqual(records.map(r => r.t), ["welcome", "patch", "patch"]);
+  assert.equal(flushes, 2);
+});

@@ -214,3 +214,35 @@ test("single-pass diffEdit in composer collapses large pastes and detects skill 
     cleanup();
   }
 });
+
+test("long drafts keep cursor, mentions, commands and trailing paste behavior", async () => {
+  const { mod, cleanup } = await loadComposerModule();
+  try {
+    const pasted: string[] = [];
+    const cx = { notify() {} };
+    const comp = new mod.Composer(cx, { onPasteCollapse: (s: string) => pasted.push(s) });
+    const draft = "Example 🚀 ".repeat(450);
+    const edit = (text: string) => {
+      comp.ta._value = text;
+      comp.ta._emit("change", cx);
+    };
+    comp.set(draft);
+    edit(draft + "é");
+    assert.equal(comp.cursor, draft.length + 1);
+    assert.equal(comp.wanted(), null);
+    edit(draft);
+    assert.equal(comp.cursor, draft.length);
+    edit(draft + "@notes");
+    assert.equal(comp.wanted().query, "notes");
+    edit(draft + "/plan");
+    assert.equal(comp.wanted().kind, "slash");
+    edit(draft);
+    const paste = "one more line\n".repeat(15);
+    edit(draft + paste);
+    assert.deepEqual(pasted, [paste]);
+    assert.equal(comp.value, draft);
+    assert.equal(comp.cursor, draft.length);
+  } finally {
+    cleanup();
+  }
+});
