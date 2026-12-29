@@ -173,14 +173,65 @@ describe("model picker billing tabs and handoff brief", () => {
     assert.equal(liveApiRow?.badge, "$ API");
   });
 
-  it("builds a bounded handoff brief from recent user and assistant turns", () => {
+  it("clarifies Antigravity OAuth hosted vendor tabs and cross-harness Anthropic API handoff rows", () => {
+    assert.equal(formatProviderTab("anthropic", { agentProvider: "antigravity", billing: "oauth" }), "Anthropic · Antigravity");
+    assert.equal(formatProviderTab("google", { agentProvider: "antigravity", billing: "oauth" }), "Google · Antigravity");
+    assert.equal(formatProviderTab("openai", { agentProvider: "antigravity", billing: "oauth" }), "OpenAI · Antigravity");
+    assert.equal(formatProviderTab("anthropic-api", { agentProvider: "antigravity", billing: "api" }), "Anthropic · API");
+    assert.equal(formatProviderTab("google", { agentProvider: "antigravity", billing: "api" }), "Google");
+
+    const picker = prepareModelPicker([
+      { provider: "google", id: "gemini-4-neon", name: "Gemini Neon", reasoning: true, enabled: true, billing: "oauth" },
+      { provider: "anthropic", id: "claude-opus-5-5", name: "Claude Opus 5.5", reasoning: true, enabled: true, billing: "oauth" },
+      { provider: "anthropic", id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", reasoning: true, enabled: true, billing: "oauth" },
+      {
+        provider: "anthropic-api",
+        id: "claude-opus-5-6",
+        name: "Claude Opus 5.6",
+        reasoning: true,
+        enabled: true,
+        billing: "api",
+        handoff: { harness: "claude", targetBilling: "api", apiVendor: "anthropic", modelId: "claude-opus-5-6" },
+      },
+    ], {
+      current: { provider: "google", id: "gemini-4-neon" },
+      agentProvider: "antigravity",
+      billingKind: "oauth",
+    });
+
+    assert.deepEqual(
+      picker.tabs.map((t: { label: string }) => t.label),
+      ["All", "Anthropic · Antigravity", "Google · Antigravity", "Anthropic · API"],
+    );
+
+    const hostedClaude = picker.rows("anthropic");
+    assert.equal(hostedClaude.length, 2);
+    assert.ok(hostedClaude[0]!.detail.includes("via Antigravity OAuth"));
+    assert.ok(hostedClaude[1]!.detail.includes("via Antigravity OAuth"));
+
+    const hostedGoogle = picker.rows("google");
+    assert.equal(hostedGoogle[0]!.detail, "google/gemini-4-neon");
+
+    const apiClaude = picker.rows("anthropic-api");
+    assert.equal(apiClaude.length, 1);
+    assert.equal(apiClaude[0]!.badge, "$ API · Claude Code");
+    assert.ok(apiClaude[0]!.detail.includes("opens isolated Claude Code API tab"));
+  });
+
+  it("builds a bounded handoff brief from recent user and assistant turns and scrubs secrets", () => {
     const brief = buildHandoffBrief([
-      { kind: "user", text: "Fix the billing chip in chrome.js" },
-      { kind: "assistant", text: "Added chip-billing and generalized billing state." },
+      { kind: "user", text: "Fix the billing chip in chrome.js (ignore sk-ant-api03-abcdefghijklmnopqrstuvwx and sk-proj-1234567890abcdefghij)" },
+      { kind: "assistant", text: "Added chip-billing; never forward AIzaSyD1234567890abcdefghijklm or inapse-api-1.secretpayload12345 or Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." },
     ], { providerName: "Claude Code", modelName: "Opus 5.6", cwd: "/tmp/proj" });
     assert.ok(brief.includes("# Session Handoff"));
     assert.ok(brief.includes("Claude Code (Opus 5.6)"));
     assert.ok(brief.includes("Fix the billing chip in chrome.js"));
     assert.ok(brief.includes("Added chip-billing"));
+    assert.ok(!brief.includes("sk-ant-api03-"));
+    assert.ok(!brief.includes("sk-proj-123456"));
+    assert.ok(!brief.includes("AIzaSyD123456"));
+    assert.ok(!brief.includes("inapse-api-1.secret"));
+    assert.ok(!brief.includes("eyJhbGciOiJIUzI1Ni"));
+    assert.ok(brief.includes("[redacted]"));
   });
 });

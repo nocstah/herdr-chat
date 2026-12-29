@@ -2858,6 +2858,19 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
         handoff: { harness: "antigravity", targetBilling: "oauth", modelId: "" },
       });
     }
+    if (hasSavedApiKey("anthropic")) {
+      for (const entry of API_CATALOG_BY_VENDOR.anthropic) {
+        out.push({
+          provider: "anthropic-api",
+          id: entry.id,
+          name: entry.name,
+          reasoning: entry.reasoning,
+          enabled: true,
+          billing: "api",
+          handoff: { harness: "claude", targetBilling: "api", apiVendor: "anthropic", modelId: entry.id },
+        });
+      }
+    }
     return out;
   }
 

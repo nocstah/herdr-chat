@@ -12,7 +12,8 @@ const modules: Record<string, string> = {
     export const env = {};
     export const agents=()=>[], appHome=()=>"/tmp", home=appHome, closeOverlay=null, exec=(...args)=>env.exec(...args), hc=null, keys=()=>[],
       layout=()=>({}), machines=()=>[], nextCommand=null, notify=null, openOverlay=null, props=()=>({}),
-      readTextFile=null, settings=()=>({}), theme=()=>({}), updates=()=>null, watchFolder=null;
+      readTextFile=null, writeTextFile=(...args)=>env.writeTextFile(...args),
+      settings=()=>({}), theme=()=>({}), updates=()=>null, watchFolder=null;
     export const focused=()=>env.focus, panes=()=>{env.reads.panes++;return env.panes},
       spaces=()=>{env.reads.spaces++;return env.spaces}, terminals=()=>{env.reads.terminals++;return env.terms},
       window=()=>({active:true, visible:true}), run=(...args)=>env.commands.push(args),
@@ -59,6 +60,37 @@ function fixture(n = 1) {
     });
   });
 }
+
+test("a failed billing launch clears only its own staged brief and lets the user retry", async () => {
+  for (const edited of [false, true]) {
+    const [chat] = fixture();
+    let contents = "", notice = "", staged = false;
+    env.writeTextFile = async (_path: string, text: string, expected: string) => {
+      if (contents !== expected) throw new Error("stale snapshot");
+      contents = text;
+    };
+    chat.remoteMachine = () => null;
+    chat.providerName = () => "Antigravity";
+    chat.flash = (s: string) => { notice = s; };
+    chat.runAgentctlJson = async (args: string[]) => {
+      if (args[1] === "handoff-stage") return { path: "/fake/brief.md" };
+      staged = contents.includes("# Session Handoff") && args.includes("/fake/brief.md");
+      if (edited) contents = "later edit";
+      throw new Error("prepare failed");
+    };
+    const jobs: Promise<void>[] = [];
+    const context = { spawn(fn: () => Promise<void>) { jobs.push(fn()); } };
+    const model = { id: "test", handoff: { harness: "claude", targetBilling: "api" } };
+    chat.launchBillingHandoff(model, { withContext: true }, context);
+    chat.launchBillingHandoff(model, { withContext: true }, context);
+    await Promise.all(jobs);
+    assert.equal(jobs.length, 1);
+    assert.ok(staged);
+    assert.match(notice, /prepare failed/);
+    assert.equal(chat.billingHandoffBusy, false);
+    assert.equal(contents, edited ? "later edit" : "");
+  }
+});
 
 test("active chat reads each full list only once, even while publishing and refreshing session links", () => {
   const [chat] = fixture();

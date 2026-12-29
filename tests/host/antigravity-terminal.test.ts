@@ -300,7 +300,15 @@ test("the Antigravity view: history, live send/echo, tools, dialogs, images, pic
     await pause();
 
     // Model & effort pickers type /model and /effort inline.
-    const models = await r.adapter.listModels();
+    const prevOmaDir = process.env.OMARELAY_STATE_DIR;
+    process.env.OMARELAY_STATE_DIR = join(r.d, "omarelay-empty");
+    let models;
+    try {
+      models = await r.adapter.listModels();
+    } finally {
+      if (prevOmaDir === undefined) delete process.env.OMARELAY_STATE_DIR;
+      else process.env.OMARELAY_STATE_DIR = prevOmaDir;
+    }
     assert.deepEqual(models.map((m) => m.id), ["gemini-4-neon", "gemini-3.8-flash"]);
     const setModelP = r.adapter.setModel("google", "gemini-3.8-flash");
     await until("/model typed", () => r.calls().some((c) => c[0] === "send" && c.at(-1) === "/model gemini-3.8-flash-high"));
@@ -1967,6 +1975,40 @@ test("late-binding an existing idle Antigravity transcript reloads cleanly as hi
 
     await chat.shutdown();
   } finally {
+    r.done();
+  }
+});
+
+test("Antigravity listModels exposes Anthropic API (5.6) Claude Code handoff models whenever an Anthropic API key is saved", async () => {
+  const r = rig();
+  const prevOmaDir = process.env.OMARELAY_STATE_DIR;
+  const omaDir = join(r.d, "omarelay");
+  process.env.OMARELAY_STATE_DIR = omaDir;
+  try {
+    // Without saved keys, only Antigravity's own catalog is listed.
+    const withoutKeys = await r.adapter.listModels();
+    assert.equal(withoutKeys.some((m) => m.provider === "anthropic-api"), false);
+
+    // Once an Anthropic API key exists, Antigravity offers cross-harness Claude Code API 5.6 handoff rows.
+    mkdirSync(join(omaDir, "api-chat"), { recursive: true });
+    writeFileSync(join(omaDir, "api-chat", "anthropic.key"), "unused-in-test", { mode: 0o600 });
+    const withKey = await r.adapter.listModels();
+    const apiRows = withKey.filter((m) => m.provider === "anthropic-api");
+    assert.deepEqual(apiRows.map((m) => m.id), [
+      "claude-opus-5-6",
+      "claude-sonnet-5-6",
+      "claude-haiku-5-5",
+      "claude-sonnet-4-6",
+    ]);
+    assert.deepEqual(apiRows[0]?.handoff, {
+      harness: "claude",
+      targetBilling: "api",
+      apiVendor: "anthropic",
+      modelId: "claude-opus-5-6",
+    });
+  } finally {
+    if (prevOmaDir === undefined) delete process.env.OMARELAY_STATE_DIR;
+    else process.env.OMARELAY_STATE_DIR = prevOmaDir;
     r.done();
   }
 });

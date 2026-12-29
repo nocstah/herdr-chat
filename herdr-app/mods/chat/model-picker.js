@@ -18,8 +18,29 @@ const PROVIDER_TAB_LABELS = {
   "openai-codex": "OpenAI Codex",
 };
 
-export function formatProviderTab(p) {
+const ANTIGRAVITY_OAUTH_TAB_LABELS = {
+  google: "Google · Antigravity",
+  anthropic: "Anthropic · Antigravity",
+  openai: "OpenAI · Antigravity",
+};
+
+const HARNESS_LABELS = {
+  claude: "Claude Code",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  pi: "Pi",
+  omp: "Oh My Pi",
+};
+
+export function formatProviderTab(p, opts = {}) {
   const key = String(p ?? "").trim();
+  if (
+    opts?.agentProvider === "antigravity"
+    && opts?.billing === "oauth"
+    && Object.hasOwn(ANTIGRAVITY_OAUTH_TAB_LABELS, key)
+  ) {
+    return ANTIGRAVITY_OAUTH_TAB_LABELS[key];
+  }
   if (Object.hasOwn(PROVIDER_TAB_LABELS, key)) return PROVIDER_TAB_LABELS[key];
   return key.replace(/-/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
 }
@@ -94,7 +115,7 @@ export function parseOpenAiModelsPayload(raw) {
  *   2 — Unloaded local model (non-Jarvis), OR cloud/external provider in Jarvis (not usable with F10 dictation)
  *   3 — Explicitly disabled (`enabled === false`)
  */
-export function classifyModel(m, { isJarvis = false, hasUnavailable = false } = {}) {
+export function classifyModel(m, { isJarvis = false, hasUnavailable = false, agentProvider = null } = {}) {
   const enabled = m?.enabled !== false;
   const isLocal = isLocalOrSharedProvider(m?.provider);
   if (!enabled) {
@@ -123,17 +144,26 @@ export function classifyModel(m, { isJarvis = false, hasUnavailable = false } = 
   }
   if (m.handoff) {
     const toApi = m.handoff.targetBilling === "api";
+    const crossHarness = Boolean(agentProvider && m.handoff.harness && m.handoff.harness !== agentProvider);
+    const targetName = crossHarness ? (HARNESS_LABELS[m.handoff.harness] || m.handoff.harness) : null;
     return {
       state: "handoff",
       rank: 1.5,
       tone: "normal",
-      badge: toApi ? "$ API · New tab" : "Subscription · New tab",
-      statusText: toApi ? "opens isolated API tab" : "opens Subscription tab",
+      badge: toApi
+        ? (targetName ? `$ API · ${targetName}` : "$ API · New tab")
+        : (targetName ? `Subscription · ${targetName}` : "Subscription · New tab"),
+      statusText: toApi
+        ? (targetName ? `opens isolated ${targetName} API tab` : "opens isolated API tab")
+        : (targetName ? `opens ${targetName} Subscription tab` : "opens Subscription tab"),
     };
   }
   const billingBadge = m.billing === "api" ? "$ API" : m.billing === "team" ? "Team API" : null;
+  const hostedNote = agentProvider === "antigravity" && m.billing === "oauth" && m.provider !== "google"
+    ? "via Antigravity OAuth"
+    : null;
   if (m.available === true) {
-    return { state: "available", rank: 0, tone: "available", badge: billingBadge ?? "Available", statusText: null };
+    return { state: "available", rank: 0, tone: "available", badge: billingBadge ?? "Available", statusText: hostedNote };
   }
   if (m.available === false) {
     return { state: "unloaded", rank: 2, tone: "muted", badge: null, statusText: "not loaded" };
@@ -143,8 +173,29 @@ export function classifyModel(m, { isJarvis = false, hasUnavailable = false } = 
     rank: 1,
     tone: hasUnavailable ? "available" : "normal",
     badge: billingBadge ?? (hasUnavailable ? "Available" : null),
-    statusText: null,
+    statusText: hostedNote,
   };
+}
+
+const SECRET_PATTERNS = [
+  /\bsk-ant-[A-Za-z0-9_-]{16,}\b/g,
+  /\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{16,}\b/g,
+  /\bsk-[A-Za-z0-9]{24,}\b/g,
+  /\bAIza[0-9A-Za-z_-]{20,}\b/g,
+  /\binapse-(?:api|team)-1\.[A-Za-z0-9_-]{12,}\b/g,
+  /\bomr_api_[A-Za-z0-9_-]{16,}\b/g,
+  /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/g,
+  /\bxox[baprs]-[A-Za-z0-9-]{16,}\b/g,
+  /(\bBearer\s+)[A-Za-z0-9._~+/=-]{20,}/gi,
+];
+
+/** Scrubs API keys, invite codes, and bearer tokens before passing a handoff brief across providers. */
+export function redactHandoffSecrets(text) {
+  let out = String(text ?? "");
+  for (const re of SECRET_PATTERNS) {
+    out = out.replace(re, (match, prefix) => (typeof prefix === "string" ? `${prefix}[redacted]` : "[redacted]"));
+  }
+  return out;
 }
 
 /**
@@ -158,9 +209,9 @@ export function buildHandoffBrief(items, { providerName = "Agent", modelName = "
   for (const it of list) {
     if (!it || typeof it !== "object") continue;
     if (it.kind === "user" && typeof it.text === "string" && it.text.trim()) {
-      turns.push({ role: "User", text: it.text.trim() });
+      turns.push({ role: "User", text: redactHandoffSecrets(it.text.trim()) });
     } else if (it.kind === "assistant" && typeof it.text === "string" && it.text.trim()) {
-      turns.push({ role: "Assistant", text: it.text.trim() });
+      turns.push({ role: "Assistant", text: redactHandoffSecrets(it.text.trim()) });
     }
   }
   const recent = turns.slice(-8);
@@ -191,13 +242,13 @@ export function buildHandoffBrief(items, { providerName = "Agent", modelName = "
  * Sorts models with usable/available models at the top, builds provider scope tabs with
  * available providers first, and produces full-name two-line picker items.
  */
-export function prepareModelPicker(models, { current = null, isJarvis = false, modelTab = defaultModelTab } = {}) {
+export function prepareModelPicker(models, { current = null, isJarvis = false, modelTab = defaultModelTab, agentProvider = null, billingKind = null } = {}) {
   const list = Array.isArray(models) ? models : [];
   const hasUnavailable = list.some(
     (m) => m?.enabled === false || m?.available === false || (isJarvis && !isLocalOrSharedProvider(m?.provider)),
   );
   const annotated = list.map((m, index) => {
-    const info = classifyModel(m, { isJarvis, hasUnavailable });
+    const info = classifyModel(m, { isJarvis, hasUnavailable, agentProvider });
     const isCurrent = Boolean(current && current.provider === m.provider && current.id === m.id);
     return { m, index, info, isCurrent };
   });
@@ -214,16 +265,26 @@ export function prepareModelPicker(models, { current = null, isJarvis = false, m
   });
 
   const bestRankByProvider = new Map();
+  const billingByProvider = new Map();
   for (const entry of annotated) {
     const prev = bestRankByProvider.get(entry.m.provider);
     if (prev === undefined || entry.info.rank < prev) bestRankByProvider.set(entry.m.provider, entry.info.rank);
+    if (!billingByProvider.has(entry.m.provider) && entry.m.billing) {
+      billingByProvider.set(entry.m.provider, entry.m.billing);
+    }
   }
   const providers = [...bestRankByProvider.keys()].sort((a, b) => {
     const ra = bestRankByProvider.get(a) ?? 99;
     const rb = bestRankByProvider.get(b) ?? 99;
     return ra - rb || a.localeCompare(b);
   });
-  const tabs = [{ label: "All", provider: null }, ...providers.map((p) => ({ label: modelTab(p), provider: p }))];
+  const tabs = [
+    { label: "All", provider: null },
+    ...providers.map((p) => ({
+      label: modelTab(p, { agentProvider, billing: billingByProvider.get(p) ?? billingKind ?? null }),
+      provider: p,
+    })),
+  ];
 
   const rows = (provider) =>
     annotated

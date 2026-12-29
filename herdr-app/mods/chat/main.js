@@ -4309,7 +4309,13 @@ export default class HerdrChat extends View {
         if (this.view && !rawModels.length) return this.viewCommand("model", cx);
         const models = await this.enrichPiModelsIfNeeded(rawModels);
         const isJarvis = this.isJarvisChat();
-        const { providers, tabs, rows } = prepareModelPicker(models, { current: cur, isJarvis, modelTab });
+        const { providers, tabs, rows } = prepareModelPicker(models, {
+          current: cur,
+          isJarvis,
+          modelTab,
+          agentProvider: this.providerId(),
+          billingKind: this.store.state.billing?.kind ?? null,
+        });
         const picker = new Picker("model", "Model", rows(null), (it, cx) => {
           this.closePicker(cx);
           if (it.m?.handoff) {
@@ -4360,18 +4366,30 @@ export default class HerdrChat extends View {
     if (!handoff) return;
     const toApi = handoff.targetBilling === "api";
     const modeWord = toApi ? "API credits" : "Subscription";
-    const title = `Switch to ${modeWord} · ${model.name || model.id}`;
+    const crossHarness = Boolean(handoff.harness && handoff.harness !== this.providerId());
+    const targetName = crossHarness ? (PROVIDER_NAMES[handoff.harness] || handoff.harness) : null;
+    const title = targetName
+      ? `Switch to ${targetName} (${modeWord}) · ${model.name || model.id}`
+      : `Switch to ${modeWord} · ${model.name || model.id}`;
     const items = [
       {
         value: "handoff",
-        label: `Open linked ${modeWord} tab with context handoff`,
-        detail: "Creates a compact context brief and opens a separate isolated tab (keeps this tab intact)",
+        label: targetName
+          ? `Open ${targetName} (${modeWord}) tab with context handoff`
+          : `Open linked ${modeWord} tab with context handoff`,
+        detail: targetName
+          ? `Creates a compact context brief and opens a separate isolated ${targetName} tab (keeps this tab intact)`
+          : "Creates a compact context brief and opens a separate isolated tab (keeps this tab intact)",
         twoLine: true,
       },
       {
         value: "fresh",
-        label: `Open fresh ${modeWord} tab (no context)`,
-        detail: `Starts a clean ${modeWord} session in this folder`,
+        label: targetName
+          ? `Open fresh ${targetName} (${modeWord}) tab (no context)`
+          : `Open fresh ${modeWord} tab (no context)`,
+        detail: targetName
+          ? `Starts a clean ${targetName} ${modeWord} session in this folder`
+          : `Starts a clean ${modeWord} session in this folder`,
         twoLine: true,
       },
       { value: "cancel", label: "Cancel", detail: "Stay on this tab", twoLine: true },
@@ -4407,7 +4425,7 @@ export default class HerdrChat extends View {
 
   launchBillingHandoff(model, { withContext = false } = {}, cx) {
     const handoff = model?.handoff;
-    if (!handoff) return;
+    if (!handoff || this.billingHandoffBusy) return;
     if (this.remoteMachine?.()) {
       this.flash("API handoff is available on local spaces only", cx);
       return;
@@ -4424,19 +4442,25 @@ export default class HerdrChat extends View {
           cwd: cwd ?? "",
         })
       : null;
-    if (brief) {
-      try { cx?.write_to_clipboard?.(brief); } catch {}
-    }
 
+    this.billingHandoffBusy = true;
     cx.spawn(async (cx2) => {
+      let handoffFile = null;
+      let launched = false;
       try {
-        let handoffFile = null;
         if (brief && typeof herdr.writeTextFile === "function") {
-          const staged = await this.runAgentctlJson(["api-chat", "handoff-stage", "--json"]);
-          if (staged?.path && String(staged.path).startsWith("/")) {
-            await herdr.writeTextFile(staged.path, brief, "");
-            handoffFile = staged.path;
-          }
+          try {
+            const staged = await this.runAgentctlJson(["api-chat", "handoff-stage", "--json"]);
+            if (staged?.path && String(staged.path).startsWith("/")) {
+              await herdr.writeTextFile(staged.path, brief, "");
+              handoffFile = staged.path;
+            }
+          } catch {}
+        }
+        // Only fall back to clipboard if staging the private handoff file failed.
+        if (brief && !handoffFile) {
+          if (typeof cx2?.write_to_clipboard !== "function") throw new Error("Could not transfer the handoff brief.");
+          cx2.write_to_clipboard(brief);
         }
         const prepArgs = toApi
           ? [
@@ -4456,18 +4480,27 @@ export default class HerdrChat extends View {
         if (!Array.isArray(res?.argv) || !res.argv.length) {
           throw new Error("Could not prepare launch command for target billing mode.");
         }
-        const tabName = res.tabName || (toApi ? `API · ${this.providerName()}` : this.providerName());
+        const targetName = PROVIDER_NAMES[handoff.harness] || this.providerName();
+        const tabName = res.tabName || (toApi ? `API · ${targetName}` : targetName);
         const tabArgs = {
           name: tabName,
           ...(sp ? { space: sp } : {}),
           ...(cwd ? { folder: cwd } : {}),
           argv: res.argv,
         };
+        const localTabId = (v) => typeof v === "string" && v.length > 0 && !v.includes("/") && !v.includes(":");
         const wantChat = this.view && sp && typeof herdr.exec === "function" && shared("herdr-chat.instant-launch") === 1;
         if (wantChat) {
-          const r = await herdr.exec("herdr-app", ["do", "tab.new", JSON.stringify({ ...tabArgs, focus: false })], { timeout: 5000 });
-          const made = r.code === 0 ? JSON.parse(r.stdout || "null") : null;
-          if (made?.terminal && made?.tab && made?.space) {
+          let made = null;
+          try {
+            const r = await herdr.exec("herdr-app", ["do", "tab.new", JSON.stringify({ ...tabArgs, focus: false })], { timeout: 5000 });
+            const parsed = r.code === 0 ? JSON.parse(r.stdout || "null") : null;
+            if (parsed?.space === sp && localTabId(parsed.tab) && localTabId(parsed.terminal)) made = parsed;
+          } catch {}
+          // Even an unconfirmed tab may already be reading the brief. A failed
+          // wake or bookkeeping write must not clear it after the launch.
+          launched = true;
+          if (made) {
             const launchesKey = "inapse-spaces.chat-launches";
             const now = Date.now();
             const recent = Object.values(shared(launchesKey) ?? {})
@@ -4477,19 +4510,28 @@ export default class HerdrChat extends View {
             setShared(launchesKey, Object.fromEntries([...recent, req].map((x) => [x.terminal, x])));
             run(`new-chat.wake:${made.terminal}`);
           } else {
-            run("tab.new", tabArgs);
+            // A lost or malformed reply may still mean the tab was created. Never launch twice.
+            run("new-chat.wake");
+            this.flash("Could not confirm the new tab — check the tab bar before trying again.", cx2);
+            return;
           }
         } else {
           run("tab.new", tabArgs);
+          launched = true;
         }
         this.flash(
           withContext
-            ? `Opened ${tabName} with context handoff`
+            ? (handoffFile ? `Opened ${tabName} with context handoff` : `Opened ${tabName} (brief copied to clipboard)`)
             : `Opened ${tabName}`,
           cx2,
         );
       } catch (e) {
+        if (handoffFile && !launched && typeof herdr.writeTextFile === "function") {
+          await herdr.writeTextFile(handoffFile, "", brief).catch(() => {});
+        }
         this.flash(`Billing switch failed: ${message(e)}`, cx2);
+      } finally {
+        this.billingHandoffBusy = false;
       }
     });
   }
