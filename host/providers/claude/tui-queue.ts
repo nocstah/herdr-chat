@@ -8,8 +8,10 @@
 // `<event kind=…>`, another session's message), and those never show. Its dequeues name nothing and don't come in
 // the order of its enqueues, so they aren't followed: a typed message leaves the lane when it is removed, when the
 // agent's message for it shows (the attachment or the user record), or when the run settles (an Esc takes queued
-// messages back into the TUI's prompt; the next turn takes them otherwise). No I/O, so tests feed it records.
-import { sentImages } from "./sessions.ts";
+// messages back into the TUI's prompt; the next turn takes them otherwise). What was pasted comes in
+// `<pasted_content>` tags here too: a waiting message is held without them, as it will show (sessions.ts
+// unwrapPasted), so it also matches the message this chat sent and the one that shows. No I/O, so tests feed it records.
+import { sentImages, unwrapPasted } from "./sessions.ts";
 
 type Rec = Record<string, any>;
 
@@ -28,8 +30,8 @@ export class TuiQueue {
   /** A transcript record: whether the lane changed. */
   feed(r: Rec): boolean {
     if (!r || r.type !== "queue-operation" || r.isSidechain || typeof r.content !== "string") return false;
-    const c: string = r.content;
-    if (AUTO.test(c.trimStart()) || !c.trim()) return false;
+    if (AUTO.test(r.content.trimStart()) || !r.content.trim()) return false;
+    const c = unwrapPasted(r.content);
     if (r.operation === "enqueue") {
       this.texts.push(c);
       return true;

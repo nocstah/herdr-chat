@@ -388,10 +388,11 @@ test("the terminal view: the reply is written from the digest, and still comes w
 test("drawn: under the message in the timeline, and in its row of the queue", async () => {
   const kit = `
     function make(tag, init = {}) {
-      const n = { _tag: tag, _id: null, _children: [], _text: init.text ?? null };
+      const n = { _tag: tag, _id: null, _children: [], _text: init.text ?? null, _click: null };
       const p = new Proxy(n, { get(o, k) {
         if (k in o) return o[k];
         if (k === "id") return (v) => { o._id = v; return p; };
+        if (k === "on_click") return (f) => { o._click = f; return p; };
         if (k === "child") return (c) => { if (c != null) o._children.push(c); return p; };
         if (k === "children") return (cs) => { for (const c of cs ?? []) if (c != null) o._children.push(c); return p; };
         if (k === "when") return (c, f) => (c ? f(p) : p);
@@ -447,6 +448,20 @@ test("drawn: under the message in the timeline, and in its row of the queue", as
     assert.match(words(find(chips, "quick-m1")), /Quick reply · the task goes on.*Halfway\./);
     assert.equal(find(chips, "quick-m2"), null);
     assert.ok(find(queueChips(v, { queue }, t), "queued-steer-0"), "an older host sends no replies");
+
+    // A message of several lines: its first ones, each a line of its own, then all of it once opened.
+    const toggled: string[] = [];
+    const many = (expanded: Set<string>) => queueChips({ ...v, expanded, toggle: (key: string) => toggled.push(key), colW: () => 720 },
+      { queue: { ...queue, steering: ["first\nsecond\n\nthird\nfourth", "short"], steeringRemovable: [true, true] } }, t);
+    const folded = many(new Set());
+    assert.match(words(find(folded, "queued-steer-0")), /first second third(?!.*fourth).*Show all · 5 lines/);
+    assert.equal(find(folded, "queued-more-steer-1"), null, "a short message has nothing to open");
+    find(folded, "queued-more-steer-0")._click({}, { stop_propagation() {} });
+    assert.deepEqual(toggled, ["queued:steer:m1"]);
+    const opened = many(new Set(toggled));
+    assert.match(find(opened, "queued-tv-steer-0")._text, /fourth/);
+    assert.match(words(find(opened, "queued-steer-0")), /Show less/);
+    assert.equal(find(opened, "queued-steer-0")._click, null, "opened, a click selects its text; Edit takes it back");
   } finally {
     hooks.deregister();
   }

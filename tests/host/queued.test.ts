@@ -116,3 +116,23 @@ test("the terminal view names the model as the TUI does", () => {
   assert.deepEqual(["claude-opus-5-5", "claude-sonnet-4-5-20250929", "claude-haiku-4", "claude-opus-5-5[1m]", "some-other-model"].map(modelName),
     ["Opus 5.5", "Sonnet 4.5", "Haiku 4", "Opus 5.5 (1M context)", "some-other-model"]);
 });
+
+test("the TUI's queue: a paste waits as its text, without Claude Code's tags, and leaves the lane whichever way it is taken", () => {
+  const op = (operation: string, content: string) => ({ type: "queue-operation", operation, content });
+  const wrap = (body: string) => `<pasted_content id="5377">\n${body}\n</pasted_content id="5377">`;
+  const paste = "$ made-up/limit-key\nThe key (used once):";
+  const q = new TuiQueue();
+  // Taken mid-turn: a remove with the same content.
+  assert.equal(q.feed(op("enqueue", wrap(paste))), true);
+  assert.deepEqual(q.waiting, [paste]);
+  assert.equal(q.feed(op("remove", wrap(paste))), true);
+  assert.deepEqual(q.waiting, []);
+  // The next turn starts on it: only the message shows, its tags gone (sessions.ts promptText).
+  q.feed(op("enqueue", `Look at this:\n\n${wrap(paste)}\n`));
+  assert.deepEqual(q.waiting, [`Look at this:\n\n${paste}`]);
+  assert.equal(q.shown(`Look at this:\n\n${paste}`), true);
+  assert.deepEqual(q.waiting, []);
+  // A paste that quotes what the agent queues by itself is still the person's.
+  q.feed(op("enqueue", wrap("<task-notification>quoted</task-notification>")));
+  assert.deepEqual(q.waiting, ["<task-notification>quoted</task-notification>"]);
+});

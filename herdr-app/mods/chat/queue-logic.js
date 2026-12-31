@@ -241,3 +241,25 @@ export function resolveEmptyComposerEnter({
   if (steering.length > 0 && Boolean(queue?.steeringSendNow)) return { kind: "send_now" };
   return { kind: "noop" };
 }
+
+/** Lines a waiting message shows before "Show all". */
+export const QUEUE_PREVIEW_LINES = 3;
+
+/**
+ * What a queued row shows of its message while folded: its first lines that say something, each drawn on a line of its
+ * own. `long`: some of it stays out of sight (more lines, or one wider than `cols` characters), so the row offers all of it.
+ *
+ * @param {string} text
+ * @param {{ cols?: number }} [opts]
+ * @returns {{ lines: string[], total: number, long: boolean }}
+ */
+export function queuePreview(text, { cols = 100 } = {}) {
+  const all = String(text ?? "").replace(/\r\n?/g, "\n").trim().split("\n");
+  const said = all.filter((line) => line.trim());
+  const shown = said.slice(0, QUEUE_PREVIEW_LINES).map((line) => line.replace(/\t/g, "  ").trimEnd());
+  return {
+    lines: shown.map((line) => line.slice(0, 600)),
+    total: all.length,
+    long: said.length > shown.length || shown.some((line) => line.length > cols),
+  };
+}

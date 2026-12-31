@@ -20,7 +20,7 @@ import { activityRowIds, visibleActivityEntries } from "./selcopy.js";
 import { appZoom } from "./timeline.js";
 import { galleryChromeChip } from "./gallery.js";
 import { modelLabel } from "./model-label.js";
-import { editingQueuedCopy } from "./queue-logic.js";
+import { editingQueuedCopy, queuePreview } from "./queue-logic.js";
 import { quickReplyView } from "./quick-reply.js";
 
 export const ACTIVITY_HEIGHT_DEFAULT = 240;
@@ -466,7 +466,8 @@ export function queueLabels(s) {
 // first out: steering (blue, the agent's next turn), then the follow-ups
 // (yellow, after this run). A row the host can take back (queue.*Removable)
 // opens for editing on a click, and has ⇄ (to the other lane) and ×.
-// A report's row says who sent it.
+// A report's row says who sent it. A message of several lines shows its first
+// ones, each on its own line, and "Show all" opens the rest in place.
 export function queueChips(v, s, t) {
   const q = s.queue ?? {};
   const mono = monoFont();
@@ -474,6 +475,11 @@ export function queueChips(v, s, t) {
   const canForkQueue = Boolean(q.forkable) && !v.sub;
   const forkNative = q.forkNative !== false;
   const forkingId = v.queueForkingId ?? null;
+  const width = v.colW?.() ?? 720;
+  // The lanes take a share of the pane at most, then scroll: the composer under them stays in view.
+  const paneH = v.height > 0 ? v.height / appZoom() : 0;
+  const lanesH = paneH ? Math.max(120, Math.round(paneH * 0.4)) : 480;
+  const openH = Math.min(220, Math.max(54, lanesH - 80));
   const lane = (kind, texts, ids, removable, from, color, iconName, title, { sendNow = false, kinds = null, replies = null } = {}) => {
     if (!texts?.length) return null;
     const rows = texts.map((x, i) => {
@@ -519,20 +525,41 @@ export function queueChips(v, s, t) {
         .on_click((_e, cx) => { cx.stop_propagation(); v.control(`queue:run-now:${id}`, cx); })
         .child(icon("terminal", 10))
         .child("Run now") : null;
+      const cmd = isTab || isBang;
+      const pre = queuePreview(text, { cols: Math.floor((width - (can ? 170 : 24)) / (cmd ? 7 : 6.4)) });
+      const openKey = `queued:${kind}:${id ?? `${text.length}-${text.slice(0, 48)}`}`;
+      const open = pre.long && Boolean(v.expanded?.has(openKey));
+      const block = pre.lines.length > 1 || pre.long;
+      const more = pre.long ? h_flex().child(h_flex().id(`queued-more-${kind}-${i}`).h(18).gap(4).items_center().text_size(11).text_color(color).cursor_pointer()
+        .hover((st) => st.text_color(t.foreground))
+        .on_click((_e, cx) => { cx.stop_propagation(); v.toggle(openKey, cx); })
+        .child(icon(open ? "chevron-up" : "chevron-down", 10.5))
+        .child(open ? "Show less" : pre.total > 1 ? `Show all · ${plural(pre.total, "line")}` : "Show all")) : null;
+      // Opened, its text can be selected, so a click there doesn't take it back for editing (Edit does).
+      const said = open
+        ? [div().id(`queued-text-${kind}-${i}`).w_full().max_h(openH).overflow_y_scroll().cursor_text()
+          .child(selectablePlain(`queued-tv-${kind}-${i}`, text, { itemId: openKey, onSelect: (vid, sel, meta, cx) => v.onTextSelection?.(vid, sel, meta, cx) }))]
+        : pre.lines.map((line) => div().w_full().min_w(0).truncate().child(line));
+      const words = v_flex().flex_1().min_w(0).when(block, (e) => e.line_height("18px"))
+        .when(cmd, (e) => e.font_family(mono).text_size(11.5)).text_color(t.foreground)
+        .when(Boolean(who) && block, (e) => e.child(div().w_full().truncate().text_color(t.dim).child(`Report from ${who}`)))
+        .children(said)
+        .when(Boolean(more), (e) => e.child(more));
       const row = h_flex().id(`queued-${kind}-${i}`).min_h(26).pl(10).pr(4).gap(6).items_center().text_size(12)
+        .when(block, (e) => e.items_start().pt(i > 0 ? 5 : 1).pb(6))
         .when(i > 0, (e) => e.border_t_1().border_color(alpha(color, 0.18)))
-        .when(canEdit, (e) => e.cursor_pointer().hover((st) => st.bg(alpha(color, 0.1))).tooltip(isUpTarget ? "Click or press ↑ to edit it in the composer" : "Click to edit it in the composer")
+        .when(canEdit && !open, (e) => e.cursor_pointer().hover((st) => st.bg(alpha(color, 0.1))).tooltip(isUpTarget ? "Click or press ↑ to edit it in the composer" : "Click to edit it in the composer")
           .on_click((_e, cx) => v.control(`queue:edit:${id}`, cx)))
         .when(isTab, (e) => e.child(h_flex().flex_none().gap(4).items_center().text_size(11).text_color(t.dim).child(icon("terminal", 11)).child("New tab")))
         .when(isBang, (e) => e.child(icon("terminal", 11).text_color(t.dim)))
-        .when(Boolean(who), (e) => e.child(div().flex_none().text_color(t.dim).child(`Report from ${who}`)))
-        .child(div().flex_1().min_w(0).truncate().when(isTab || isBang, (e) => e.font_family(mono).text_size(11.5)).text_color(t.foreground).child(text))
-        .when(can, (e) => e
+        .when(Boolean(who) && !block, (e) => e.child(div().flex_none().text_color(t.dim).child(`Report from ${who}`)))
+        .child(words)
+        .when(can, (e) => e.child(h_flex().flex_none().h(20).gap(6).items_center()
           .when(Boolean(runNowBtn), (x) => x.child(runNowBtn))
           .when(Boolean(forkBtn), (x) => x.child(forkBtn))
           .when(Boolean(editBtn), (x) => x.child(editBtn))
           .when(canMove, (x) => x.child(btn("move", kind === "steer" ? "Move to the follow-ups (after this run)" : "Steer with it now (next turn)", "move")))
-          .child(btn("remove", "Remove from the queue", "remove")));
+          .child(btn("remove", "Remove from the queue", "remove"))));
       const reply = replies?.[i];
       return reply ? v_flex().w_full().child(row).child(div().w_full().px(10).pt(2).pb(8).child(quickReplyView(reply, id ?? `${kind}-${i}`, t, { size: 12, lineH: 18, waiting: true }))) : row;
     });
@@ -551,7 +578,7 @@ export function queueChips(v, s, t) {
         .on_click((_e, cx) => { cx.stop_propagation(); v.control("queue:send-now", cx); }))
       .child(sending ? spinner(10, color) : icon("arrow-up", 10.5))
       .child(sending ? "Sending…" : "Send immediately") : null;
-    return v_flex().w_full().rounded(10).border_1().border_color(alpha(color, 0.35)).bg(alpha(color, 0.07)).overflow_hidden()
+    return v_flex().w_full().flex_none().rounded(10).border_1().border_color(alpha(color, 0.35)).bg(alpha(color, 0.07)).overflow_hidden()
       .child(h_flex().h(24).pl(10).pr(sendBtn ? 4 : 10).gap(6).items_center().text_size(11).text_color(color)
         .child(icon(iconName, 11))
         .child(div().min_w(0).truncate().child(title))
@@ -562,7 +589,7 @@ export function queueChips(v, s, t) {
   const steer = lane("steer", q.steering, q.steeringIds, q.steeringRemovable, q.steeringFrom, t.ansi4, "corner-up-right", "Steer: next turn", { sendNow: Boolean(q.steeringSendNow), replies: q.steeringReplies });
   const follow = lane("followUp", q.followUp, q.followUpIds, q.followUpRemovable, q.followUpFrom, t.ansi3, "clock", "Follow-up: after this run", { kinds: q.followUpKinds });
   if (!steer && !follow) return null;
-  return v_flex().w_full().gap(6).children([steer, follow].filter(Boolean));
+  return v_flex().id("queue-lanes").w_full().max_h(lanesH).overflow_y_scroll().gap(6).children([steer, follow].filter(Boolean));
 }
 
 // Header strip inside the top of the composer card while editing a queued steer or follow-up:

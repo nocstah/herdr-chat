@@ -10,6 +10,7 @@ import {
   editableQueuedItems,
   editingQueuedCopy,
   pickEditableQueuedForUp,
+  queuePreview,
   resolveComposerUp,
   resolveEmptyComposerEnter,
   trackQueueOrder,
@@ -639,4 +640,14 @@ test("host flow (pi): deleting a queued message after pulling it for edit detach
   } finally {
     await h.stop();
   }
+});
+
+test("queuePreview: a queued row's first lines, and whether some of the message stays out of sight", () => {
+  assert.deepEqual(queuePreview("and add a test"), { lines: ["and add a test"], total: 1, long: false });
+  assert.deepEqual(queuePreview("one\r\n\n  two\t2\n"), { lines: ["one", "  two  2"], total: 3, long: false });
+  assert.deepEqual(queuePreview("a\nb\nc\n\nd"), { lines: ["a", "b", "c"], total: 5, long: true });
+  assert.equal(queuePreview("x".repeat(80), { cols: 79 }).long, true);
+  assert.equal(queuePreview("x".repeat(79), { cols: 79 }).long, false);
+  assert.equal(queuePreview("x".repeat(5000)).lines[0].length, 600);
+  assert.deepEqual(queuePreview(""), { lines: [], total: 1, long: false });
 });
