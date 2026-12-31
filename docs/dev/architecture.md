@@ -31,6 +31,8 @@ Herdr tab
   patches (`server.ts`).
 - Renders for the wire (`render.ts`): code highlighted with highlight.js,
   Mermaid turned into a self-contained SVG, diffs and tool output as lines.
+  Both libraries are loaded by the first thing that needs them (`libs.ts`):
+  they would be most of an idle host's memory.
 - Reports Herdr status with OSC 7501, turns `hc send` input on its stdin
   into messages, and prints a plain transcript for `hc read` (`terminal.ts`).
 - Writes the chat registry and a lock on the session file (`registry.ts`).

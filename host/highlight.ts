@@ -1,14 +1,26 @@
 // Syntax highlighting: highlight.js HTML → Span[][] with `syn:<token>` colors (protocol.md "Span").
-import hljs from "highlight.js";
+import { COMMON_LANGS, OTHER_LANGS } from "./highlight-langs.ts";
+import { dropLib, lib } from "./libs.ts";
+import type { Libs } from "./libs.ts";
 import type { Span } from "./ansi.ts";
 
 export const MAX_LINES = 2000;
 const AUTO_MAX_BYTES = 2048;
 /** Auto-detection only tries these: faster, and fewer wrong guesses than all ~190 grammars (makefile and ini claim any `x = 1`). */
-const AUTO_SUBSET = [
+export const AUTO_SUBSET = [
   "typescript", "javascript", "python", "bash", "shell", "json", "yaml", "rust", "go", "java", "c", "cpp", "csharp",
   "ruby", "php", "swift", "kotlin", "sql", "xml", "css", "scss", "markdown", "diff", "lua",
-].filter((l) => hljs.getLanguage(l));
+]; // all in COMMON_LANGS
+
+/** The whole library is loaded for a language outside the common ones, and then does those too. */
+let whole = false;
+function hljsFor(language: string): Libs["highlight-full"] {
+  if (!whole && COMMON_LANGS.has(language)) return lib("highlight-common");
+  const hljs = lib("highlight-full");
+  if (!whole) dropLib("highlight-common");
+  whole = true;
+  return hljs;
+}
 
 const TOKENS = new Set([
   "keyword", "string", "number", "literal", "function", "title", "type", "class", "comment", "variable", "attr", "property",
@@ -83,7 +95,7 @@ export function resolveLang(name: string | null | undefined): string | null {
   if (!name) return null;
   const n = name.trim().toLowerCase().replace(/^\{?\.?/, "").replace(/[}\s].*$/, "");
   if (!n) return null;
-  return hljs.getLanguage(n) ? n : null; // getLanguage knows the aliases (ts, sh, py, …)
+  return COMMON_LANGS.has(n) || OTHER_LANGS.has(n) ? n : null; // the aliases too (ts, sh, py, …)
 }
 
 const EXT_LANG: Record<string, string> = { mjs: "javascript", cjs: "javascript", mts: "typescript", cts: "typescript", jsonl: "json", h: "c", hpp: "cpp", zsh: "bash", fish: "bash", toml: "ini", lock: "json" };
@@ -112,9 +124,9 @@ export function highlight(code: string, lang: string | null, auto = true): { lin
   const src = all.length > MAX_LINES ? all.slice(0, MAX_LINES).join("\n") : code;
   const language = resolveLang(lang);
   try {
-    if (language) return { lines: htmlToLines(hljs.highlight(src, { language, ignoreIllegals: true }).value), lang: language };
+    if (language) return { lines: htmlToLines(hljsFor(language).highlight(src, { language, ignoreIllegals: true }).value), lang: language };
     if (auto && Buffer.byteLength(src) < AUTO_MAX_BYTES && src.trim()) {
-      const r = hljs.highlightAuto(src, AUTO_SUBSET);
+      const r = hljsFor(AUTO_SUBSET[0]!).highlightAuto(src, AUTO_SUBSET);
       if (r.language && r.relevance >= 3) return { lines: htmlToLines(r.value), lang: r.language };
     }
   } catch {

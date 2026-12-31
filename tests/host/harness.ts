@@ -38,6 +38,8 @@ export type HostOptions = {
   /** Another provider than pi: `--provider <p> --<p> <agent>`. */
   provider?: string;
   agent?: string;
+  /** Another host than HOST_ENTRY (a release a test built itself). */
+  entry?: string;
   /** More serve flags, before `--` (e.g. --after-pid). */
   hostArgs?: string[];
 };
@@ -95,7 +97,7 @@ export class Host {
     Object.assign(env, this.opts.env ?? {});
     const p = this.opts.provider;
     const agent = p ? ["--provider", p, `--${p}`, this.opts.agent ?? p] : ["--pi", this.opts.pi ?? FAKE_PI];
-    const args = [HOST_ENTRY, "serve", "--chat", this.chat, "--cwd", this.cwd, "--state-dir", this.stateDir, ...agent];
+    const args = [this.opts.entry ?? HOST_ENTRY, "serve", "--chat", this.chat, "--cwd", this.cwd, "--state-dir", this.stateDir, ...agent];
     if (this.opts.session) args.push("--session", this.opts.session);
     if (this.opts.hostArgs) args.push(...this.opts.hostArgs);
     const piArgs = this.opts.piArgs ?? (p ? [] : ["--session-dir", join(this.dir, "sessions")]);

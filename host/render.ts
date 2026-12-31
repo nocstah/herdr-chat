@@ -376,15 +376,21 @@ export class Renderer {
     const key = hash(source, this.themeKey, DIAGRAM_STYLE);
     const hit = this.mermaid.get(key);
     if (hit && (streaming || !hit.svg || existsSync(hit.svg))) return hit;
+    // Drawn by an earlier host of this chat: no need to load what draws it.
+    const saved = this.dir ? join(this.dir, `mermaid-${key}.svg`) : null;
+    if (saved && existsSync(saved)) {
+      const kept = { svg: saved };
+      this.mermaid.set(key, kept);
+      return kept;
+    }
     const r = renderMermaid(source, this.theme);
     let out: { svg?: string; ascii?: Span[][]; error?: string };
     if ("svg" in r) {
-      if (this.dir) {
-        const path = join(this.dir, `mermaid-${key}.svg`);
+      if (this.dir && saved) {
         try {
           mkdirSync(this.dir, { recursive: true, mode: 0o700 });
-          if (!existsSync(path)) writeFileSync(path, r.svg, { mode: 0o600 });
-          out = { svg: path };
+          writeFileSync(saved, r.svg, { mode: 0o600 });
+          out = { svg: saved };
         } catch (e) {
           out = { error: `could not save the diagram: ${e instanceof Error ? e.message : String(e)}` };
         }

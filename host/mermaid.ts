@@ -1,8 +1,8 @@
 // Mermaid → a self-contained SVG that a native (resvg-style) renderer can draw:
 // no CSS variables, no color-mix(), no web fonts, no foreignObject. Falls back
 // to beautiful-mermaid's box-drawing ASCII art.
-import { renderMermaidSVG, renderMermaidASCII } from "beautiful-mermaid";
 import { toSpans } from "./ansi.ts";
+import { lib } from "./libs.ts";
 import type { Span } from "./ansi.ts";
 
 export type Theme = {
@@ -164,14 +164,14 @@ export function renderMermaid(source: string, theme: Theme): MermaidResult {
   let error: string;
   try {
     if (source.length > MAX_SOURCE) throw new Error(`diagram too large (${Math.round(source.length / 1024)} KiB)`);
-    const svg = renderMermaidSVG(source, { ...svgColors(theme), font: "sans-serif", padding: DIAGRAM_PADDING });
+    const svg = lib("mermaid").renderMermaidSVG(source, { ...svgColors(theme), font: "sans-serif", padding: DIAGRAM_PADDING });
     return { svg: flattenSvg(svg, theme.background) };
   } catch (e) {
     error = e instanceof Error ? e.message : String(e);
   }
   try {
     if (source.length > MAX_SOURCE) throw new Error(error);
-    const art = renderMermaidASCII(source, { colorMode: "ansi16" });
+    const art = lib("mermaid").renderMermaidASCII(source, { colorMode: "ansi16" });
     return { ascii: art.split("\n").map((l) => toSpans(l)), error };
   } catch {
     return { ascii: source.split("\n").map((l) => (l ? [{ text: l }] : [])), error };

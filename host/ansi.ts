@@ -30,6 +30,9 @@ function hex(r: number, g: number, b: number): string {
   return `#${h(r)}${h(g)}${h(b)}`;
 }
 
+/** What toSpans acts on: the control characters except \n and \t, DEL, and the one-character CSI. */
+const CONTROL = /[\x00-\x08\x0b-\x1f\x7f\x9b]/g;
+
 function applySgr(pen: Pen, params: number[]): void {
   if (params.length === 0) params = [0];
   for (let i = 0; i < params.length; i++) {
@@ -153,8 +156,12 @@ export function toSpans(input: string): Span[] {
       i++;
       continue;
     }
-    text += ch;
-    i++;
+    // Text, in one piece up to the next control character: a long tool output has few or none,
+    // and adding it a character at a time took many times its size in memory.
+    CONTROL.lastIndex = i + 1;
+    const end = CONTROL.exec(input)?.index ?? n;
+    text += input.slice(i, end);
+    i = end;
   }
   flush();
   return spans;
