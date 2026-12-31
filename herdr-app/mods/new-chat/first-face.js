@@ -35,6 +35,10 @@ export function freshLaunch(r, address, now = Date.now()) {
  *  (OmaRelay's Settings window, to show the face a file without one gives): keep it one line. */
 export const DEFAULT_FACE = "chat";
 
+/** The command that shows every agent here in one face, now and from now on ("chat", "terminal" or "toggle" after a colon;
+ *  main.js allFaces). Other mods read this line as it is: keep it one line. */
+export const ALL_FACES_COMMAND = "new-chat.all-faces";
+
 /** Default chat reply style. Other mods read this line and the next as they are: keep each on one line. */
 export const DEFAULT_REPLY_STYLE = "full";
 export const REPLY_STYLES = ["full", "clean"];
@@ -168,6 +172,27 @@ export function withFace(settings, face, agent = "claude") {
   const s = settings && typeof settings === "object" && !Array.isArray(settings) ? settings : {};
   const own = s[agent] && typeof s[agent] === "object" && !Array.isArray(s[agent]) ? s[agent] : {};
   return { ...s, [agent]: { ...own, face } };
+}
+
+/** settings.json with every agent's `face` set, the rest as it was. @param {any} settings @param {"chat" | "terminal"} face */
+export function withAllFaces(settings, face) {
+  return VIEW_AGENTS.reduce((s, agent) => withFace(s, face, agent), settings);
+}
+
+/** The face `new-chat.all-faces:<arg>` asks for; null when it's none. A toggle goes to the chat views only from "every agent opens in its terminal".
+ *  @param {string} arg @param {any} settings @returns {"chat" | "terminal" | null} */
+export function allFacesTarget(arg, settings) {
+  if (arg === "chat" || arg === "terminal") return arg;
+  if (arg !== "toggle" && arg !== "") return null;
+  return VIEW_AGENTS.every((agent) => faceOf(settings, agent) === "terminal") ? "chat" : "terminal";
+}
+
+/** What the switch says when it's done. @param {"chat" | "terminal"} face @param {{ closed: string[], kept: string[], opened: string[] }} r */
+export function allFacesSaid(face, r) {
+  const n = (count, one, many) => `${count} ${count === 1 ? one : many}`;
+  if (face === "chat") return `Every agent opens in its chat view from now on.${r.opened.length ? ` ${n(r.opened.length, "terminal", "terminals")} switched.` : ""}`;
+  return `Every agent opens in its terminal from now on.${r.closed.length ? ` ${n(r.closed.length, "chat view", "chat views")} closed to free memory.` : ""}${
+    r.kept.length ? ` ${n(r.kept.length, "is only hidden: it holds", "are only hidden: they hold")} something unsent.` : ""}`;
 }
 
 /**

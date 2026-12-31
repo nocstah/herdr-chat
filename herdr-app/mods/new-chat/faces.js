@@ -126,6 +126,28 @@ export function faceOf(f) {
   return f?.view && f.term.hidden && !f.view.hidden ? "chat" : "terminal";
 }
 
+// The document's edit for each face. The chat view, added beside the terminal (with its size) when it has none:
+function showChat(f, id, props) {
+  let view = f.view;
+  if (view) syncFacePlacement(f.tabNode, view, f.viewParent, f.term, f.parent, true);
+  else {
+    if (!props) throw new Error("this terminal has no chat view yet");
+    const sibs = f.parent?.children;
+    if (!sibs) throw new Error("the terminal's pane has no place in its tab");
+    view = { id: `p${randomBytes(16).toString("hex")}`, type: "block", content: { mod: VIEW_MOD, props: { ...props, attach: id } }, ...(f.term.size ? { size: f.term.size } : {}) };
+    sibs.splice(sibs.indexOf(f.term) + 1, 0, view);
+  }
+  delete view.hidden;
+  f.term.hidden = true;
+  return view;
+}
+
+function showTerminal(f) {
+  if (f.view) syncFacePlacement(f.tabNode, f.term, f.parent, f.view, f.viewParent, false);
+  delete f.term.hidden;
+  if (f.view) f.view.hidden = true;
+}
+
 // The app writes the document after its own changes; ours waits until the
 // app's latest is in it, or it would undo that change (hostpane.js inStep).
 // `machine`: the document's (null: this computer's).
@@ -143,6 +165,9 @@ function inStep(doc, machine) {
     && appPanes.length === docPanes.size && appPanes.every((p) => docPanes.has(p));
 }
 
+/** The terminal views that hold something only they have, such as unsent text (chat id → true; mods/chat/main.js publishUnsent): setAllFaces hides them, never closes them. */
+export const UNSENT = "herdr-chat.unsent";
+
 /** The face each terminal shows as this app's last flip left it, and when (shared by the mods: a hidden view never takes the keyboard). */
 export const FACES = "herdr-chat.faces";
 
@@ -150,6 +175,18 @@ export const FACES = "herdr-chat.faces";
 export function sharedFace(terminal) {
   const v = shared(FACES)?.[terminal] ?? null;
   return typeof v === "string" ? { face: v, at: 0 } : v?.face ? v : null;
+}
+
+/** Tells the mods which face each terminal shows now (address → face), as the document just written has it. */
+function shareFaces(faces) {
+  const now = Date.now();
+  const liveTerms = new Set((panes?.() ?? []).map((p) => p?.terminal).filter(Boolean));
+  const merged = { ...(shared(FACES) ?? {}), ...Object.fromEntries(Object.entries(faces).map(([a, face]) => [a, { face, at: now }])) };
+  const kept = Object.entries(merged)
+    .filter(([k, v]) => k in faces || liveTerms.has(k) || (v && typeof v === "object" && now - Number(v.at || 0) < 7 * 86400 * 1000))
+    .sort((a, b) => (Number(b[1]?.at) || 0) - (Number(a[1]?.at) || 0))
+    .slice(0, Math.max(60, Object.keys(faces).length));
+  setShared(FACES, Object.fromEntries(kept));
 }
 
 /**
@@ -176,34 +213,76 @@ export async function flip(cx, terminal, face, props = null) {
     let created = false;
     const want = face === "toggle" ? (faceOf(f) === "chat" ? "terminal" : "chat") : face;
     if (want === "chat") {
-      if (!view) {
-        if (!props) throw new Error("this terminal has no chat view yet");
-        const sibs = f.parent?.children;
-        if (!sibs) throw new Error("the terminal's pane has no place in its tab");
-        view = { id: `p${randomBytes(16).toString("hex")}`, type: "block", content: { mod: VIEW_MOD, props: { ...props, attach: id } }, ...(f.term.size ? { size: f.term.size } : {}) };
-        sibs.splice(sibs.indexOf(f.term) + 1, 0, view);
-        created = true;
-      } else {
-        syncFacePlacement(f.tabNode, view, f.viewParent, f.term, f.parent, true);
-      }
-      delete view.hidden;
-      f.term.hidden = true;
-    } else {
-      if (view) syncFacePlacement(f.tabNode, f.term, f.parent, view, f.viewParent, false);
-      delete f.term.hidden;
-      if (view) view.hidden = true;
-    }
+      created = !view;
+      view = showChat(f, id, props);
+    } else showTerminal(f);
     try {
       await rpc("doc.set", { name: "herdr-app", value, version, ...on(machine) });
-      const now = Date.now();
-      const liveTerms = new Set((panes?.() ?? []).map((p) => p?.terminal).filter(Boolean));
-      const merged = { ...(shared(FACES) ?? {}), [terminal]: { face: want, at: now } };
-      const kept = Object.entries(merged)
-        .filter(([k, v]) => k === terminal || liveTerms.has(k) || (v && typeof v === "object" && now - Number(v.at || 0) < 7 * 86400 * 1000))
-        .sort((a, b) => (Number(b[1]?.at) || 0) - (Number(a[1]?.at) || 0))
-        .slice(0, 60);
-      setShared(FACES, Object.fromEntries(kept));
+      shareFaces({ [terminal]: want });
       return { face: want, pane: qualify(machine, view?.id ?? null), term: qualify(machine, f.term.id), tab: qualify(machine, f.tab), created };
+    } catch (/** @type {any} */ e) {
+      if (e?.kind !== "conflict" || i >= 10) throw e;
+    }
+  }
+}
+
+/**
+ * One face for every terminal of a document, in place. "terminal": each chat view's pane leaves the document, since a
+ * view that's only hidden keeps its host (a Node process) running; without its pane the host ends itself
+ * (host/panewatch.ts). A view that `keep(chat)` says holds something unsent is hidden instead, as a flip leaves it.
+ * "chat": every terminal in `views` (id → its chat view's props) shows its view, added where it has none.
+ * Returns {faces: what changed (terminal id → face), closed, kept, opened: terminal ids, panes: terminal id → {term, view} (pane ids)}.
+ */
+export function setAllFaces(doc, face, { views = {}, keep = () => false } = {}) {
+  /** @type {{ faces: Record<string, string>, closed: string[], kept: string[], opened: string[], panes: Record<string, { term: string, view: string | null }> }} */
+  const out = { faces: {}, closed: [], kept: [], opened: [], panes: {} };
+  const ids = new Set(face === "chat" ? Object.keys(views) : []);
+  if (face !== "chat") for (const s of doc?.spaces ?? []) for (const t of s.tabs ?? []) walk(t.root, (n) => {
+    if (n.content?.mod === VIEW_MOD && typeof n.content?.props?.attach === "string") ids.add(n.content.props.attach);
+  });
+  for (const id of ids) {
+    const f = facesOf(doc, id);
+    // No pane of its own, or no place to put the other face: as it is.
+    if (!f?.parent?.children) continue;
+    const shows = faceOf(f);
+    if (face === "chat") {
+      if (shows === "chat") continue;
+      showChat(f, id, views[id]);
+      out.opened.push(id);
+    } else {
+      const kept = keep(f.view.content.props.chat);
+      if (kept) out.kept.push(id);
+      if (kept && shows === "terminal") continue;
+      showTerminal(f);
+      if (!kept) {
+        // Read again: showTerminal may have moved the terminal beside the view.
+        const { viewParent, view } = /** @type {any} */ (facesOf(doc, id));
+        viewParent.children.splice(viewParent.children.indexOf(view), 1);
+        out.closed.push(id);
+      }
+    }
+    out.faces[id] = face;
+    out.panes[id] = { term: f.term.id, view: facesOf(doc, id)?.view?.id ?? null };
+  }
+  return out;
+}
+
+/** setAllFaces on this computer's document, in one write (another machine's faces are in its own document, by its own setting).
+ *  @param {any} cx @param {"chat" | "terminal"} face @param {{ views?: Record<string, object>, keep?: (chat: string) => boolean }} o */
+export async function flipAll(cx, face, o) {
+  for (let i = 0; ; i++) {
+    const { value, version } = await rpc("doc.get", { name: "herdr-app" });
+    if (!value?.spaces) throw new Error("no layout document");
+    if (!inStep(value, null) && i < 8) {
+      await cx.sleep(150);
+      continue;
+    }
+    const r = setAllFaces(value, face, o);
+    if (!Object.keys(r.faces).length) return r;
+    try {
+      await rpc("doc.set", { name: "herdr-app", value, version });
+      shareFaces(r.faces);
+      return r;
     } catch (/** @type {any} */ e) {
       if (e?.kind !== "conflict" || i >= 10) throw e;
     }

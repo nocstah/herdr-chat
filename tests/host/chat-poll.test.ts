@@ -331,3 +331,37 @@ for (const plainMode of [false, true]) {
     assert.equal(chat.cachedRows(plainMode)[0].id, "old");
   });
 }
+
+test("a view says what closing it would lose, once per change, and takes it back when it's gone or it closes", () => {
+  const KEY = "herdr-chat.unsent";
+  const [a, b] = fixture(2);
+  for (const v of [a, b]) Object.assign(v, { composer: { value: "", chips: [] }, inflightSends: new Map(), failedSends: [] });
+  let writes = 0;
+  const { set } = env.shared;
+  env.shared.set = function (k: string, v: unknown) { if (k === KEY) writes++; return set.call(this, k, v); };
+  const said = () => env.shared.get(KEY) ?? {};
+  a.tick(cx);
+  assert.equal(writes, 0, "nothing to say");
+  b.composer.value = "half a thought"; // in a background tab, whose slower checks wait
+  for (let i = 0; i < 3; i++) { a.tick(cx); b.tick(cx); }
+  assert.deepEqual([said(), writes], [{ c1: true }, 1]);
+  b.composer.value = "  ";
+  b.tick(cx);
+  assert.deepEqual([said(), writes], [{}, 2]);
+  const holds: [string, (v: any) => void, (v: any) => void][] = [
+    ["an attachment", (v) => v.composer.chips.push({}), (v) => { v.composer.chips = []; }],
+    ["a message not sent", (v) => v.failedSends.push({}), (v) => { v.failedSends = []; }],
+    ["one on its way", (v) => v.inflightSends.set("m", {}), (v) => v.inflightSends.clear()],
+    ["one the host holds", (v) => { v.store.state.queue = { steering: [], followUp: ["later"] }; }, (v) => { v.store.state.queue = { steering: ["typed into the terminal already"], followUp: [] }; }],
+    ["a side question", (v) => { v.store.state.btw = { threads: [{}] }; }, (v) => { v.store.state.btw = null; }],
+  ];
+  for (const [what, on, off] of holds) {
+    on(a); a.tick(cx);
+    assert.deepEqual(said(), { c0: true }, what);
+    off(a); a.tick(cx);
+    assert.deepEqual(said(), {}, `${what}, gone`);
+  }
+  a.composer.value = "x"; a.tick(cx);
+  a.publishUnsent(false); // close()
+  assert.deepEqual(said(), {});
+});

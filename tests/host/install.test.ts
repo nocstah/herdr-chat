@@ -292,10 +292,11 @@ const global = (h: string) => JSON.parse(readFileSync(join(h, "keys.json"), "utf
 test("keys: the defaults (⌘I opens the launcher, ⌘⇧J flips the chat view), the older install's cmd-j shift-p taken out, a second install changes nothing", () => {
   const h = keysHome();
   const out = keys("install", h);
-  assert.equal(out.trim().split("\n").at(-1), "New chat: ⌘I · Chat view: ⌘⇧J", "the last line: the real chords");
+  assert.equal(out.trim().split("\n").at(-1), "New chat: ⌘I · Chat view: ⌘⇧J · All chat views: ⌘⌥⇧J", "the last line: the real chords");
   const g = global(h);
   assert.equal(g["cmd-i"], "mod.open:new-chat");
   assert.equal(g["cmd-shift-j"], "new-chat.flip");
+  assert.equal(g["cmd-alt-shift-j"], "new-chat.all-faces:toggle");
   assert.equal(g["cmd-j shift-p"], undefined, "the older install's binding is gone");
   assert.equal(g["cmd-j p"], "mod.open:open-pi", "Pi's TUI key stays");
   assert.ok(!Object.values(g).some((v) => /^new-chat\.(pi|claude|codex|continue)$/.test(String(v))), "pi, claude, codex unbound by default");
@@ -310,7 +311,7 @@ test("keys: chords the person chose replace what had them; uninstall gives back 
   delete (want.global as any)["cmd-j shift-p"];
   const out = keys("install", h);
   assert.match(out, /Pi chat: ⌘J P replaces mod\.open:open-pi \(uninstall puts it back\)/);
-  assert.match(out.trim().split("\n").at(-1)!, /^New chat: ⌘I · Pi chat: ⌘J P · Chat view: ⌘⇧J$/);
+  assert.match(out.trim().split("\n").at(-1)!, /^New chat: ⌘I · Pi chat: ⌘J P · Chat view: ⌘⇧J · All chat views: ⌘⌥⇧J$/);
   assert.equal(global(h)["cmd-j p"], "new-chat.pi");
   // The person moves Pi's chat elsewhere: the next install gives cmd-j p back to Pi's TUI.
   writeFileSync(join(h, "data", "herdr-chat", "keys.json"), JSON.stringify({ global: { pi: "cmd-alt-p" } }));
@@ -328,7 +329,7 @@ test("keys: the default ⌘I taken by something else falls back to ⌘J A, and s
   const h = keysHome({ keys: k });
   const out = keys("install", h);
   assert.match(out, /⌘I is taken \(mod\.open:files\): New chat is ⌘J A instead/);
-  assert.equal(out.trim().split("\n").at(-1), "New chat: ⌘J A · Chat view: ⌘⇧J");
+  assert.equal(out.trim().split("\n").at(-1), "New chat: ⌘J A · Chat view: ⌘⇧J · All chat views: ⌘⌥⇧J");
   assert.equal(global(h)["cmd-i"], "mod.open:files");
   assert.equal(global(h)["cmd-j a"], "mod.open:new-chat");
   keys("uninstall", h);
@@ -348,6 +349,7 @@ test("keys: without the layout's new-chat copy (--no-direct) only the launcher k
   assert.equal(global(h)["cmd-j p"], "mod.open:open-pi");
   assert.equal(global(h)["cmd-i"], "mod.open:new-chat");
   assert.equal(global(h)["cmd-shift-j"], undefined, "the flip key needs it too");
+  assert.equal(global(h)["cmd-alt-shift-j"], undefined, "and the one for all agents");
 });
 
 test("keys: the flip key taken by something else stays theirs, and says so; null unbinds it", () => {
@@ -356,7 +358,7 @@ test("keys: the flip key taken by something else stays theirs, and says so; null
   const h = keysHome({ keys: k });
   assert.match(keys("install", h), /⌘⇧J is taken \(mod\.open:files\): the chat view has no key/);
   assert.equal(global(h)["cmd-shift-j"], "mod.open:files");
-  const h2 = keysHome({ mine: { global: { flip: null } } });
+  const h2 = keysHome({ mine: { global: { flip: null, flipAll: null } } });
   assert.equal(keys("install", h2).trim().split("\n").at(-1), "New chat: ⌘I");
   assert.equal(global(h2)["cmd-shift-j"], undefined);
 });
@@ -462,7 +464,8 @@ test("install.sh: --no-subagents writes no templates and no notes; a plain insta
   // The default chords on this platform: ⌘I and ⌘⇧J on macOS, Ctrl+Alt+N and Ctrl+Shift+J elsewhere.
   const open = pretty(keyDefaults(process.platform).open, process.platform);
   const flipKey = pretty(keyDefaults(process.platform).flip, process.platform);
-  assert.equal(quiet.trim().split("\n").at(-1), `  keys       New chat: ${open} · Chat view: ${flipKey}`, "the summary's last line: the real chords");
+  const allKey = pretty(keyDefaults(process.platform).flipAll, process.platform);
+  assert.equal(quiet.trim().split("\n").at(-1), `  keys       New chat: ${open} · Chat view: ${flipKey} · All chat views: ${allKey}`, "the summary's last line: the real chords");
   assert.match(quiet, /^ {2}templates  none \(--no-subagents\)$/m);
   assert.match(quiet, /^herdr-chat: Herdr 9\.0\.0 is newer than the tested .*\n/, "the warning first, then the install");
   assert.ok(!existsSync(join(tpl, "pi-chat.md")), "no templates");

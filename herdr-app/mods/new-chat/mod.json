@@ -39,6 +39,12 @@
       "words": "switch toggle view face"
     },
     {
+      "title": "Switch all agents: Chat / Terminal",
+      "command": "new-chat.all-faces:toggle",
+      "group": "Chat",
+      "words": "global every cli toggle view face save memory lightweight slow hardware"
+    },
+    {
       "title": "Continue terminal as chat",
       "command": "new-chat.continue",
       "group": "Chat",

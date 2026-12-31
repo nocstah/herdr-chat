@@ -89,9 +89,10 @@ part of the same file, then run `./install.sh` again (it puts them in Herdr's
 
 `open` is the launcher (`mod.open:new-chat`), `pi`/`claude`/`codex` open that
 agent's chat at once (`new-chat.pi`…), `flip` shows a Claude Code or Codex terminal's chat
-view in its place, or the terminal again (`new-chat.flip`). Left out: the default
+view in its place, or the terminal again (`new-chat.flip`), `flipAll` does it for every agent at once
+(`new-chat.all-faces:toggle`, below). Left out: the default
 (⌘I for `open`, ⌘J A when ⌘I is taken; on Linux Ctrl+Alt+N, else Ctrl+Alt+Shift+P;
-`flip` ⌘⇧J, on Linux Ctrl+Shift+J; the others unbound). A chord you choose replaces what
+`flip` ⌘⇧J, on Linux Ctrl+Shift+J; `flipAll` ⌘⌥⇧J, on Linux Ctrl+Alt+Shift+J; the others unbound). A chord you choose replaces what
 had it, and uninstall puts that back. In the launcher, P, C and X pick.
 
 ## The terminal view

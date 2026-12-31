@@ -23,6 +23,8 @@
 //   terminal shows when Claude Code (or Codex) starts in it (settings.json `claude.face`,
 //   `codex.face`; first-face.js): with chat, its chat view, flipped
 //   as the flip key does (FirstFace);
+// - `new-chat.all-faces:chat|terminal|toggle`: every agent here in one face, the open ones and those
+//   that start later; to the terminals, the chat views close and their hosts end (allFaces);
 // - `new-chat.update-check`: the update questions now, the release lookup too (update.js;
 //   they also run a few seconds after this block starts, an install reloads it, and
 //   once an hour, with the lookup at most once a day).
@@ -35,8 +37,8 @@ import { appHome, closeOverlay, exec, focused, hc, knownAgents, nextCommand, not
 import * as fs from "fs/promises";
 import { randomBytes } from "crypto";
 import { UpdateDialog, checkHosts, checkRelease, checkRunning } from "./update.js";
-import { appHas, bare, flip, viewProps, viewTerminal } from "./faces.js";
-import { ATTACHMENTS_POLICY_SHARED, IMAGE_GALLERY_MODES, IMAGE_GALLERY_SHARED, RECAP_FOOTER_MODES, RECAP_FOOTER_SHARED, RECAP_REPLIES_SHARED, REMOTE_CHECK, REPLY_STYLE_SHARED, REPLY_STYLES, VIEW_AGENTS, attachmentsPolicyOf, faceOf, flipsThere, freshLaunch, imageGalleryOf, recapFooterOf, recapRepliesOf, remoteAnswer, replyStyleOf, started, withAttachmentsPolicy, withFace, withImageGallery, withRecapFooter, withRecapReplies, withReplyStyle } from "./first-face.js";
+import { UNSENT, appHas, bare, flip, flipAll, viewProps, viewTerminal } from "./faces.js";
+import { ATTACHMENTS_POLICY_SHARED, IMAGE_GALLERY_MODES, IMAGE_GALLERY_SHARED, RECAP_FOOTER_MODES, RECAP_FOOTER_SHARED, RECAP_REPLIES_SHARED, REMOTE_CHECK, REPLY_STYLE_SHARED, REPLY_STYLES, VIEW_AGENTS, allFacesSaid, allFacesTarget, attachmentsPolicyOf, faceOf, flipsThere, freshLaunch, imageGalleryOf, recapFooterOf, recapRepliesOf, remoteAnswer, replyStyleOf, started, withAllFaces, withAttachmentsPolicy, withFace, withImageGallery, withRecapFooter, withRecapReplies, withReplyStyle } from "./first-face.js";
 import { cwdFor } from "./cwd.js";
 import { hostedChat, hostedDialog } from "./hosted.js";
 
@@ -318,6 +320,40 @@ async function setFirstFace(arg) {
   await fs.writeFile(SETTINGS(), JSON.stringify(withFace(settings, face, agent), null, 2) + "\n");
 }
 
+/** Whether a terminal runs an agent with a chat view, as itself: not one of herdr-chat's own (a chat's host, or the TUI
+ *  its /tui opened, which was asked for as a terminal). `herdr-chat.session` is only what Pi's herdr-chat-lock extension
+ *  puts on a normal interactive Pi terminal. */
+const hasView = (t) => t.state === "live" && VIEW_AGENTS.includes(agentOf(t))
+  && !Object.keys(t.labels ?? {}).some((k) => k.startsWith("herdr-chat.") && k !== "herdr-chat.session");
+
+/**
+ * `new-chat.all-faces:[chat|terminal|toggle]`: every agent on this computer in its chat view, or in its terminal: those
+ * open now, and each one that starts from now on (every agent's face in settings.json, first, so nothing starting
+ * meanwhile goes the other way). To the terminals, the chat views close and their hosts end (faces.js setAllFaces), but
+ * a view with something unsent, or popped out into a window of its own, is only hidden. Another machine's terminals keep
+ * their faces: they are that machine's, by its own setting.
+ */
+async function allFaces(arg, cx) {
+  const settings = await readSettings();
+  const face = allFacesTarget(arg, settings);
+  if (!face) throw new Error(`all-faces takes chat, terminal or toggle, not "${arg}".`);
+  const next = withAllFaces(settings, face);
+  if (JSON.stringify(next) !== JSON.stringify(settings)) {
+    await fs.mkdir(`${appHome()}/data/herdr-chat`, { recursive: true });
+    await fs.writeFile(SETTINGS(), JSON.stringify(next, null, 2) + "\n");
+  }
+  const views = face === "chat" ? Object.fromEntries(terminals().filter((t) => t?.address && !machineOf(t.address) && hasView(t))
+    .map((t) => [t.address, viewProps(t.address, t.foreground?.cwd ?? t.cwd ?? null, agentOf(t))])) : {};
+  const at = focused();
+  const keep = (chat) => Boolean(shared(UNSENT)?.[chat] || shared("inapse-spaces.chat-popouts")?.[chat]?.open);
+  const r = await flipAll(cx, face, { views, keep });
+  // The keyboard stays with the agent it was on, in the face that shows now.
+  const mine = Object.values(r.panes).find((p) => at?.pane && (p.term === at.pane || p.view === at.pane));
+  const to = mine && (face === "chat" ? mine.view : mine.term);
+  if (to && (await appHas(cx, to)) && focused()?.tab === at.tab) run("pane.focus", { pane: to });
+  notify({ title: "Chat view", body: allFacesSaid(face, r), level: "info" });
+}
+
 /** `new-chat.reply-style:<full|clean>`: persists settings.json's display.replyStyle and broadcasts live to open chats. */
 async function setReplyStyle(arg) {
   if (!REPLY_STYLES.includes(arg)) throw new Error(`reply-style takes full or clean, not "${arg}".`);
@@ -499,16 +535,13 @@ class FirstFace {
     this.busy = true;
     try {
       const list = terminals().filter((t) => t?.address);
-      // Not one of herdr-chat's own: a chat's host, or the TUI its /tui opened, which was asked for as a terminal.
-      // Exclude `herdr-chat.session`, which Pi's herdr-chat-lock extension places on normal interactive Pi terminals.
-      const runs = (t) => t.state === "live" && VIEW_AGENTS.includes(agentOf(t)) && !Object.keys(t.labels ?? {}).some((k) => k.startsWith("herdr-chat.") && k !== "herdr-chat.session");
       const now = Date.now();
       // Another machine's document reaches this app later (its core's event, then a read over its link): longer.
-      for (const a of started(this.was, list, runs, now)) {
+      for (const a of started(this.was, list, hasView, now)) {
         const launch = shared("inapse-spaces.chat-launches")?.[a];
         if (!this.opening.has(a) && !freshLaunch(launch, a, now)) this.pending.set(a, now + (machineOf(a) ? 15000 : 8000));
       }
-      this.was = new Map(list.map((t) => [t.address, runs(t)]));
+      this.was = new Map(list.map((t) => [t.address, hasView(t)]));
       if (!this.pending.size) return;
       // A settings.json that isn't JSON: as one without the keys (setFirstFace says what's wrong with it).
       let settings = null;
@@ -522,11 +555,11 @@ class FirstFace {
         const t = list.find((x) => x.address === address);
         const machine = machineOf(address);
         // Another machine's: asked once per start (its app may flip it itself, or its setting may be the terminal).
-        if (machine && t && runs(t) && !this.allowed.has(address)) {
+        if (machine && t && hasView(t) && !this.allowed.has(address)) {
           if (flipsThere(await remoteCheck(machine), agentOf(t))) this.allowed.add(address);
           else { this.pending.delete(address); continue; }
         }
-        if (!t || !runs(t) || (!machine && faceOf(settings, agentOf(t)) !== "chat")) {
+        if (!t || !hasView(t) || (!machine && faceOf(settings, agentOf(t)) !== "chat")) {
           this.pending.delete(address);
           this.allowed.delete(address);
           continue;
@@ -597,13 +630,14 @@ class Commands {
           else if (c === "wake" || c.startsWith("wake:")) this.firstFace.wake(cx);
           else if (c === "update-check") await updates(true);
           else if (c.startsWith("first-face:")) await setFirstFace(c.slice(11));
+          else if (c === "all-faces" || c.startsWith("all-faces:")) await allFaces(c.slice(10), cx);
           else if (c.startsWith("reply-style:")) await setReplyStyle(c.slice(12));
           else if (c.startsWith("recap-replies:")) await setRecapReplies(c.slice(14));
           else if (c.startsWith("recap-footer:")) await setRecapFooter(c.slice(13));
           else if (c.startsWith("image-gallery:")) await setImageGallery(c.slice(14));
           else if (c.startsWith("attachments-policy:")) await setAttachmentsPolicy(c.slice(19));
         } catch (e) {
-          notify({ title: c.startsWith("continue") ? "Continue as chat" : c.startsWith("flip") || c.startsWith("first-face") || c.startsWith("reply-style") || c.startsWith("recap-replies") || c.startsWith("recap-footer") || c.startsWith("image-gallery") || c.startsWith("attachments-policy") ? "Chat view" : "New chat", body: String(e?.message ?? e), level: "error" });
+          notify({ title: c.startsWith("continue") ? "Continue as chat" : c.startsWith("flip") || c.startsWith("first-face") || c.startsWith("all-faces") || c.startsWith("reply-style") || c.startsWith("recap-replies") || c.startsWith("recap-footer") || c.startsWith("image-gallery") || c.startsWith("attachments-policy") ? "Chat view" : "New chat", body: String(e?.message ?? e), level: "error" });
         }
       }
     });

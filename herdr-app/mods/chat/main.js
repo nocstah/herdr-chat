@@ -33,7 +33,7 @@ import { ConversationMemory } from "./continuity.js";
 import { conversationRows } from "./continuity-view.js";
 import { RetainedViews } from "./retained.js";
 import { agents, appHome, closeOverlay, focused, hc, home, keys, layout, nextCommand, notify, openOverlay, panes, props, run, settings, setShared, shared, spaces, terminals, theme, updates, window as appWindow } from "herdr";
-import { faceOf, facesOf, flip, sharedFace } from "./faces.js";
+import { UNSENT, faceOf, facesOf, flip, sharedFace } from "./faces.js";
 import {
   activityMenuItems,
   agentSelectionForChat,
@@ -937,6 +937,7 @@ export default class HerdrChat extends View {
 
   _tickBody(cx) {
     this.checkStartup(cx);
+    this.publishUnsent();
     const curFocus = this._snapFocused();
     const working = this.store.working();
     const workChanged = working !== (this.wasWorkingOnTick ?? false);
@@ -1374,6 +1375,22 @@ export default class HerdrChat extends View {
     const next = Object.fromEntries(Object.entries(map).filter(([p]) => live.has(p)));
     next[me.pane] = /** @type {string} */ (this.view);
     setShared(VIEW_PANES, next);
+  }
+
+  // What closing this view would lose: a draft, a message not sent or not confirmed yet, one the host holds until the
+  // run ends, an open side question. "All agents to their terminals" (mods/new-chat) hides such a view, never closes it.
+  hasUnsent() {
+    const c = this.composer, s = this.store.state;
+    return Boolean(c?.value?.trim() || c?.chips?.length || this.editingQueued || this.failedSends?.length || this.inflightSends?.size
+      || s.queue?.followUp?.length || s.btw?.threads?.length);
+  }
+
+  publishUnsent(on = this.hasUnsent()) {
+    if (!this.view || this.sub || this.popoutMode || this.peekMode || this.sharedChat) return;
+    const map = /** @type {Record<string, true>} */ (shared(UNSENT) ?? {});
+    if (Boolean(map[this.chat]) === on) return;
+    const { [this.chat]: _was, ...rest } = map;
+    setShared(UNSENT, on ? { ...rest, [this.chat]: true } : rest);
   }
 
   /** Broadcasts that this chat pane has received its initial snapshot so launch overlays can reveal it cleanly. */
@@ -7257,6 +7274,7 @@ export default class HerdrChat extends View {
     if (this.btwView) { this.btwView.close(); return; }
     if (this.viewer || this.termbar) return;
     this.closed = true;
+    this.publishUnsent(false);
     if (this.memory?.active && !this.memory.active.saved) {
       this.memory.active.at = 0;
       this.memory.observeDraft({ spawn: f => { void f({}); } }, Date.now());

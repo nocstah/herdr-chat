@@ -188,6 +188,15 @@ Claude Code's, `new-chat.first-face:codex:chat` and
 Antigravity's, and `new-chat.first-face:pi:chat` and `new-chat.first-face:pi:terminal`
 Pi's (a key, or another mod's settings).
 
+All agents at once: ⌘⌥⇧J (Ctrl+Alt+Shift+J), or **Switch all agents: Chat / Terminal** in the
+command palette, shows every agent on this computer in its terminal, the open ones and those you
+start later, or all of them in their chat views again (`new-chat.all-faces:toggle`; `:chat` and
+`:terminal` name the one you want). Each open chat view runs a host, a Node process of its own, so
+on a small computer the terminals alone save a good deal of memory. A single flip only hides a chat
+view and its host stays; this closes the views, and their hosts end. A view with unsent text, a
+message still waiting to go or an open side question is hidden instead, so nothing you wrote is
+lost. Chats that have no terminal (New chat) and other machines' terminals stay as they are.
+
 On another machine's terminal (a space of `hc machine`'s), that machine's
 own setting counts, and its own app does the flipping: the face is in its
 layout document, so every app showing the space shows it. While that app
