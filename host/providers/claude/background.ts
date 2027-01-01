@@ -148,12 +148,13 @@ type FileMark = { size: number; mtime: number };
 type Shell = ShellProc & { seen: number; endedAt: number | null; shown: boolean; tail: { size: number; line: string | null } | null };
 type AgentTail = { tokens: number | null; activity: string | null; first: number | null };
 type Agent = { meta: Rec; mark: FileMark; tail: AgentTail | null; tailMark: FileMark | null };
+type RunAgent = { label: string; state: "running" | "done" | "failed"; phase?: string };
 type Run = {
   offset: number;
-  agents: Map<string, { label: string; state: "running" | "done" | "failed" }>;
+  agents: Map<string, RunAgent>;
   name: string | null;
   startedAt: number | null;
-  tokens: Map<string, { mark: FileMark; tokens: number | null }>;
+  tails: Map<string, { mark: FileMark; tail: AgentTail | null }>;
 };
 
 function mark(path: string): FileMark | null {
@@ -377,8 +378,24 @@ export class BackgroundWatch {
     }
     const run = this.runs.get(id);
     if (run && this.seenRunning.has(id)) {
-      const ended = this.endedAt.has(id);
-      return { ...base, kind: "workflow", state: ended ? "done" : "running", agents: [...run.agents.values()].map((x) => ({ label: x.label, state: x.state })) };
+      const task = this.runTasks.get(id);
+      const ended = this.endedAt.has(id) || Boolean(task && this.ended.has(task));
+      const state = this.runState(id, run, ended);
+      const runLive = state === "running";
+      const agents = [...run.agents.entries()].map(([agentId, x]) => {
+        const agentLive = runLive && x.state === "running";
+        const tail = agentLive ? (run.tails.get(agentId)?.tail ?? null) : null;
+        const agentState: "running" | "done" | "failed" | "stopped" =
+          !runLive && x.state === "running" ? (state === "failed" ? "failed" : "stopped") : x.state;
+        return {
+          label: x.label,
+          state: agentState,
+          ...(x.phase ? { phase: x.phase } : {}),
+          ...(agentLive && tail?.activity ? { activity: tail.activity } : {}),
+          ...(agentLive && tail?.first !== null && tail?.first !== undefined ? { startedAt: tail.first } : {}),
+        };
+      });
+      return { ...base, kind: "workflow", state, title: this.runNames.get(id) ?? run.name ?? null, agents };
     }
     return null;
   }
@@ -521,6 +538,16 @@ export class BackgroundWatch {
     return { name: null, at: null };
   }
 
+  private runState(runId: string, run: Run, ended: boolean): BackgroundState {
+    if (!ended) return "running";
+    const task = this.runTasks.get(runId);
+    const note = task ? this.ended.get(task) : undefined;
+    if (note && note !== "done") return note;
+    const agents = [...run.agents.values()];
+    const failed = agents.filter((x) => x.state === "failed").length;
+    return failed && agents.every((x) => x.state !== "running") && failed === agents.length ? "failed" : "done";
+  }
+
   private readRuns(now: number): BackgroundTask[] {
     const wf = join(this.dir, "subagents", "workflows");
     let ids: string[];
@@ -556,7 +583,7 @@ export class BackgroundWatch {
             continue;
           }
         }
-        run = { offset: 0, agents: new Map(), name: s.name, startedAt, tokens: new Map() };
+        run = { offset: 0, agents: new Map(), name: s.name, startedAt, tails: new Map() };
         this.runs.set(runId, run);
       }
       if ((run.startedAt ?? 0) < this.since - SLACK_MS) continue;
@@ -567,19 +594,20 @@ export class BackgroundWatch {
         const p = join(folder, `agent-${agentId}.jsonl`);
         const mk = mark(p);
         if (!mk) continue;
-        let t = run.tokens.get(agentId);
+        let t = run.tails.get(agentId);
         if (!t || !same(t.mark, mk)) {
-          t = { mark: mk, tokens: agentTail(p)?.tokens ?? null };
-          run.tokens.set(agentId, t);
+          t = { mark: mk, tail: agentTail(p) };
+          run.tails.set(agentId, t);
         }
-        if (t.tokens !== null) {
-          tokens += t.tokens;
+        const tok = t.tail?.tokens ?? null;
+        if (tok !== null) {
+          tokens += tok;
           any = true;
         }
       }
       const agents = [...run.agents.values()];
       const failed = agents.filter((x) => x.state === "failed").length;
-      const state: BackgroundState = !ended ? "running" : note && note !== "done" ? note : failed && agents.every((x) => x.state !== "running") && failed === agents.length ? "failed" : "done";
+      const state = this.runState(runId, run, ended);
       if (!this.linger(runId, state === "running", now)) continue;
       const working = agents.filter((x) => x.state === "running").map((x) => x.label).filter(Boolean);
       out.push({
@@ -607,8 +635,10 @@ export class BackgroundWatch {
         const r = parse(l);
         const id = typeof r?.agentId === "string" ? r.agentId : null;
         if (!r || !id) continue;
-        if (r.type === "started") run.agents.set(id, { label: typeof r.label === "string" ? r.label : "", state: "running" });
-        else if (r.type === "result" || r.type === "failed") {
+        if (r.type === "started") {
+          const phase = typeof r.phase === "string" && r.phase.trim() ? r.phase.trim() : undefined;
+          run.agents.set(id, { label: typeof r.label === "string" ? r.label : "", state: "running", ...(phase ? { phase } : {}) });
+        } else if (r.type === "result" || r.type === "failed") {
           const a = run.agents.get(id) ?? { label: "", state: "running" as const };
           run.agents.set(id, { ...a, state: r.type === "result" ? "done" : "failed" });
         }

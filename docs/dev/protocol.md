@@ -722,7 +722,7 @@ type BackgroundDetail = {
   cut: boolean;                  // output starts later than the file does
   outputFile: string | null;     // the command's output file (the mod's "Whole output" opens it)
   steps: { kind: "tool" | "text"; text: string }[];   // an agent's last 40 steps: each tool call's title, its words (600 characters at most)
-  agents: { label: string; state: string }[];          // a run's agents
+  agents: { label: string; state: string; phase?: string | null; activity?: string | null; startedAt?: number | null }[]; // a run's agents (optional phase, live tool call & start while running)
   stoppable: boolean;            // a running command: Stop sends SIGTERM to its process group (its child is a session leader)
 };
 ```

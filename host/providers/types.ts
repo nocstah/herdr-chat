@@ -204,8 +204,14 @@ export type BackgroundDetail = {
   outputFile: string | null;
   /** An agent's steps, oldest first: each tool call's title, and its words between them. */
   steps: { kind: "tool" | "text"; text: string }[];
-  /** A run's agents. */
-  agents: { label: string; state: "running" | "done" | "failed" }[];
+  /** A run's agents (optional phase, live tool activity, and start timestamp while running). */
+  agents: {
+    label: string;
+    state: "running" | "done" | "failed" | "stopped";
+    phase?: string | null;
+    activity?: string | null;
+    startedAt?: number | null;
+  }[];
   /** It can be stopped from here (a running shell). */
   stoppable: boolean;
 };

@@ -13,7 +13,7 @@ import { planProgress, planSteps } from "./cards.js";
 import { selectablePlain } from "./rich.js";
 import { planStripState } from "./plan-logic.js";
 import { MAC } from "./platform.js";
-import { bgDetailEmpty, bgDetailLines, bgRows, bgSummary } from "./background.js";
+import { BG_BAR_W, BG_ELAPSED_W, BG_TOKENS_W, bgAlignsProgressRow, bgBarSegments, bgDetailCanCopy, bgDetailEmpty, bgDetailLines, bgEstimateNameWidth, bgFoldedRollup, bgProgressNameWidth, bgPruneNameWidths, bgRowLayout, bgRows, bgStripWidth, bgSummary } from "./background.js";
 import { flavorPalette, toolVerb } from "./flavor.js";
 import { verbatimPlainMarkdown } from "./paste.js";
 import { activityRowIds, visibleActivityEntries } from "./selcopy.js";
@@ -992,55 +992,156 @@ export function backgroundStrip(v, s, t) {
   const rows = bgRows(b, now);
   v.bgShown = rows; // (the dump)
   const open = !v.bgClosed && rows.length > 0;
-  const BAR = 48;
-  const working = v.store.working();
-  const bullet = (state) => {
-    const color = state === "failed" ? t.ansi1 : state === "stopped" ? t.blocked : state === "done" ? t.ansi2 : t.dim;
-    return state === "done" ? icon("check", 11).text_color(color) : state === "failed" || state === "stopped" ? icon("x", 11).text_color(color)
-      : div().flex_none().size(7).rounded(4).border_1().border_color(t.muted);
-  };
+  const zoom = appZoom();
+  const stripW = bgStripWidth(v, zoom);
+  // Invalidate any in-flight layout callbacks from a prior render before early-returning while folded.
+  const gen = (v.bgMeasureGen = (v.bgMeasureGen ?? 0) + 1);
+  v.bgNameNotifyPending = false;
   const mono = monoFont();
-  const openId = v.bgOpenId ?? null;
-  const line = (r) => h_flex().id(`bg-${r.id}`).h(22).px(10).gap(7).items_center().text_size(12).cursor_pointer()
-    .when(r.id === openId, (e) => e.bg(t.hover)).hover((st) => st.bg(t.hover))
-    .on_click((_e, cx) => v.control(`bg:open:${r.id}`, cx))
-    .tooltip([r.name, r.title, r.worktree && `worktree ${r.worktree}`, r.activity, r.meta].filter(Boolean).join(" · "))
-    .child(div().flex_none().w(12).flex().justify_center().child(bullet(r.state)))
-    .child(r.command ? icon(r.kind === "monitor" ? "eye" : "terminal", 11).text_color(t.dim)
-      : div().flex_none().max_w(180).truncate().text_color(r.state === "running" ? t.muted : t.dim).child(r.name))
-    .when(Boolean(r.title), (e) => e.child(div().min_w(40).max_w(r.command ? 320 : 260).truncate().when(r.command, (x) => x.font_family(mono).text_size(11.5))
-      .text_color(r.state === "running" ? t.foreground : t.dim).child(r.title)))
-    .when(r.progress !== null, (e) => e.child(div().flex_none().w(BAR).h(4).rounded(2).bg(alpha(t.muted, 0.2))
-      .child(div().h_full().rounded(2).w(Math.round(BAR * r.progress)).bg(r.state === "failed" ? t.ansi1 : r.state === "done" ? t.ansi2 : t.accent))))
-    .when(Boolean(r.worktree), (e) => e.child(h_flex().flex_none().max_w(140).gap(3).items_center().text_size(11).text_color(t.dim)
-      .child(icon("git-branch", 10)).child(div().min_w(0).truncate().child(r.worktree))))
-    .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(r.activity))
-    .child(div().flex_none().text_size(11.5).text_color(r.state === "failed" ? t.ansi1 : t.dim).child(r.meta));
+  const rollup = !open ? bgFoldedRollup(b) : null;
+  const narrowFold = stripW > 0 && stripW < 340;
+  const tinyFold = stripW > 0 && stripW < 250;
   const head = h_flex().id("bg-strip").h(26).px(10).gap(8).items_center().text_size(12).cursor_pointer()
     .hover((st) => st.bg(t.hover)).tooltip(open ? "Fold the background tasks" : "Show the background tasks")
     .on_click((_e, cx) => v.control("background", cx))
     .child(icon("bot", 12).text_color(t.dim))
-    .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(bgSummary(b)))
+    .child(div().flex_shrink(1).min_w(0).truncate().text_color(t.muted).child(bgSummary(b)))
+    .when(Boolean(rollup?.ratio) && !tinyFold, (e) => e.child(div().id("bg-rollup-ratio").flex_none().font_family(mono).text_size(11).text_color(t.dim).child(`· ${rollup.ratio}`)))
+    .when(Boolean(rollup?.failed), (e) => e.child(div().id("bg-rollup-failed").flex_none().text_size(11).text_color(t.ansi1).child(tinyFold ? `· ${rollup.failed}!` : `· ${rollup.failed} failed`)))
+    .when(Boolean(rollup?.tokens) && !narrowFold, (e) => e.child(div().id("bg-rollup-tokens").flex_none().font_family(mono).text_size(11).text_color(t.dim).child(`· ${rollup.tokens}`)))
+    .child(div().flex_1().min_w(0))
     .when(rows.length > 0, (e) => e.child(icon(open ? "chevron-down" : "chevron-up", 11).text_color(t.dim)));
+  if (!open) {
+    return v_flex().w_full().rounded(10).border_1().border_color(t.border).bg(t.surface).overflow_hidden().child(head);
+  }
+  const BAR = BG_BAR_W;
+  const working = v.store.working();
+  if (!(v.bgNameWidths instanceof Map) || v.bgNameZoom !== zoom) {
+    v.bgNameWidths = new Map();
+    v.bgNameZoom = zoom;
+  }
+  const nameWidths = v.bgNameWidths;
+  bgPruneNameWidths(nameWidths, rows);
+  const layout = bgRowLayout(rows, { stripW, nameWidths, barW: BAR });
+  // Track distinct names currently contributing to `layout.nameColW` so on_size_change runs in O(1) for non-shrinking or tied rows.
+  const maxNames = new Set();
+  if (layout.nameColW !== null) {
+    for (const r of rows) {
+      if (!bgAlignsProgressRow(r) || !r.name) continue;
+      const m = nameWidths.get(r.name);
+      const eff = Math.min(layout.maxNameW, Number.isFinite(m) && m > 0 ? Math.ceil(m + 0.5) : bgEstimateNameWidth(r.name));
+      if (eff >= layout.nameColW) maxNames.add(r.name);
+    }
+  }
+  const bullet = (state) => {
+    const color = state === "failed" ? t.ansi1 : state === "stopped" ? t.blocked : state === "done" ? t.ansi2 : t.accent;
+    return state === "done" ? icon("check", 11).text_color(color) : state === "failed" || state === "stopped" ? icon("x", 11).text_color(color)
+      : div().flex_none().size(7).rounded(4).border_1().border_color(color);
+  };
+  const openId = v.bgOpenId ?? null;
+  const nameEl = (r) => {
+    if (r.command) return icon(r.kind === "monitor" ? "eye" : "terminal", 11).text_color(t.dim);
+    const color = r.state === "running" ? t.muted : t.dim;
+    if (!bgAlignsProgressRow(r) || layout.nameColW === null) {
+      return div().flex_none().max_w(layout.maxNameW).truncate().text_color(color).child(r.name);
+    }
+    const onNameSize = (sz, cx) => {
+      if (v.bgNameZoom !== zoom || v.bgMeasureGen !== gen) return;
+      const w = sz?.width > 0 ? sz.width / zoom : 0;
+      if (!(w > 0)) return;
+      const prev = nameWidths.get(r.name);
+      // Keep a previously measured wider natural width while a narrow pane temporarily clamps the label.
+      const next = w >= layout.maxNameW - 0.5 && prev != null && prev > w ? prev : w;
+      if (prev != null && Math.abs(next - prev) <= 0.5) return;
+      const prevEff = Math.min(layout.maxNameW, prev != null && prev > 0 ? Math.ceil(prev + 0.5) : bgEstimateNameWidth(r.name));
+      const nextEff = Math.min(layout.maxNameW, Math.ceil(next + 0.5));
+      nameWidths.set(r.name, next);
+      if (v.bgNameNotifyPending) return;
+      if (nextEff > layout.nameColW) {
+        v.bgNameNotifyPending = true;
+        cx?.notify?.();
+        return;
+      }
+      if (nextEff === layout.nameColW || prevEff < layout.nameColW) return;
+      maxNames.delete(r.name);
+      if (maxNames.size > 0) return;
+      if (bgProgressNameWidth(rows, nameWidths, { maxW: layout.maxNameW }) !== layout.nameColW) {
+        v.bgNameNotifyPending = true;
+        cx?.notify?.();
+      }
+    };
+    const label = div().id(`bg-name:${r.id}:${r.name}`).flex_none().max_w(layout.maxNameW).truncate().text_color(color)
+      .on_size_change(onNameSize).child(r.name);
+    return h_flex().id(`bg-name-col-${r.id}`).flex_none().w(layout.nameColW).items_center().overflow_x_hidden().child(label);
+  };
+  const line = (r) => {
+    const isOpen = r.id === openId;
+    const alignRow = layout.nameColW !== null && bgAlignsProgressRow(r);
+    const segs = r.progress !== null ? bgBarSegments(r.done, r.failed, r.total, BAR) : null;
+    const doneColor = r.state === "done" ? t.ansi2 : (r.state === "failed" && segs && segs.failedW === 0 ? t.ansi1 : t.accent);
+    // An untitled shell/monitor falls back to its activity or kind name so narrow (<340px) rows never render bare icons.
+    const rowTitle = r.command ? (r.title || r.activity || r.name) : r.title;
+    const rowActivity = r.command && !r.title && r.activity ? "" : r.activity;
+    const tip = [r.name, r.title, r.worktree && `worktree ${r.worktree}`, r.activity, r.meta, isOpen ? "Click to close" : "Click to inspect"].filter(Boolean).join(" · ");
+    return h_flex().id(`bg-${r.id}`).h(22).px(10).gap(7).items_center().text_size(12).cursor_pointer()
+      .when(isOpen, (e) => e.bg(t.hover)).hover((st) => st.bg(t.hover))
+      .on_click((_e, cx) => v.control(`bg:open:${r.id}`, cx))
+      .tooltip(tip)
+      .child(div().flex_none().w(12).flex().justify_center().child(bullet(r.state)))
+      .child(nameEl(r))
+      .when(Boolean(rowTitle), (e) => e.child(div().id(`bg-title-${r.id}`).flex_shrink(1).min_w(0).max_w(r.command ? 320 : 260).truncate().when(r.command, (x) => x.font_family(mono).text_size(11.5))
+        .text_color(r.state === "running" ? t.foreground : t.dim).child(rowTitle)))
+      .when(segs !== null, (e) => e.child(h_flex().id(`bg-progress-${r.id}`).flex_none().gap(4).items_center()
+        .when(layout.showBar, (bEl) => bEl.child(h_flex().id(`bg-bar-${r.id}`).flex_none().w(BAR).h(4).rounded(2).bg(alpha(t.muted, 0.2)).overflow_hidden()
+          .when(segs.doneW > 0, (dEl) => dEl.child(div().id(`bg-bar-done-${r.id}`).h_full().w(segs.doneW).bg(doneColor)))
+          .when(segs.failedW > 0, (fEl) => fEl.child(div().id(`bg-bar-failed-${r.id}`).h_full().w(segs.failedW).bg(t.ansi1)))))
+        .child(div().id(`bg-ratio-${r.id}`).flex_none().w(layout.ratioW).truncate().font_family(mono).text_size(11)
+          .text_color(r.failed > 0 && !layout.showFailedText ? t.ansi1 : t.dim).child(r.ratio))))
+      .when(alignRow && segs === null && layout.ratioW > 0, (e) => e.child(div().flex_none().w((layout.showBar ? BAR + 4 : 0) + layout.ratioW)))
+      .when(r.failed > 0 && layout.showFailedText, (e) => e.child(div().id(`bg-failed-${r.id}`).flex_none().text_size(11).text_color(t.ansi1).child(`${r.failed} failed`)))
+      .when(r.state !== "running" && layout.showStateText, (e) => e.child(div().id(`bg-state-${r.id}`).flex_none().text_size(11)
+        .text_color(r.state === "failed" ? t.ansi1 : r.state === "done" ? t.ansi2 : t.blocked).child(r.state)))
+      .when(Boolean(r.worktree) && layout.showActivity, (e) => e.child(h_flex().flex_shrink(1).min_w(0).max_w(140).gap(3).items_center().text_size(11).text_color(t.dim)
+        .child(icon("git-branch", 10)).child(div().min_w(0).truncate().child(r.worktree))))
+      .child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(t.dim).child(layout.showActivity ? rowActivity : ""))
+      .when(layout.showElapsed, (e) => e.child(div().id(`bg-elapsed-${r.id}`).flex_none().w(BG_ELAPSED_W).text_right().font_family(mono).text_size(11)
+        .text_color(r.state === "failed" ? t.ansi1 : t.dim).child(r.elapsed)))
+      .when(layout.showTokens, (e) => e.child(div().id(`bg-tokens-${r.id}`).flex_none().w(BG_TOKENS_W).text_right().font_family(mono).text_size(11)
+        .text_color(t.dim).child(r.tokensLabel ?? "")));
+  };
   const main = h_flex().id("bg-main").h(22).px(10).gap(7).items_center().text_size(12)
     .child(div().flex_none().w(12).flex().justify_center().child(div().size(7).rounded(4).bg(working ? t.accent : t.muted)))
     .child(div().text_color(t.foreground).child("main"))
     .child(div().text_size(11.5).text_color(t.dim).child(working ? "working" : "idle"));
-  const shownOpen = open && rows.some((r) => r.id === openId);
-  const rowsAndDetail = rows.flatMap((r) => (r.id === openId ? [line(r), bgDetail(v, r, t, mono)] : [line(r)]));
+  const shownOpen = rows.some((r) => r.id === openId);
+  const rowsAndDetail = rows.flatMap((r) => (r.id === openId ? [line(r), bgDetail(v, r, t, mono, now, stripW)] : [line(r)]));
   return v_flex().w_full().rounded(10).border_1().border_color(t.border).bg(t.surface).overflow_hidden()
-    .when(open, (e) => e.child(v_flex().id("bg-rows").py(4).max_h(shownOpen ? 380 : 200).overflow_y_scroll().border_b_1().border_color(alpha(t.border, 0.6))
-      .child(main).children(rowsAndDetail)))
+    .child(v_flex().relative().w_full().border_b_1().border_color(alpha(t.border, 0.6))
+      .child(v_flex().id("bg-rows").w_full().min_w(0).py(4).pr(4).max_h(shownOpen ? 380 : 200).overflow_y_scroll()
+        .child(main).children(rowsAndDetail))
+      .child(Scrollbar.vertical("bg-rows").absolute().inset_0()))
     .child(head);
 }
 
 // An opened row (backgroundStrip): what it did so far, read from the host once a second (main.js bgFetch).
-function bgDetail(v, r, t, mono) {
+function bgDetail(v, r, t, mono, now, stripW = 0) {
   const d = v.bgDetail?.id === r.id ? v.bgDetail : null;
   // As many lines as the box shows without scrolling (12 × 17 px under its 240): the newest at its foot.
-  const lines = d && !d.error ? bgDetailLines(d, 12) : [];
-  const button = (id, label, what, color = t.muted) => div().id(id).h(22).px(8).rounded(6).flex().items_center().text_size(11.5).text_color(color)
-    .cursor_pointer().hover((st) => st.bg(t.hover).text_color(t.foreground)).on_click((_e, cx) => v.control(what, cx)).child(label);
+  const lines = d && !d.error ? bgDetailLines(d, 12, now) : [];
+  const canCopy = bgDetailCanCopy(d);
+  const copied = Boolean(v.copiedAt?.has?.(`bg-detail:${r.id}`));
+  const compactActions = stripW > 0 && stripW < 340;
+  const copyIsOutput = d?.kind === "shell" || d?.kind === "monitor" || (!d?.agents?.length && !d?.steps?.length);
+  const copyTip = copyIsOutput && d?.cut
+    ? "Copy tail buffer (includes lines above this preview; earlier output excluded)"
+    : copyIsOutput
+      ? "Copy command and output buffer (may include lines above this preview)"
+      : "Copy background task details";
+  const button = (id, label, iconName, what, { color = t.muted, tip = label } = {}) => {
+    const base = div().id(id).h(22).flex_none().rounded(6).flex().items_center().justify_center().text_size(11.5).text_color(color)
+      .cursor_pointer().hover((st) => st.bg(t.hover).text_color(t.foreground)).tooltip(tip).on_click((_e, cx) => v.control(what, cx));
+    return compactActions ? base.w(24).child(icon(iconName, 11)) : base.px(8).child(label);
+  };
   const command = r.command && d?.title;
   const body = lines.length
     ? v_flex().children(lines.map((l, i) => {
@@ -1048,20 +1149,29 @@ function bgDetail(v, r, t, mono) {
       if (l.kind === "tool") return h_flex().gap(6).items_center().text_size(11.5).text_color(t.muted)
         .child(icon("wrench", 10).text_color(t.dim)).child(div().min_w(0).truncate().font_family(mono).child(l.text));
       if (l.kind === "text") return div().text_size(12).text_color(t.foreground).truncate().child(l.text);
-      // A run's agent.
-      return h_flex().gap(6).items_center().text_size(12)
-        .child(l.kind === "running" ? spinner(10, t.working ?? t.accent) : icon(l.kind === "failed" ? "x" : "check", 10).text_color(l.kind === "failed" ? t.ansi1 : t.ansi2))
-        .child(div().min_w(0).truncate().text_color(l.kind === "running" ? t.foreground : t.dim).child(l.text));
+      // A run's agent (1-line compact row: state, optional phase, label, live tool call, running elapsed).
+      const agentIcon = l.kind === "running"
+        ? spinner(10, t.working ?? t.accent)
+        : icon(l.kind === "failed" || l.kind === "stopped" ? "x" : "check", 10).text_color(l.kind === "failed" ? t.ansi1 : l.kind === "stopped" ? t.blocked : t.ansi2);
+      return h_flex().id(`bgl-${i}`).gap(6).items_center().text_size(12)
+        .child(agentIcon)
+        .when(Boolean(l.phase), (e) => e.child(div().flex_shrink(1).min_w(0).max_w(120).truncate().text_size(11).text_color(t.dim).child(l.phase)))
+        .child(div().flex_shrink(1).min_w(0).max_w(220).truncate().text_color(l.kind === "running" ? t.foreground : t.dim).child(l.text))
+        .child(div().flex_1().min_w(0).truncate().font_family(mono).text_size(11).text_color(t.dim).child(l.activity ?? ""))
+        .when(Boolean(l.elapsed), (e) => e.child(div().flex_none().font_family(mono).text_size(11).text_color(t.dim).child(l.elapsed)));
     }))
     : div().text_size(11.5).text_color(t.dim).child(bgDetailEmpty(d));
-  const actions = h_flex().gap(4).items_center()
-    .when(Boolean(d?.cut), (e) => e.child(div().text_size(11).text_color(t.dim).child("… earlier output")))
-    .child(div().flex_1())
-    .when(Boolean(d?.stoppable), (e) => e.child(button(`bg-stop-${r.id}`, "Stop", `bg:stop:${r.id}`, t.ansi1)))
-    .when(Boolean(d?.outputFile), (e) => e.child(button(`bg-file-${r.id}`, "Whole output", `bg:output:${r.id}`)))
-    .child(button(`bg-close-${r.id}`, "Close", `bg:open:${r.id}`));
+  const actions = h_flex().id(`bg-actions-${r.id}`).gap(4).items_center().min_w(0)
+    .when(Boolean(d?.cut), (e) => e.child(div().flex_shrink(1).min_w(0).truncate().text_size(11).text_color(t.dim)
+      .tooltip("Earlier output omitted — open Whole output to see all")
+      .child(compactActions ? "…" : "… earlier output")))
+    .child(div().flex_1().min_w(0))
+    .when(Boolean(d?.stoppable), (e) => e.child(button(`bg-stop-${r.id}`, "Stop", "square", `bg:stop:${r.id}`, { color: t.ansi1, tip: "Stop command" })))
+    .when(canCopy, (e) => e.child(button(`bg-copy-${r.id}`, copied ? "Copied" : "Copy", copied ? "check" : "copy", `bg:copy:${r.id}`, { color: copied ? t.ansi2 : t.muted, tip: copyTip })))
+    .when(Boolean(d?.outputFile), (e) => e.child(button(`bg-file-${r.id}`, "Whole output", "file-text", `bg:output:${r.id}`, { tip: "Open whole output file" })))
+    .child(button(`bg-close-${r.id}`, "Close", "x", `bg:open:${r.id}`, { tip: "Close details" }));
   return v_flex().id(`bg-open-${r.id}`).mx(10).mt(2).mb(6).px(10).py(8).gap(6).rounded(8).bg(t.background).border_1().border_color(alpha(t.border, 0.8))
-    .when(Boolean(command), (e) => e.child(h_flex().gap(8).font_family(mono).text_size(11.5).line_height("17px")
+    .when(Boolean(command), (e) => e.child(h_flex().id(`bg-cmd-${r.id}`).gap(8).max_h(68).overflow_y_scroll().font_family(mono).text_size(11.5).line_height("17px")
       .child(div().flex_none().text_color(t.dim).child("$")).child(div().flex_1().min_w(0).text_color(t.foreground).child(command))))
     .child(div().id(`bg-body-${r.id}`).max_h(240).overflow_y_scroll().child(body))
     .child(actions);

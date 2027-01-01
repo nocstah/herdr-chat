@@ -154,7 +154,7 @@ import {
   unseenGalleryCount,
 } from "./gallery-logic.js";
 import { galleryNarrowBar, galleryPanel } from "./gallery.js";
-import { bgDetailLines, bgTicking } from "./background.js";
+import { bgDetailCopyText, bgDetailLines, bgTicking } from "./background.js";
 import { openExternalFolder, openFile, openFolder, resolveRelativeFallback } from "./files.js";
 import { Composer, composerRenderSnapshot, shouldNotifyOnComposerChange } from "./composer.js";
 import { Picker, menuView, slashItems, wheel as wheelMenu } from "./menus.js";
@@ -955,9 +955,7 @@ export default class HerdrChat extends View {
       && !this.copiedAt.size
       && !this.flashText
       && !this.confirmClose
-      && !this.store.state.dialog && !this.store.state.dialogsPending
-      && !this.bgOpenId
-      && !bgTicking(this.store.state.background);
+      && !this.store.state.dialog && !this.store.state.dialogsPending;
     if (canDefer && this._outsideTab(curFocus)) {
       // Spread the two-second checks of chats restored together across five polls.
       this.bgTickSkip ??= nextMaintenancePhase++ % MAINTENANCE_TICKS;
@@ -969,10 +967,11 @@ export default class HerdrChat extends View {
     }
     const me = this.myPane();
     const win = this._snapWindow();
+    const visible = win?.visible !== false;
     // Layout moves only while this tab is the shown one: a chat in a
     // background tab must never pull the person over to it.
     const shown = Boolean(me) && curFocus?.tab === me.tab;
-    this.memory.observe(cx, shown && win?.active !== false && win?.visible !== false &&
+    this.memory.observe(cx, shown && win?.active !== false && visible &&
       (!this.view || this.face === "chat") && (curFocus?.pane === me.pane || !this._snapPanes().some(p => p.tab === me.tab && p.zoomed && p.pane !== me.pane)));
     if (!this.peekMode && !this.findPlace()) this.lookupPlace(cx);
     this.applyZoom();
@@ -999,20 +998,23 @@ export default class HerdrChat extends View {
     if (this.consumeGalleryQuote(cx)) changed = true;
     if (this.consumeGalleryToggle(cx)) changed = true;
     if (this.checkBtwPaneClosed(cx)) changed = true;
-    // The background strip's times move on once a second while something runs; an opened row reads its detail again.
+    // The background strip's times move on once a second while open and visible; an opened row reads its detail again.
     const bgTasks = this.store.state.background?.tasks ?? [];
     if (this.bgOpenId && !bgTasks.some((x) => x.id === this.bgOpenId)) {
+      this.bgOpenGen = (this.bgOpenGen ?? 0) + 1;
       this.bgOpenId = null; // it left the strip
       this.bgDetail = null;
+      this.bgFetchQueued = false;
       changed = true;
     }
-    const visible = win?.visible !== false;
-    if (visible && (shown || this.bgOpenId) && (bgTicking(this.store.state.background) || this.bgOpenId)) {
+    const bgVisible = this.bgIsVisible(me, win, curFocus);
+    const bgPollDetail = bgVisible && Boolean(this.bgOpenId) && !this.bgDetailUnsupportedForConn();
+    if (bgVisible && (bgTicking(this.store.state.background) || bgPollDetail)) {
       const sec = Math.floor(Date.now() / 1000);
       if (sec !== this.bgSecond) {
         this.bgSecond = sec;
         changed = true;
-        if (this.bgOpenId) this.bgFetch(cx);
+        if (bgPollDetail) this.bgFetch(cx);
       }
     }
     if (me && !this.sub && !this.sharedChat) this.publishShows(me);
@@ -2172,8 +2174,23 @@ export default class HerdrChat extends View {
       });
     } else if (rec.t === "snapshot") {
       const wasLoaded = this.store.loaded;
+      const prevSession = this.store.state.sessionFile ?? null;
       this.store.snapshot(rec);
+      const nextSession = this.store.state.sessionFile ?? null;
+      const nextTasks = this.store.state.background?.tasks ?? [];
       this.autoOlderPaused = false;
+      // Invalidate any in-flight detail request across snapshots (which can replace sessions or reuse task IDs).
+      this.bgOpenGen = (this.bgOpenGen ?? 0) + 1;
+      this.bgFetchReqGen = (this.bgFetchReqGen ?? 0) + 1;
+      this.bgFetching = false;
+      this.bgFetchQueued = false;
+      if ((wasLoaded && prevSession !== nextSession)
+        || (this.bgOpenId && !nextTasks.some((x) => x.id === this.bgOpenId))) {
+        this.bgOpenId = null;
+      }
+      this.bgDetail = this.bgOpenId && this.bgDetailUnsupportedForConn()
+        ? { id: this.bgOpenId, error: "Restart the chat to see this" }
+        : null;
       this.loadedAt = Date.now();
       this.textSelection = null;
       this.textSelectionTop = null;
@@ -6676,33 +6693,86 @@ export default class HerdrChat extends View {
     return Boolean(this.prefs.widgetsOpen[key]);
   }
 
+  bgDetailUnsupportedForConn() {
+    return this.bgDetailUnsupportedConn != null && this.bgDetailUnsupportedConn === (this.conn?.connects ?? 0);
+  }
+
+  // Whether the background strip is currently visible on screen (including peek/popout overlays, excluding
+  // folded strips, hidden windows, off-tab chats, terminal face, or panes hidden behind a zoomed sibling).
+  bgIsVisible(me = this.myPane?.(), win = this._snapWindow?.(), curFocus = this._snapFocused?.()) {
+    if (this.bgClosed) return false;
+    if (win?.visible === false) return false;
+    if (this.view && this.face !== "chat") return false;
+    if (this.peekMode || this.popoutMode) return true;
+    if (!me || curFocus?.tab !== me.tab) return false;
+    const panes = typeof this._snapPanes === "function" ? this._snapPanes() : [];
+    return !panes.some((p) => p.tab === me.tab && p.zoomed && p.pane !== me.pane);
+  }
+
   // A background strip row opened or closed (chrome.js bgDetail): its detail is read now, then once a second.
   bgOpen(id, cx) {
+    this.bgOpenGen = (this.bgOpenGen ?? 0) + 1;
     if (this.bgOpenId === id) {
       this.bgOpenId = null;
       this.bgDetail = null;
+      this.bgFetchQueued = false;
+      this.debug.mark();
+      cx.notify();
       return;
     }
+    const unsupported = this.bgDetailUnsupportedForConn();
     this.bgOpenId = id;
-    this.bgDetail = null;
-    this.bgFetch(cx);
+    this.bgDetail = unsupported ? { id, error: "Restart the chat to see this" } : null;
+    this.bgFetchQueued = false;
+    this.debug.mark();
+    cx.notify();
+    if (!unsupported) this.bgFetch(cx);
   }
 
   // Not through req(): its answer is a command's output, kept out of the ops the debug dump shows.
   bgFetch(cx) {
     const id = this.bgOpenId;
-    if (!id || this.bgFetching) return;
+    if (!id || !this.bgIsVisible() || this.bgDetailUnsupportedForConn()) return;
+    if (this.bgFetching) {
+      this.bgFetchQueued = true;
+      return;
+    }
+    const gen = this.bgOpenGen ?? 0;
+    const connSeq = this.conn?.connects ?? 0;
+    const reqGen = (this.bgFetchReqGen = (this.bgFetchReqGen ?? 0) + 1);
     this.bgFetching = true;
+    this.bgFetchQueued = false;
     cx.spawn(async (cx) => {
+      let applied = false;
       try {
         const d = await this.conn.req("background_detail", { task: id });
-        if (this.bgOpenId === id) this.bgDetail = d?.detail ?? { id, error: "It has ended" };
+        if ((this.bgOpenGen ?? 0) === gen && this.bgOpenId === id && (this.conn?.connects ?? 0) === connSeq) {
+          this.bgDetail = d?.detail ?? { id, error: "It has ended" };
+          applied = true;
+        }
       } catch (e) {
-        if (this.bgOpenId === id) this.bgDetail = { id, error: /Unknown op/.test(message(e)) ? "Restart the chat to see this" : message(e) };
+        const unknown = /Unknown op/.test(message(e));
+        const sameConn = (this.conn?.connects ?? 0) === connSeq;
+        if (unknown && sameConn) {
+          this.bgDetailUnsupportedConn = connSeq;
+          // Apply the unsupported note to whichever row is currently open on this connection so a rapid A->B switch never hangs on "Reading…".
+          if (this.bgOpenId) {
+            this.bgDetail = { id: this.bgOpenId, error: "Restart the chat to see this" };
+            applied = true;
+          }
+        } else if (sameConn && (this.bgOpenGen ?? 0) === gen && this.bgOpenId === id) {
+          this.bgDetail = { id, error: message(e) };
+          applied = true;
+        }
       } finally {
-        this.bgFetching = false;
+        if (this.bgFetchReqGen === reqGen) {
+          this.bgFetching = false;
+          const rerun = this.bgFetchQueued && Boolean(this.bgOpenId) && this.bgIsVisible() && !this.bgDetailUnsupportedForConn();
+          this.bgFetchQueued = false;
+          if (rerun) this.bgFetch(cx);
+        }
       }
-      cx.notify();
+      if (applied) cx.notify();
     });
   }
 
@@ -6821,7 +6891,10 @@ export default class HerdrChat extends View {
           this._planRestoreOnWork = false;
         }
         break;
-      case "background": this.bgClosed = !this.bgClosed; break;
+      case "background":
+        this.bgClosed = !this.bgClosed;
+        if (!this.bgClosed && this.bgOpenId && !this.bgDetailUnsupportedForConn()) this.bgFetch(cx);
+        break;
       case "activity:toggle": return this.toggleActivity(cx);
       case "activity:copy": {
         const entries = this.activityLogEntries();
@@ -6926,6 +6999,15 @@ export default class HerdrChat extends View {
         }
         if (what.startsWith("bg:open:")) return this.bgOpen(what.slice(8), cx);
         if (what.startsWith("bg:stop:")) return this.bgStop(what.slice(8), cx);
+        if (what.startsWith("bg:copy:")) {
+          const id = what.slice(8);
+          const d = this.bgDetail?.id === id ? this.bgDetail : null;
+          const now = Date.now() - (this.bgSkew ?? 0);
+          const text = bgDetailCopyText(d, now);
+          if (!text) return this.flash("Nothing to copy", cx);
+          this.copy(`bg-detail:${id}`, text, cx);
+          return this.flash("Copied background task details", cx);
+        }
         if (what.startsWith("bg:output:")) {
           const f = this.bgDetail?.id === what.slice(10) ? this.bgDetail.outputFile : null;
           if (f) this.openFile(f, undefined, cx, { mustExist: true });
