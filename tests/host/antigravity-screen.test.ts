@@ -1,7 +1,7 @@
 // Antigravity CLI's TUI screen reader (host/providers/antigravity/screen.ts).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { agyAtPrompt, agyComposerHasDraft, agyHasOverlay, agyInShellMode, agyMovesTo, agyPromptKey, extractAgyShellOutput, parseAgyPermissionBody, parseAgyShellExitCode, readAgyBackgroundTasks, readAgyFeedbackSurvey, readAgyInterrupted, readAgyPrompt, readAgyQuotaWarning, readAgyRunningCommand, readAgyScreenSteps, readAgyScreenSwarm, readAgySendNowKey, readAgyStatusBar, readAgyWorkingStatus, screenShowsAgyShellRunning, stripAgyTerminalChrome } from "../../host/providers/antigravity/screen.ts";
+import { agyAtIdlePrompt, agyAtPrompt, agyComposerHasDraft, agyHasOverlay, agyInShellMode, agyMovesTo, agyPromptKey, extractAgyShellOutput, parseAgyPermissionBody, parseAgyShellExitCode, readAgyBackgroundTasks, readAgyFeedbackSurvey, readAgyInterrupted, readAgyPrompt, readAgyQuotaWarning, readAgyRunningCommand, readAgyScreenSteps, readAgyScreenSwarm, readAgySendNowKey, readAgyStatusBar, readAgySubagentCount, readAgyWorkingStatus, screenShowsAgyShellRunning, stripAgyTerminalChrome } from "../../host/providers/antigravity/screen.ts";
 
 const IDLE_AUTO = `
 ────────────────────────────────────────────────────────────────────────
@@ -842,4 +842,63 @@ test("readAgyFeedbackSurvey, agyHasOverlay, agyComposerHasDraft, and verificatio
   assert.equal(agyComposerHasDraft(draftScreen), true);
   assert.equal(agyComposerHasDraft(draftScreen, "Still some issues with pet bubbles\n\n[Image available at: /tmp/x.png]"), true);
   assert.equal(agyComposerHasDraft(draftScreen, "Completely different message"), false);
+});
+
+test("agyAtIdlePrompt, readAgySubagentCount, and readAgyStatusBar handle non-swarm subagent footer and /agents tag", () => {
+  const idleWithSubagent = [
+    "  I'll post its diagnosis as soon as it reports back.",
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "  ● Agent(self: Audio & STT Investigator) · Gemini Neon  Analyzing audio gain and PipeWire nodes... · 5m48s",
+    "────────────────────────────────────────────────────────────────────────",
+    "? for shortcuts                auto · Gemini Neon · xhigh · 1 subagent · /agents",
+  ].join("\n");
+
+  assert.deepEqual(readAgyStatusBar(idleWithSubagent), {
+    mode: "auto",
+    modelName: "Gemini Neon",
+    effort: "xhigh",
+  });
+  assert.equal(readAgySubagentCount(idleWithSubagent), 1);
+  assert.equal(agyAtIdlePrompt(idleWithSubagent), true);
+  const parsed = readAgyScreenSwarm(idleWithSubagent);
+  assert.equal(parsed?.title, null);
+  assert.equal(parsed?.agents.length, 1);
+  assert.equal(parsed?.agents[0]?.swarmWorker, false);
+  assert.equal(parsed?.agents[0]?.label, "self: Audio & STT Investigator");
+  assert.equal(parsed?.agents[0]?.elapsed, "5m48s");
+
+  // Active turn with esc to cancel or spinner is NOT at idle prompt.
+  const activeWithSubagent = [
+    "⠋ Thinking...",
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "  ● Agent(self: Audio & STT Investigator) · Gemini Neon  Checking logs... · 1m02s",
+    "────────────────────────────────────────────────────────────────────────",
+    "esc to cancel                  auto · Gemini Neon · xhigh · 1 subagent · /agents",
+  ].join("\n");
+  assert.equal(agyAtIdlePrompt(activeWithSubagent), false);
+  assert.equal(readAgySubagentCount(activeWithSubagent), 1);
+
+  // Worker/subagent approval callout above composer is NOT an idle prompt.
+  const subagentApproval = [
+    "┃ subagent needs approval for Bash",
+    "┃ ● Bash(pactl list sources)",
+    "┃ ctrl+k approve · alt+j manage",
+    "────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────",
+    "  ● Agent(self: Audio & STT Investigator) Blocked · Bash · 2m10s",
+    "────────────────────────────────────────────────────────────────────────",
+    "? for shortcuts                auto · Gemini Neon · xhigh · 1 subagent · /agents",
+  ].join("\n");
+  assert.equal(agyAtIdlePrompt(subagentApproval), false);
+  assert.equal(readAgySubagentCount(subagentApproval), null);
+
+  // Slash overlay and inline survey are NOT idle prompts.
+  assert.equal(agyAtIdlePrompt(MODEL_OVERLAY), false);
+  assert.equal(readAgySubagentCount(IDLE_AUTO), null);
+  assert.equal(agyAtIdlePrompt(IDLE_AUTO), true);
 });

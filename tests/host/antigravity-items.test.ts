@@ -526,3 +526,159 @@ test("decodeAgyDbStep and AgyTranscriptFollower surface DB-only fatal errors (wi
   assert.equal((bgCancel[0] as any).level, "warning");
   assert.equal((bgCancel[0] as any).source, "host");
 });
+
+test("AgyBackgroundTracker and AgyTranscriptFollower track non-swarm subagents, steps detail, and report wakeups", () => {
+  const d = mkdtempSync(join(tmpdir(), "herdr-chat-agy-sub-"));
+  try {
+    const subId = "b3502b2a-acd6-4b8e-94ac-10c4d7ea1bd8";
+    const subLog = join(d, "sub-transcript.jsonl");
+    writeFileSync(
+      subLog,
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("wpctl status"), toolSummary: JSON.stringify("Check PipeWire status") } }],
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          content: "Found 120 Hz hum and low mic gain.",
+        }),
+      ].join("\n") + "\n",
+    );
+
+    const tr = new AgyBackgroundTracker();
+    const t0 = 1_700_000_000_000;
+    const started = tr.observeRecord(
+      {
+        step_index: 235,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: new Date(t0).toISOString(),
+        content: [
+          "Created the following subagent:",
+          JSON.stringify({ conversationId: subId, logAbsoluteUri: `file://${subLog}` }),
+        ].join("\n"),
+      },
+      { name: "invoke_subagent", args: { TypeName: "self", Role: "Audio & STT Investigator" } },
+      t0,
+    );
+    assert.equal(started, true);
+    assert.equal(tr.hasRunning(t0 + 100), true);
+    assert.equal(tr.taskTitle(subId), "Audio & STT Investigator");
+
+    const snap1 = tr.snapshot(t0 + 100)!;
+    assert.equal(snap1.shells, 0);
+    assert.equal(snap1.monitors, 0);
+    assert.equal(snap1.tasks.length, 1);
+    assert.equal(snap1.tasks[0]?.kind, "agent");
+    assert.equal(snap1.tasks[0]?.name, "self");
+    assert.equal(snap1.tasks[0]?.title, "Audio & STT Investigator");
+
+    // Screen sync with 0 shell tasks must NOT expire the running subagent.
+    assert.equal(tr.syncScreen({ atMainScreen: true, statusTaskCount: null, tasks: [] }, t0 + 10_000), false);
+    assert.equal(tr.hasRunning(t0 + 10_000), true);
+
+    // Non-swarm screen row updates live activity cleanly.
+    const subChanged = tr.syncScreenSubagents(
+      {
+        title: null,
+        done: false,
+        summary: null,
+        posts: null,
+        agents: [{
+          name: "self: Audio & STT Investigator",
+          swarmWorker: false,
+          label: "self: Audio & STT Investigator",
+          status: "working",
+          activity: "· Gemini Neon  Inspecting PipeWire nodes...",
+          elapsed: "1m20s",
+        }],
+      },
+      true,
+      false,
+      1,
+      t0 + 12_000,
+    );
+    assert.equal(subChanged, true);
+    assert.equal(tr.snapshot(t0 + 12_000)?.tasks[0]?.activity, "Gemini Neon Inspecting PipeWire nodes...");
+
+    // Detail view reads recent tool/text steps from the subagent transcript.
+    const det = tr.detail(subId)!;
+    assert.equal(det.kind, "agent");
+    assert.equal(det.outputFile, subLog);
+    assert.equal(det.steps.length, 2);
+    assert.equal(det.steps[0]?.kind, "tool");
+    assert.equal(det.steps[1]?.kind, "text");
+    assert.match(det.steps[1]!.text, /120 Hz hum/);
+
+    // Subagent completion SYSTEM_MESSAGE marks it done and triggers live run_cause in AgyTranscriptFollower.
+    const msgContent = `<SYSTEM_MESSAGE>\n[Message] timestamp=2027-01-02T12:42:10Z sender=${subId} priority=MESSAGE_PRIORITY_HIGH content=Diagnosis complete\n</SYSTEM_MESSAGE>`;
+    assert.equal(
+      tr.observeRecord({ step_index: 237, type: "SYSTEM_MESSAGE", status: "DONE", created_at: new Date(t0 + 20_000).toISOString(), content: msgContent }, null, t0 + 20_000),
+      true,
+    );
+    assert.equal(tr.hasRunning(t0 + 20_100), false);
+    assert.equal(tr.snapshot(t0 + 20_100)?.tasks[0]?.state, "done");
+    // A stale screen frame right after SYSTEM_MESSAGE completion must NOT flicker the subagent back to running or duplicate it.
+    assert.equal(
+      tr.syncScreenSubagents(
+        {
+          title: null,
+          done: false,
+          summary: null,
+          posts: null,
+          agents: [{
+            name: "self: Audio & STT Investigator",
+            swarmWorker: false,
+            label: "self: Audio & STT Investigator",
+            status: "working",
+            activity: "· Gemini Neon  Finishing...",
+            elapsed: "1m30s",
+          }],
+        },
+        true,
+        false,
+        1,
+        t0 + 20_200,
+      ),
+      false,
+    );
+    assert.equal(tr.snapshot(t0 + 20_200)?.tasks.length, 1);
+    assert.equal(tr.snapshot(t0 + 20_200)?.tasks[0]?.state, "done");
+    assert.equal(tr.snapshot(t0 + 20_000 + AGY_BG_LINGER_MS + 1), null);
+
+    // Follow-up send_message reactivates the subagent, and manage_subagents kill_all stops it.
+    assert.equal(
+      tr.observeRecord(
+        { step_index: 240, type: "GENERIC", status: "DONE", created_at: new Date(t0 + 30_000).toISOString(), content: "Sent message." },
+        { name: "send_message", args: { Recipient: subId, Message: "Apply fixes" } },
+        t0 + 30_000,
+      ),
+      true,
+    );
+    assert.equal(tr.hasRunning(t0 + 30_100), true);
+    assert.equal(
+      tr.observeRecord(
+        { step_index: 241, type: "GENERIC", status: "DONE", created_at: new Date(t0 + 31_000).toISOString(), content: "Killed." },
+        { name: "manage_subagents", args: { Action: "kill_all" } },
+        t0 + 31_000,
+      ),
+      true,
+    );
+    assert.equal(tr.snapshot(t0 + 31_100)?.tasks[0]?.state, "stopped");
+
+    const liveFollower = new AgyTranscriptFollower();
+    const wakeEv = liveFollower.feed({ step_index: 237, type: "SYSTEM_MESSAGE", status: "DONE", content: msgContent });
+    assert.deepEqual(wakeEv, [{ type: "run_cause", text: "Subagent b3502b2a reported back." }]);
+    assert.equal(liveFollower.turn, "running");
+
+    const histFollower = new AgyTranscriptFollower({ history: true });
+    assert.deepEqual(histFollower.feed({ step_index: 237, type: "SYSTEM_MESSAGE", status: "DONE", content: msgContent }), []);
+  } finally {
+    rmSync(d, { recursive: true, force: true });
+  }
+});

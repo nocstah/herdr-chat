@@ -136,8 +136,9 @@ const COMPOSER_PLACEHOLDER_RE = /^(?:$|Auto mode:|Plan mode:|Accept-edits mode:|
 const STATUS_LEFT_RE = /^(?:\?\s+for shortcuts|esc to cancel|Press up to edit queued messages)\b/i;
 const STATUS_MODE_RE = /^(auto|plan|accept-edits)$/i;
 const STATUS_EFFORT_RE = /^(minimal|low|medium|high|xhigh|max)$/i;
-const STATUS_TRAILING_RE = /^(?:\/\s*(?:tasks|artifact(?:\s+to\s+review)?|swarm)|\d+\s+(?:tasks?(?:\(s\))?|artifacts?|(?:sub)?agents?(?:\(s\))?))$/i;
+const STATUS_TRAILING_RE = /^(?:\/\s*(?:tasks|artifact(?:\s+to\s+review)?|swarm|agents)|\d+\s+(?:tasks?(?:\(s\))?|artifacts?|(?:sub)?agents?(?:\(s\))?))$/i;
 const STATUS_TASK_COUNT_RE = /(?:^|[·•]\s*)(\d+)\s+tasks?(?:\(s\))?(?:\s*[·•]\s*\/tasks)?\b/i;
+const STATUS_SUBAGENT_COUNT_RE = /(?:^|[·•]\s*)(\d+)\s+subagents?(?:\(s\))?(?:\s*[·•]\s*\/agents)?\b/i;
 const BG_TASK_LOOSE_RE = /^\s{1,6}[●○◐◓◑◒✓✔✗✕✖⊘]\s+\[\d{2}:\d{2}:\d{2}\]\s+\S/;
 const BG_TASK_LINE_RE = /^\s{1,6}([●○◐◓◑◒✓✔✗✕✖⊘])\s+\[(\d{2}:\d{2}:\d{2})\]\s+(.+?)\s+(running|done|finished|failed|canceled|cancelled|stopped)\s*$/i;
 const SWARM_FOOTER_RE = /^\s{1,6}[●○◐◓◑◒✓✔✗✕✖⊘]\s+Swarm\(/;
@@ -786,6 +787,48 @@ export function agyAtPrompt(screen: string): boolean {
   const comp = findAgyComposer(lines, { maxBelow: 1, maxScanTail: 12 });
   if (!comp) return false;
   return comp.box.some((l) => COMPOSER_RE.test(l));
+}
+
+/**
+ * Whether Antigravity's main composer is idle at the `>` prompt (`? for shortcuts`
+ * on the status bar, no active spinner, no `esc to cancel`, no blocking dialog, survey,
+ * or slash overlay). Used to detect when OSC 7501 stays `working` only because a
+ * background subagent or background task is still running.
+ */
+export function agyAtIdlePrompt(screen: string): boolean {
+  const plain = String(screen ?? "").replace(ANSI_ESCAPE_RE, "");
+  if (readAgyPrompt(plain)) return false;
+  if (readAgyFeedbackSurvey(plain)) return false;
+  if (readAgyWorkingStatus(plain) !== null) return false;
+  const lines = screenLines(plain);
+  if (lines.length < 3) return false;
+  const tail = lines.slice(-3);
+  if (tail.some((l) => /\besc to cancel\b/i.test(l))) return false;
+  if (!tail.some((l) => IDLE_STATUS_RE.test(l))) return false;
+  const comp = findAgyComposer(lines, { maxBelow: 2, maxScanTail: 12 });
+  if (!comp) return false;
+  return comp.box.some((l) => COMPOSER_RE.test(l));
+}
+
+/**
+ * Reads the running subagent count from Antigravity's bottom status line
+ * (e.g. `1 subagent · /agents` or `2 subagent(s)`), or null when absent or not on main screen.
+ */
+export function readAgySubagentCount(screen: string): number | null {
+  const plain = String(screen ?? "").replace(ANSI_ESCAPE_RE, "");
+  if (readAgyPrompt(plain)) return null;
+  const lines = screenLines(plain);
+  if (lines.length < 3) return null;
+  const comp = findAgyComposer(lines, { maxBelow: 2, maxScanTail: 12 });
+  if (!comp || !comp.box.some((l) => COMPOSER_RE.test(l) || /^!(?:\s|$)/.test(l))) return null;
+  for (const l of comp.below) {
+    const m = STATUS_SUBAGENT_COUNT_RE.exec(l);
+    if (m?.[1]) {
+      const n = Number.parseInt(m[1], 10);
+      if (Number.isFinite(n)) return n;
+    }
+  }
+  return null;
 }
 
 /** Whether an interactive slash-command menu/overlay (`/config`, `/permissions`, `/diff`, `/resume`, `/help`…) is open. */

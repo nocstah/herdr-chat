@@ -28,7 +28,7 @@ import { AgyTranscriptFollower, extractUserText, modelInfoOf } from "./items.ts"
 import { agyConversationDbPath, readAgyDbSpecialSteps, warningFromDbErrorRecord } from "./db.ts";
 import { commandAnswer, EFFORT_ORDER, findModelGroup, newLines, parseModelLabel, parseModelsOutput, startingState } from "./models.ts";
 import type { AgyModelGroup } from "./models.ts";
-import { agyAtPrompt, agyComposerDraft, agyComposerHasDraft, agyHasOverlay, agyMovesTo, agyPromptKey, extractAgyShellOutput, parseAgyPermissionBody, readAgyArtifactReview, readAgyBackgroundTasks, readAgyFeedbackSurvey, readAgyInterrupted, readAgyPrompt, readAgyQuotaWarning, readAgyRewindList, readAgyRunningCommand, readAgyScreenSteps, readAgyScreenSwarm, readAgySendNowKey, readAgyStatusBar, readAgyWorkingStatus } from "./screen.ts";
+import { agyAtIdlePrompt, agyAtPrompt, agyComposerDraft, agyComposerHasDraft, agyHasOverlay, agyMovesTo, agyPromptKey, extractAgyShellOutput, parseAgyPermissionBody, readAgyArtifactReview, readAgyBackgroundTasks, readAgyFeedbackSurvey, readAgyInterrupted, readAgyPrompt, readAgyQuotaWarning, readAgyRewindList, readAgyRunningCommand, readAgyScreenSteps, readAgyScreenSwarm, readAgySendNowKey, readAgyStatusBar, readAgySubagentCount, readAgyWorkingStatus } from "./screen.ts";
 import type { AgyMode, AgyPrompt, AgyRow, AgyScreenBackground, AgyScreenSwarm } from "./screen.ts";
 import { AgyArtifactTracker, formatArtifactReviewSubmission } from "./artifacts.ts";
 import type { ArtifactEntry, ArtifactReviewRequest } from "./artifacts.ts";
@@ -415,10 +415,18 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
   private abortRequested = false;
   private sawWorkingScreen = false;
   private workTimer: NodeJS.Timeout | null = null;
+  /**
+   * True when OSC 7501 `status` stays `"working"` only because a background subagent or
+   * background task is running while the main turn has ended and returned to `? for shortcuts`.
+   */
+  private backgroundIdle = false;
+  private bgIdleStreak = 0;
+  private bgIdleTimer: NodeJS.Timeout | null = null;
   private bgTracker = new AgyBackgroundTracker();
   private bgKey = "null";
   private bgTimer: NodeJS.Timeout | null = null;
   private lastScreenBg: AgyScreenBackground | null = null;
+  private lastScreenSubagentCount: number | null = null;
   private sawTranscriptPlan = false;
   private screenPlanKey = "";
   private swarmEtag: string | null = null;
@@ -466,7 +474,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       },
       readScreen: () => this.screenText(80),
       cancelTui: async () => {
-        if (!this.running && this.status !== "working" && this.status !== "blocked") {
+        if (!this.running && !this.isMainWorking() && this.status !== "blocked") {
           await this.hc(["keys", "--json", this.opts.terminal, "esc"], 5_000);
         }
       },
@@ -631,6 +639,11 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     }
     const prev = this.status;
     this.status = state;
+    if (state !== "working") {
+      this.backgroundIdle = false;
+      this.bgIdleStreak = 0;
+      this.stopBackgroundIdleWatch();
+    }
     if (state !== "blocked") {
       this.artifactOnlyBlock = false;
       if (state === "working") this.dismissedArtifactKey = null;
@@ -656,8 +669,13 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     if (this.queued.length && (prev === "blocked" || state === "blocked")) this.publishQueue();
   }
 
+  /** True while the main turn itself is working (not merely idle at `>` with background subagents/tasks). */
+  private isMainWorking(): boolean {
+    return this.status === "working" && !this.backgroundIdle;
+  }
+
   private resolveActiveWarning(screenWarn: QuotaWarning | null): QuotaWarning | null {
-    if (this.status === "working" || this.status === "blocked") return null;
+    if (this.isMainWorking() || this.status === "blocked") return null;
     if (this.activeDbWarning) {
       if (!screenWarn || !screenWarn.errorId || screenWarn.errorId === this.activeDbWarning.errorId) {
         return this.activeDbWarning;
@@ -694,7 +712,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
   private handleScreenInterruption(text: string): boolean {
     const msg = readAgyInterrupted(text);
     if (!msg) {
-      if (this.status !== "working" && this.status !== "blocked") this.interruptedNow = null;
+      if (!this.isMainWorking() && this.status !== "blocked") this.interruptedNow = null;
       return false;
     }
     if (msg === this.interruptedNow) return false;
@@ -763,9 +781,92 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     }
     this.bgTracker.clear();
     this.lastScreenBg = null;
+    this.lastScreenSubagentCount = null;
     if (this.bgKey !== "null") {
       this.bgKey = "null";
       this.emit({ type: "background", background: null });
+    }
+  }
+
+  private stopBackgroundIdleWatch(): void {
+    if (this.bgIdleTimer) clearTimeout(this.bgIdleTimer);
+    this.bgIdleTimer = null;
+  }
+
+  private watchBackgroundIdle(): void {
+    if (this.bgIdleTimer || this.disposed) return;
+    this.bgIdleTimer = setTimeout(() => void this.pollBackgroundIdle(), WORK_STATUS_MS());
+    this.bgIdleTimer.unref();
+  }
+
+  private wakeFromBackgroundIdle(): void {
+    if (!this.backgroundIdle) return;
+    this.backgroundIdle = false;
+    this.bgIdleStreak = 0;
+    this.stopBackgroundIdleWatch();
+    if (this.status === "working" && !this.running && this.live && !this.disposed) {
+      this.runOn();
+    }
+  }
+
+  private isBackgroundIdleScreen(
+    text: string,
+    screenSwarm: AgyScreenSwarm | null,
+    swarmSnap: SwarmSnapshot | null,
+    statusSubagents: number | null,
+  ): boolean {
+    if (this.status !== "working") return false;
+    if (this.follower?.turn !== "ended") return false;
+    if (this.sent.length > 0) return false;
+    if (swarmSnap && !swarmSnap.done) return false;
+    if (screenSwarm?.title || screenSwarm?.agents.some((a) => a.swarmWorker)) return false;
+    if (!agyAtIdlePrompt(text)) return false;
+    const hasBgSubagent =
+      Boolean(screenSwarm?.agents.some((a) => !a.swarmWorker))
+      || (statusSubagents !== null && statusSubagents > 0);
+    const hasBgTask =
+      this.bgTracker.hasRunning()
+      || Boolean(this.lastScreenBg?.tasks.some((t) => t.state === "running"))
+      || ((this.lastScreenBg?.statusTaskCount ?? 0) > 0);
+    return hasBgSubagent || hasBgTask;
+  }
+
+  private async pollBackgroundIdle(): Promise<void> {
+    const active = () => !this.disposed && this.live && this.backgroundIdle && !this.running && this.status === "working";
+    if (active() && !this.answering && this.agyRuns()) {
+      const text = await this.screenText();
+      if (active() && !this.answering && text !== null) {
+        this.lastScreenBg = readAgyBackgroundTasks(text);
+        const screenSwarm = readAgyScreenSwarm(text);
+        this.lastScreenSwarm = screenSwarm;
+        this.lastScreenSubagentCount = readAgySubagentCount(text);
+        const workerAsk = Date.now() >= this.askHold ? this.syncWorkerApprovalFromScreen(text) : null;
+        const swarmSnap = (screenSwarm || this.lastWorkerApproval || this.swarmEtag !== null) ? this.syncSwarm() : null;
+        const hasActiveSwarm = Boolean(swarmSnap && !swarmSnap.done);
+        const bgTasksChanged = this.bgTracker.syncScreen(this.lastScreenBg);
+        const bgAgentsChanged = this.bgTracker.syncScreenSubagents(
+          screenSwarm,
+          this.lastScreenBg.atMainScreen,
+          hasActiveSwarm,
+          this.lastScreenSubagentCount,
+        );
+        if (bgTasksChanged || bgAgentsChanged) this.publishBackground();
+        if (
+          workerAsk
+          || hasActiveSwarm
+          || readAgyWorkingStatus(text) !== null
+          || /\besc to cancel\b/i.test(text)
+        ) {
+          this.bgIdleTimer = null;
+          this.wakeFromBackgroundIdle();
+          return;
+        }
+      }
+    }
+    this.bgIdleTimer = null;
+    if (active()) {
+      this.bgIdleTimer = setTimeout(() => void this.pollBackgroundIdle(), WORK_STATUS_MS());
+      this.bgIdleTimer.unref();
     }
   }
 
@@ -813,11 +914,22 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       const text = await this.screenText();
       if (active() && !this.answering && text !== null) {
         this.lastScreenBg = readAgyBackgroundTasks(text);
-        if (this.bgTracker.syncScreen(this.lastScreenBg)) this.publishBackground();
-        this.lastScreenSwarm = readAgyScreenSwarm(text);
+        const screenSwarm = readAgyScreenSwarm(text);
+        this.lastScreenSwarm = screenSwarm;
+        this.lastScreenSubagentCount = readAgySubagentCount(text);
         const workerAsk = Date.now() >= this.askHold ? this.syncWorkerApprovalFromScreen(text) : null;
-        const swarmSnap = (this.lastScreenSwarm || this.lastWorkerApproval || this.swarmEtag !== null) ? this.syncSwarm() : null;
+        const swarmSnap = (screenSwarm || this.lastWorkerApproval || this.swarmEtag !== null) ? this.syncSwarm() : null;
+        const hasActiveSwarm = Boolean(swarmSnap && !swarmSnap.done);
+        const bgTasksChanged = this.bgTracker.syncScreen(this.lastScreenBg);
+        const bgAgentsChanged = this.bgTracker.syncScreenSubagents(
+          screenSwarm,
+          this.lastScreenBg.atMainScreen,
+          hasActiveSwarm,
+          this.lastScreenSubagentCount,
+        );
+        if (bgTasksChanged || bgAgentsChanged) this.publishBackground();
         if (workerAsk) {
+          this.bgIdleStreak = 0;
           this.sawWorkingScreen = true;
           this.interruptedNow = null;
           const detail = workerAsk.target ? `${workerAsk.toolName}(${firstLine(workerAsk.target, 70)})` : workerAsk.toolName;
@@ -825,6 +937,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
         } else {
           const status = readAgyWorkingStatus(text);
           if (status) {
+            this.bgIdleStreak = 0;
             this.sawWorkingScreen = true;
             this.interruptedNow = null;
             this.setActivityText(this.enrichWorkingStatus(status, text));
@@ -832,17 +945,20 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
           } else {
             const swarmLine = this.leadSwarmActivity(swarmSnap);
             if (swarmLine) {
+              this.bgIdleStreak = 0;
               this.sawWorkingScreen = true;
               this.interruptedNow = null;
               this.setActivityText(swarmLine);
             } else {
               this.setActivityText(null);
               if (this.handleScreenInterruption(text)) {
+                this.bgIdleStreak = 0;
                 this.workTimer = null;
                 return;
               }
               const warn = readAgyQuotaWarning(text);
               if (warn) {
+                this.bgIdleStreak = 0;
                 this.tail();
                 this.settle();
                 this.setQuotaWarning(this.resolveActiveWarning(warn));
@@ -850,8 +966,25 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
                 return;
               }
               if (/\besc to cancel\b/i.test(text)) {
+                this.bgIdleStreak = 0;
                 this.sawWorkingScreen = true;
                 this.interruptedNow = null;
+              } else if (agyAtIdlePrompt(text)) {
+                this.tail();
+                if (this.isBackgroundIdleScreen(text, screenSwarm, swarmSnap, this.lastScreenSubagentCount)) {
+                  this.bgIdleStreak++;
+                  if (this.bgIdleStreak >= 2) {
+                    this.log("main turn idle while background work continues: settling run");
+                    this.backgroundIdle = true;
+                    this.workTimer = null;
+                    this.settle();
+                    return;
+                  }
+                } else {
+                  this.bgIdleStreak = 0;
+                }
+              } else {
+                this.bgIdleStreak = 0;
               }
             }
           }
@@ -885,6 +1018,9 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     if (!this.live) return;
     this.live = false;
     this.log(why);
+    this.backgroundIdle = false;
+    this.bgIdleStreak = 0;
+    this.stopBackgroundIdleWatch();
     this.settleAllBangRuns();
     this.setQuotaWarning(null);
     this.stopWorkStatus();
@@ -899,6 +1035,9 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
 
   private runOn(): void {
     if (this.running) return;
+    this.backgroundIdle = false;
+    this.bgIdleStreak = 0;
+    this.stopBackgroundIdleWatch();
     this.running = true;
     this.abortRequested = false;
     this.sawWorkingScreen = false;
@@ -912,12 +1051,22 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     const wasAborted = aborted || this.abortRequested;
     this.abortRequested = false;
     this.sawWorkingScreen = false;
+    this.bgIdleStreak = 0;
+    if (wasAborted) {
+      this.backgroundIdle = false;
+      this.stopBackgroundIdleWatch();
+    }
     this.stopWorkStatus();
     this.settling = true;
     try {
       this.tail();
     } finally {
       this.settling = false;
+    }
+    if (this.backgroundIdle && !wasAborted && this.follower?.turn === "running") {
+      this.backgroundIdle = false;
+      if (this.status !== "blocked" && !this.awaitingHistory) this.watchWorkStatus();
+      return;
     }
     this.running = false;
     if (wasAborted && this.queued.length) {
@@ -926,6 +1075,9 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       this.emit({ type: "editor_text", text: restored.join("\n\n") });
     }
     this.emit({ type: "run_settled", aborted: wasAborted });
+    if (this.backgroundIdle && this.status === "working" && this.live && !this.disposed) {
+      this.watchBackgroundIdle();
+    }
     if (!wasAborted && this.queued.length && this.live && !this.disposed && this.status !== "blocked") {
       void this.drainQueued();
     }
@@ -1003,16 +1155,24 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     const text = await this.screenText();
     if (!text || this.disposed) return;
     this.lastScreenBg = readAgyBackgroundTasks(text);
-    if (this.bgTracker.syncScreen(this.lastScreenBg)) this.publishBackground();
-    this.lastScreenSwarm = readAgyScreenSwarm(text);
+    const screenSwarm = readAgyScreenSwarm(text);
+    this.lastScreenSwarm = screenSwarm;
+    this.lastScreenSubagentCount = readAgySubagentCount(text);
     this.feedbackSurveyOnScreen = readAgyFeedbackSurvey(text) !== null;
     if (this.status !== "blocked" && !this.answering && Date.now() >= this.askHold) {
       this.syncWorkerApprovalFromScreen(text);
     }
-    if (this.lastScreenSwarm || this.lastWorkerApproval || this.swarmEtag !== null) {
-      this.syncSwarm();
-    }
-    if (this.status !== "working" && this.status !== "blocked") {
+    const swarmSnap = (screenSwarm || this.lastWorkerApproval || this.swarmEtag !== null) ? this.syncSwarm() : null;
+    const hasActiveSwarm = Boolean(swarmSnap && !swarmSnap.done);
+    const bgTasksChanged = this.bgTracker.syncScreen(this.lastScreenBg);
+    const bgAgentsChanged = this.bgTracker.syncScreenSubagents(
+      screenSwarm,
+      this.lastScreenBg.atMainScreen,
+      hasActiveSwarm,
+      this.lastScreenSubagentCount,
+    );
+    if (bgTasksChanged || bgAgentsChanged) this.publishBackground();
+    if (!this.isMainWorking() && this.status !== "blocked") {
       this.tail();
       const warn = this.resolveActiveWarning(readAgyQuotaWarning(text));
       if (warn && this.running) this.settle();
@@ -1056,6 +1216,9 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
         if (b.why === "not_running") {
           if (!this.quitSaid && this.file) {
             this.quitSaid = true;
+            this.backgroundIdle = false;
+            this.bgIdleStreak = 0;
+            this.stopBackgroundIdleWatch();
             this.stopWorkStatus();
             this.settle();
             this.clearBackground();
@@ -1095,6 +1258,9 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       this.interruptedNow = null;
       this.abortRequested = false;
       this.sawWorkingScreen = false;
+      this.backgroundIdle = false;
+      this.bgIdleStreak = 0;
+      this.stopBackgroundIdleWatch();
       this.abortAllBangRuns();
       this.recentBangs.length = 0;
       this.clearQueued();
@@ -1255,9 +1421,33 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       if (rec.type === "SHELL_EXEC" && this.consumeNativeShellExec(rec, fed)) {
         return;
       }
-      for (const ev of fed) {
+      const wakingFromBgIdle =
+        this.backgroundIdle
+        && !this.running
+        && this.status === "working"
+        && (follower.turn === "running" || rec.type === "USER_INPUT");
+      if (wakingFromBgIdle) {
+        this.wakeFromBackgroundIdle();
+      }
+      let emittedCause = false;
+      for (const rawEv of fed) {
+        let ev = rawEv;
         if (ev.type === "plan") this.sawTranscriptPlan = true;
+        if (ev.type === "run_cause") {
+          emittedCause = true;
+          const subSender = rec.type === "SYSTEM_MESSAGE" && typeof rec.content === "string"
+            ? /\[Message\][^\n]*\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i.exec(rec.content)?.[1]
+            : null;
+          const title = subSender ? this.bgTracker.taskTitle(subSender) : null;
+          if (title) ev = { ...ev, text: `Subagent ${title} reported back.` };
+        }
         this.emit(this.matchEcho(withImages(ev)));
+      }
+      if (wakingFromBgIdle && !emittedCause && rec.type === "SYSTEM_MESSAGE") {
+        const bgNotice = fed.find((e) => e.type === "notice" && /^Background task\b/.test(e.text));
+        if (bgNotice && bgNotice.type === "notice") {
+          this.emit({ type: "run_cause", text: bgNotice.text });
+        }
       }
       if (follower.turn !== before) ended = follower.turn === "ended";
     };
@@ -1339,7 +1529,8 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
 
   private matchEcho(ev: NormalizedEvent): NormalizedEvent {
     if (ev.type !== "user_message") return ev;
-    if (!this.running) this.runOn();
+    if (this.backgroundIdle) this.wakeFromBackgroundIdle();
+    else if (!this.running) this.runOn();
     if (ev.source === "system" || isSystemEnvelope(ev.text)) return { ...ev, source: "system" };
     const now = Date.now();
     this.sent = this.sent.filter((s) => now - s.at < SENT_TTL_MS);
@@ -1864,7 +2055,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
    * and `--force` is returned when sending across a settled `"error"` status at the prompt.
    */
   private async ensureReadyAfterErrorOrSurvey(): Promise<boolean> {
-    if (this.status === "working") return false;
+    if (this.isMainWorking()) return false;
     let screen = await this.screenText();
     if (screen === null) return false;
     const prompt = readAgyPrompt(screen);
@@ -1927,7 +2118,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
           this.tail();
           if (!this.sent.includes(sent)) return true;
           if (typeof sent.stepBefore === "number" && this.lastStepSeen > sent.stepBefore) return true;
-          if (this.running || this.status === "working" || this.status === "blocked") return true;
+          if (this.running || this.isMainWorking() || this.status === "blocked") return true;
           return false;
         };
 
@@ -1954,7 +2145,10 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
           if (screen === null) continue;
 
           // Active spinner or `esc to cancel` footer means the TUI accepted the turn even before status/JSONL flushed.
-          if (readAgyWorkingStatus(screen) !== null || /\besc to cancel\b/i.test(screen)) return;
+          if (readAgyWorkingStatus(screen) !== null || /\besc to cancel\b/i.test(screen)) {
+            if (this.backgroundIdle && !this.running) this.wakeFromBackgroundIdle();
+            return;
+          }
 
           const prompt = readAgyPrompt(screen);
           if (prompt) {
@@ -2085,7 +2279,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     this.sessionTimer = setInterval(() => {
       void this.checkSession();
       this.syncSwarm();
-      if (this.status !== "working" && this.status !== "blocked" && !this.answering) void this.syncFromScreen();
+      if (!this.isMainWorking() && this.status !== "blocked" && !this.answering) void this.syncFromScreen();
     }, SESSION_MS());
     this.sessionTimer.unref();
     const streaming = this.status === "working" || this.status === "blocked";
@@ -2199,7 +2393,19 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       tracker.scanDisk(this.isArtifactBlockedStatus() ? 1 : 0);
       this.publishArtifacts(true);
     }
-    if (this.lastScreenBg) this.bgTracker.syncScreen(this.lastScreenBg, Date.now(), { dropStale: true });
+    if (this.lastScreenBg) {
+      const hasActiveSwarm = Boolean(this.lastScreenSwarm?.title && !this.lastScreenSwarm.done)
+        || Boolean(this.lastScreenSwarm?.agents.some((a) => a.swarmWorker));
+      this.bgTracker.syncScreen(this.lastScreenBg, Date.now(), { dropStale: true });
+      this.bgTracker.syncScreenSubagents(
+        this.lastScreenSwarm,
+        this.lastScreenBg.atMainScreen,
+        hasActiveSwarm,
+        this.lastScreenSubagentCount,
+        Date.now(),
+        { dropStale: true },
+      );
+    }
     this.publishBackground();
     this.usageNow = past.usage();
     if (this.usageNow.contextTokens !== null) queueMicrotask(() => this.emit({ type: "turn_end" }));
@@ -2224,7 +2430,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       return { disposition: "handled" };
     }
     const bang = !p.noBang && !/[\r\n]/.test(trimmed) && trimmed.length <= 4000 ? /^!\s*([^\s=!].*)$/.exec(trimmed) : null;
-    if (bang && this.status === "working") throw new Error(BUSY);
+    if (bang && this.isMainWorking()) throw new Error(BUSY);
     const command = Boolean(bang) || /^\/\S/.test(trimmed);
     if (command && p.images.length) throw new Error("Images go with a message, not a command: send them on their own or with words.");
     if (artifactBypass) {
@@ -2320,7 +2526,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
   }
 
   async fork(point: string): Promise<{ text: string }> {
-    refuseFork({ agent: "Antigravity", live: this.live, runs: this.agyRuns(), forking: this.forking, status: this.status, asking: this.ask ? ASKING_CARD : ASKING });
+    refuseFork({ agent: "Antigravity", live: this.live, runs: this.agyRuns(), forking: this.forking, status: this.backgroundIdle ? "idle" : this.status, asking: this.ask ? ASKING_CARD : ASKING });
     if (!this.file || !this.conversationId) throw new Error("Antigravity has no conversation in its terminal yet.");
     const points = this.points();
     const i = points.findIndex((p) => p.id === point);
@@ -2498,7 +2704,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
       this.publishQueue();
       throw new Error(`Couldn't type into the terminal: ${sendError(sr.stdout || sr.stderr) || `hc exit ${sr.code}`}`);
     }
-    if (this.status === "working") {
+    if (this.isMainWorking()) {
       const screen = await this.screenText();
       const key = (screen ? readAgySendNowKey(screen) : null) ?? "alt+m";
       this.log(`queue: send now via ${key}`);
@@ -2766,7 +2972,7 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
         screenRunning = parsed.running;
       }
 
-      const active = this.status === "working" || screenRunning;
+      const active = this.isMainWorking() || screenRunning;
       if (active) {
         sawActive = true;
         stableSince = 0;
@@ -2813,7 +3019,8 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     this.abortAllBangRuns();
     for (const c of [...this.sendVerifyControllers]) c.abort();
     this.sendVerifyControllers.clear();
-    for (const t of [this.tailTimer, this.sessionTimer, this.eventsRetry, this.askTimer, this.workTimer, this.bgTimer]) if (t) clearTimeout(t);
+    for (const t of [this.tailTimer, this.sessionTimer, this.eventsRetry, this.askTimer, this.workTimer, this.bgIdleTimer, this.bgTimer]) if (t) clearTimeout(t);
+    this.bgIdleTimer = null;
     this.bgTimer = null;
     this.events?.kill();
     this.events = null;
@@ -3029,7 +3236,12 @@ export class AntigravityTerminalAdapter implements ProviderAdapter {
     }
     const base = readSwarmSnapshot(this.dataDir, this.conversationId, Date.now(), this.swarmModelList());
     if (!base) {
+      // Preserve live screen subagent/approval state when there is no `/swarm` directory on disk.
+      const prevScreen = this.lastScreenSwarm;
+      const prevApproval = this.lastWorkerApproval;
       this.clearSwarm();
+      this.lastScreenSwarm = prevScreen;
+      this.lastWorkerApproval = prevApproval;
       return null;
     }
     const snap = applyScreenSwarmOverlay(base, this.lastScreenSwarm, this.lastWorkerApproval, Date.now());

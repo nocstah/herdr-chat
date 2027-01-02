@@ -28,6 +28,7 @@ const TRAILING_TAG_RE = /\n*<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_
 const BG_TASK_RE = /Task id "([^"]+)" (finished|was canceled|failed) with result:/;
 const SWARM_WAKE_MSG_RE = /content=\[swarm\]\s+new board message #(\d+)/i;
 const SWARM_WAKE_BOARD_RE = /\[board\]\s+the latest message is #(\d+)/i;
+const SUBAGENT_MSG_RE = /\[Message\][^\n]*\bsender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i;
 const DECLINED_RE = /\b(?:permission denied|user (?:rejected|denied)|denied by (?:user|permission)|rejected by user|blocked by (?:a )?(?:deny )?rule)\b/i;
 const AGY_RASTER_MIME = new Set(["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp"]);
 const MAX_AGY_MEDIA_BYTES = 32 * 1024 * 1024;
@@ -462,6 +463,7 @@ export class AgyTranscriptFollower {
           // Routine `finished` completions use `notify` + `info`, which rows.js hides so they don't
           // clutter the transcript or split work groups; failures and cancellations remain visible.
           const source = state === "finished" ? "notify" : "host";
+          if (!this.history) this.turn = "running";
           out.push({ type: "notice", level, source, text: `Background task ${shortId} ${state}.`, ...t });
           return out;
         }
@@ -470,6 +472,12 @@ export class AgyTranscriptFollower {
           if (sw?.[1]) {
             this.turn = "running";
             out.push({ type: "run_cause", text: `Swarm board message #${sw[1]}` });
+            return out;
+          }
+          const sub = SUBAGENT_MSG_RE.exec(text);
+          if (sub?.[1]) {
+            this.turn = "running";
+            out.push({ type: "run_cause", text: `Subagent ${sub[1].slice(0, 8)} reported back.` });
           }
         }
         return out;

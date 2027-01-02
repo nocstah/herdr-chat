@@ -2012,3 +2012,319 @@ test("Antigravity listModels exposes Anthropic API (5.6) Claude Code handoff mod
     r.done();
   }
 });
+
+test("Antigravity settles main turn to idle when OSC 7501 stays working only for a background subagent, drains queues, delivers new prompts, and wakes on subagent report", async () => {
+  const prevWork = process.env.HERDR_CHAT_WORK_STATUS_MS;
+  const prevTail = process.env.HERDR_CHAT_TAIL_MS;
+  const prevVerify = process.env.HERDR_CHAT_SEND_VERIFY_MS;
+  process.env.HERDR_CHAT_WORK_STATUS_MS = "30";
+  process.env.HERDR_CHAT_TAIL_MS = "30";
+  process.env.HERDR_CHAT_SEND_VERIFY_MS = "260";
+  const r = rig();
+  try {
+    const SUB_ID = "b3502b2a-acd6-4b8e-94ac-10c4d7ea1bd8";
+    const subLog = join(r.d, "agy-data", "brain", SUB_ID, ".system_generated", "logs", "transcript.jsonl");
+    mkdirSync(dirname(subLog), { recursive: true });
+    writeFileSync(
+      subLog,
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("wpctl status") } }],
+      }) + "\n",
+    );
+
+    const activeSpinScreen = [
+      "⠋ Spawning Audio & STT Investigator...",
+      "────────────────────────────────────────────────────────────────────────",
+      ">",
+      "────────────────────────────────────────────────────────────────────────",
+      "esc to cancel                auto · Gemini Neon · xhigh",
+    ].join("\n");
+    const bgIdleSubagentScreen = (activity: string) => [
+      "  I've spun up Audio & STT Investigator — we can keep going in parallel.",
+      "────────────────────────────────────────────────────────────────────────",
+      ">",
+      "────────────────────────────────────────────────────────────────────────",
+      `  ● Agent(self: Audio & STT Investigator) · Gemini Neon  ${activity} · 5m48s`,
+      "────────────────────────────────────────────────────────────────────────",
+      "? for shortcuts              auto · Gemini Neon · xhigh · 1 subagent · /agents",
+    ].join("\n");
+    const bgIdleMidTurnScreen = [
+      "────────────────────────────────────────────────────────────────────────",
+      ">",
+      "────────────────────────────────────────────────────────────────────────",
+      "  ● Agent(self: Audio & STT Investigator) · Gemini Neon  Checking mic... · 0m10s",
+      "────────────────────────────────────────────────────────────────────────",
+      "? for shortcuts              auto · Gemini Neon · xhigh · 1 subagent · /agents",
+    ].join("\n");
+
+    const nowIso = new Date().toISOString();
+    r.write(A, [
+      { step_index: 0, type: "USER_INPUT", status: "DONE", created_at: nowIso, content: "<USER_REQUEST>\nInvestigate mic in a separate agent\n</USER_REQUEST>" },
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: nowIso,
+        model: "gemini-4-neon-xhigh",
+        tool_calls: [{ name: "invoke_subagent", args: { TypeName: JSON.stringify("self"), Role: JSON.stringify("Audio & STT Investigator") } }],
+      },
+      {
+        step_index: 2,
+        type: "GENERIC",
+        status: "DONE",
+        created_at: nowIso,
+        content: `Created the following subagent:\n${JSON.stringify({ conversationId: SUB_ID, logAbsoluteUri: `file://${subLog}` })}`,
+      },
+    ]);
+    r.screen(activeSpinScreen);
+    r.event({
+      terminals: [{
+        address: "t5",
+        state: "live",
+        foreground: { pid: 4000, name: "fish", argv: ["fish", "-ic", "agy"] },
+        status: { app: "antigravity", state: "working" },
+      }],
+    });
+
+    const rejected: Array<{ clientSendId?: string; text: string; reason: string }> = [];
+    const chat = new Chat({
+      chat: "c-agy-bg-subagent",
+      cwd: r.d,
+      session: null,
+      adapter: r.adapter,
+      terminal: null,
+      attachments: new Attachments(join(r.d, "att")),
+      view: "t5",
+      log: () => {},
+    });
+    chat.sinks.push({
+      patch: () => {},
+      snapshot: () => {},
+      toast: () => {},
+      sendRejected: (info) => rejected.push(info),
+      bye: () => {},
+    });
+    chat.start(null);
+    await chat.whenReady(5000);
+
+    // 1. Mid-turn (follower.turn === "running", no final PLANNER_RESPONSE yet): even if screen briefly shows
+    //    idle chrome with a subagent footer, Chat MUST stay working and NOT falsely settle.
+    r.screen(bgIdleMidTurnScreen);
+    await pause(160);
+    assert.equal(chat.state.phase, "working", "must not settle while parent turn is still running");
+
+    // Queue a steer while the main turn is still finishing.
+    await chat.op("send", { text: "What about the other sheets?" });
+    await until("steer queued while main turn active", () => chat.state.queue.steering[0] === "What about the other sheets?");
+    assert.equal(r.calls().filter((c) => c[0] === "send").length, 0);
+
+    // 2. Main turn finishes (PLANNER_RESPONSE with no tool calls) and returns to `? for shortcuts` with the
+    //    background subagent still running, while OSC 7501 stays pinned at `working`.
+    r.write(A, [
+      {
+        step_index: 3,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: new Date().toISOString(),
+        model: "gemini-4-neon-xhigh",
+        content: "I've spun up Audio & STT Investigator — we can keep going in parallel.",
+      },
+    ]);
+    r.screen(bgIdleSubagentScreen("Inspecting PipeWire nodes..."));
+
+    // Background subagent surfaces in state.background, and the queued steer drains automatically instead of sticking!
+    await until("background subagent surfaced with live activity", () =>
+      Boolean(chat.state.background?.tasks.some((t) => t.id === SUB_ID && t.kind === "agent" && t.activity?.includes("PipeWire"))),
+    );
+    await until("queued steer drained automatically despite OSC 7501 working", () =>
+      chat.state.queue.steering.length === 0
+      && r.calls().some((c) => c[0] === "send" && c.at(-1) === "What about the other sheets?"),
+    );
+
+    // Parent handles the drained prompt while subagent keeps running, then settles back to idle again.
+    r.screen([
+      "⠋ Regenerating Overview_Fixed.xlsx...",
+      "────────────────────────────────────────────────────────────────────────",
+      ">",
+      "────────────────────────────────────────────────────────────────────────",
+      "  ● Agent(self: Audio & STT Investigator) · Gemini Neon  Inspecting PipeWire nodes... · 5m55s",
+      "────────────────────────────────────────────────────────────────────────",
+      "esc to cancel                auto · Gemini Neon · xhigh · 1 subagent · /agents",
+    ].join("\n"));
+    r.write(A, [
+      { step_index: 4, type: "USER_INPUT", status: "DONE", content: "<USER_REQUEST>\nWhat about the other sheets?\n</USER_REQUEST>" },
+    ]);
+    await until("parent woke up for drained prompt", () => chat.state.phase === "working");
+    r.write(A, [
+      { step_index: 5, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-xhigh", content: "Preserved all 7 tabs." },
+    ]);
+    r.screen(bgIdleSubagentScreen("Comparing Deepgram Nova-3 options..."));
+    await until("settled back to idle while subagent still running", () =>
+      chat.state.phase === "idle"
+      && Boolean(chat.state.background?.tasks[0]?.activity?.includes("Deepgram Nova-3")),
+    );
+
+    // 3. Sending a brand-new message while in backgroundIdle delivers directly (`started`, NOT `queued`)
+    //    and rolls back cleanly if swallowed (never fooled by stale OSC 7501 working).
+    const directRes = (await chat.op("send", { text: "Direct parallel follow-up", clientSendId: "cs-bg-direct" })) as { disposition: string };
+    assert.equal(directRes.disposition, "started");
+    assert.equal(chat.state.queue.steering.length, 0);
+    assert.ok(r.calls().some((c) => c[0] === "send" && c.at(-1) === "Direct parallel follow-up"));
+    // Simulate TUI ignoring that send (no USER_INPUT, screen stays idle) -> watchSentAcceptance catches it!
+    await until("swallowed send during backgroundIdle still rolls back", () =>
+      chat.state.phase === "idle" && rejected.some((x) => x.clientSendId === "cs-bg-direct"),
+    );
+
+    // 4. Subagent approval callout during backgroundIdle still surfaces a native permission card!
+    r.screen([
+      "┃ subagent needs approval for Bash",
+      "┃ ● Bash(pactl list sources)",
+      "┃ ctrl+k approve · alt+j manage",
+      "────────────────────────────────────────────────────────────────────────",
+      ">",
+      "────────────────────────────────────────────────────────────────────────",
+      "  ● Agent(self: Audio & STT Investigator) Blocked · Bash · 6m01s",
+      "────────────────────────────────────────────────────────────────────────",
+      "? for shortcuts              auto · Gemini Neon · xhigh · 1 subagent · /agents",
+    ].join("\n"));
+    await until("subagent approval dialog surfaced while backgroundIdle", () =>
+      chat.state.dialog?.method === "permission" && /needs approval for Bash/.test(chat.state.dialog.title),
+    );
+    // Clear approval and return to backgroundIdle.
+    r.screen(bgIdleSubagentScreen("Wrapping up report..."));
+    await until("returned to backgroundIdle after approval cleared", () =>
+      chat.state.dialog === null && chat.state.phase === "idle",
+    );
+
+    // 5. Subagent finishes and sends SYSTEM_MESSAGE -> marks background agent done and wakes parent with clear run_cause!
+    r.screen([
+      "⠋ Summarizing audio diagnosis...",
+      "────────────────────────────────────────────────────────────────────────",
+      ">",
+      "────────────────────────────────────────────────────────────────────────",
+      "esc to cancel                auto · Gemini Neon · xhigh",
+    ].join("\n"));
+    r.write(A, [
+      {
+        step_index: 6,
+        type: "SYSTEM_MESSAGE",
+        status: "DONE",
+        created_at: new Date().toISOString(),
+        content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2027-01-02T12:42:10Z sender=${SUB_ID} priority=MESSAGE_PRIORITY_HIGH content=Root cause found\n</SYSTEM_MESSAGE>`,
+      },
+    ]);
+    await until("parent woke up on subagent completion with role-named cause", () =>
+      chat.state.phase === "working"
+      && chat.state.background?.tasks[0]?.state === "done"
+      && chat.timeline.items.some((it) => it.kind === "notice" && /Subagent Audio & STT Investigator reported back\./.test(it.text)),
+    );
+
+    r.write(A, [
+      { step_index: 7, type: "PLANNER_RESPONSE", status: "DONE", model: "gemini-4-neon-xhigh", content: "Found 120 Hz hum and low mic gain." },
+    ]);
+    r.screen(IDLE_SCREEN);
+    r.status("done");
+    await until("final settle on OSC 7501 done", () => chat.state.phase === "idle");
+
+    await chat.shutdown();
+  } finally {
+    if (prevWork === undefined) delete process.env.HERDR_CHAT_WORK_STATUS_MS;
+    else process.env.HERDR_CHAT_WORK_STATUS_MS = prevWork;
+    if (prevTail === undefined) delete process.env.HERDR_CHAT_TAIL_MS;
+    else process.env.HERDR_CHAT_TAIL_MS = prevTail;
+    if (prevVerify === undefined) delete process.env.HERDR_CHAT_SEND_VERIFY_MS;
+    else process.env.HERDR_CHAT_SEND_VERIFY_MS = prevVerify;
+    r.done();
+  }
+});
+
+test("Antigravity reattaching to an idle prompt with a running background shell settles and drains queued follow-ups", async () => {
+  const prevWork = process.env.HERDR_CHAT_WORK_STATUS_MS;
+  const prevTail = process.env.HERDR_CHAT_TAIL_MS;
+  process.env.HERDR_CHAT_WORK_STATUS_MS = "30";
+  process.env.HERDR_CHAT_TAIL_MS = "30";
+  const r = rig();
+  try {
+    const nowIso = new Date().toISOString();
+    r.write(A, [
+      { step_index: 0, type: "USER_INPUT", status: "DONE", created_at: nowIso, content: "<USER_REQUEST>\nStart dev watcher in background\n</USER_REQUEST>" },
+      {
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: nowIso,
+        model: "gemini-4-neon-xhigh",
+        tool_calls: [{ name: "run_command", args: { CommandLine: JSON.stringify("npm run watch") } }],
+      },
+      {
+        step_index: 2,
+        type: "GENERIC",
+        status: "RUNNING",
+        created_at: nowIso,
+        content: `Tool is running as a background task with task id: ${A}/task-501\nTask Description: npm run watch`,
+      },
+      {
+        step_index: 3,
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: nowIso,
+        model: "gemini-4-neon-xhigh",
+        content: "Watcher is running in the background.",
+      },
+    ]);
+    r.screen([
+      "  Watcher is running in the background.",
+      "────────────────────────────────────────────────────────────────────────",
+      ">",
+      "────────────────────────────────────────────────────────────────────────",
+      "  ● [19:36:05] npm run watch running",
+      "────────────────────────────────────────────────────────────────────────",
+      "? for shortcuts              auto · Gemini Neon · xhigh · 1 task(s) · /tasks",
+    ].join("\n"));
+    r.event({
+      terminals: [{
+        address: "t5",
+        state: "live",
+        foreground: { pid: 4000, name: "fish", argv: ["fish", "-ic", "agy"] },
+        status: { app: "antigravity", state: "working" },
+      }],
+    });
+
+    const chat = new Chat({
+      chat: "c-agy-bg-shell-reattach",
+      cwd: r.d,
+      session: null,
+      adapter: r.adapter,
+      terminal: null,
+      attachments: new Attachments(join(r.d, "att")),
+      view: "t5",
+      log: () => {},
+    });
+    chat.sinks.push({ patch: () => {}, snapshot: () => {}, toast: () => {}, bye: () => {} });
+    chat.start(null);
+    await chat.whenReady(5000);
+
+    // Queue a follow-up right at startup while initial phase is still working -> settles & drains automatically!
+    if (chat.state.phase === "working") {
+      await chat.op("send", { text: "Check lint too", mode: "followUp" });
+    } else {
+      await chat.op("send", { text: "Check lint too" });
+    }
+
+    await until("reattached background-idle session settles and delivers follow-up", () =>
+      chat.state.queue.followUp.length === 0
+      && r.calls().some((c) => c[0] === "send" && c.at(-1) === "Check lint too"),
+    );
+
+    await chat.shutdown();
+  } finally {
+    if (prevWork === undefined) delete process.env.HERDR_CHAT_WORK_STATUS_MS;
+    else process.env.HERDR_CHAT_WORK_STATUS_MS = prevWork;
+    if (prevTail === undefined) delete process.env.HERDR_CHAT_TAIL_MS;
+    else process.env.HERDR_CHAT_TAIL_MS = prevTail;
+    r.done();
+  }
+});
